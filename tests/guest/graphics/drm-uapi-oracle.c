@@ -13,6 +13,9 @@
 #include <linux/dma-buf.h>
 #include <linux/sync_file.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/time.h>
+#include <time.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -174,6 +177,334 @@ static void dumb_lifetime(int fd) {
         result("drm.gem_close_lifetime", "FAIL", 0); return;
     }
     printf("TK_GRAPHICS kind=drm.gem_close_lifetime state=OK\n");
+}
+
+/* Validate dispatch type checking, capability values, and client-name
+ * validation against the Linux UAPI.  This is behavior, not just layout. */
+static void ioctl_semantics(int fd)
+{
+    struct drm_get_cap cap = { .capability = DRM_CAP_TIMESTAMP_MONOTONIC };
+    unsigned long foreign = _IOWR('x', _IOC_NR(DRM_IOCTL_GET_CAP), struct drm_get_cap);
+    if (ioctl(fd, foreign, &cap) != -1 || errno != ENOTTY) {
+        result("drm.ioctl_type", "FAIL", errno);
+        return;
+    }
+
+    cap.value = 0xdeadbeefcafebabeULL;
+    if (ioctl(fd, DRM_IOCTL_GET_CAP, &cap) != 0 || cap.value != 1) {
+        result("drm.getcap", "FAIL", errno);
+        return;
+    }
+    struct drm_get_cap prime = { .capability = DRM_CAP_PRIME, .value = 0xdeadbeefcafebabeULL };
+    if (ioctl(fd, DRM_IOCTL_GET_CAP, &prime) != 0 ||
+        prime.value != (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)) {
+        result("drm.getcap_prime", "FAIL", errno);
+        return;
+    }
+    struct drm_get_cap unknown = { .capability = 0xffffffffU, .value = 0xdeadbeefcafebabeULL };
+    if (ioctl(fd, DRM_IOCTL_GET_CAP, &unknown) != -1 || errno != EINVAL) {
+        result("drm.getcap_unknown", "FAIL", errno);
+        return;
+    }
+
+    char first[] = "drm-uapi-oracle";
+    struct drm_set_client_name set = {
+        .name_len = strlen(first),
+        .name = (uintptr_t)first,
+    };
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_NAME, &set) != 0) {
+        result("drm.client_name", "FAIL", errno);
+        return;
+    }
+    char too_long[DRM_CLIENT_NAME_MAX_LEN + 2];
+    memset(too_long, 'x', sizeof(too_long) - 1);
+    too_long[sizeof(too_long) - 1] = 0;
+    set.name_len = DRM_CLIENT_NAME_MAX_LEN + 1;
+    set.name = (uintptr_t)too_long;
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_NAME, &set) != -1 || errno != EINVAL) {
+        result("drm.client_name_invalid", "FAIL", errno);
+        return;
+    }
+    set.name_len = strlen(first);
+    set.name = 1;
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_NAME, &set) != -1 || errno != EFAULT) {
+        result("drm.client_name_fault", "FAIL", errno);
+        return;
+    }
+    char second[] = "drm-uapi-oracle-2";
+    set.name_len = strlen(second);
+    set.name = (uintptr_t)second;
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_NAME, &set) != 0) {
+        result("drm.client_name_replace", "FAIL", errno);
+        return;
+    }
+    printf("TK_GRAPHICS kind=drm.ioctl_semantics state=OK\n");
+}
+
+/* Exercise the VirtGPU input-fence paths with a real pending fence.  Six
+ * 16 MiB transfers are queued first, then an EXECBUFFER output fence is
+ * created behind them, so the input wait remains pending while the timer
+ * fires.  The no-SA_RESTART case must return EINTR; the SA_RESTART case must
+ * survive signal delivery and complete once the fence signals. */
+static volatile sig_atomic_t alarm_count;
+static volatile sig_atomic_t alarm_in_call;
+static volatile sig_atomic_t alarm_restart;
+
+static void alarm_handler(int sig)
+{
+    (void)sig;
+    if (!alarm_in_call)
+        return;
+    alarm_count++;
+    /* A fence that never completes must not hang the probe.  After roughly
+     * half a second, clear SA_RESTART so the next delivery turns the wait into
+     * EINTR and the caller can report a bounded failure. */
+    if (alarm_restart && alarm_count >= 5000) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = alarm_handler;
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGALRM, &sa, NULL);
+    }
+}
+
+static int install_alarm_handler(int restart)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = alarm_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = restart ? SA_RESTART : 0;
+    alarm_restart = restart;
+    return sigaction(SIGALRM, &sa, NULL);
+}
+
+static long monotonic_milliseconds(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int virtgpu_exec_out_fence(int fd, int *out_fd)
+{
+    uint32_t command = 0;
+    struct drm_virtgpu_execbuffer request = {
+        .flags = VIRTGPU_EXECBUF_FENCE_FD_OUT,
+        .size = sizeof(command),
+        .command = (uintptr_t)&command,
+        .fence_fd = -1,
+    };
+    if (ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &request) != 0)
+        return -1;
+    *out_fd = request.fence_fd;
+    return 0;
+}
+
+static int virtgpu_exec_input(int fd, int fence_fd, uint32_t syncobj)
+{
+    uint32_t command = 0;
+    struct drm_virtgpu_execbuffer request = {
+        .size = sizeof(command),
+        .command = (uintptr_t)&command,
+    };
+    struct drm_virtgpu_execbuffer_syncobj descriptor;
+    if (fence_fd >= 0) {
+        request.flags = VIRTGPU_EXECBUF_FENCE_FD_IN;
+        request.fence_fd = fence_fd;
+    } else {
+        memset(&descriptor, 0, sizeof(descriptor));
+        descriptor.handle = syncobj;
+        request.syncobj_stride = sizeof(descriptor);
+        request.num_in_syncobjs = 1;
+        request.in_syncobjs = (uintptr_t)&descriptor;
+    }
+    return ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &request);
+}
+
+static int virtgpu_queue_transfer(int fd, uint32_t handle)
+{
+    struct drm_virtgpu_3d_transfer_to_host transfer = {
+        .bo_handle = handle,
+        .box = { .x = 0, .y = 0, .z = 0, .w = 2048, .h = 2048, .d = 1 },
+        .level = 0,
+        .offset = 0,
+    };
+    return ioctl(fd, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, &transfer);
+}
+
+/* 1: expected restart behavior observed, 0: no interruptible attempt, -1: setup unavailable. */
+static int virtgpu_input_interrupt_case(int fd, int sync_file, int restart,
+                                        uint32_t handle)
+{
+    for (int attempt = 0; attempt < 8; attempt++) {
+        int out_fd = -1;
+        uint32_t syncobj = 0;
+        struct drm_syncobj_create create = { .flags = 0 };
+        struct drm_syncobj_handle import = { .handle = 0, .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, .fd = -1 };
+        struct drm_syncobj_destroy destroy = { 0 };
+
+        if (!sync_file && ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &create) != 0)
+            return -1;
+        int queued = 0;
+        for (int i = 0; i < 6; i++) {
+            if (virtgpu_queue_transfer(fd, handle) != 0)
+                break;
+            queued++;
+        }
+        if (queued != 6 || virtgpu_exec_out_fence(fd, &out_fd) != 0)
+            return -1;
+        if (!sync_file) {
+            import.handle = create.handle;
+            import.fd = out_fd;
+            if (ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &import) != 0) {
+                destroy.handle = create.handle;
+                (void)ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+                close(out_fd);
+                return -1;
+            }
+            syncobj = import.handle;
+        }
+
+        alarm_count = 0;
+        alarm_in_call = 1;
+        struct itimerval timer;
+        memset(&timer, 0, sizeof(timer));
+        timer.it_value.tv_usec = 100;
+        timer.it_interval.tv_usec = 100;
+        long start = monotonic_milliseconds();
+        (void)setitimer(ITIMER_REAL, &timer, NULL);
+        int ret = virtgpu_exec_input(fd, sync_file ? out_fd : -1, syncobj);
+        int saved_errno = errno;
+        long elapsed = monotonic_milliseconds() - start;
+        memset(&timer, 0, sizeof(timer));
+        (void)setitimer(ITIMER_REAL, &timer, NULL);
+        alarm_in_call = 0;
+        int signals = alarm_count;
+
+        if (!sync_file) {
+            destroy.handle = syncobj;
+            (void)ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+        }
+        close(out_fd);
+
+        if (!restart) {
+            if (ret < 0 && saved_errno == EINTR && signals > 0)
+                return 1;
+            if (ret >= 0)
+                continue;
+            return -1;
+        }
+        if (ret == 0 && signals >= 1 && elapsed >= 1)
+            return 1;
+        if (ret == 0)
+            continue;
+        if (saved_errno == EINTR)
+            continue;
+        errno = saved_errno;
+        return -1;
+    }
+    return 0;
+}
+
+static const char *resource_stage;
+
+static int create_render_resource(int fd, uint32_t *bo)
+{
+    resource_stage = "resource_create";
+    struct drm_virtgpu_resource_create create = {
+        .target = 2,
+        .format = 2,
+        .bind = 6,
+        .width = 2048,
+        .height = 2048,
+        .depth = 1,
+        .array_size = 1,
+        .size = 2048 * 2048 * 4,
+        .stride = 2048 * 4,
+    };
+    if (ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &create) != 0)
+        return -1;
+    resource_stage = "map";
+    struct drm_virtgpu_map map = { .handle = create.bo_handle };
+    if (ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &map) != 0) {
+        struct drm_gem_close close_bo = { .handle = create.bo_handle };
+        (void)ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+        return -1;
+    }
+    resource_stage = "mmap";
+    void *memory = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                        fd, (off_t)map.offset);
+    if (memory == MAP_FAILED) {
+        struct drm_gem_close close_bo = { .handle = create.bo_handle };
+        (void)ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+        return -1;
+    }
+    memset(memory, 0x5a, create.size);
+    munmap(memory, create.size);
+    *bo = create.bo_handle;
+    return 0;
+}
+
+static void execbuf_interrupt(int fd)
+{
+    uint64_t features = 0;
+    struct drm_virtgpu_getparam params = {
+        .param = VIRTGPU_PARAM_3D_FEATURES,
+        .value = (uintptr_t)&features,
+    };
+    uint32_t bo = 0;
+    if (ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &params) != 0 || features == 0) {
+        printf("TK_GRAPHICS kind=drm.execbuf_eintr state=SKIP errno=%d stage=getparam features=%llu\n",
+               errno, (unsigned long long)features);
+        return;
+    }
+    if (create_render_resource(fd, &bo) != 0) {
+        printf("TK_GRAPHICS kind=drm.execbuf_eintr state=SKIP errno=%d stage=%s\n",
+               errno, resource_stage ? resource_stage : "?");
+        return;
+    }
+    if (install_alarm_handler(0) != 0) {
+        result("drm.execbuf_eintr", "FAIL", errno);
+        goto out;
+    }
+
+    int sync_file_eintr = virtgpu_input_interrupt_case(fd, 1, 0, bo);
+    int syncobj_eintr = virtgpu_input_interrupt_case(fd, 0, 0, bo);
+    if (sync_file_eintr < 0 || syncobj_eintr < 0) {
+        result("drm.execbuf_eintr", "FAIL", errno);
+        goto out;
+    }
+    if (install_alarm_handler(1) != 0) {
+        result("drm.execbuf_eintr", "FAIL", errno);
+        goto out;
+    }
+    int sync_file_restart = virtgpu_input_interrupt_case(fd, 1, 1, bo);
+    int syncobj_restart = virtgpu_input_interrupt_case(fd, 0, 1, bo);
+    if (sync_file_eintr != 1 || syncobj_eintr != 1 || sync_file_restart != 1 ||
+        syncobj_restart != 1) {
+        printf("TK_GRAPHICS kind=drm.execbuf_case values sync_file_eintr=%d "
+               "syncobj_eintr=%d sync_file_restart=%d syncobj_restart=%d\n",
+               sync_file_eintr, syncobj_eintr, sync_file_restart, syncobj_restart);
+        result("drm.execbuf_eintr", "FAIL", 0);
+        goto out;
+    }
+    printf("TK_GRAPHICS kind=drm.execbuf_eintr state=OK sync_file_eintr=1 "
+           "syncobj_eintr=1 sync_file_restart=1 syncobj_restart=1\n");
+
+out:
+    (void)install_alarm_handler(0);
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_DFL;
+        (void)sigaction(SIGALRM, &sa, NULL);
+    }
+    {
+        struct drm_gem_close close_bo = { .handle = bo };
+        (void)ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close_bo);
+    }
 }
 
 /* Strict opt-in exercise of the dma-buf synchronization path ANV requires.
@@ -345,8 +676,9 @@ int main(int argc, char **argv) {
            sizeof(struct drm_mode_card_res), sizeof(struct drm_mode_create_dumb), sizeof(struct drm_mode_map_dumb), sizeof(struct drm_gem_close), sizeof(struct drm_mode_crtc_page_flip), sizeof(struct drm_event), sizeof(struct drm_event_vblank),
            (unsigned long)DRM_IOCTL_MODE_GETRESOURCES, (unsigned long)DRM_IOCTL_MODE_CREATE_DUMB, (unsigned long)DRM_IOCTL_MODE_MAP_DUMB, (unsigned long)DRM_IOCTL_MODE_DESTROY_DUMB, (unsigned long)DRM_IOCTL_GEM_CLOSE, (unsigned long)DRM_IOCTL_MODE_PAGE_FLIP);
     int card = open_drm("card", 0, 15, path, sizeof(path));
-    if (card < 0) result("drm.card", "SKIP", errno); else { printf("TK_GRAPHICS kind=drm.card state=OK node=card\n"); resources(card); dumb_lifetime(card); close(card); }
+    if (card < 0) result("drm.card", "SKIP", errno); else { printf("TK_GRAPHICS kind=drm.card state=OK node=card\n"); resources(card); dumb_lifetime(card); ioctl_semantics(card); }
     int render = open_drm("renderD", 128, 143, path, sizeof(path));
-    if (render < 0) result("drm.render", "SKIP", errno); else { printf("TK_GRAPHICS kind=drm.render state=OK node=render\n"); dumb_lifetime(render); close(render); }
+    if (render < 0) result("drm.render", "SKIP", errno); else { printf("TK_GRAPHICS kind=drm.render state=OK node=render\n"); execbuf_interrupt(render); close(render); }
+    if (card >= 0) close(card);
     return failures == 0 ? 0 : 1;
 }
