@@ -195,12 +195,12 @@ chain runs in the foreground so its diagnostics and failure markers reach the
 serial console. Set `--timeout` to cover the complete profile; the Virgl QMP
 controller uses that same run budget.
 
-Unmodified QEMU 10.2.2 cannot complete the Virgl QMP pixel oracle: its
-[`screendump`](https://github.com/qemu/qemu/blob/v10.2.2/ui/ui-qmp-cmds.c)
+Unmodified QEMU 11.1.2 cannot complete the Virgl QMP pixel oracle: its
+[`screendump`](https://github.com/qemu/qemu/blob/v11.1.2/ui/ui-qmp-cmds.c)
 requires a console surface, while
-[`Virgl scanout`](https://github.com/qemu/qemu/blob/v10.2.2/hw/display/virtio-gpu-virgl.c)
+[`Virgl scanout`](https://github.com/qemu/qemu/blob/v11.1.2/hw/display/virtio-gpu-virgl.c)
 sets the console to a GL texture. The
-[`console implementation`](https://github.com/qemu/qemu/blob/v10.2.2/ui/console.c)
+[`console implementation`](https://github.com/qemu/qemu/blob/v11.1.2/ui/console.c)
 then returns no surface. The development image applies
 [`qemu-egl-headless-screendump.patch`](../dev-env/qemu-egl-headless-screendump.patch),
 which exposes EGL-headless's existing CPU readback through an optional display

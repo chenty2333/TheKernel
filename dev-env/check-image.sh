@@ -8,7 +8,7 @@ expect_cmd() {
     }
 }
 
-QEMU_EXPECTED_VERSION="${THEKERNEL_QEMU_VERSION:-10.2.2}"
+QEMU_EXPECTED_VERSION="${THEKERNEL_QEMU_VERSION:-11.1.2}"
 for cmd in \
     bc bison flex cpio patch \
     python3 pkg-config \
@@ -41,6 +41,18 @@ qemu-system-x86_64 --version | grep -q "version ${QEMU_EXPECTED_VERSION}"
 qemu-system-x86_64 -display help | grep -Fx 'egl-headless' >/dev/null
 qemu-system-x86_64 -device help | grep -F 'name "virtio-gpu-gl-pci"' >/dev/null
 qemu-system-x86_64 -device help | grep -F 'name "virtio-sound-pci"' >/dev/null
+qemu-system-x86_64 -device virtio-gpu-gl-pci,help 2>&1 | grep -F 'venus=' >/dev/null
+qemu-system-x86_64 -device virtio-gpu-gl-pci,help 2>&1 | grep -F 'hostmem=' >/dev/null
+# The KVM accelerator property is parsed before /dev/kvm is opened, so this
+# also validates images built on hosts without KVM.  Reject only a missing
+# property; inability to open KVM itself is a runtime capability, not an
+# image defect.
+kvm_probe=$(timeout 5 qemu-system-x86_64 -machine none -display none \
+    -nodefaults -accel kvm,honor-guest-pat=on </dev/null 2>&1 || true)
+if grep -F 'honor-guest-pat' <<< "$kvm_probe" | grep -Fq 'not found'; then
+    printf '%s\n' 'KVM accelerator lacks honor-guest-pat' >&2
+    exit 1
+fi
 qemu_audio_drivers=$(qemu-system-x86_64 -audiodev help)
 for driver in pa none wav; do
     grep -Fx "$driver" <<< "$qemu_audio_drivers" >/dev/null

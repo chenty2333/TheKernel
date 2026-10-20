@@ -1,7 +1,7 @@
 ARG DEBIAN_IMAGE=debian:bookworm-slim
 ARG DEBIAN_MIRROR=http://deb.debian.org/debian
 ARG DEBIAN_SECURITY_MIRROR=http://deb.debian.org/debian-security
-ARG QEMU_VERSION=10.2.2
+ARG QEMU_VERSION=11.1.2
 
 FROM ${DEBIAN_IMAGE} AS qemu-builder
 

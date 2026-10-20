@@ -131,11 +131,14 @@ class CommandTests(unittest.TestCase):
             rootfs=Drive(Path("root.img"), "snapshot"),
             direct_kernel=True,
         )
-        for accel, cpu_model in (("kvm", "host,+invtsc"), ("tcg", "max")):
+        for accel, accel_option, cpu_model in (
+            ("kvm", "kvm,honor-guest-pat=on", "host,+invtsc"),
+            ("tcg", "tcg", "max"),
+        ):
             with self.subTest(accel=accel):
                 command = build_qemu_command(**base, accel=accel)
                 self.assertEqual(command.count("-accel"), 1)
-                self.assertEqual(command[command.index("-accel") + 1], accel)
+                self.assertEqual(command[command.index("-accel") + 1], accel_option)
                 self.assertEqual(command.count("-cpu"), 1)
                 self.assertEqual(command[command.index("-cpu") + 1], cpu_model)
 

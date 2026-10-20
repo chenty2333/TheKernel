@@ -19,6 +19,9 @@ Q35_MACHINE = "q35,max-ram-below-4g=2G"
 # exiting MMIO read on every clock query, so a VM would measure a clock the
 # target hardware does not have.  Both kernels in a comparison get the same.
 _ACCEL_CPU_MODELS = {"kvm": "host,+invtsc", "tcg": "max"}
+# Linux guests use PAT for graphics memory; QEMU's KVM accelerator must honor
+# it for the virgl/Venus paths (QEMU 11.1.2 supports this property).
+_KVM_ACCEL_OPTIONS = "kvm,honor-guest-pat=on"
 _RUNNER_OWNED_OPTIONS = frozenset({"-accel", "-cpu", "-serial", "-chardev", "-nographic"})
 
 
@@ -238,7 +241,8 @@ def build_qemu_command(
                 "-serial", "chardev:kernel-log",
             ])
         if accel is not None:
-            command.extend(["-accel", accel])
+            accel_option = _KVM_ACCEL_OPTIONS if accel == "kvm" else accel
+            command.extend(["-accel", accel_option])
             cpu_model = _ACCEL_CPU_MODELS.get(accel)
             if cpu_model is not None:
                 command.extend(["-cpu", cpu_model])

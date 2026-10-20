@@ -62,7 +62,7 @@ and [Generic Loader](https://www.qemu.org/docs/master/system/generic-loader.html
 
 | Observation | Source and limit |
 |---|---|
-| Host tools are available | Reviewed host: GCC 16.2.1, clang 22.1.8, QEMU 10.2.2; accelerator help includes `tcg` and `kvm`. These are not guest-tool version selections. |
+| Host tools are available | Reviewed host: GCC 16.2.1, clang 22.1.8, QEMU 11.1.2; accelerator help includes `tcg` and `kvm`. These are not guest-tool version selections. |
 | Kernel C and guest C have different build paths | `crates/ax/tk-lwext4-rust/build.rs::discover_llvm_freestanding_toolchain` selects clang for the freestanding C component. `tools/build/build-rootfs.sh` uses the selected host/cross GCC to statically build BusyBox, init and guest helpers. |
 | The default rootfs is 96 MiB | `tools/build/build-rootfs.sh`: `SIZE_MB=96`; `--size-mb` already exists. |
 | The current system suite has 42 cases | `tests/guest/system-init.c::suite`; `io-uring-directio` is case 27. |

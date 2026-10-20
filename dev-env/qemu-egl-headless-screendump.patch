@@ -1,4 +1,4 @@
-QEMU 10.2.2: expose egl-headless CPU readback to QMP screendump.
+QEMU 11.1.2: expose egl-headless CPU readback to QMP screendump.
 
 GL scanouts intentionally have no qemu_console_surface(). egl-headless
 nevertheless maintains a CPU surface on every GL flush for 2D consumers.
@@ -8,7 +8,7 @@ Other GL displays still report no surface unless they supply CPU readback.
 
 --- a/include/ui/console.h
 +++ b/include/ui/console.h
-@@ -214,6 +214,8 @@
+@@ -185,6 +185,8 @@
      /* optional */
      void (*dpy_gfx_switch)(DisplayChangeListener *dcl,
                             struct DisplaySurface *new_surface);
@@ -17,20 +17,20 @@ Other GL displays still report no surface unless they supply CPU readback.
      /* optional */
      bool (*dpy_gfx_check_format)(DisplayChangeListener *dcl,
                                   pixman_format_code_t format);
-@@ -413,6 +415,7 @@
+@@ -383,6 +385,7 @@
  
  void qemu_console_resize(QemuConsole *con, int width, int height);
  DisplaySurface *qemu_console_surface(QemuConsole *con);
 +DisplaySurface *qemu_console_readback(QemuConsole *con);
  void coroutine_fn qemu_console_co_wait_update(QemuConsole *con);
- int qemu_invalidate_text_consoles(void);
  
+ /* console-gl.c */
 --- a/ui/console.c
 +++ b/ui/console.c
-@@ -1495,6 +1495,26 @@
-     }
- }
- 
+@@ -1385,3 +1385,23 @@
+ static QemuDisplay *dpys[DISPLAY_TYPE__MAX];
+-
++
 +/* Called after the hardware update, with the BQL held. */
 +DisplaySurface *qemu_console_readback(QemuConsole *con)
 +{
@@ -51,12 +51,10 @@ Other GL displays still report no surface unless they supply CPU readback.
 +    return NULL;
 +}
 +
- PixelFormat qemu_default_pixelformat(int bpp)
- {
-     pixman_format_code_t fmt = qemu_default_pixman_format(bpp, true);
+ void qemu_display_register(QemuDisplay *ui)
 --- a/ui/ui-qmp-cmds.c
 +++ b/ui/ui-qmp-cmds.c
-@@ -362,7 +362,7 @@
+@@ -356,7 +356,7 @@
       * further graphic update are possible until it is released.  Take
       * an image ref before that.
       */
@@ -64,11 +62,11 @@ Other GL displays still report no surface unless they supply CPU readback.
 +    surface = qemu_console_readback(con);
      if (!surface) {
          error_setg(errp, "no surface");
-         return;
+         object_unref(con);
 --- a/ui/egl-headless.c
 +++ b/ui/egl-headless.c
-@@ -166,11 +166,20 @@
-     dpy_gfx_update(edpy->dcl.con, x, y, w, h);
+@@ -167,11 +167,20 @@
+     qemu_console_update(edpy->dcl.con, x, y, w, h);
  }
  
 +static DisplaySurface *egl_readback(DisplayChangeListener *dcl)
