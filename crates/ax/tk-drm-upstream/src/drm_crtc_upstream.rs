@@ -18,6 +18,7 @@
 #![allow(non_snake_case, dead_code, unsafe_code)]
 
 use core::ffi::{c_char, c_void};
+use core::sync::atomic::Ordering;
 use core::mem::{offset_of, size_of, zeroed};
 
 use tk_linux_kapi::assert::warn_on;
@@ -675,7 +676,7 @@ pub unsafe extern "C" fn drm_mode_getcrtc(dev: *mut DrmDevice, data: *mut c_void
             }
         }
 
-        if !(*file_priv).aspect_ratio_allowed {
+        if !(*file_priv).aspect_ratio_allowed.load(Ordering::Relaxed) {
             (*crtc_resp).mode.flags &= !DRM_MODE_FLAG_PIC_AR_MASK;
         }
 
@@ -854,7 +855,7 @@ pub unsafe extern "C" fn drm_mode_setcrtc(dev: *mut DrmDevice, data: *mut c_void
                         break 'out;
                     }
 
-                    if !(*file_priv).aspect_ratio_allowed
+                    if !(*file_priv).aspect_ratio_allowed.load(Ordering::Relaxed)
                         && ((*crtc_req).mode.flags & DRM_MODE_FLAG_PIC_AR_MASK) != DRM_MODE_FLAG_PIC_AR_NONE
                     {
                         ret = -EINVAL;

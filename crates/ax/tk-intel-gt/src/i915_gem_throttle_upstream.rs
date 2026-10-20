@@ -73,7 +73,7 @@ pub unsafe extern "C" fn i915_gem_throttle_ioctl(dev: *mut tk_drm_upstream::drm_
     let mut context = core::ptr::null_mut::<I915GemContext>();
     xa_for_each!(unsafe { &mut (*file_priv).context_xa }, idx, context, {
         let context: *mut I915GemContext = context;
-        if !unsafe { kref_get_unless_zero(&mut (*context).r#ref) } {
+        if !unsafe { kref_get_unless_zero(&(*context).r#ref) } {
             continue;
         }
         unsafe { rcu_read_unlock() };

@@ -29,6 +29,8 @@ use core::{
 
 use kernel_guard::{NoPreempt, NoPreemptIrqSave};
 
+use crate::types::AtomicT;
+
 use crate::types::TaskletStruct;
 
 pub const TASKLET_STATE_SCHED: u32 = 0;
@@ -347,7 +349,7 @@ pub unsafe fn try_tasklet_setup(
     unsafe {
         (*tasklet).next = ptr::null_mut();
         (*tasklet).state = 0;
-        (*tasklet).count.counter = 0;
+        (*tasklet).count = AtomicT::new(0);
         (*tasklet).use_callback = true;
         (*tasklet).callbacks.callback = Some(callback);
         (*tasklet).data = 0;
@@ -380,7 +382,7 @@ pub unsafe fn try_tasklet_init(
     unsafe {
         (*tasklet).next = ptr::null_mut();
         (*tasklet).state = 0;
-        (*tasklet).count.counter = 0;
+        (*tasklet).count = AtomicT::new(0);
         (*tasklet).use_callback = false;
         (*tasklet).callbacks.callback = callback_slot;
         (*tasklet).data = data;
@@ -409,14 +411,14 @@ unsafe fn state_load(tasklet: *mut TaskletStruct) -> usize {
 
 unsafe fn count_fetch_add(tasklet: *mut TaskletStruct, value: i32) -> i32 {
     // SAFETY: tasklet is valid/aligned; count is accessed atomically after setup.
-    let count = unsafe { ptr::addr_of_mut!((*tasklet).count.counter) };
-    unsafe { AtomicI32::from_ptr(count) }.fetch_add(value, Ordering::SeqCst)
+    let count = unsafe { (*tasklet).count.as_atomic() };
+    count.fetch_add(value, Ordering::SeqCst)
 }
 
 unsafe fn count_load(tasklet: *mut TaskletStruct) -> i32 {
     // SAFETY: same initialized atomic storage contract as count_fetch_add.
-    let count = unsafe { ptr::addr_of_mut!((*tasklet).count.counter) };
-    unsafe { AtomicI32::from_ptr(count) }.load(Ordering::Relaxed)
+    let count = unsafe { (*tasklet).count.as_atomic() };
+    count.load(Ordering::Relaxed)
 }
 
 /// Attempt to acquire Linux's `TASKLET_STATE_RUN` bit.

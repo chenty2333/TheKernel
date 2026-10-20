@@ -422,7 +422,7 @@ unsafe fn __gen8_ppgtt_alloc(
             if unsafe { (*pd).entry.add(index as usize).read().is_null() } {
                 unsafe {
                     (*stash).pt[slot] = (*pt).used_or_stash.stash;
-                    atomic_set(&mut (*px_used(pt)).used, 0);
+                    atomic_set(&(*px_used(pt)).used, 0);
                     set_pd_entry_with_encoder(pd, index as u16, pt, gen8_pde_encode);
                 }
             } else {
@@ -431,13 +431,13 @@ unsafe fn __gen8_ppgtt_alloc(
         }
 
         if level != 0 {
-            unsafe { atomic_inc(&mut (*px_used(pt)).used) };
+            unsafe { atomic_inc(&(*px_used(pt)).used) };
             unsafe { spin_unlock(&mut (*pd).lock) };
             unsafe {
                 __gen8_ppgtt_alloc(vm, stash, pt.cast::<I915PageDirectory>(), start, end, level)
             };
             unsafe { spin_lock(&mut (*pd).lock) };
-            unsafe { atomic_dec(&mut (*px_used(pt)).used) };
+            unsafe { atomic_dec(&(*px_used(pt)).used) };
             GEM_BUG_ON!(unsafe { atomic_read(&(*px_used(pt)).used) } == 0);
         } else {
             let count = unsafe { gen8_pt_count(*start, end) };
@@ -505,7 +505,7 @@ unsafe fn __gen8_ppgtt_foreach(
     unsafe { spin_lock(&mut (*pd).lock) };
     while len != 0 {
         let pt = unsafe { i915_pt_entry(pd, index as u16) };
-        unsafe { atomic_inc(&mut (*px_used(pt)).used) };
+        unsafe { atomic_inc(&(*px_used(pt)).used) };
         unsafe { spin_unlock(&mut (*pd).lock) };
         if level != 0 {
             unsafe {
@@ -524,7 +524,7 @@ unsafe fn __gen8_ppgtt_foreach(
             unsafe { *start = (*start).wrapping_add(gen8_pt_count(*start, end) as u64) };
         }
         unsafe { spin_lock(&mut (*pd).lock) };
-        unsafe { atomic_dec(&mut (*px_used(pt)).used) };
+        unsafe { atomic_dec(&(*px_used(pt)).used) };
         index += 1;
         len -= 1;
     }
@@ -1050,7 +1050,7 @@ unsafe fn gen8_preallocate_top_level_pdp(ppgtt: *mut I915Ppgtt) -> c_int {
         let scratch = unsafe { (*vm).scratch[1] };
         unsafe { fill_px(pde, (*scratch).backing.encode) };
         unsafe { set_pd_entry_with_encoder(pd, index as u16, pde, gen8_pde_encode) };
-        unsafe { atomic_inc(&mut (*px_used(pde)).used) };
+        unsafe { atomic_inc(&(*px_used(pde)).used) };
         index += 1;
     }
     unsafe { wmb() };
@@ -1081,7 +1081,7 @@ unsafe fn gen8_alloc_top_pd(vm: *mut I915AddressSpace) -> *mut I915PageDirectory
     }
     let fill = unsafe { (*vm).scratch[(*vm).top as usize] };
     unsafe { fill_page_dma(px_base(pd), (*fill).backing.encode, count) };
-    unsafe { atomic_inc(&mut (*px_used(pd)).used) };
+    unsafe { atomic_inc(&(*px_used(pd)).used) };
     pd
 }
 

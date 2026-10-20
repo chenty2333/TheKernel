@@ -151,7 +151,7 @@ unsafe fn kref_put_lock(
     lock: *mut Spinlock,
     release: unsafe extern "C" fn(*mut Kref),
 ) {
-    if unsafe { refcount_dec_and_test(&mut (*reference).refcount) } {
+    if unsafe { refcount_dec_and_test(&(*reference).refcount) } {
         unsafe { spin_lock(&mut *lock) };
         unsafe { release(reference) };
     }

@@ -98,7 +98,7 @@ unsafe fn untrack_intel_runtime_pm_wakeref(_rpm: *mut IntelRuntimePm, _wakeref: 
 
 // upstream: intel_runtime_pm.c __intel_wakeref_dec_and_check_tracking()
 unsafe fn __intel_wakeref_dec_and_check_tracking(rpm: *mut IntelRuntimePm) {
-    unsafe { atomic_dec(&mut (*rpm_layout(rpm)).wakeref_count) };
+    unsafe { atomic_dec(&(*rpm_layout(rpm)).wakeref_count) };
 }
 
 // upstream: intel_runtime_pm.c untrack_all_intel_runtime_pm_wakerefs()
@@ -378,7 +378,7 @@ pub unsafe fn intel_runtime_pm_init_early(rpm: *mut IntelRuntimePm) {
         let info = (*i915).info.cast::<IntelDeviceInfoOverlay>();
         assert!(!info.is_null());
         (*layout).available = (*info).flags[3] & (1 << 7) != 0;
-        atomic_set(&mut (*layout).wakeref_count, 0);
+        atomic_set(&(*layout).wakeref_count, 0);
         init_intel_runtime_pm_wakeref(rpm);
         (*layout).lmem_userfault_list.next = core::ptr::addr_of_mut!((*layout).lmem_userfault_list);
         (*layout).lmem_userfault_list.prev = core::ptr::addr_of_mut!((*layout).lmem_userfault_list);

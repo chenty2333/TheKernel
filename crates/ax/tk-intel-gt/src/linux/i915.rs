@@ -852,7 +852,7 @@ pub fn i915_mmio_reg_offset<R: I915MmioRegister>(register: R) -> u32 {
 /// the source x86_64 ABI. `i915_vma_is_ggtt()` checks bit 13 of vma flags.
 #[inline]
 pub unsafe fn i915_ggtt_offset(vma: *const I915Vma) -> u32 {
-    let flags = (*vma).flags.counter as u32;
+    let flags = (*vma).flags.counter.load(Ordering::Relaxed) as u32;
     assert_ne!(flags & (1 << 13), 0, "i915_ggtt_offset requires a GGTT VMA");
     let start = core::ptr::read_unaligned(vma.cast::<u8>().add(8).cast::<u64>());
     assert_eq!(start >> 32, 0, "GGTT offset exceeds u32");

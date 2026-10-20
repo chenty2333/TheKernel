@@ -9,6 +9,7 @@
 #![allow(non_snake_case, dead_code, unsafe_code)]
 
 use core::ffi::{c_int, c_void};
+use core::sync::atomic::Ordering;
 
 #[cfg(not(test))]
 use tk_linux_kapi::mutex::{mutex_lock, mutex_unlock};
@@ -82,8 +83,8 @@ unsafe extern "C" fn adopt_lessee_master(file_priv: *mut DrmFile, ctx: *mut c_vo
     unsafe {
         crate::drm_auth_upstream::drm_master_put(core::ptr::addr_of_mut!((*file_priv).master));
         (*file_priv).master = ctx.cast();
-        (*file_priv).is_master = true;
-        (*file_priv).authenticated = true;
+        (*file_priv).is_master.store(true, Ordering::Release);
+        (*file_priv).authenticated.store(true, Ordering::Release);
     }
 }
 
@@ -367,6 +368,7 @@ unsafe fn validate_lease(
 unsafe fn fill_object_idr(
     dev: *mut DrmDevice,
     lessor_priv: *mut DrmFile,
+    lessor: *mut DrmMaster,
     leases: *mut Idr,
     object_count: usize,
     object_ids: *const u32,
@@ -385,8 +387,8 @@ unsafe fn fill_object_idr(
                 }
                 return -ENOENT;
             }
-            if !_drm_lease_held_master((*lessor_priv).master, object_id as i32)
-                || _drm_has_leased((*lessor_priv).master, object_id as i32)
+            if !_drm_lease_held_master(lessor, object_id as i32)
+                || _drm_has_leased(lessor, object_id as i32)
             {
                 drm_mode_object_put(obj);
                 for &done_obj in &objects {
@@ -403,7 +405,7 @@ unsafe fn fill_object_idr(
             dev,
             object_count as i32,
             objects.as_mut_ptr(),
-            (*lessor_priv).universal_planes,
+            (*lessor_priv).universal_planes.load(Ordering::Relaxed),
         );
         if ret != 0 {
             for &done_obj in &objects {
@@ -493,6 +495,7 @@ pub unsafe extern "C" fn drm_mode_create_lease_ioctl(
             let ret = fill_object_idr(
                 dev,
                 lessor_priv,
+                lessor,
                 core::ptr::addr_of_mut!(leases),
                 object_count,
                 object_ids,

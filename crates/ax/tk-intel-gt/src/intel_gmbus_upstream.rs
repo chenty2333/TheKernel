@@ -266,7 +266,7 @@ unsafe fn gmbus_wait(display: *mut IntelDisplay, status: u32, mut irq_en: u32) -
     let waitq = core::ptr::addr_of_mut!((*display).gmbus.wait_queue);
     let mut entry: WaitQueueEntry = core::mem::zeroed();
     entry.func = Some(default_wake_function);
-    add_wait_queue(&mut *waitq, &mut entry);
+    add_wait_queue(waitq, core::ptr::addr_of_mut!(entry));
     intel_de_write_fw(display, irq_reg, irq_en);
     let mask = status | GMBUS_SATOER;
     let start = tk_linux_kapi::clock::now_ns();
@@ -297,7 +297,7 @@ unsafe fn gmbus_wait(display: *mut IntelDisplay, status: u32, mut irq_en: u32) -
         }
     }
     intel_de_write_fw(display, irq_reg, 0);
-    remove_wait_queue(&mut *waitq, &mut entry);
+    remove_wait_queue(waitq, core::ptr::addr_of_mut!(entry));
     if value & GMBUS_SATOER != 0 {
         -ENXIO
     } else if value & status != 0 {
@@ -657,7 +657,7 @@ pub unsafe extern "C" fn intel_gmbus_setup(display: *mut IntelDisplay) -> i32 {
         return -tk_linux_kapi::config::EOPNOTSUPP;
     }
     tk_linux_kapi::mutex::mutex_init(core::ptr::addr_of_mut!((*display).gmbus.mutex));
-    init_waitqueue_head(&mut (*display).gmbus.wait_queue);
+    init_waitqueue_head(core::ptr::addr_of_mut!((*display).gmbus.wait_queue));
     (*display).gmbus.mmio_base = PCH_DISPLAY_BASE;
     for pin in 0..GMBUS_GPIO_COUNT {
         let Some(pin_info) = pin_for(display, pin as u32) else {
@@ -711,7 +711,7 @@ pub unsafe extern "C" fn intel_gmbus_teardown(display: *mut IntelDisplay) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn intel_gmbus_irq_handler(display: *mut IntelDisplay) {
     if !display.is_null() {
-        wake_up_all(&mut (*display).gmbus.wait_queue);
+        wake_up_all(core::ptr::addr_of_mut!((*display).gmbus.wait_queue));
     }
 }
 #[unsafe(no_mangle)]

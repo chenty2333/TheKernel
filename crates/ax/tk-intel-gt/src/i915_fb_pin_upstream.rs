@@ -73,7 +73,7 @@ unsafe fn intel_fb_pin_to_dpt(
             return ERR_PTR(-EINVAL);
         }
 
-        atomic_inc(&mut (*i915).pending_fb_pin);
+        atomic_inc(&(*i915).pending_fb_pin);
 
         let mut ww = MaybeUninit::<I915GemWwCtx>::uninit();
         let ww = ww.as_mut_ptr();
@@ -151,7 +151,7 @@ unsafe fn intel_fb_pin_to_dpt(
             drm_WARN_ON!(&mut (*i915).drm, i915_dpt_offset(vma) != 0);
         }
 
-        atomic_dec(&mut (*i915).pending_fb_pin);
+        atomic_dec(&(*i915).pending_fb_pin);
 
         vma
     }
@@ -185,7 +185,7 @@ unsafe fn intel_fb_pin_to_ggtt(
         // pin/unpin/fence and not more.
         let wakeref = intel_runtime_pm_get(&mut (*i915).runtime_pm);
 
-        atomic_inc(&mut (*i915).pending_fb_pin);
+        atomic_inc(&(*i915).pending_fb_pin);
 
         let mut pinctl: u32 = 0;
         // PIN_MAPPABLE limits the address to GMADR size.
@@ -268,7 +268,7 @@ unsafe fn intel_fb_pin_to_ggtt(
             vma = ERR_PTR(ret);
         }
 
-        atomic_dec(&mut (*i915).pending_fb_pin);
+        atomic_dec(&(*i915).pending_fb_pin);
         intel_runtime_pm_put(&mut (*i915).runtime_pm, wakeref);
         vma
     }

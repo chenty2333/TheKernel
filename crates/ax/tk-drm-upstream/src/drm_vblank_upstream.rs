@@ -600,7 +600,7 @@ pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) ->
             let vblank = drm_vblank_crtc(dev, i);
             (*vblank).dev = dev;
             (*vblank).pipe = i;
-            tk_linux_kapi::wait::init_waitqueue_head(&mut (*vblank).queue);
+            tk_linux_kapi::wait::init_waitqueue_head(core::ptr::addr_of_mut!((*vblank).queue));
             tk_linux_kapi::timer::timer_setup(
                 core::ptr::addr_of_mut!((*vblank).disable_timer),
                 vblank_disable_fn,
@@ -1110,7 +1110,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_off(crtc: *mut DrmCrtc) {
             drm_vblank_disable_and_save(dev, pipe);
         }
 
-        tk_linux_kapi::wait::wake_up(&mut (*vblank).queue);
+        tk_linux_kapi::wait::wake_up(core::ptr::addr_of_mut!((*vblank).queue));
 
         // Prevent subsequent drm_vblank_get() from re-enabling the vblank interrupt
         // by bumping the refcount.
@@ -1601,7 +1601,7 @@ pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bo
         drm_update_vblank_count(dev, pipe, true);
         spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
 
-        tk_linux_kapi::wait::wake_up(&mut (*vblank).queue);
+        tk_linux_kapi::wait::wake_up(core::ptr::addr_of_mut!((*vblank).queue));
 
         // With instant-off, we defer disabling the interrupt until after we finish
         // processing the following vblank after all events have been signaled. The
@@ -2059,9 +2059,9 @@ mod tests {
                     (*v).dev = dev;
                     (*v).pipe = i;
                     (*v).config.offdelay_ms = -1; // immediate disable
-                    init_waitqueue_head(&mut (*v).queue);
+                    init_waitqueue_head(core::ptr::addr_of_mut!((*v).queue));
                     INIT_LIST_HEAD(core::ptr::addr_of_mut!((*v).pending_work));
-                    init_waitqueue_head(&mut (*v).work_wait_queue);
+                    init_waitqueue_head(core::ptr::addr_of_mut!((*v).work_wait_queue));
                     tk_linux_kapi::locks::spin_lock_init(&mut (*v).seqlock.lock);
                 }
 
@@ -2156,13 +2156,13 @@ mod tests {
         unsafe {
             let v = fx.vblank(0);
             assert_eq!(drm_vblank_get(dev, 0), 0);
-            assert_eq!((*v).refcount.counter, 1);
+            assert_eq!((*v).refcount.as_atomic().load(Ordering::SeqCst), 1);
             assert!((*v).enabled);
             assert_eq!(ENABLE_CALLS.load(Ordering::SeqCst), 1);
 
             // The second reference does not re-enable the interrupt.
             assert_eq!(drm_vblank_get(dev, 0), 0);
-            assert_eq!((*v).refcount.counter, 2);
+            assert_eq!((*v).refcount.as_atomic().load(Ordering::SeqCst), 2);
             assert_eq!(ENABLE_CALLS.load(Ordering::SeqCst), 1);
 
             drm_vblank_put(dev, 0);
@@ -2171,7 +2171,7 @@ mod tests {
 
             // The last put with offdelay < 0 disables at once.
             drm_vblank_put(dev, 0);
-            assert_eq!((*v).refcount.counter, 0);
+            assert_eq!((*v).refcount.as_atomic().load(Ordering::SeqCst), 0);
             assert_eq!(DISABLE_CALLS.load(Ordering::SeqCst), 1);
             assert!(!(*v).enabled);
 
@@ -2203,7 +2203,7 @@ mod tests {
             // Without an enable hook the CRTC cannot provide vblanks.
             (*(*fx.crtc(0)).funcs).enable_vblank = None;
             assert_eq!(drm_vblank_get(dev, 0), -EINVAL);
-            assert_eq!((*fx.vblank(0)).refcount.counter, 0);
+            assert_eq!((*fx.vblank(0)).refcount.as_atomic().load(Ordering::SeqCst), 0);
         }
     }
 
@@ -2216,7 +2216,7 @@ mod tests {
         unsafe {
             let v = fx.vblank(0);
             (*v).enabled = true;
-            (*v).refcount.counter = 3;
+            (*v).refcount.as_atomic().store(3, Ordering::SeqCst);
             (*v).max_vblank_count = u32::MAX; // trust the hardware counter
             HW_COUNTER.store(4, Ordering::SeqCst);
 

@@ -63,7 +63,7 @@ pub struct SyncFile {
     pub fence: *mut DmaFence,
     pub cb: DmaFenceCb,
     pub wq: WaitQueueHead,
-    pub flags: c_ulong,
+    pub flags: AtomicUsize,
 }
 
 /// `sync_file_fops`: the identity of sync_file files. Poll and ioctl are
@@ -177,7 +177,7 @@ unsafe fn sync_file_alloc() -> *mut SyncFile {
     }
     unsafe {
         (*sync_file).file = file.cast();
-        init_waitqueue_head(&mut (*sync_file).wq);
+        init_waitqueue_head(core::ptr::addr_of_mut!((*sync_file).wq));
         INIT_LIST_HEAD(ptr::addr_of_mut!((*sync_file).cb.node));
     }
     sync_file
@@ -186,7 +186,7 @@ unsafe fn sync_file_alloc() -> *mut SyncFile {
 /// Linux `fence_check_cb_func()`: the fence signaled, wake the pollers.
 unsafe extern "C" fn fence_check_cb_func(_fence: *mut DmaFence, cb: *mut DmaFenceCb) {
     let sync_file = unsafe { (cb as *mut u8).sub(offset_of!(SyncFile, cb)) }.cast::<SyncFile>();
-    unsafe { wake_up_all(&mut (*sync_file).wq) };
+    unsafe { wake_up_all(core::ptr::addr_of_mut!((*sync_file).wq)) };
 }
 
 /// Linux `sync_file_create()`: a sync_file holding one new reference to
@@ -324,8 +324,8 @@ pub unsafe fn sync_file_merge(name: &[u8], a: *mut SyncFile, b: *mut SyncFile) -
 /// `file` must be a sync_file file whose last reference is being dropped.
 pub unsafe fn sync_file_release(file: *mut File) {
     let sync_file = unsafe { sync_file_of(file) };
-    if unsafe { (*sync_file).flags } & (1 << POLL_ENABLED) != 0 {
-        unsafe { dma_fence_remove_callback((*sync_file).fence, &mut (*sync_file).cb) };
+    if unsafe { (*sync_file).flags.load(Ordering::Acquire) } & (1 << POLL_ENABLED) != 0 {
+        unsafe { dma_fence_remove_callback((*sync_file).fence, core::ptr::addr_of_mut!((*sync_file).cb)) };
     }
     unsafe {
         dma_fence_put((*sync_file).fence);
@@ -347,20 +347,25 @@ unsafe extern "C" fn sync_file_fop_release(_inode: *mut Inode, file: *mut File) 
 pub unsafe fn sync_file_poll(file: *mut File, pt: *mut PollTable) -> c_uint {
     let sync_file = unsafe { sync_file_of(file) };
     unsafe { poll_wait(file.cast(), ptr::addr_of_mut!((*sync_file).wq), pt) };
-    if unsafe { list_empty(&(*sync_file).cb.node) } {
-        let bit = 1 << POLL_ENABLED;
-        let flags = unsafe { AtomicUsize::from_ptr(ptr::addr_of_mut!((*sync_file).flags).cast()) };
-        if flags.fetch_or(bit, Ordering::AcqRel) & bit == 0
-            && unsafe {
-                dma_fence_add_callback(
-                    (*sync_file).fence,
-                    ptr::addr_of_mut!((*sync_file).cb),
-                    fence_check_cb_func,
-                )
-            } < 0
-        {
-            unsafe { wake_up_all(&mut (*sync_file).wq) };
-        }
+    // The callback node is initialized but unlinked until registration. Use
+    // the flag as the single registration token; inspecting the list without
+    // the fence lock races with callback publication.
+    let bit = 1 << POLL_ENABLED;
+    let flags = unsafe { &(*sync_file).flags };
+    if flags.fetch_or(bit, Ordering::AcqRel) & bit == 0
+        && unsafe {
+            dma_fence_add_callback(
+                (*sync_file).fence,
+                core::ptr::addr_of_mut!((*sync_file).cb),
+                fence_check_cb_func,
+            )
+        } < 0
+    {
+        // Registration failed (normally because the fence already signaled).
+        // Clear the token so a later poll can retry instead of assuming a
+        // callback that was never linked.
+        flags.fetch_and(!bit, Ordering::Release);
+        unsafe { wake_up_all(core::ptr::addr_of_mut!((*sync_file).wq)) };
     }
     if unsafe { dma_fence_is_signaled((*sync_file).fence) } {
         EPOLLIN

@@ -166,7 +166,7 @@ pub unsafe extern "C" fn intel_pmdemand_init_early(display: *mut IntelDisplay) {
     }
     unsafe {
         tk_linux_kapi::mutex::mutex_init(core::ptr::addr_of_mut!((*display).pmdemand.lock));
-        tk_linux_kapi::wait::init_waitqueue_head(&mut (*display).pmdemand.waitqueue);
+        tk_linux_kapi::wait::init_waitqueue_head(core::ptr::addr_of_mut!((*display).pmdemand.waitqueue));
     }
 }
 

@@ -155,8 +155,8 @@ unsafe fn __i915_sw_fence_notify(fence: *mut I915SwFence, state: I915SwFenceNoti
 unsafe fn __i915_sw_fence_wake_up_all(fence: *mut I915SwFence, continuation: *mut c_void) {
     unsafe {
         debug_fence_deactivate(fence);
-        let pending = core::ptr::addr_of_mut!((*fence).pending.counter);
-        AtomicI32::from_ptr(pending).store(-1, Ordering::Release);
+        let pending = &(*fence).pending.counter;
+        pending.store(-1, Ordering::Release);
         let wait = core::ptr::addr_of_mut!((*fence).wait);
         let head = core::ptr::addr_of_mut!((*wait).head);
         let mut irq_flags = 0;
@@ -224,8 +224,8 @@ unsafe fn __i915_sw_fence_wake_up_all(fence: *mut I915SwFence, continuation: *mu
 unsafe fn __i915_sw_fence_complete(fence: *mut I915SwFence, continuation: *mut c_void) {
     unsafe {
         debug_fence_assert(fence);
-        let pending = core::ptr::addr_of_mut!((*fence).pending.counter);
-        if AtomicI32::from_ptr(pending).fetch_sub(1, Ordering::AcqRel) != 1 {
+        let pending = &(*fence).pending.counter;
+        if pending.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
         debug_fence_set_state(fence, DEBUG_FENCE_IDLE, DEBUG_FENCE_NOTIFY);
@@ -255,7 +255,7 @@ pub unsafe extern "C" fn i915_sw_fence_complete(fence: *mut I915SwFence) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn i915_sw_fence_await(fence: *mut I915SwFence) -> bool {
     unsafe {
-        let pending = AtomicI32::from_ptr(core::ptr::addr_of_mut!((*fence).pending.counter));
+        let pending = &(*fence).pending.counter;
         let mut observed = pending.load(Ordering::Relaxed);
         loop {
             if observed < 1 {
@@ -283,7 +283,7 @@ pub unsafe fn __i915_sw_fence_init(
 ) {
     unsafe {
         locks::spin_lock_init(&mut (*fence).wait.lock);
-        wait::init_waitqueue_head(&mut (*fence).wait);
+        wait::init_waitqueue_head(core::ptr::addr_of_mut!((*fence).wait));
         let _ = (name, key); // CONFIG_LOCKDEP=n: Linux drops the name and class key.
         (*fence).fn_ = fn_;
         i915_sw_fence_reinit(fence);
@@ -303,7 +303,7 @@ pub unsafe fn i915_sw_fence_init(
 pub unsafe fn i915_sw_fence_reinit(fence: *mut I915SwFence) {
     unsafe {
         debug_fence_init(fence);
-        (*fence).pending.counter = 1;
+        (*fence).pending.counter.store(1, Ordering::Relaxed);
         (*fence).error = 0;
     }
 }

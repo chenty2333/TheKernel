@@ -1341,7 +1341,7 @@ mod tests {
         assert_eq!(IRQ_QUEUED.load(Ordering::Acquire), 1);
         let claimed =
             (crate::irq_work::IRQ_WORK_PENDING | crate::irq_work::IRQ_WORK_BUSY) as i32;
-        assert_eq!(work.node.flags.counter & claimed, claimed);
+        assert_eq!(work.node.flags.as_atomic().load(Ordering::Relaxed) & claimed, claimed);
         assert!(!crate::irq_work::irq_work_queue(&mut work));
         assert_eq!(IRQ_QUEUED.load(Ordering::Acquire), 1);
 
@@ -1354,7 +1354,7 @@ mod tests {
         // the claimed flags installed by `irq_work_queue`.
         unsafe { crate::irq_work::run_irq_work(queued) };
         assert_eq!(TEST_IRQ_CALLBACK_CALLED.load(Ordering::SeqCst), 1);
-        assert_eq!(work.node.flags.counter & claimed, 0);
+        assert_eq!(work.node.flags.as_atomic().load(Ordering::Relaxed) & claimed, 0);
         WORKER_STATE.store(previous_state, Ordering::Release);
     }
 

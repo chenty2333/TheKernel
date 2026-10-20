@@ -588,7 +588,7 @@ unsafe fn oa_config_get(config: *mut c_void) -> *mut c_void {
         return config;
     }
     let view = unsafe { oa_config_view(config) };
-    if unsafe { kref_get_unless_zero(&mut (*view).ref_) } {
+    if unsafe { kref_get_unless_zero(&(*view).ref_) } {
         config
     } else {
         ptr::null_mut()

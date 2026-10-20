@@ -1565,8 +1565,11 @@ struct ExecInputSyncobjs {
     reset_objects: Vec<*mut DrmSyncobj>,
 }
 
-impl Drop for ExecInputSyncobjs {
-    fn drop(&mut self) {
+impl ExecInputSyncobjs {
+    /// Reset only after the submission is accepted.  An interrupted wait must
+    /// leave the input fence attached so a restarted ioctl can wait on it
+    /// again instead of observing the signaled no-fence state.
+    fn reset(&mut self) {
         for object in self.reset_objects.drain(..) {
             // SAFETY: `object` was looked up via `drm_syncobj_find` holding an active reference.
             // Clears any attached fence and releases the syncobj reference.
@@ -1574,6 +1577,16 @@ impl Drop for ExecInputSyncobjs {
                 drm_syncobj_replace_fence(object, ptr::null_mut());
                 drm_syncobj_put(object);
             }
+        }
+    }
+}
+
+impl Drop for ExecInputSyncobjs {
+    fn drop(&mut self) {
+        for object in self.reset_objects.drain(..) {
+            // SAFETY: Release the syncobj reference without consuming the
+            // caller-visible fence on an interrupted or failed submission.
+            unsafe { drm_syncobj_put(object) };
         }
     }
 }
@@ -2032,9 +2045,9 @@ unsafe extern "C" fn ioctl_execbuffer(
     };
 
     // The upstream driver resolves syncobj dependencies before submitting a
-    // command and only resets requested input syncobjs once dependency parsing
-    // succeeded. The RAII owner therefore resets on every path after this call.
-    let input_syncobjs = match parse_exec_input_syncobjs(file, &args) {
+    // command.  Keep requested input syncobjs intact until the queue accepts
+    // the batch; an interrupted dependency wait must be restartable.
+    let mut input_syncobjs = match parse_exec_input_syncobjs(file, &args) {
         Ok(objects) => ExecInputSyncobjs {
             reset_objects: objects,
         },
@@ -2130,6 +2143,7 @@ unsafe extern "C" fn ioctl_execbuffer(
         }
     };
 
+    input_syncobjs.reset();
     output_syncobjs.publish(fence_resources.fence);
     if args.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0 {
         let ret = fence_resources.publish_fd(&mut args);

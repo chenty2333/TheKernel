@@ -315,7 +315,7 @@ const fn page_kernel_io() -> PgProt {
 
 #[inline]
 unsafe fn goto_err_unpin(obj: *mut DrmI915GemObject, _ptr: *mut c_void) {
-    unsafe { atomic_dec(&mut (*obj).mm.pages_pin_count) }
+    unsafe { atomic_dec(&(*obj).mm.pages_pin_count) }
 }
 
 /// Acquire the pages reference used by `i915_gem_object_pin_map`.
@@ -332,7 +332,7 @@ unsafe fn pin_map_acquire_pages(
     obj: *mut DrmI915GemObject,
     get_pages: impl FnOnce(*mut DrmI915GemObject) -> c_int,
 ) -> Result<bool, c_int> {
-    if unsafe { atomic_inc_not_zero(&mut (*obj).mm.pages_pin_count) } {
+    if unsafe { atomic_inc_not_zero(& (*obj).mm.pages_pin_count) } {
         return Ok(false);
     }
     if !unsafe { i915_gem_object_has_pages(obj) } {
@@ -343,7 +343,7 @@ unsafe fn pin_map_acquire_pages(
         }
         smp_mb__before_atomic();
     }
-    unsafe { atomic_inc(&mut (*obj).mm.pages_pin_count) };
+    unsafe { atomic_inc(&(*obj).mm.pages_pin_count) };
     Ok(true)
 }
 
@@ -530,7 +530,7 @@ pub unsafe extern "C" fn __i915_gem_object_set_pages(obj: *mut DrmI915GemObject,
             assert!((*obj).flags & (1 << I915_TILING_QUIRK_BIT) == 0);
             (*obj).flags |= 1 << I915_TILING_QUIRK_BIT;
             assert!(list_empty(&(*obj).mm.link));
-            atomic_inc(&mut (*obj).mm.shrink_pin);
+            atomic_inc(&(*obj).mm.shrink_pin);
             shrinkable = false;
         }
         if shrinkable && !((*(*obj).ops).flags & I915_GEM_OBJECT_SELF_MANAGED_SHRINK_LIST != 0) {
@@ -545,7 +545,7 @@ pub unsafe extern "C" fn __i915_gem_object_set_pages(obj: *mut DrmI915GemObject,
                 &mut (*i915).mm.shrink_list
             };
             list_add_tail(&mut (*obj).mm.link, list);
-            atomic_set(&mut (*obj).mm.shrink_pin, 0);
+            atomic_set(&(*obj).mm.shrink_pin, 0);
             spin_unlock_irqrestore(&mut (*i915).mm.obj_lock, flags);
         }
     }
@@ -579,7 +579,7 @@ pub unsafe extern "C" fn __i915_gem_object_get_pages(obj: *mut DrmI915GemObject)
             }
             smp_mb__before_atomic();
         }
-        atomic_inc(&mut (*obj).mm.pages_pin_count);
+        atomic_inc(&(*obj).mm.pages_pin_count);
         0
     }
 }
@@ -1290,7 +1290,7 @@ mod pin_map_integration_tests {
                 ptr::addr_of_mut!((*object_ptr).mem_flags).write(mem_flags);
                 ptr::addr_of_mut!((*object_ptr).flags).write(0);
                 ptr::addr_of_mut!((*object_ptr).mm.pages).write(pages);
-                ptr::addr_of_mut!((*object_ptr).mm.pages_pin_count).write(AtomicT { counter: pin_count });
+                ptr::addr_of_mut!((*object_ptr).mm.pages_pin_count).write(AtomicT::new(pin_count));
                 ptr::addr_of_mut!((*object_ptr).mm.n_placements).write(0);
                 ptr::addr_of_mut!((*object_ptr).mm.mapping).write(mapping_ptr);
                 ptr::addr_of_mut!((*object_ptr).mm.madv_dirty_bits).write(0); // I915_MADV_WILLNEED
@@ -1319,7 +1319,7 @@ mod pin_map_integration_tests {
 
         fn pin_count(&mut self) -> i32 {
             // SAFETY: the fixture initializes and retains this counter.
-            unsafe { (*self.object.as_mut_ptr()).mm.pages_pin_count.counter }
+            unsafe { (*self.object.as_mut_ptr()).mm.pages_pin_count.counter.load(core::sync::atomic::Ordering::Relaxed) }
         }
     }
 

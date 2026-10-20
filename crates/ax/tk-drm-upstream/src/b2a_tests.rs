@@ -214,15 +214,15 @@ fn allocate_a_commit() {
         let commit = drm_atomic_commit_alloc(dev);
         assert!(!commit.is_null());
         assert_eq!((*commit).dev, dev);
-        assert_eq!((*commit).r#ref.refcount.refs.counter, 1);
+        assert_eq!(tk_linux_kapi::memory::kref_read(&(*commit).r#ref), 1);
         // drm_atomic_commit_init increments dev reference count via drm_dev_get()
         assert_eq!(tk_linux_kapi::memory::kref_read(&(*dev).r#ref), 2);
 
         drm_atomic_commit_get(commit);
-        assert_eq!((*commit).r#ref.refcount.refs.counter, 2);
+        assert_eq!(tk_linux_kapi::memory::kref_read(&(*commit).r#ref), 2);
 
         drm_atomic_commit_put(commit);
-        assert_eq!((*commit).r#ref.refcount.refs.counter, 1);
+        assert_eq!(tk_linux_kapi::memory::kref_read(&(*commit).r#ref), 1);
 
         drm_atomic_commit_put(commit);
         // Final commit put frees commit and drops dev reference via drm_dev_put()
@@ -354,7 +354,7 @@ fn test_only_via_ioctl_path() {
     };
 
     let mut file: DrmFile = unsafe { zeroed() };
-    file.atomic = true;
+    file.atomic.store(true, core::sync::atomic::Ordering::Relaxed);
 
     unsafe {
         let ret = drm_mode_atomic_ioctl(dev, &mut arg as *mut _ as *mut c_void, &mut file);

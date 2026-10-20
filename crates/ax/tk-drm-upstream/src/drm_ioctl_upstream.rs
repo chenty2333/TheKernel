@@ -9,11 +9,12 @@
 #![allow(non_snake_case, dead_code, unsafe_code)]
 
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+use core::sync::atomic::Ordering;
 use alloc::boxed::Box;
 use tk_linux_kapi::assert::warn_on;
 use tk_linux_kapi::config::{EFAULT, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP, GFP_KERNEL, CAP_SYS_ADMIN};
 use tk_linux_kapi::kernel_services::capable;
-use tk_linux_kapi::memory::{kfree, kmalloc};
+use tk_linux_kapi::memory::{kfree, kmalloc, kzalloc};
 use tk_linux_kapi::mm_native::{copy_from_user, copy_to_user};
 #[cfg(not(test))]
 use tk_linux_kapi::mutex::{mutex_lock, mutex_unlock};
@@ -178,7 +179,7 @@ pub unsafe extern "C" fn drm_getclient(
     }
     unsafe {
         if (*client).idx == 0 {
-            (*client).auth = if (*file_priv).authenticated { 1 } else { 0 };
+            (*client).auth = if (*file_priv).authenticated.load(Ordering::Acquire) { 1 } else { 0 };
             (*client).pid = 0;
             (*client).uid = 0;
             (*client).magic = 0;
@@ -219,7 +220,7 @@ pub unsafe extern "C" fn drm_getcap(
     }
     unsafe {
         (*req).value = 0;
-        match (*req).capability as u32 {
+        match (*req).capability {
             DRM_CAP_TIMESTAMP_MONOTONIC => {
                 (*req).value = 1;
                 0
@@ -236,50 +237,43 @@ pub unsafe extern "C" fn drm_getcap(
                 (*req).value = if drm_core_check_feature(dev, DRIVER_SYNCOBJ_TIMELINE) { 1 } else { 0 };
                 0
             }
-            _ => {
+            DRM_CAP_DUMB_BUFFER
+            | DRM_CAP_VBLANK_HIGH_CRTC
+            | DRM_CAP_DUMB_PREFERRED_DEPTH
+            | DRM_CAP_DUMB_PREFER_SHADOW
+            | DRM_CAP_ASYNC_PAGE_FLIP
+            | DRM_CAP_CURSOR_WIDTH
+            | DRM_CAP_CURSOR_HEIGHT
+            | DRM_CAP_ADDFB2_MODIFIERS
+            | DRM_CAP_PAGE_FLIP_TARGET
+            | DRM_CAP_CRTC_IN_VBLANK_EVENT
+            | DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP => {
                 if !drm_core_check_feature(dev, DRIVER_MODESET) {
                     return -EOPNOTSUPP;
                 }
-                match (*req).capability as u32 {
-                    DRM_CAP_DUMB_BUFFER => {
-                        if let Some(driver) = (*dev).driver.as_ref() {
-                            if driver.dumb_create.is_some() {
-                                (*req).value = 1;
-                            }
-                        }
-                        0
-                    }
-                    DRM_CAP_VBLANK_HIGH_CRTC => {
-                        (*req).value = 1;
-                        0
-                    }
+                let cfg = &(*dev).mode_config;
+                (*req).value = match (*req).capability {
+                    DRM_CAP_DUMB_BUFFER => (*dev).driver.as_ref()
+                        .is_some_and(|driver| driver.dumb_create.is_some()) as u64,
+                    DRM_CAP_VBLANK_HIGH_CRTC => 1,
+                    DRM_CAP_DUMB_PREFERRED_DEPTH => cfg.preferred_depth as u64,
+                    DRM_CAP_DUMB_PREFER_SHADOW => cfg.prefer_shadow as u64,
+                    DRM_CAP_ASYNC_PAGE_FLIP => cfg.async_page_flip as u64,
                     DRM_CAP_CURSOR_WIDTH => {
-                        (*req).value = if (*dev).mode_config.cursor_width != 0 {
-                            (*dev).mode_config.cursor_width as u64
-                        } else {
-                            64
-                        };
-                        0
+                        if cfg.cursor_width != 0 { cfg.cursor_width as u64 } else { 64 }
                     }
                     DRM_CAP_CURSOR_HEIGHT => {
-                        (*req).value = if (*dev).mode_config.cursor_height != 0 {
-                            (*dev).mode_config.cursor_height as u64
-                        } else {
-                            64
-                        };
-                        0
+                        if cfg.cursor_height != 0 { cfg.cursor_height as u64 } else { 64 }
                     }
-                    DRM_CAP_ADDFB2_MODIFIERS => {
-                        (*req).value = if (*dev).mode_config.fb_modifiers_not_supported { 0 } else { 1 };
-                        0
-                    }
-                    DRM_CAP_CRTC_IN_VBLANK_EVENT => {
-                        (*req).value = 1;
-                        0
-                    }
-                    _ => -EINVAL,
-                }
+                    DRM_CAP_ADDFB2_MODIFIERS => (!cfg.fb_modifiers_not_supported) as u64,
+                    DRM_CAP_PAGE_FLIP_TARGET => 1,
+                    DRM_CAP_CRTC_IN_VBLANK_EVENT => 1,
+                    DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP => cfg.async_page_flip as u64,
+                    _ => 0,
+                };
+                0
             }
+            _ => -EINVAL,
         }
     }
 }
@@ -302,29 +296,29 @@ pub unsafe extern "C" fn drm_setclientcap(
         match (*req).capability as u32 {
             DRM_CLIENT_CAP_STEREO_3D => {
                 if (*req).value > 1 { return -EINVAL; }
-                (*file_priv).stereo_allowed = (*req).value != 0;
+                (*file_priv).stereo_allowed.store((*req).value != 0, Ordering::Relaxed);
             }
             DRM_CLIENT_CAP_UNIVERSAL_PLANES => {
                 if (*req).value > 1 { return -EINVAL; }
-                (*file_priv).universal_planes = (*req).value != 0;
+                (*file_priv).universal_planes.store((*req).value != 0, Ordering::Relaxed);
             }
             DRM_CLIENT_CAP_ATOMIC => {
                 if !drm_core_check_feature(dev, DRIVER_ATOMIC) {
                     return -EOPNOTSUPP;
                 }
                 if (*req).value > 2 { return -EINVAL; }
-                (*file_priv).atomic = (*req).value != 0;
-                (*file_priv).universal_planes = (*req).value != 0;
-                (*file_priv).aspect_ratio_allowed = (*req).value != 0;
+                (*file_priv).atomic.store((*req).value != 0, Ordering::Relaxed);
+                (*file_priv).universal_planes.store((*req).value != 0, Ordering::Relaxed);
+                (*file_priv).aspect_ratio_allowed.store((*req).value != 0, Ordering::Relaxed);
             }
             DRM_CLIENT_CAP_ASPECT_RATIO => {
                 if (*req).value > 1 { return -EINVAL; }
-                (*file_priv).aspect_ratio_allowed = (*req).value != 0;
+                (*file_priv).aspect_ratio_allowed.store((*req).value != 0, Ordering::Relaxed);
             }
             DRM_CLIENT_CAP_WRITEBACK_CONNECTORS => {
-                if !(*file_priv).atomic { return -EINVAL; }
+                if !(*file_priv).atomic.load(Ordering::Relaxed) { return -EINVAL; }
                 if (*req).value > 1 { return -EINVAL; }
-                (*file_priv).writeback_connectors = (*req).value != 0;
+                (*file_priv).writeback_connectors.store((*req).value != 0, Ordering::Relaxed);
             }
             _ => return -EINVAL,
         }
@@ -365,11 +359,45 @@ pub unsafe extern "C" fn drm_setversion(
 // upstream: drivers/gpu/drm/drm_ioctl.c drm_set_client_name()
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn drm_set_client_name(
-    _dev: *mut DrmDevice,
-    _data: *mut c_void,
-    _file_priv: *mut DrmFile,
+    dev: *mut DrmDevice,
+    data: *mut c_void,
+    file_priv: *mut DrmFile,
 ) -> i32 {
-    0
+    if dev.is_null() || data.is_null() || file_priv.is_null() {
+        return -EINVAL;
+    }
+    unsafe {
+        if !drm_core_check_feature(dev, DRIVER_MODESET) {
+            return -EOPNOTSUPP;
+        }
+        let req = data.cast::<DrmSetClientName>();
+        if (*req).name_len > DRM_CLIENT_NAME_MAX_LEN as u64 {
+            return -EINVAL;
+        }
+        let len = (*req).name_len as usize;
+        let name = kzalloc(len + 1, GFP_KERNEL).cast::<c_char>();
+        if name.is_null() {
+            return -ENOMEM;
+        }
+        if len != 0
+            && copy_from_user(
+                name.cast(),
+                (*req).name as usize as *const c_void,
+                len,
+            ) != 0
+        {
+            kfree(name);
+            return -EFAULT;
+        }
+        mutex_lock(core::ptr::addr_of_mut!((*file_priv).client_name_lock));
+        let old = (*file_priv).client_name;
+        (*file_priv).client_name = name;
+        mutex_unlock(core::ptr::addr_of_mut!((*file_priv).client_name_lock));
+        if !old.is_null() {
+            kfree(old);
+        }
+        0
+    }
 }
 
 // upstream: drivers/gpu/drm/drm_ioctl.c drm_ioctl_permit()
@@ -383,7 +411,7 @@ pub unsafe extern "C" fn drm_ioctl_permit(flags: u32, file_priv: *mut DrmFile) -
             return -EACCES;
         }
         let is_render = (*(*file_priv).minor).r#type == 2;
-        if (flags & DRM_AUTH != 0) && !is_render && !(*file_priv).authenticated {
+        if (flags & DRM_AUTH != 0) && !is_render && !(*file_priv).authenticated.load(Ordering::Acquire) {
             return -EACCES;
         }
         if (flags & DRM_MASTER != 0) && !drm_is_current_master(file_priv) {
@@ -586,6 +614,12 @@ pub unsafe extern "C" fn drm_ioctl(
             return -ENODEV;
         }
 
+        // Reject foreign ioctl types before the low 8-bit command number can
+        // alias a DRM operation entry.
+        if ((cmd >> 8) & 0xff) != DRM_IOCTL_BASE {
+            return -ENOTTY;
+        }
+
         let nr = cmd & 0xff;
         let is_driver = nr >= 0x40 && nr < 0xa0;
 
@@ -719,15 +753,15 @@ mod tests {
             assert_eq!(drm_ioctl_permit(DRM_ROOT_ONLY, primary_file), -EACCES);
 
             // 2. DRM_AUTH on primary file:
-            (*primary_file).authenticated = false;
+            (*primary_file).authenticated.store(false, Ordering::Release);
             assert_eq!(drm_ioctl_permit(DRM_AUTH, primary_file), -EACCES);
-            (*primary_file).authenticated = true;
+            (*primary_file).authenticated.store(true, Ordering::Release);
             assert_eq!(drm_ioctl_permit(DRM_AUTH, primary_file), 0);
 
             // 3. DRM_MASTER on primary file:
             // Since primary_file was first opened, it is master
             assert_eq!(drm_ioctl_permit(DRM_MASTER, primary_file), 0);
-            (*primary_file).is_master = false;
+            (*primary_file).is_master.store(false, Ordering::Release);
             assert_eq!(drm_ioctl_permit(DRM_MASTER, primary_file), -EACCES);
 
             // 4. Render node permissions:
@@ -736,7 +770,7 @@ mod tests {
             // With DRM_RENDER_ALLOW -> 0
             assert_eq!(drm_ioctl_permit(DRM_RENDER_ALLOW, render_file), 0);
             // With DRM_RENDER_ALLOW | DRM_AUTH -> bypasses AUTH check on render node
-            (*render_file).authenticated = false;
+            (*render_file).authenticated.store(false, Ordering::Release);
             assert_eq!(drm_ioctl_permit(DRM_RENDER_ALLOW | DRM_AUTH, render_file), 0);
 
             drm_file_free(render_file);
@@ -799,8 +833,11 @@ mod tests {
             filp_struct.private_data = file_priv.cast();
             let filp = &mut filp_struct as *mut File;
 
-            // 1. Unknown ioctl: nr 0xff (unknown core ioctl) -> -EINVAL
-            assert_eq!(drm_ioctl(filp, 0x0000_00ff, 0), -EINVAL);
+            // 1. A foreign ioctl type must be rejected before its low command
+            // number can alias a DRM operation.
+            assert_eq!(drm_ioctl(filp, 0x0000_00ff, 0), -ENOTTY);
+            // An unknown command of the DRM type is a normal EINVAL.
+            assert_eq!(drm_ioctl(filp, (DRM_IOCTL_BASE << 8) | 0xff, 0), -EINVAL);
 
             // 2. Standard core ioctl: DRM_IOCTL_VERSION
             let mut version_data: DrmVersion = core::mem::zeroed();
@@ -815,7 +852,7 @@ mod tests {
             struct AlignedBuf<const N: usize>([u8; N]);
 
             let mut user_buf_8 = AlignedBuf([0xaa; 8]);
-            let cmd_user_8 = (8u32 << 16) | 0x40;
+            let cmd_user_8 = (8u32 << 16) | (DRM_IOCTL_BASE << 8) | 0x40;
             RECEIVED_A.store(0, Ordering::SeqCst);
             RECEIVED_B.store(0, Ordering::SeqCst);
             let ret = drm_ioctl(filp, cmd_user_8, user_buf_8.0.as_mut_ptr() as usize as u64);
@@ -829,7 +866,7 @@ mod tests {
             let d_in = user_buf_24.0.as_mut_ptr().cast::<DriverTestData>();
             (*d_in).a = 0x5555;
             (*d_in).b = 0x6666;
-            let cmd_user_24 = (24u32 << 16) | 0x40;
+            let cmd_user_24 = (24u32 << 16) | (DRM_IOCTL_BASE << 8) | 0x40;
             let ret = drm_ioctl(filp, cmd_user_24, user_buf_24.0.as_mut_ptr() as usize as u64);
             assert_eq!(ret, 0);
             assert_eq!(RECEIVED_A.load(Ordering::SeqCst), 0x5555);

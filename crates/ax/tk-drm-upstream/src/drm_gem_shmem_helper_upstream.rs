@@ -308,7 +308,7 @@ unsafe extern "C" fn drm_gem_shmem_vm_open(vma: *mut VmAreaStruct) {
             warn_on(true);
             return;
         }
-        warn_on(!refcount_inc_not_zero(&mut (*shmem).pages_use_count));
+        warn_on(!refcount_inc_not_zero(&(*shmem).pages_use_count));
         dma_resv_unlock((*obj).resv);
         crate::drm_gem_upstream::drm_gem_object_get(obj);
     }
@@ -463,7 +463,7 @@ pub unsafe extern "C" fn drm_gem_shmem_create(
 unsafe fn drm_gem_shmem_get_pages_locked(shmem: *mut DrmGemShmemObject) -> i32 {
     unsafe {
         let obj = ptr::addr_of_mut!((*shmem).base);
-        if refcount_inc_not_zero(&mut (*shmem).pages_use_count) {
+        if refcount_inc_not_zero(&(*shmem).pages_use_count) {
             return 0;
         }
         if shmem_is_imported(obj) {
@@ -524,7 +524,7 @@ unsafe fn drm_gem_shmem_get_pages_locked(shmem: *mut DrmGemShmemObject) -> i32 {
         }
 
         (*shmem).pages = pages;
-        refcount_set(&mut (*shmem).pages_use_count, 1);
+        refcount_set(& (*shmem).pages_use_count, 1);
         0
     }
 }
@@ -533,7 +533,7 @@ unsafe fn drm_gem_shmem_get_pages_locked(shmem: *mut DrmGemShmemObject) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn drm_gem_shmem_put_pages_locked(shmem: *mut DrmGemShmemObject) {
     unsafe {
-        if !refcount_dec_and_test(&mut (*shmem).pages_use_count) {
+        if !refcount_dec_and_test(&(*shmem).pages_use_count) {
             return;
         }
         let count = pages_count(shmem);
@@ -549,7 +549,7 @@ pub unsafe extern "C" fn drm_gem_shmem_put_pages_locked(shmem: *mut DrmGemShmemO
             if ret != 0 {
                 // Keep the pages referenced if restoring their direct-map
                 // alias failed; freeing WC pages under a WB alias is unsafe.
-                refcount_set(&mut (*shmem).pages_use_count, 1);
+                refcount_set(& (*shmem).pages_use_count, 1);
                 warn_on(true);
                 return;
             }
@@ -582,12 +582,12 @@ pub unsafe extern "C" fn drm_gem_shmem_put_pages_locked(shmem: *mut DrmGemShmemO
 pub unsafe extern "C" fn drm_gem_shmem_pin_locked(shmem: *mut DrmGemShmemObject) -> i32 {
     unsafe {
         warn_on(shmem_is_imported(ptr::addr_of!((*shmem).base)));
-        if refcount_inc_not_zero(&mut (*shmem).pages_pin_count) {
+        if refcount_inc_not_zero(&(*shmem).pages_pin_count) {
             return 0;
         }
         let ret = drm_gem_shmem_get_pages_locked(shmem);
         if ret == 0 {
-            refcount_set(&mut (*shmem).pages_pin_count, 1);
+            refcount_set(& (*shmem).pages_pin_count, 1);
         }
         ret
     }
@@ -597,7 +597,7 @@ pub unsafe extern "C" fn drm_gem_shmem_pin_locked(shmem: *mut DrmGemShmemObject)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn drm_gem_shmem_unpin_locked(shmem: *mut DrmGemShmemObject) {
     unsafe {
-        if refcount_dec_and_test(&mut (*shmem).pages_pin_count) {
+        if refcount_dec_and_test(&(*shmem).pages_pin_count) {
             drm_gem_shmem_put_pages_locked(shmem);
         }
     }
@@ -609,7 +609,7 @@ pub unsafe extern "C" fn drm_gem_shmem_pin(shmem: *mut DrmGemShmemObject) -> i32
     unsafe {
         let obj = ptr::addr_of_mut!((*shmem).base);
         warn_on(shmem_is_imported(obj));
-        if refcount_inc_not_zero(&mut (*shmem).pages_pin_count) {
+        if refcount_inc_not_zero(&(*shmem).pages_pin_count) {
             return 0;
         }
         let ret = dma_resv_lock_interruptible((*obj).resv, ptr::null_mut());
@@ -659,7 +659,7 @@ pub unsafe extern "C" fn drm_gem_shmem_vmap_locked(
             return (*ops).vmap.unwrap()(dmabuf, map.cast());
         }
 
-        if refcount_inc_not_zero(&mut (*shmem).vmap_use_count) {
+        if refcount_inc_not_zero(&(*shmem).vmap_use_count) {
             (*map).is_iomem = false;
             (*map)._anon_0 = IosysMapAnon0 {
                 vaddr: (*shmem).vaddr,
@@ -687,7 +687,7 @@ pub unsafe extern "C" fn drm_gem_shmem_vmap_locked(
         (*shmem).vaddr = address;
         (*map).is_iomem = false;
         (*map)._anon_0 = IosysMapAnon0 { vaddr: address };
-        refcount_set(&mut (*shmem).vmap_use_count, 1);
+        refcount_set(& (*shmem).vmap_use_count, 1);
         shmem_set_flags(
             shmem,
             shmem_flags(shmem)
@@ -714,7 +714,7 @@ pub unsafe extern "C" fn drm_gem_shmem_vunmap_locked(
             }
             return;
         }
-        if refcount_dec_and_test(&mut (*shmem).vmap_use_count) {
+        if refcount_dec_and_test(&(*shmem).vmap_use_count) {
             vunmap((*shmem).vaddr);
             (*shmem).vaddr = ptr::null_mut();
             drm_gem_shmem_unpin_locked(shmem);

@@ -64,7 +64,7 @@ pub unsafe extern "C" fn alloc_pt(vm: *mut I915AddressSpace, size: c_int) -> *mu
     unsafe {
         (*pt).base = base;
         (*pt).is_compact = false;
-        atomic_set(&mut (*pt).used_or_stash.used, 0);
+        atomic_set(&(*pt).used_or_stash.used, 0);
     }
     pt
 }
@@ -184,7 +184,7 @@ pub unsafe extern "C" fn release_pd_entry(
     }
 
     unsafe { spin_lock(&mut (*pd).lock) };
-    let free = unsafe { atomic_dec_and_test(&mut (*pt).used_or_stash.used) };
+    let free = unsafe { atomic_dec_and_test(&(*pt).used_or_stash.used) };
     if free {
         unsafe { clear_pd_entry(pd, index, scratch) };
     }

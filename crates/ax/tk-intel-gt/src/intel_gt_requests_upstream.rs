@@ -190,7 +190,7 @@ pub unsafe extern "C" fn intel_gt_retire_requests_timeout(
             unsafe {
                 crate::intel_timeline_upstream::intel_timeline_get(timeline);
                 GEM_BUG_ON!(atomic_read(&(*timeline).active_count) == 0);
-                atomic_inc(&mut (*timeline).active_count);
+                atomic_inc(&(*timeline).active_count);
                 spin_unlock_raw(lock);
             }
 
@@ -223,10 +223,10 @@ pub unsafe extern "C" fn intel_gt_retire_requests_timeout(
             // The lock was dropped while waiting. Re-read the successor under
             // the list lock before unlinking this pinned element.
             next = unsafe { (*link).next };
-            if unsafe { atomic_dec_and_test(&mut (*timeline).active_count) } {
+            if unsafe { atomic_dec_and_test(&(*timeline).active_count) } {
                 unsafe { list_del(link) };
             }
-            if unsafe { refcount_dec_and_test(&mut (*timeline).kref.refcount) } {
+            if unsafe { refcount_dec_and_test(&(*timeline).kref.refcount) } {
                 GEM_BUG_ON!(atomic_read(&(*timeline).active_count) != 0);
                 unsafe { list_add_tail(link, &mut free) };
             }

@@ -138,7 +138,7 @@ pub unsafe fn __intel_wakeref_get(wf: *mut IntelWakeref) {
     assert!(!wf.is_null());
     // In this target config CONFIG_DRM_I915_DEBUG is not enabled, so the C
     // INTEL_WAKEREF_BUG_ON expands to BUILD_BUG_ON_INVALID (no runtime test).
-    unsafe { crate::linux_memory::atomic_inc(&mut (*wf).count) };
+    unsafe { crate::linux_memory::atomic_inc(&(*wf).count) };
 }
 
 /// `intel_wakeref_get_if_active()`.

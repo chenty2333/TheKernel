@@ -683,15 +683,15 @@ unsafe fn record_context(
     ce: *mut crate::intel_context_types_upstream::IntelContext,
 ) -> bool {
     let ctx = (*ce).gem_context;
-    if ctx.is_null() || !crate::linux::memory::kref_get_unless_zero(&mut (*ctx).r#ref) {
+    if ctx.is_null() || !crate::linux::memory::kref_get_unless_zero(&(*ctx).r#ref) {
         return true;
     }
     // TheKernel has no pid -> task mapping; the comm stays empty and only the
     // pid number (pid_nr) is recorded.
     (*e).pid = crate::linux::kernel_services::pid_nr((*ctx).pid.cast()) as i32;
     (*e).sched_attr = (*ctx).sched;
-    (*e).guilty = (*ctx).guilty_count.counter;
-    (*e).active = (*ctx).active_count.counter;
+    (*e).guilty = (*ctx).guilty_count.counter.load(core::sync::atomic::Ordering::Relaxed);
+    (*e).active = (*ctx).active_count.counter.load(core::sync::atomic::Ordering::Relaxed);
     (*e).hwsp_seqno = if !(*ce).timeline.is_null() && !(*(*ce).timeline).hwsp_seqno.is_null() {
         *(*(*ce).timeline).hwsp_seqno
     } else {

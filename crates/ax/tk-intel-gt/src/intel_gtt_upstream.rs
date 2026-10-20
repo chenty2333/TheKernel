@@ -263,7 +263,7 @@ unsafe fn clear_vm_list(head: *mut crate::intel_engine_cs_upstream::ListHead) {
         if got.is_null() {
             // The object is dying but has not yet cleared its VMA list. Drain
             // this entry, leaving destruction to the object's destructor.
-            let flags = unsafe { AtomicI32::from_ptr(ptr::addr_of_mut!((*vma).flags.counter)) };
+            let flags = unsafe { &(*vma).flags.counter };
             flags.fetch_and(!I915_VMA_PIN_MASK, Ordering::Relaxed);
             WARN_ON!(unsafe { __i915_vma_unbind(vma) } != 0);
             unsafe { list_del_init(ptr::addr_of_mut!((*vma).vm_link)) };

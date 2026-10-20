@@ -10,6 +10,7 @@
 
 use core::ffi::{c_char, c_ulong, c_void};
 use core::mem::{align_of, size_of, ManuallyDrop};
+use core::sync::atomic::AtomicBool;
 use tk_linux_kapi::completion::Completion;
 use tk_linux_kapi::idr::Idr;
 use tk_linux_kapi::types::DmaFence;
@@ -47,16 +48,16 @@ pub struct DrmPendingEvent {
 
 #[repr(C, align(8))]
 pub struct DrmFile {
-    pub authenticated: bool,
-    pub stereo_allowed: bool,
-    pub universal_planes: bool,
-    pub atomic: bool,
-    pub aspect_ratio_allowed: bool,
-    pub writeback_connectors: bool,
-    pub plane_color_pipeline: bool,
-    pub was_master: bool,
-    pub is_master: bool,
-    pub supports_virtualized_cursor_plane: bool,
+    pub authenticated: AtomicBool,
+    pub stereo_allowed: AtomicBool,
+    pub universal_planes: AtomicBool,
+    pub atomic: AtomicBool,
+    pub aspect_ratio_allowed: AtomicBool,
+    pub writeback_connectors: AtomicBool,
+    pub plane_color_pipeline: AtomicBool,
+    pub was_master: AtomicBool,
+    pub is_master: AtomicBool,
+    pub supports_virtualized_cursor_plane: AtomicBool,
     pub master: *mut DrmMaster,
     pub master_lookup_lock: Spinlock,
     pub pid: *mut c_void,

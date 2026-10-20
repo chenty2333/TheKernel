@@ -11,6 +11,7 @@
 #![allow(non_snake_case, dead_code, unsafe_code)]
 
 use core::ffi::{c_char, c_void};
+use core::sync::atomic::Ordering;
 
 use tk_linux_kapi::config::IS_ERR;
 use tk_linux_kapi::list::{INIT_LIST_HEAD, list_add_tail, list_del_init, list_empty};
@@ -61,7 +62,7 @@ unsafe fn kthread_init_work(work: *mut KthreadWork, func: unsafe extern "C" fn(*
 // upstream: drm_vblank_work.c drm_handle_vblank_works()
 pub unsafe fn drm_handle_vblank_works(vblank: *mut DrmVblankCrtc) {
     unsafe {
-        let count = (*vblank).count.counter as u64;
+        let count = (*vblank).count.as_atomic().load(Ordering::SeqCst) as u64;
         let mut wake = false;
 
         let dev = (*vblank).dev;
@@ -83,7 +84,7 @@ pub unsafe fn drm_handle_vblank_works(vblank: *mut DrmVblankCrtc) {
         }
 
         if wake {
-            wake_up_all(&mut (*vblank).work_wait_queue);
+            wake_up_all(core::ptr::addr_of_mut!((*vblank).work_wait_queue));
         }
     }
 }
@@ -108,7 +109,7 @@ pub unsafe fn drm_vblank_cancel_pending_works(vblank: *mut DrmVblankCrtc) {
             cur = next;
         }
 
-        wake_up_all(&mut (*vblank).work_wait_queue);
+        wake_up_all(core::ptr::addr_of_mut!((*vblank).work_wait_queue));
     }
 }
 
@@ -175,7 +176,7 @@ pub unsafe extern "C" fn drm_vblank_work_schedule(work: *mut DrmVblankWork, coun
         // out:
         spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), irqflags);
         if wake {
-            wake_up_all(&mut (*vblank).work_wait_queue);
+            wake_up_all(core::ptr::addr_of_mut!((*vblank).work_wait_queue));
         }
         ret
     }
@@ -200,7 +201,7 @@ pub unsafe extern "C" fn drm_vblank_work_cancel_sync(work: *mut DrmVblankWork) -
         (*work).cancelling += 1;
         spin_unlock_irq_raw(core::ptr::addr_of_mut!((*dev).event_lock));
 
-        wake_up_all(&mut (*vblank).work_wait_queue);
+        wake_up_all(core::ptr::addr_of_mut!((*vblank).work_wait_queue));
 
         if kthread_cancel_work_sync(core::ptr::addr_of_mut!((*work).base)) {
             ret = true;
@@ -281,7 +282,7 @@ pub unsafe extern "C" fn drm_vblank_work_init(
 pub unsafe fn drm_vblank_worker_init(vblank: *mut DrmVblankCrtc) -> i32 {
     unsafe {
         INIT_LIST_HEAD(core::ptr::addr_of_mut!((*vblank).pending_work));
-        init_waitqueue_head(&mut (*vblank).work_wait_queue);
+        init_waitqueue_head(core::ptr::addr_of_mut!((*vblank).work_wait_queue));
 
         // kthread_run_worker(0, "card%d-crtc%d", dev->primary->index, pipe)
         let primary_index = (*(*(*vblank).dev).primary).index as i32;

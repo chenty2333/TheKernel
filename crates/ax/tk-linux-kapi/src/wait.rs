@@ -18,7 +18,7 @@ use crate::{
     types::{ListHead, Spinlock},
     config::{CONFIG_HZ, MAX_SCHEDULE_TIMEOUT},
     list::{INIT_LIST_HEAD, list_add_tail, list_del_init, list_empty},
-    locks::{spin_lock_irqsave, spin_unlock_irqrestore},
+    locks::{spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
 };
 
 /// `might_sleep()` is compiled out for this Linux 7.2.3 target because
@@ -195,50 +195,60 @@ pub fn msleep(milliseconds: u32) {
 
 pub type WaitQueueFunc = unsafe extern "C" fn(*mut WaitQueueEntry, u32, i32, *mut c_void) -> i32;
 
-pub fn init_waitqueue_head(head: &mut WaitQueueHead) {
-    unsafe { INIT_LIST_HEAD(core::ptr::addr_of_mut!(head.head)) };
+pub fn init_waitqueue_head(head: *mut WaitQueueHead) {
+    assert!(!head.is_null());
+    unsafe { INIT_LIST_HEAD(core::ptr::addr_of_mut!((*head).head)) };
 }
 
-pub fn add_wait_queue(head: &mut WaitQueueHead, entry: &mut WaitQueueEntry) {
+/// Register an entry on a queue. Both addresses may be shared with wakeups
+/// and removals, so neither is borrowed exclusively before the queue lock.
+pub fn add_wait_queue(head: *mut WaitQueueHead, entry: *mut WaitQueueEntry) {
+    assert!(!head.is_null() && !entry.is_null());
     let mut flags = 0u64;
-    unsafe { spin_lock_irqsave(&mut head.lock, &mut flags) };
     unsafe {
+        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*head).lock), &mut flags);
         list_add_tail(
-            core::ptr::addr_of_mut!(entry.entry),
-            core::ptr::addr_of_mut!(head.head),
-        )
-    };
-    unsafe { spin_unlock_irqrestore(&mut head.lock, flags) };
+            core::ptr::addr_of_mut!((*entry).entry),
+            core::ptr::addr_of_mut!((*head).head),
+        );
+        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*head).lock), flags);
+    }
 }
 
-pub fn remove_wait_queue(head: &mut WaitQueueHead, entry: &mut WaitQueueEntry) {
+pub fn remove_wait_queue(head: *mut WaitQueueHead, entry: *mut WaitQueueEntry) {
+    assert!(!head.is_null() && !entry.is_null());
     let mut flags = 0u64;
-    unsafe { spin_lock_irqsave(&mut head.lock, &mut flags) };
-    unsafe { list_del_init(core::ptr::addr_of_mut!(entry.entry)) };
-    unsafe { spin_unlock_irqrestore(&mut head.lock, flags) };
+    unsafe {
+        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*head).lock), &mut flags);
+        list_del_init(core::ptr::addr_of_mut!((*entry).entry));
+        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*head).lock), flags);
+    }
 }
 
-pub fn wake_up(head: &mut WaitQueueHead) {
+pub fn wake_up(head: *mut WaitQueueHead) {
     wake_up_all(head);
 }
 
-pub fn wake_up_all(head: &mut WaitQueueHead) {
+pub fn wake_up_all(head: *mut WaitQueueHead) {
+    assert!(!head.is_null());
     let mut flags = 0u64;
-    unsafe { spin_lock_irqsave(&mut head.lock, &mut flags) };
-    let mut node = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(head.head.next)) };
-    let sentinel = core::ptr::addr_of_mut!(head.head);
-    while !core::ptr::eq(node, sentinel) {
-        let entry = node
-            .cast::<u8>()
-            .wrapping_sub(offset_of!(WaitQueueEntry, entry))
-            .cast::<WaitQueueEntry>();
-        let next = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*node).next)) };
-        if let Some(wake) = unsafe { (*entry).func } {
-            unsafe { wake(entry, u32::MAX, 0, core::ptr::null_mut()) };
+    unsafe {
+        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*head).lock), &mut flags);
+        let mut node = core::ptr::read_volatile(core::ptr::addr_of!((*head).head.next));
+        let sentinel = core::ptr::addr_of_mut!((*head).head);
+        while !core::ptr::eq(node, sentinel) {
+            let entry = node
+                .cast::<u8>()
+                .wrapping_sub(offset_of!(WaitQueueEntry, entry))
+                .cast::<WaitQueueEntry>();
+            let next = core::ptr::read_volatile(core::ptr::addr_of!((*node).next));
+            if let Some(wake) = (*entry).func {
+                wake(entry, u32::MAX, 0, core::ptr::null_mut());
+            }
+            node = next;
         }
-        node = next;
+        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*head).lock), flags);
     }
-    unsafe { spin_unlock_irqrestore(&mut head.lock, flags) };
 }
 
 pub unsafe extern "C" fn default_wake_function(
@@ -532,7 +542,7 @@ pub unsafe fn poll_wait(
 
 /// Linux `wake_up_interruptible_poll()`.
 #[inline]
-pub fn wake_up_interruptible_poll(head: &mut WaitQueueHead, _key: u32) {
+pub fn wake_up_interruptible_poll(head: *mut WaitQueueHead, _key: u32) {
     wake_up_all(head);
 }
 
@@ -644,9 +654,9 @@ pub unsafe extern "C" fn finish_wait(wq: *const WaitQueueHead, entry: *mut WaitQ
     if !(*entry).entry.next.is_null() && !list_empty(unsafe { &(*entry).entry }) {
         let mut flags = 0u64;
         let head = wq.cast_mut();
-        unsafe { spin_lock_irqsave(&mut (*head).lock, &mut flags) };
+        unsafe { spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*head).lock), &mut flags) };
         unsafe { list_del_init(core::ptr::addr_of_mut!((*entry).entry)) };
-        unsafe { spin_unlock_irqrestore(&mut (*head).lock, flags) };
+        unsafe { spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*head).lock), flags) };
     }
 }
 
@@ -663,7 +673,7 @@ pub unsafe extern "C" fn c_add_wait_queue(wq: *mut WaitQueueHead, entry: *mut Wa
 /// Insert `entry` under the wait-queue spinlock, at the head or the tail.
 unsafe fn queue_entry_locked(wq: *mut WaitQueueHead, entry: *mut WaitQueueEntry, head: bool) {
     let mut flags = 0u64;
-    unsafe { spin_lock_irqsave(&mut (*wq).lock, &mut flags) };
+    unsafe { spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*wq).lock), &mut flags) };
     unsafe {
         let list = core::ptr::addr_of_mut!((*wq).head);
         let node = core::ptr::addr_of_mut!((*entry).entry);
@@ -673,7 +683,7 @@ unsafe fn queue_entry_locked(wq: *mut WaitQueueHead, entry: *mut WaitQueueEntry,
             list_add_tail(node, list);
         }
     }
-    unsafe { spin_unlock_irqrestore(&mut (*wq).lock, flags) };
+    unsafe { spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*wq).lock), flags) };
 }
 
 /// Wait-table size for `__var_waitqueue()` (Linux uses 256 buckets).
@@ -705,7 +715,7 @@ pub extern "C" fn __var_waitqueue(addr: *mut c_void) -> *mut WaitQueueHead {
         match slot.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => {
                 let head = unsafe { (*slot.head.get()).as_mut_ptr() };
-                init_waitqueue_head(unsafe { &mut *head });
+                init_waitqueue_head(head);
                 slot.state.store(2, Ordering::Release);
                 break;
             }
@@ -719,7 +729,7 @@ pub extern "C" fn __var_waitqueue(addr: *mut c_void) -> *mut WaitQueueHead {
 /// Linux `wake_up_var()`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wake_up_var(addr: *mut c_void) {
-    unsafe { wake_up_all(&mut *__var_waitqueue(addr)) };
+    unsafe { wake_up_all(__var_waitqueue(addr)) };
 }
 
 // upstream: kernel/sched/wait.c init_wait_entry()
@@ -747,7 +757,7 @@ pub unsafe extern "C" fn prepare_to_wait_event(
 ) -> i64 {
     assert!(!wq_head.is_null() && !wq_entry.is_null());
     let mut flags = 0u64;
-    unsafe { spin_lock_irqsave(&mut (*wq_head).lock, &mut flags) };
+    unsafe { spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*wq_head).lock), &mut flags) };
     let mut ret = 0i64;
     unsafe {
         if (*wq_entry).private.is_null() {
@@ -786,7 +796,7 @@ pub unsafe extern "C" fn prepare_to_wait_event(
         }
         set_task_state(current_task_key(), state as u32);
     }
-    unsafe { spin_unlock_irqrestore(&mut (*wq_head).lock, flags) };
+    unsafe { spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*wq_head).lock), flags) };
     ret
 }
 
@@ -813,13 +823,13 @@ pub unsafe extern "C" fn do_wait_intr(
         return -crate::config::ERESTARTSYS;
     }
     unsafe {
-        crate::locks::spin_unlock(&mut (*wq).lock);
+        crate::locks::spin_unlock_raw(core::ptr::addr_of_mut!((*wq).lock));
         if axtask::can_block_current() {
             axtask::yield_now();
         } else {
             core::hint::spin_loop();
         }
-        crate::locks::spin_lock(&mut (*wq).lock);
+        crate::locks::spin_lock_raw(core::ptr::addr_of_mut!((*wq).lock));
     }
     0
 }
@@ -847,13 +857,13 @@ pub unsafe extern "C" fn do_wait_intr_irq(
         return -crate::config::ERESTARTSYS;
     }
     unsafe {
-        crate::locks::spin_unlock_irq(&mut (*wq).lock);
+        crate::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!((*wq).lock));
         if axtask::can_block_current() {
             axtask::yield_now();
         } else {
             core::hint::spin_loop();
         }
-        crate::locks::spin_lock_irq(&mut (*wq).lock);
+        crate::locks::spin_lock_irq_raw(core::ptr::addr_of_mut!((*wq).lock));
     }
     0
 }

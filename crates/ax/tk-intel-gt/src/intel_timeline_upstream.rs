@@ -118,7 +118,7 @@ unsafe fn intel_timeline_init(
     offset: u32,
 ) -> i32 {
     kref_init(&mut (*timeline).kref);
-    atomic_set(&mut (*timeline).pin_count, 0);
+    atomic_set(&(*timeline).pin_count, 0);
 
     (*timeline).gt = gt;
 
@@ -238,7 +238,7 @@ pub unsafe fn intel_timeline_create(gt: *mut IntelGt) -> *mut IntelTimeline {
 // upstream: intel_timeline.c __intel_timeline_pin()
 pub unsafe fn __intel_timeline_pin(tl: *mut IntelTimeline) {
     GEM_BUG_ON!(atomic_read(&(*tl).pin_count) == 0);
-    atomic_inc(&mut (*tl).pin_count);
+    atomic_inc(&(*tl).pin_count);
 }
 
 // upstream: intel_timeline.c intel_timeline_pin()
@@ -345,7 +345,7 @@ pub unsafe fn intel_timeline_exit(tl: *mut IntelTimeline) {
     }
 
     spin_lock(&mut timelines.lock);
-    if atomic_dec_and_test(&mut (*tl).active_count) {
+    if atomic_dec_and_test(&(*tl).active_count) {
         list_del(&mut (*tl).link);
     }
     spin_unlock(&mut timelines.lock);
@@ -453,7 +453,7 @@ pub unsafe fn intel_timeline_read_hwsp(
 // upstream: intel_timeline.c intel_timeline_unpin()
 pub unsafe fn intel_timeline_unpin(tl: *mut IntelTimeline) {
     GEM_BUG_ON!(atomic_read(&(*tl).pin_count) == 0);
-    if !atomic_dec_and_test(&mut (*tl).pin_count) {
+    if !atomic_dec_and_test(&(*tl).pin_count) {
         return;
     }
 
@@ -521,7 +521,7 @@ pub unsafe fn intel_gt_show_timelines(
 
         intel_timeline_get(tl);
         GEM_BUG_ON!(atomic_read(&(*tl).active_count) == 0);
-        atomic_inc(&mut (*tl).active_count); // pin the list element
+        atomic_inc(&(*tl).active_count); // pin the list element
         spin_unlock(&mut timelines.lock);
 
         count = 0;
@@ -573,12 +573,12 @@ pub unsafe fn intel_gt_show_timelines(
 
         // Resume list iteration after reacquiring spinlock
         cursor = (*tl).link.next;
-        if atomic_dec_and_test(&mut (*tl).active_count) {
+        if atomic_dec_and_test(&(*tl).active_count) {
             list_del(&mut (*tl).link);
         }
 
         // Defer the final release to after the spinlock
-        if refcount_dec_and_test(&mut (*tl).kref.refcount) {
+        if refcount_dec_and_test(&(*tl).kref.refcount) {
             GEM_BUG_ON!(atomic_read(&(*tl).active_count) != 0);
             list_add(&mut (*tl).link, &mut free);
         }

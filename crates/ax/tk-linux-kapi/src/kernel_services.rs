@@ -24,11 +24,22 @@ use crate::{
 };
 
 /// Install-once slot for one provider table.
-pub struct ProviderSlot<T: 'static> {
+///
+/// The installed table is shared by every caller, so the slot only exists for
+/// a `Sync` table type. A non-`Sync` payload cannot be stored in a `static`
+/// slot and is rejected by the bound below rather than published unsafely.
+///
+/// ```compile_fail
+/// use core::cell::Cell;
+/// use tk_linux_kapi::kernel_services::ProviderSlot;
+///
+/// static SLOT: ProviderSlot<Cell<u32>> = ProviderSlot::new();
+/// ```
+pub struct ProviderSlot<T: Sync + 'static> {
     table: AtomicPtr<T>,
 }
 
-impl<T: 'static> ProviderSlot<T> {
+impl<T: Sync + 'static> ProviderSlot<T> {
     pub const fn new() -> Self {
         Self {
             table: AtomicPtr::new(ptr::null_mut()),
@@ -59,6 +70,12 @@ impl<T: 'static> ProviderSlot<T> {
     pub fn require(&self, what: &str) -> &'static T {
         self.get()
             .unwrap_or_else(|| panic!("{} provider is not installed", what))
+    }
+}
+
+impl<T: Sync + 'static> Default for ProviderSlot<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

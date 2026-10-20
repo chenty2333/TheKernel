@@ -182,7 +182,7 @@ pub fn __intel_context_pin<C: IntelContextPtr>(context: C) {
     let context = context.intel_context_ptr();
     assert!(!context.is_null());
     assert!(crate::linux::contexts::intel_context_is_pinned(context));
-    unsafe { atomic_inc(&mut (*context).pin_count) };
+    unsafe { atomic_inc(&(*context).pin_count) };
 }
 
 /// `intel_context_unpin()` releases exactly one pin reference.
@@ -448,7 +448,7 @@ pub fn i915_request_put<R: I915RequestPtr>(request: R) {
     assert!(!request.is_null());
     unsafe {
         let fence = core::ptr::addr_of_mut!((*request).fence);
-        if crate::linux_memory::refcount_dec_and_test(&mut (*fence).refcount.refcount) {
+        if crate::linux_memory::refcount_dec_and_test(&(*fence).refcount.refcount) {
             let ops = (*fence).ops;
             assert!(!ops.is_null(), "live i915 request has no dma-fence ops");
             let release = (*ops.cast::<DmaFenceOpsPrefix>())

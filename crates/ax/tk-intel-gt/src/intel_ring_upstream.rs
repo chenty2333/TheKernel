@@ -102,7 +102,7 @@ unsafe fn i915_gem_object_unpin_map(obj: *mut DrmI915GemObject) {
     let pages = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*obj).mm.pages)) };
     GEM_BUG_ON!(pages.is_null() || crate::linux_config::IS_ERR(pages));
     GEM_BUG_ON!(unsafe { crate::linux::memory::atomic_read(&(*obj).mm.pages_pin_count) == 0 });
-    unsafe { crate::linux::memory::atomic_dec(&mut (*obj).mm.pages_pin_count) };
+    unsafe { crate::linux::memory::atomic_dec(&(*obj).mm.pages_pin_count) };
 }
 
 /// Source-header `__intel_ring_space()` helper; C unsigned arithmetic wraps.
@@ -122,7 +122,7 @@ pub unsafe fn intel_ring_update_space(ring: *mut IntelRing) -> u32 {
 // upstream: intel_ring.c __intel_ring_pin()
 pub unsafe fn __intel_ring_pin(ring: *mut IntelRing) {
     GEM_BUG_ON!(crate::linux::memory::atomic_read(unsafe { &(*ring).pin_count }) == 0);
-    unsafe { crate::linux::memory::atomic_inc(&mut (*ring).pin_count) };
+    unsafe { crate::linux::memory::atomic_inc(&(*ring).pin_count) };
 }
 
 // upstream: intel_ring.c intel_ring_pin()

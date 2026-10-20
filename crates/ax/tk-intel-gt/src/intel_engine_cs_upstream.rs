@@ -2287,7 +2287,7 @@ unsafe fn get_timeline(rq: *mut I915Request) -> *mut IntelTimeline {
 
     rcu_read_lock();
     tl = rcu_dereference!((*rq).timeline);
-    if !kref_get_unless_zero(&mut (*tl).kref) {
+    if !kref_get_unless_zero(&(*tl).kref) {
         tl = core::ptr::null_mut();
     }
     rcu_read_unlock();

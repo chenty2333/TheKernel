@@ -128,7 +128,7 @@ pub unsafe fn i915_gem_process_region(mr: *mut IntelMemoryRegion, apply: *mut I9
         let obj = list_first_entry_or_null!(&mut (*mr).objects.list, DrmI915GemObject, mm.region_link);
         if obj.is_null() { break; }
         unsafe { list_move_tail(&mut (*obj).mm.region_link, &mut still_in_list) };
-        if !unsafe { kref_get_unless_zero(&mut (*intel_bo_to_drm_bo(obj)).refcount) } { continue; }
+        if !unsafe { kref_get_unless_zero(&(*intel_bo_to_drm_bo(obj)).refcount) } { continue; }
         unsafe { mutex_unlock(&mut (*mr).objects.lock) };
         let mut ww = I915GemWwCtx::default();
         unsafe { (*apply).ww = &mut ww };

@@ -426,7 +426,7 @@ pub unsafe extern "C" fn intel_guc_slpc_init(slpc: *mut IntelGucSlpc) -> c_int {
         (*slpc).ignore_eff_freq = false;
         (*slpc).min_is_rpmax = false;
         (*slpc).boost_freq = 0;
-        atomic_set(&mut (*slpc).num_waiters, 0);
+        atomic_set(&(*slpc).num_waiters, 0);
         (*slpc).num_boosts = 0;
         (*slpc).media_ratio_mode = SLPC_MEDIA_RATIO_MODE_DYNAMIC_CONTROL;
         (*slpc).power_profile = SLPC_POWER_PROFILES_BASE;

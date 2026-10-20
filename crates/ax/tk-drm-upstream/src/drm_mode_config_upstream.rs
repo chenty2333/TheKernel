@@ -22,6 +22,7 @@
 use crate::drm_mode_object_upstream::{mutex_lock, mutex_unlock};
 
 use core::ffi::{c_char, c_void};
+use core::sync::atomic::Ordering;
 use core::mem::{offset_of, size_of};
 
 use tk_linux_kapi::{
@@ -277,7 +278,7 @@ pub unsafe extern "C" fn drm_mode_getresources(
             if connector.is_null() {
                 break;
             }
-            if !(*file_priv).writeback_connectors
+            if !(*file_priv).writeback_connectors.load(Ordering::Relaxed)
                 && (*connector).connector_type == DRM_MODE_CONNECTOR_WRITEBACK as i32
             {
                 continue;

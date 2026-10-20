@@ -139,7 +139,7 @@ static UNBIND_FENCE_OPS: DmaFenceOps = DmaFenceOps {
 
 // upstream: i915_vma_resource.c __i915_vma_resource_unhold()
 unsafe fn __i915_vma_resource_unhold(vma_res: *mut I915VmaResource) {
-    if !unsafe { refcount_dec_and_test(&mut (*vma_res).hold_count) } {
+    if !unsafe { refcount_dec_and_test(&(*vma_res).hold_count) } {
         return;
     }
 
@@ -202,7 +202,7 @@ pub unsafe extern "C" fn i915_vma_resource_unhold(vma_res: *mut I915VmaResource,
 // upstream: i915_vma_resource.c i915_vma_resource_hold()
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn i915_vma_resource_hold(vma_res: *mut I915VmaResource, lockdep_cookie: *mut bool) -> bool {
-    let held = unsafe { refcount_inc_not_zero(&mut (*vma_res).hold_count) };
+    let held = unsafe { refcount_inc_not_zero(&(*vma_res).hold_count) };
     if held {
         // dma_fence_begin_signalling() is `true` without CONFIG_LOCKDEP.
         unsafe { *lockdep_cookie = true };
@@ -296,7 +296,7 @@ pub unsafe extern "C" fn __i915_vma_resource_init(vma_res: *mut I915VmaResource)
             0,
             0,
         );
-        refcount_set(&mut (*vma_res).hold_count, 1);
+        refcount_set(& (*vma_res).hold_count, 1);
         i915_sw_fence_init(
             ptr::addr_of_mut!((*vma_res).chain),
             Some(i915_vma_resource_fence_notify),

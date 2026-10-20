@@ -45,7 +45,7 @@ pub fn initialize_drm_device(
     inode: *mut Inode,
     manager: *mut DrmVmaOffsetManager,
 ) {
-    dev.r#ref.refcount.refs.counter = 1;
+    dev.r#ref.refcount.refs.counter.store(1, core::sync::atomic::Ordering::Relaxed);
     dev.dev = parent.cast();
     dev.dma_dev = parent.cast();
     dev.driver = driver.cast();
@@ -176,7 +176,7 @@ pub fn i915_increase_reset_engine_count(error: &mut I915GpuError, engine: *const
     assert!(!engine.is_null());
     let class = unsafe { (*engine).class as usize };
     assert!(class < error.reset_engine_count.len());
-    atomic_inc(&mut error.reset_engine_count[class]);
+    atomic_inc(& error.reset_engine_count[class]);
 }
 
 /// `i915_reset_count()` from i915_gpu_error.h.

@@ -146,7 +146,7 @@ pub unsafe extern "C" fn dma_fence_array_create(
     }
     unsafe {
         (*array).num_fences = num_fences;
-        (*array).num_pending.counter = num_fences as i32;
+        (*array).num_pending = AtomicT::new(num_fences as i32);
         (*array).fences = fences;
         crate::irq_work::init_irq_work(ptr::addr_of_mut!((*array).work), dma_fence_array_work);
         dma_fence_container_init(
@@ -419,6 +419,6 @@ mod tests {
         // SAFETY: the array's initial reference is still owned by this test;
         // its release hook frees the member buffer and drops the extra ref.
         unsafe { dma_fence_put(base) };
-        assert_eq!(fence.refcount.refcount.refs.counter, 1);
+        assert_eq!(crate::memory::atomic_read(&fence.refcount.refcount.refs), 1);
     }
 }

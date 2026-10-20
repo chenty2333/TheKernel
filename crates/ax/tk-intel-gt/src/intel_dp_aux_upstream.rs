@@ -639,7 +639,7 @@ pub unsafe extern "C" fn intel_dp_aux_irq_handler(display: *mut IntelDisplay) {
     if display.is_null() {
         return;
     }
-    unsafe { wake_up_all(&mut (*display).gmbus.wait_queue) };
+    unsafe { wake_up_all(core::ptr::addr_of_mut!((*display).gmbus.wait_queue)) };
 }
 
 #[cfg(test)]

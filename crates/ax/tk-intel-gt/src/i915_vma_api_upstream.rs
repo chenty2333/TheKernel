@@ -251,7 +251,7 @@ pub unsafe fn i915_vma_get(vma: *mut I915Vma) -> *mut I915Vma {
 pub unsafe fn i915_vma_tryget(vma: *mut I915Vma) -> *mut I915Vma {
     let obj_base = unsafe { core::ptr::addr_of_mut!((*(*vma).obj).base) };
     // SAFETY: the kref is the first field of the GEM base record.
-    if unsafe { crate::linux::memory::kref_get_unless_zero(&mut *obj_base.cast::<Kref>()) } {
+    if unsafe { crate::linux::memory::kref_get_unless_zero(& *obj_base.cast::<Kref>()) } {
         vma
     } else {
         core::ptr::null_mut()
@@ -346,7 +346,7 @@ pub unsafe fn i915_vma_is_pinned(vma: *const I915Vma) -> bool {
 /// # Safety
 /// `vma` must point to a live, exclusively updated `i915_vma`.
 pub unsafe fn __i915_vma_pin(vma: *mut I915Vma) {
-    unsafe { crate::linux::memory::atomic_inc(&mut (*vma).flags) };
+    unsafe { crate::linux::memory::atomic_inc(&(*vma).flags) };
     GEM_BUG_ON!(!unsafe { i915_vma_is_pinned(vma) });
 }
 
@@ -356,7 +356,7 @@ pub unsafe fn __i915_vma_pin(vma: *mut I915Vma) {
 /// `vma` must point to a live, pinned `i915_vma`.
 pub unsafe fn __i915_vma_unpin(vma: *mut I915Vma) {
     GEM_BUG_ON!(!unsafe { i915_vma_is_pinned(vma) });
-    unsafe { crate::linux::memory::atomic_dec(&mut (*vma).flags) };
+    unsafe { crate::linux::memory::atomic_dec(&(*vma).flags) };
 }
 
 /// `i915_vma_unpin()` (`i915_vma.h:320-324`).
@@ -404,7 +404,7 @@ pub unsafe fn i915_vma_unpin_fence(vma: *mut I915Vma) {
     let fence = unsafe { (*vma).fence };
     if !fence.is_null() {
         GEM_BUG_ON!(unsafe { atomic_read(&(*fence).pin_count) } <= 0);
-        unsafe { atomic_dec(&mut (*fence).pin_count) };
+        unsafe { atomic_dec(&(*fence).pin_count) };
     }
 }
 
@@ -413,7 +413,7 @@ pub unsafe fn __i915_vma_unpin_fence(vma: *mut I915Vma) {
     let fence = unsafe { (*vma).fence };
     GEM_BUG_ON!(fence.is_null());
     GEM_BUG_ON!(unsafe { crate::linux::memory::atomic_read(&(*fence).pin_count) } <= 0);
-    unsafe { crate::linux::memory::atomic_dec(&mut (*fence).pin_count) };
+    unsafe { crate::linux::memory::atomic_dec(&(*fence).pin_count) };
 }
 
 /// `i915_vma_size()` returns the effective address range without guard pages.

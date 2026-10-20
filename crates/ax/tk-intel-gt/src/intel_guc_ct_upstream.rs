@@ -215,7 +215,7 @@ pub unsafe extern "C" fn intel_guc_ct_init_early(ct: *mut IntelGucCt) {
             ptr::addr_of_mut!((*ct).receive_tasklet),
             ct_receive_tasklet_func,
         );
-        init_waitqueue_head(&mut (*ct).wq);
+        init_waitqueue_head(core::ptr::addr_of_mut!((*ct).wq));
     }
 }
 
@@ -232,7 +232,7 @@ unsafe fn guc_ct_buffer_reset(ctb: *mut IntelGucCtBuffer) {
         (*ctb).tail = 0;
         (*ctb).head = 0;
         let space = circ_space((*ctb).tail, (*ctb).head, (*ctb).size) - (*ctb).resv_space;
-        atomic_set(&mut (*ctb).space, space as i32);
+        atomic_set(&(*ctb).space, space as i32);
         guc_ct_buffer_desc_init((*ctb).desc);
         let _ = desc;
     }
@@ -718,7 +718,7 @@ unsafe fn h2g_has_room(ct: *mut IntelGucCt, len_dw: u32) -> bool {
         return false;
     }
     let space = circ_space(unsafe { (*ctb).tail }, head, size);
-    unsafe { atomic_set(&mut (*ctb).space, space as i32) };
+    unsafe { atomic_set(&(*ctb).space, space as i32) };
     space >= len_dw
 }
 

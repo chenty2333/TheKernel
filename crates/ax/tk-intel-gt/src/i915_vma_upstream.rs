@@ -431,7 +431,7 @@ fn rounddown_pow_of_two(value: u64) -> u64 {
 
 #[inline]
 unsafe fn atomic_add_return(value: *mut AtomicT, addend: i32) -> i32 {
-    let atomic = unsafe { AtomicI32::from_ptr(ptr::addr_of_mut!((*value).counter)) };
+    let atomic = unsafe { &(*value).counter };
     atomic
         .fetch_add(addend, Ordering::SeqCst)
         .wrapping_add(addend)
@@ -439,7 +439,7 @@ unsafe fn atomic_add_return(value: *mut AtomicT, addend: i32) -> i32 {
 
 #[inline]
 unsafe fn atomic_sub_return(value: *mut AtomicT, subtrahend: i32) -> i32 {
-    let atomic = unsafe { AtomicI32::from_ptr(ptr::addr_of_mut!((*value).counter)) };
+    let atomic = unsafe { &(*value).counter };
     atomic
         .fetch_sub(subtrahend, Ordering::SeqCst)
         .wrapping_sub(subtrahend)
@@ -447,19 +447,19 @@ unsafe fn atomic_sub_return(value: *mut AtomicT, subtrahend: i32) -> i32 {
 
 #[inline]
 unsafe fn atomic_or(value: *mut AtomicT, mask: i32) {
-    let atomic = unsafe { AtomicI32::from_ptr(ptr::addr_of_mut!((*value).counter)) };
+    let atomic = unsafe { &(*value).counter };
     atomic.fetch_or(mask, Ordering::SeqCst);
 }
 
 #[inline]
 unsafe fn atomic_and(value: *mut AtomicT, mask: i32) {
-    let atomic = unsafe { AtomicI32::from_ptr(ptr::addr_of_mut!((*value).counter)) };
+    let atomic = unsafe { &(*value).counter };
     atomic.fetch_and(mask, Ordering::SeqCst);
 }
 
 #[inline]
 unsafe fn atomic_try_cmpxchg(value: *mut AtomicT, expected: &mut i32, new_value: i32) -> bool {
-    let atomic = unsafe { AtomicI32::from_ptr(ptr::addr_of_mut!((*value).counter)) };
+    let atomic = unsafe { &(*value).counter };
     match atomic.compare_exchange(*expected, new_value, Ordering::SeqCst, Ordering::SeqCst) {
         Ok(_) => true,
         Err(actual) => {
@@ -620,7 +620,7 @@ unsafe fn frontbuffer_lookup(obj: *mut DrmI915GemObject) -> *mut I915Frontbuffer
             break;
         }
         let view = front.cast::<I915FrontbufferView>();
-        if !unsafe { kref_get_unless_zero(&mut (*view).ref_) } {
+        if !unsafe { kref_get_unless_zero(&(*view).ref_) } {
             continue;
         }
         if front == unsafe { rcu_access_pointer(ptr::addr_of!((*obj).frontbuffer)) } {
@@ -638,7 +638,7 @@ unsafe fn intel_frontbuffer_invalidate(front: *mut I915Frontbuffer, origin: i32)
         return false;
     }
     let view = front.cast::<I915FrontbufferView>();
-    let bits = atomic_read(&unsafe { (*view).base.bits });
+    let bits = atomic_read(unsafe { &(*view).base.bits });
     if bits == 0 {
         return false;
     }
@@ -1938,7 +1938,7 @@ unsafe fn __i915_vma_get_pages(vma: *mut I915Vma) -> c_int {
 // upstream: i915_vma.c i915_vma_get_pages()
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn i915_vma_get_pages(vma: *mut I915Vma) -> c_int {
-    if crate::linux::memory::atomic_add_unless(&mut unsafe { (*vma).pages_count }, 1, 0) {
+    if crate::linux::memory::atomic_add_unless(unsafe { &(*vma).pages_count }, 1, 0) {
         return 0;
     }
     let err = unsafe { i915_gem_object_pin_pages((*vma).obj) };
@@ -1952,7 +1952,7 @@ pub unsafe extern "C" fn i915_vma_get_pages(vma: *mut I915Vma) -> c_int {
     }
     unsafe {
         (*vma).page_sizes = (*(*vma).obj).mm.page_sizes;
-        atomic_inc(&mut (*vma).pages_count);
+        atomic_inc(&(*vma).pages_count);
     }
     0
 }
@@ -1993,7 +1993,7 @@ unsafe fn __vma_put_pages(vma: *mut I915Vma, count: u32) {
 // upstream: i915_vma.c i915_vma_put_pages()
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn i915_vma_put_pages(vma: *mut I915Vma) {
-    if crate::linux::memory::atomic_add_unless(&mut unsafe { (*vma).pages_count }, -1, 1) {
+    if crate::linux::memory::atomic_add_unless(unsafe { &(*vma).pages_count }, -1, 1) {
         return;
     }
     unsafe { __vma_put_pages(vma, 1) };
@@ -2588,7 +2588,7 @@ pub unsafe extern "C" fn i915_vma_parked(gt: *mut IntelGt) {
         let obj = unsafe { (*vma).obj };
         let vm = unsafe { (*vma).vm };
         let base = obj.cast::<DrmGemObject>();
-        if unsafe { kref_get_unless_zero(&mut (*base).refcount) } {
+        if unsafe { kref_get_unless_zero(&(*base).refcount) } {
             if !unsafe { i915_vm_tryget(vm) }.is_null() {
                 unsafe { list_move(ptr::addr_of_mut!((*vma).closed_link), closed_head) };
             } else {

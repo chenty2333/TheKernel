@@ -92,7 +92,7 @@ pub unsafe extern "C" fn __intel_wakeref_get_first(wf: *mut IntelWakeref) -> i32
         // smp_mb__before_atomic(): release wf->count.
         fence(Ordering::SeqCst);
     }
-    unsafe { atomic_inc(&mut (*wf).count) };
+    unsafe { atomic_inc(&(*wf).count) };
     // INTEL_WAKEREF_BUG_ON(atomic_read(&wf->count) <= 0) compiles out.
 
     unsafe { mutex_unlock(ptr::addr_of_mut!((*wf).mutex)) };
@@ -107,7 +107,7 @@ unsafe fn ____intel_wakeref_put_last(wf: *mut IntelWakeref) {
     let mut wakeref: IntelWakerefT = ptr::null_mut();
 
     // INTEL_WAKEREF_BUG_ON(atomic_read(&wf->count) <= 0) compiles out.
-    if unsafe { !atomic_dec_and_test(&mut (*wf).count) } {
+    if unsafe { !atomic_dec_and_test(&(*wf).count) } {
         unsafe { mutex_unlock(ptr::addr_of_mut!((*wf).mutex)) };
         return;
     }
@@ -184,7 +184,7 @@ pub unsafe extern "C" fn __intel_wakeref_init(
         (*wf).ops = ops;
         // Lockdep class keys and the wakeref debug tracker are compiled out.
         mutex_init(ptr::addr_of_mut!((*wf).mutex));
-        atomic_set(&mut (*wf).count, 0);
+        atomic_set(&(*wf).count, 0);
         (*wf).wakeref = ptr::null_mut();
         INIT_DELAYED_WORK(&mut (*wf).work, __intel_wakeref_put_work);
     }
@@ -255,7 +255,7 @@ unsafe fn refcount_dec_and_lock_irqsave(
     flags: &mut core::ffi::c_ulong,
 ) -> bool {
     unsafe { spin_lock_irqsave(&mut *lock, flags) };
-    if unsafe { refcount_dec_and_test(&mut *count) } {
+    if unsafe { refcount_dec_and_test(& *count) } {
         return true;
     }
     unsafe { spin_unlock_irqrestore(&mut *lock, *flags) };
@@ -269,7 +269,7 @@ pub unsafe extern "C" fn intel_wakeref_auto_init(wf: *mut IntelWakerefAuto, i915
     unsafe {
         spin_lock_init(&mut (*wf).lock);
         timer_setup(ptr::addr_of_mut!((*wf).timer), wakeref_auto_timeout, 0);
-        refcount_set(&mut (*wf).count, 0);
+        refcount_set(& (*wf).count, 0);
         (*wf).wakeref = ptr::null_mut();
         (*wf).i915 = i915;
     }
@@ -290,14 +290,14 @@ pub unsafe extern "C" fn intel_wakeref_auto(wf: *mut IntelWakerefAuto, timeout: 
     let rpm = unsafe { wf_runtime_pm_of(wf) };
     unsafe { assert_rpm_wakelock_held(rpm) };
 
-    if !unsafe { refcount_inc_not_zero(&mut (*wf).count) } {
+    if !unsafe { refcount_inc_not_zero(&(*wf).count) } {
         let mut flags = 0;
         unsafe { spin_lock_irqsave(&mut (*wf).lock, &mut flags) };
-        if !unsafe { refcount_inc_not_zero(&mut (*wf).count) } {
+        if !unsafe { refcount_inc_not_zero(&(*wf).count) } {
             // INTEL_WAKEREF_BUG_ON(wf->wakeref) compiles out.
             unsafe {
                 (*wf).wakeref = intel_runtime_pm_get_if_in_use(rpm);
-                refcount_set(&mut (*wf).count, 1);
+                refcount_set(& (*wf).count, 1);
             }
         }
         unsafe { spin_unlock_irqrestore(&mut (*wf).lock, flags) };

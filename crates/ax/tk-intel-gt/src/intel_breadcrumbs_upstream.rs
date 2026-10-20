@@ -236,7 +236,7 @@ unsafe extern "C" fn signal_irq_work(work: *mut IrqWork) {
     }
 
     rcu_read_lock();
-    atomic_inc(&mut (*b).signaler_active);
+    atomic_inc(&(*b).signaler_active);
     list_for_each_entry_rcu!(ce, &(*b).signalers, signal_link, {
         let mut rq: *mut I915Request = core::ptr::null_mut();
 
@@ -273,7 +273,7 @@ unsafe extern "C" fn signal_irq_work(work: *mut IrqWork) {
             }
         });
     });
-    atomic_dec(&mut (*b).signaler_active);
+    atomic_dec(&(*b).signaler_active);
     rcu_read_unlock();
 
     llist_for_each_safe!(signal, sn, signal, {
@@ -602,6 +602,6 @@ pub(crate) unsafe fn intel_engine_print_breadcrumbs(
 }
 
 // upstream: intel_breadcrumbs.h intel_breadcrumbs_unpark()
-pub unsafe fn intel_breadcrumbs_unpark(b:*mut IntelBreadcrumbs){unsafe {crate::linux::memory::atomic_inc(&mut (*b).active)};}
+pub unsafe fn intel_breadcrumbs_unpark(b:*mut IntelBreadcrumbs){unsafe {crate::linux::memory::atomic_inc(&(*b).active)};}
 // upstream: intel_breadcrumbs.h intel_breadcrumbs_park()
-pub unsafe fn intel_breadcrumbs_park(b:*mut IntelBreadcrumbs){if unsafe {crate::linux::memory::atomic_dec_and_test(&mut (*b).active)} {unsafe {__intel_breadcrumbs_park(b)};}}
+pub unsafe fn intel_breadcrumbs_park(b:*mut IntelBreadcrumbs){if unsafe {crate::linux::memory::atomic_dec_and_test(&(*b).active)} {unsafe {__intel_breadcrumbs_park(b)};}}

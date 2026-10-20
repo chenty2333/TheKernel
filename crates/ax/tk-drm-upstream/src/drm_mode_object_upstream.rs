@@ -11,6 +11,7 @@
 #![allow(non_snake_case, unsafe_op_in_unsafe_fn)]
 
 use core::ffi::{c_ulong, c_void};
+use core::sync::atomic::Ordering;
 use core::mem::{offset_of, size_of, MaybeUninit};
 
 use tk_linux_kapi::{
@@ -285,7 +286,7 @@ pub unsafe extern "C" fn __drm_mode_object_find(
             drm_dbg_kms!(dev, "[OBJECT:%d] not included in lease", id);
             obj = core::ptr::null_mut();
         }
-        if !obj.is_null() && (*obj).free_cb.is_some() && !kref_get_unless_zero(&mut (*obj).refcount) {
+        if !obj.is_null() && (*obj).free_cb.is_some() && !kref_get_unless_zero(&(*obj).refcount) {
             obj = core::ptr::null_mut();
         }
         mutex_unlock(idr_mutex);
@@ -598,8 +599,8 @@ pub unsafe extern "C" fn drm_mode_obj_get_properties_ioctl(
             }
             let ret = drm_mode_object_get_properties(
                 obj,
-                (*file_priv).atomic,
-                (*file_priv).plane_color_pipeline,
+                (*file_priv).atomic.load(Ordering::Relaxed),
+                (*file_priv).plane_color_pipeline.load(Ordering::Relaxed),
                 (*arg).props_ptr as usize as *mut u32,
                 (*arg).prop_values_ptr as usize as *mut u64,
                 core::ptr::addr_of_mut!((*arg).count_props),

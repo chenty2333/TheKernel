@@ -34,7 +34,7 @@ pub unsafe fn i915_gem_object_get_rcu(obj: *mut DrmI915GemObject) -> *mut DrmI91
         return core::ptr::null_mut();
     }
     let base = unsafe { crate::i915_gem_object_types_upstream::intel_bo_to_drm_bo(obj) };
-    let acquired = unsafe { kref_get_unless_zero(&mut *core::ptr::addr_of_mut!((*base).refcount)) };
+    let acquired = unsafe { kref_get_unless_zero(& *core::ptr::addr_of_mut!((*base).refcount)) };
     if acquired { obj } else { core::ptr::null_mut() }
 }
 
@@ -142,7 +142,7 @@ pub unsafe fn i915_gem_object_has_pages(obj: *const DrmI915GemObject) -> bool {
 #[inline]
 pub unsafe fn i915_gem_object_pin_pages(obj: *mut DrmI915GemObject) -> i32 {
     unsafe { assert_object_held(obj) };
-    if unsafe { atomic_inc_not_zero(&mut (*obj).mm.pages_pin_count) } {
+    if unsafe { atomic_inc_not_zero(& (*obj).mm.pages_pin_count) } {
         return 0;
     }
     unsafe { __i915_gem_object_get_pages(obj) }
@@ -152,7 +152,7 @@ pub unsafe fn i915_gem_object_pin_pages(obj: *mut DrmI915GemObject) -> i32 {
 #[inline]
 pub unsafe fn __i915_gem_object_pin_pages(obj: *mut DrmI915GemObject) {
     GEM_BUG_ON!(!unsafe { i915_gem_object_has_pages(obj) });
-    unsafe { atomic_inc(&mut (*obj).mm.pages_pin_count) };
+    unsafe { atomic_inc(&(*obj).mm.pages_pin_count) };
 }
 
 // upstream: i915_gem_object.h i915_gem_object_has_pinned_pages()
@@ -166,7 +166,7 @@ pub unsafe fn i915_gem_object_has_pinned_pages(obj: *const DrmI915GemObject) -> 
 pub unsafe fn __i915_gem_object_unpin_pages(obj: *mut DrmI915GemObject) {
     GEM_BUG_ON!(!unsafe { i915_gem_object_has_pages(obj) });
     GEM_BUG_ON!(!unsafe { i915_gem_object_has_pinned_pages(obj) });
-    unsafe { atomic_dec(&mut (*obj).mm.pages_pin_count) };
+    unsafe { atomic_dec(&(*obj).mm.pages_pin_count) };
 }
 
 // upstream: i915_gem_object.h i915_gem_object_unpin_pages()

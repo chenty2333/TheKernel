@@ -12,6 +12,7 @@ use core::{
     ffi::{c_char, c_uint, c_ulong, c_void},
     mem::ManuallyDrop,
     ops::Deref,
+    sync::atomic::{AtomicI32, AtomicI64},
 };
 
 // `struct mutex` (include/linux/mutex_types.h): opaque 24-byte x86_64 record.
@@ -100,19 +101,62 @@ pub struct DelayedWork {
     pub cpu: i32,
 }
 
+/// `struct atomic_t` (include/linux/atomic/atomic-long.h): one s32 counter.
+///
+/// The counter is real atomic storage.  A copied/zeroed value independent of
+/// the shared object would break the Linux ownership contract, so this type is
+/// deliberately neither `Copy` nor `Clone`; callers share one object and use
+/// the atomic operations in `memory` (or `as_atomic`) instead.
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct AtomicT {
-    pub counter: i32,
+    pub counter: AtomicI32,
+}
+
+impl AtomicT {
+    pub const fn new(value: i32) -> Self {
+        Self {
+            counter: AtomicI32::new(value),
+        }
+    }
+
+    /// The underlying atomic word, for operations this compatibility layer
+    /// does not wrap (bit operations on an atomic flags word, for example).
+    pub fn as_atomic(&self) -> &AtomicI32 {
+        &self.counter
+    }
+}
+
+impl Default for AtomicT {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 /// `struct atomic64_t` (include/linux/atomic/atomic-long.h): one s64 counter.
 #[repr(C, align(8))]
-#[derive(Clone, Copy)]
 pub struct AtomicT64 {
-    pub counter: i64,
+    pub counter: AtomicI64,
+}
+
+impl AtomicT64 {
+    pub const fn new(value: i64) -> Self {
+        Self {
+            counter: AtomicI64::new(value),
+        }
+    }
+
+    pub fn as_atomic(&self) -> &AtomicI64 {
+        &self.counter
+    }
+}
+
+impl Default for AtomicT64 {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 const _: [(); 8] = [(); core::mem::size_of::<AtomicT64>()];
+const _: [(); 4] = [(); core::mem::size_of::<AtomicT>()];
 
 #[repr(C)]
 #[derive(Clone, Copy)]

@@ -214,14 +214,12 @@ pub const MTL_3_COH_2W: u32 = reg_field_prep(MTL_PAT_INDEX_COH_MODE_MASK, 3);
 pub const MTL_2_COH_1W: u32 = reg_field_prep(MTL_PAT_INDEX_COH_MODE_MASK, 2);
 
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub union I915PageTableUsedOrStash {
-    pub used: AtomicT,
+    pub used: core::mem::ManuallyDrop<AtomicT>,
     pub stash: *mut I915PageTable,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct I915PageTable {
     pub base: *mut DrmI915GemObject,
     pub used_or_stash: I915PageTableUsedOrStash,
@@ -789,7 +787,7 @@ pub unsafe extern "C" fn i915_vm_get(vm: *mut I915AddressSpace) -> *mut I915Addr
 
 // upstream: intel_gtt.h i915_vm_tryget()
 pub unsafe fn i915_vm_tryget(vm: *mut I915AddressSpace) -> *mut I915AddressSpace {
-    if unsafe { kref_get_unless_zero(&mut (*vm).r#ref) } {
+    if unsafe { kref_get_unless_zero(&(*vm).r#ref) } {
         vm
     } else {
         ptr::null_mut()

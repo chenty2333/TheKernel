@@ -231,7 +231,7 @@ pub unsafe fn intel_context_alloc_state(ce: *mut IntelContext) -> i32 {
 
             rcu_read_lock();
             ctx = rcu_dereference!((*ce).gem_context);
-            if !ctx.is_null() && !kref_get_unless_zero(&mut (*ctx).r#ref) {
+            if !ctx.is_null() && !kref_get_unless_zero(&(*ctx).r#ref) {
                 ctx = core::ptr::null_mut();
             }
             rcu_read_unlock();
@@ -452,7 +452,7 @@ pub unsafe fn __intel_context_do_pin_ww(ce: *mut IntelContext, ww: *mut I915GemW
 
                 handoff = true;
                 crate::linux::primitives::mb(); // smp_mb__before_atomic(): publish pin before visibility.
-                atomic_inc(&mut (*ce).pin_count);
+                atomic_inc(&(*ce).pin_count);
             }
         }
     }

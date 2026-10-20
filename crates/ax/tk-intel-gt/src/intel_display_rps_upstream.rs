@@ -99,7 +99,7 @@ pub unsafe extern "C" fn intel_display_rps_boost_after_vblank(
     (*wait).wait.flags = 0;
     tk_linux_kapi::list::INIT_LIST_HEAD(&mut (*wait).wait.entry);
 
-    add_wait_queue(drm_crtc_vblank_waitqueue(crtc), &mut (*wait).wait);
+    add_wait_queue(drm_crtc_vblank_waitqueue(crtc), core::ptr::addr_of_mut!((*wait).wait));
 }
 
 // upstream: intel_display_rps.c intel_display_rps_mark_interactive()

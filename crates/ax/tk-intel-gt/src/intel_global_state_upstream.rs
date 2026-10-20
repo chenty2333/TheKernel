@@ -625,7 +625,7 @@ mod tests {
         let commit = IntelGlobalCommit {
             ref_: Kref {
                 refcount: RefcountT {
-                    refs: AtomicT { counter: 0 },
+                    refs: AtomicT::new(0),
                 },
             },
             done: Completion::new(),

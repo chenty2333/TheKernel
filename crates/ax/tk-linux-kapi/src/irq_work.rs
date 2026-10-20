@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::types::IrqWork;
+use crate::types::{AtomicT, IrqWork};
 
 pub const IRQ_WORK_PENDING: u32 = 0x01;
 
@@ -48,7 +48,7 @@ pub fn init_irq_work<W: IrqWorkPtr>(work: W, func: unsafe extern "C" fn(*mut Irq
     assert!(!work.is_null());
     unsafe {
         (*work).node.next = core::ptr::null_mut();
-        (*work).node.flags.counter = 0;
+        (*work).node.flags = AtomicT::new(0);
         (*work).node.src = 0;
         (*work).node.dst = 0;
         (*work).func = Some(func);
@@ -61,7 +61,7 @@ unsafe fn flags<'a>(work: *mut IrqWork) -> &'a AtomicU32 {
     assert!(!work.is_null());
     // SAFETY: `work` is live by the caller's contract, and the naturally
     // aligned flag word is accessed atomically for the item's whole lifetime.
-    unsafe { &*core::ptr::addr_of_mut!((*work).node.flags.counter).cast::<AtomicU32>() }
+    unsafe { &*core::ptr::addr_of_mut!((*work).node.flags).cast::<AtomicU32>() }
 }
 
 /// Claim an idle node for deferred execution.

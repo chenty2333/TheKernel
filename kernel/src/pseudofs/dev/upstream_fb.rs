@@ -806,6 +806,9 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
 }
 
 fn errno_to_ax(ret: i32) -> AxError {
+    if ret == -(tk_linux_kapi::config::ERESTARTSYS as i32) {
+        return AxError::Interrupted;
+    }
     LinuxError::try_from(ret.saturating_neg())
         .map(AxError::from)
         .unwrap_or(AxError::Io)

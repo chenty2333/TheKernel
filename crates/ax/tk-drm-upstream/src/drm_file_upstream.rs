@@ -16,7 +16,8 @@ use core::{
 #[cfg(not(test))]
 use tk_linux_kapi::mutex::{mutex_lock, mutex_lock_interruptible, mutex_unlock};
 use tk_linux_kapi::{
-    config::{EAGAIN, EFAULT, EINVAL, ENODEV, ENOMEM, ERESTARTSYS, GFP_KERNEL},
+    config::{CAP_SYS_ADMIN, EAGAIN, EFAULT, EINVAL, ENODEV, ENOMEM, ERESTARTSYS, GFP_KERNEL},
+    kernel_services::capable,
     list::{INIT_LIST_HEAD, list_add, list_add_tail, list_del, list_del_init, list_empty},
     locks::{
         spin_lock, spin_lock_init, spin_lock_irqsave_raw, spin_unlock, spin_unlock_irqrestore_raw,
@@ -99,6 +100,10 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
         let file_priv = Box::into_raw(Box::new(core::mem::zeroed::<DrmFile>()));
 
         (*file_priv).client_id = CLIENT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Linux grants authenticated status at open to a task that currently
+        // holds CAP_SYS_ADMIN; master status is independent and is assigned by
+        // drm_master_open().
+        (*file_priv).authenticated.store(capable(CAP_SYS_ADMIN), Ordering::Release);
         (*file_priv).minor = minor;
         spin_lock_init(&mut (*file_priv).master_lookup_lock);
         crate::drm_mode_object_upstream::idr_init(core::ptr::addr_of_mut!((*file_priv).object_idr));
@@ -107,7 +112,7 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
         INIT_LIST_HEAD(core::ptr::addr_of_mut!((*file_priv).fbs));
         mutex_init(core::ptr::addr_of_mut!((*file_priv).fbs_lock));
         INIT_LIST_HEAD(core::ptr::addr_of_mut!((*file_priv).blobs));
-        init_waitqueue_head(&mut (*file_priv).event_wait);
+        init_waitqueue_head(core::ptr::addr_of_mut!((*file_priv).event_wait));
         INIT_LIST_HEAD(core::ptr::addr_of_mut!((*file_priv).pending_event_list));
         INIT_LIST_HEAD(core::ptr::addr_of_mut!((*file_priv).event_list));
         (*file_priv).event_space = 4096;
@@ -320,11 +325,11 @@ pub unsafe extern "C" fn drm_open(inode: *mut c_void, filp: *mut File) -> i32 {
     if need_global {
         mutex_lock(core::ptr::addr_of_mut!(drm_global_mutex));
     }
-    atomic_inc(&mut (*dev).open_count);
+    atomic_inc(&(*dev).open_count);
 
     let retcode = drm_open_helper(filp, minor);
     if retcode != 0 {
-        atomic_dec(&mut (*dev).open_count);
+        atomic_dec(&(*dev).open_count);
         if need_global {
             mutex_unlock(core::ptr::addr_of_mut!(drm_global_mutex));
         }
@@ -357,7 +362,7 @@ pub unsafe extern "C" fn drm_release(_inode: *mut c_void, filp: *mut File) -> i3
 
     drm_close_helper(filp);
 
-    if atomic_dec_and_test(&mut (*dev).open_count) {
+    if atomic_dec_and_test(&(*dev).open_count) {
         drm_lastclose(dev);
     }
 
@@ -391,10 +396,10 @@ pub unsafe extern "C" fn drm_open_minor_index(minor_index: u32, filp: *mut File)
     if need_global {
         unsafe { mutex_lock(core::ptr::addr_of_mut!(drm_global_mutex)) };
     }
-    unsafe { atomic_inc(&mut (*dev).open_count) };
+    unsafe { atomic_inc(&(*dev).open_count) };
     let retcode = unsafe { drm_open_helper(filp, minor) };
     if retcode != 0 {
-        unsafe { atomic_dec(&mut (*dev).open_count) };
+        unsafe { atomic_dec(&(*dev).open_count) };
         if need_global {
             unsafe { mutex_unlock(core::ptr::addr_of_mut!(drm_global_mutex)) };
         }
@@ -410,7 +415,7 @@ pub unsafe extern "C" fn drm_open_minor_index(minor_index: u32, filp: *mut File)
 // upstream: drivers/gpu/drm/drm_file.c drm_file_update_pid()
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn drm_file_update_pid(filp: *mut DrmFile) {
-    if filp.is_null() || (*filp).was_master {
+    if filp.is_null() || (*filp).was_master.load(Ordering::Relaxed) {
         return;
     }
 }
@@ -430,7 +435,7 @@ pub unsafe extern "C" fn drm_release_noglobal(_inode: *mut c_void, filp: *mut Fi
 
     drm_close_helper(filp);
 
-    if atomic_dec_and_test(&mut (*dev).open_count) {
+    if atomic_dec_and_test(&(*dev).open_count) {
         mutex_lock(core::ptr::addr_of_mut!(drm_global_mutex));
         drm_lastclose(dev);
         mutex_unlock(core::ptr::addr_of_mut!(drm_global_mutex));
@@ -541,7 +546,7 @@ unsafe fn drm_read_core(
                         core::ptr::addr_of_mut!((*file_priv).event_list),
                     );
                     spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
-                    wake_up_interruptible_poll(&mut (*file_priv).event_wait, EPOLLIN | EPOLLRDNORM);
+                    wake_up_interruptible_poll(core::ptr::addr_of_mut!((*file_priv).event_wait), EPOLLIN | EPOLLRDNORM);
                     break;
                 }
 
@@ -557,7 +562,7 @@ unsafe fn drm_read_core(
                         core::ptr::addr_of_mut!((*file_priv).event_list),
                     );
                     spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
-                    wake_up_interruptible_poll(&mut (*file_priv).event_wait, EPOLLIN | EPOLLRDNORM);
+                    wake_up_interruptible_poll(core::ptr::addr_of_mut!((*file_priv).event_wait), EPOLLIN | EPOLLRDNORM);
                     break;
                 }
 
@@ -635,14 +640,20 @@ pub unsafe extern "C" fn drm_poll(filp: *mut File, wait: *mut c_void) -> u32 {
         );
 
         let mut mask = 0;
-        if !list_empty(&(*file_priv).event_list) {
-            mask |= EPOLLIN | EPOLLRDNORM;
-        }
         let minor = (*file_priv).minor;
         if !minor.is_null() {
             let dev = (*minor).dev;
-            if !dev.is_null() && (*dev).unplugged.load(Ordering::Acquire) {
-                mask |= EPOLLERR | EPOLLHUP;
+            if !dev.is_null() {
+                let mut flags: core::ffi::c_ulong = 0;
+                spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).event_lock), &mut flags);
+                let pending = !list_empty(&(*file_priv).event_list);
+                spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
+                if pending {
+                    mask |= EPOLLIN | EPOLLRDNORM;
+                }
+                if (*dev).unplugged.load(Ordering::Acquire) {
+                    mask |= EPOLLERR | EPOLLHUP;
+                }
             }
         }
         mask
@@ -711,7 +722,7 @@ pub unsafe extern "C" fn drm_event_cancel_free(dev: *mut DrmDevice, p: *mut DrmP
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_send_event_helper()
-unsafe fn drm_send_event_helper(dev: *mut DrmDevice, e: *mut DrmPendingEvent, _timestamp: i64) {
+unsafe fn drm_send_event_helper(dev: *mut DrmDevice, e: *mut DrmPendingEvent, timestamp: i64) {
     if e.is_null() {
         return;
     }
@@ -725,6 +736,12 @@ unsafe fn drm_send_event_helper(dev: *mut DrmDevice, e: *mut DrmPendingEvent, _t
         (*e).completion = core::ptr::null_mut();
     }
     if !(*e).fence.is_null() {
+        // The fence attached by the atomic OUT_FENCE_PTR path is only
+        // completed here, when its page-flip event is actually delivered.
+        // Signal before dropping the event's reference so a waiter can still
+        // observe the completion through a separately held reference.
+        tk_linux_kapi::dma_fence::dma_fence_signal_timestamp((*e).fence, timestamp);
+        tk_linux_kapi::dma_fence::dma_fence_put((*e).fence);
         (*e).fence = core::ptr::null_mut();
     }
     if (*e).file_priv.is_null() {
@@ -737,7 +754,7 @@ unsafe fn drm_send_event_helper(dev: *mut DrmDevice, e: *mut DrmPendingEvent, _t
         core::ptr::addr_of_mut!((*e).link),
         core::ptr::addr_of_mut!((*(*e).file_priv).event_list),
     );
-    wake_up(&mut (*(*e).file_priv).event_wait);
+    wake_up(core::ptr::addr_of_mut!((*(*e).file_priv).event_wait));
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_send_event_timestamp_locked()

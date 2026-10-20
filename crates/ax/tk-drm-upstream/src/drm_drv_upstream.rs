@@ -231,7 +231,7 @@ pub unsafe extern "C" fn drm_dev_unplug(dev: *mut DrmDevice) {
                 .cast::<u8>()
                 .wrapping_sub(core::mem::offset_of!(DrmFile, lhead))
                 .cast::<DrmFile>();
-            wake_up_interruptible_poll(&mut (*file_priv).event_wait, EPOLLERR | EPOLLHUP);
+            wake_up_interruptible_poll(core::ptr::addr_of_mut!((*file_priv).event_wait), EPOLLERR | EPOLLHUP);
             current = (*current).next;
         }
         mutex_unlock(core::ptr::addr_of_mut!((*dev).filelist_mutex));

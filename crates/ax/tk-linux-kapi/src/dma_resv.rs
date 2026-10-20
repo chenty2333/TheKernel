@@ -138,6 +138,23 @@ pub unsafe fn dma_resv_add_fence_native(resv: *mut DmaResv, fence: *mut DmaFence
     let state = unsafe { reservation_state(resv, true) }
         .unwrap_or_else(|error| panic!("dma_resv_add_fence failed: {error}"));
     let mut entries = unsafe { (*state).entries.lock() };
+    // Completed fences no longer constrain a waiter. Reuse a completed slot
+    // with the same usage instead of growing the reservation forever; pending
+    // fences are never displaced.
+    let reusable = entries
+        .iter()
+        .position(|entry| {
+            entry.usage == usage
+                && unsafe { crate::dma_fence::fence_is_signaled_flag(entry.fence) }
+        });
+    if let Some(index) = reusable {
+        let old = entries[index].fence;
+        dma_fence_get(fence);
+        entries[index] = ReservedFence { fence, usage };
+        drop(entries);
+        unsafe { dma_fence_put(old) };
+        return;
+    }
     if entries.len() == entries.capacity() {
         entries
             .try_reserve(1)
@@ -403,7 +420,36 @@ mod tests {
             assert!(dma_resv_iter_next(&mut cursor).is_null());
             dma_fence_put(cursor.fence);
             dma_resv_fini(&mut resv);
-            assert_eq!(fence.refcount.refcount.refs.counter, 1);
+            assert_eq!(crate::memory::atomic_read(&fence.refcount.refcount.refs), 1);
+        }
+    }
+
+    #[test]
+    fn completed_reservation_slot_is_reused_without_dropping_pending_fences() {
+        let pending = leaked_fence(21, 1);
+        let completed = leaked_fence(22, 1);
+        let replacement = leaked_fence(23, 1);
+        // SAFETY: dma_resv_init initializes this C-layout record before use.
+        let mut resv: DmaResv = unsafe { core::mem::zeroed() };
+        unsafe {
+            dma_resv_init(&mut resv);
+            dma_resv_add_fence_native(&mut resv, pending, DMA_RESV_USAGE_KERNEL);
+            dma_resv_add_fence_native(&mut resv, completed, DMA_RESV_USAGE_KERNEL);
+            dma_fence_signal(completed);
+            dma_resv_add_fence_native(&mut resv, replacement, DMA_RESV_USAGE_KERNEL);
+        }
+        let mut cursor: DmaResvIter = unsafe { core::mem::zeroed() };
+        cursor.obj = &mut resv;
+        cursor.usage = DMA_RESV_USAGE_KERNEL;
+        // SAFETY: the reservation owns references to every returned fence until
+        // the cursor advances or is ended.
+        unsafe {
+            assert_eq!(dma_resv_iter_next(&mut cursor), pending);
+            assert_eq!(dma_resv_iter_next(&mut cursor), replacement);
+            assert!(dma_resv_iter_next(&mut cursor).is_null());
+            resv_iter_end(&mut cursor);
+            assert_eq!(crate::memory::atomic_read(&(*completed).refcount.refcount.refs), 1);
+            dma_resv_fini(&mut resv);
         }
     }
 

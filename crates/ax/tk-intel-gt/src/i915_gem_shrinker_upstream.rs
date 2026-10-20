@@ -335,7 +335,7 @@ pub unsafe fn i915_gem_shrink(
                 continue;
             }
 
-            if !kref_get_unless_zero(&mut (*intel_bo_to_drm_bo(obj)).refcount) {
+            if !kref_get_unless_zero(&(*intel_bo_to_drm_bo(obj)).refcount) {
                 continue;
             }
 
@@ -723,7 +723,7 @@ unsafe fn ___i915_gem_object_make_shrinkable(obj: *mut DrmI915GemObject, head: *
 
     spin_lock_irqsave(&mut (*i915).mm.obj_lock, &mut flags);
     GEM_BUG_ON!(kref_read(&(*intel_bo_to_drm_bo(obj)).refcount) == 0);
-    if atomic_dec_and_test(&mut (*obj).mm.shrink_pin) {
+    if atomic_dec_and_test(&(*obj).mm.shrink_pin) {
         GEM_BUG_ON!(!list_empty(&(*obj).mm.link));
 
         list_add_tail(core::ptr::addr_of_mut!((*obj).mm.link), head);

@@ -1084,7 +1084,7 @@ unsafe fn __drm_connector_put_safe(conn: *mut DrmConnector) {
     unsafe {
         let config = core::ptr::addr_of_mut!((*(*conn).dev).mode_config);
 
-        if !tk_linux_kapi::memory::refcount_dec_and_test(&mut (*conn).base.refcount.refcount) {
+        if !tk_linux_kapi::memory::refcount_dec_and_test(&(*conn).base.refcount.refcount) {
             return;
         }
         tk_linux_kapi::list::llist_add(
@@ -1117,7 +1117,7 @@ pub unsafe extern "C" fn drm_connector_list_iter_next(iter: *mut DrmConnectorLis
             }
             lhead = (*lhead).next;
             (*iter).conn = connector_from_head(lhead);
-            if tk_linux_kapi::memory::kref_get_unless_zero(&mut (*(*iter).conn).base.refcount) {
+            if tk_linux_kapi::memory::kref_get_unless_zero(&(*(*iter).conn).base.refcount) {
                 break;
             }
         }
@@ -2475,11 +2475,11 @@ unsafe fn drm_mode_expose_to_userspace(
     file_priv: *const DrmFile,
 ) -> bool {
     unsafe {
-        if !(*file_priv).stereo_allowed && drm_mode_is_stereo(mode) {
+        if !(*file_priv).stereo_allowed.load(Ordering::Relaxed) && drm_mode_is_stereo(mode) {
             return false;
         }
 
-        if !(*file_priv).aspect_ratio_allowed {
+        if !(*file_priv).aspect_ratio_allowed.load(Ordering::Relaxed) {
             let head = modes as *mut ListHead;
             let mut cur = (*head).next;
             while cur != head {
@@ -2613,7 +2613,7 @@ pub unsafe extern "C" fn drm_mode_getconnector(
                     }
                     (*mode).expose_to_userspace = false;
                     drm_mode_convert_to_umode(&mut u_mode, mode);
-                    if !(*file_priv).aspect_ratio_allowed {
+                    if !(*file_priv).aspect_ratio_allowed.load(Ordering::Relaxed) {
                         u_mode.flags &= !DRM_MODE_FLAG_PIC_AR_MASK;
                     }
                     if copy_to_user_c(
@@ -2663,8 +2663,8 @@ pub unsafe extern "C" fn drm_mode_getconnector(
 
             ret = drm_mode_object_get_properties(
                 core::ptr::addr_of_mut!((*connector).base),
-                (*file_priv).atomic,
-                (*file_priv).plane_color_pipeline,
+                (*file_priv).atomic.load(Ordering::Relaxed),
+                (*file_priv).plane_color_pipeline.load(Ordering::Relaxed),
                 (*out_resp).props_ptr as usize as *mut u32,
                 (*out_resp).prop_values_ptr as usize as *mut u64,
                 core::ptr::addr_of_mut!((*out_resp).count_props),
@@ -2793,7 +2793,7 @@ pub unsafe extern "C" fn drm_mode_get_tile_group(dev: *mut DrmDevice, topology_i
             }
             let tg = entry.cast::<DrmTileGroup>();
             if core::slice::from_raw_parts((*tg).group_data.as_ptr(), 9) == core::slice::from_raw_parts(topology_id, 9) {
-                if tk_linux_kapi::memory::kref_get_unless_zero(&mut (*tg).refcount) {
+                if tk_linux_kapi::memory::kref_get_unless_zero(&(*tg).refcount) {
                     found_tg = tg;
                 }
             }

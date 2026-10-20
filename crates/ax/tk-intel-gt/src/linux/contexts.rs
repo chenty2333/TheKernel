@@ -121,7 +121,7 @@ pub fn intel_context_is_banned<C: IntelContextPtr>(context: C) -> bool {
 /// `i915_sched_engine_get()` from i915_scheduler.h.
 pub unsafe fn i915_sched_engine_get(engine: *mut I915SchedEngine) -> *mut I915SchedEngine {
     assert!(!engine.is_null());
-    let got = unsafe { crate::linux_memory::kref_get_unless_zero(&mut (*engine).r#ref) };
+    let got = unsafe { crate::linux_memory::kref_get_unless_zero(&(*engine).r#ref) };
     assert!(got, "i915_sched_engine_get requires a live reference");
     engine
 }
@@ -181,7 +181,7 @@ pub fn intel_context_get<C: IntelContextPtr>(context: C) -> *mut IntelContext {
         let reference = core::ptr::addr_of_mut!((*context).r#ref);
         let count = core::ptr::addr_of_mut!((*reference).refcount)
             .cast::<crate::intel_context_upstream::Kref>();
-        atomic_inc(&mut (*count).refcount.refs);
+        atomic_inc(&(*count).refcount.refs);
     }
     context
 }
@@ -193,7 +193,7 @@ pub fn intel_context_put<C: IntelContextPtr>(context: C) {
         let reference = core::ptr::addr_of_mut!((*context).r#ref);
         let count = core::ptr::addr_of_mut!((*reference).refcount)
             .cast::<crate::intel_context_upstream::Kref>();
-        if refcount_dec_and_test(&mut (*count).refcount) {
+        if refcount_dec_and_test(&(*count).refcount) {
             if let Some(destroy) = (*(*context).ops).destroy {
                 destroy(count);
             }
@@ -216,7 +216,7 @@ mod tests {
         assert!(intel_context_is_barrier(&parent));
         parent.flags = 1 << 4;
         assert!(intel_context_is_closed(&parent));
-        parent.pin_count = AtomicT { counter: 1 };
+        parent.pin_count = AtomicT::new(1);
         assert!(intel_context_is_pinned(&parent));
     }
 }

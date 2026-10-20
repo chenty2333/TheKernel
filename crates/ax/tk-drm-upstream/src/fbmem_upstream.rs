@@ -304,7 +304,7 @@ pub unsafe extern "C" fn register_framebuffer(info: *mut FbInfo) -> c_int {
                     mode_ret
                 } else {
                     (*info).node = node as c_int;
-                    tk_linux_kapi::memory::refcount_set(&mut (*info).count, 1);
+                    tk_linux_kapi::memory::refcount_set(& (*info).count, 1);
                     tk_linux_kapi::mutex::mutex_init(ptr::addr_of_mut!((*info).lock));
                     tk_linux_kapi::mutex::mutex_init(ptr::addr_of_mut!((*info).mm_lock));
                     if (*(*info).fbops).fb_blank.is_some() {
@@ -374,7 +374,7 @@ pub unsafe extern "C" fn unregister_framebuffer(info: *mut FbInfo) {
         }
         release_modelist(ptr::addr_of_mut!((*info).modelist));
         (*info).node = -1;
-        if tk_linux_kapi::memory::refcount_dec_and_test(&mut (*info).count) {
+        if tk_linux_kapi::memory::refcount_dec_and_test(&(*info).count) {
             if let Some(destroy) = (*(*info).fbops).fb_destroy {
                 destroy(info);
             }
@@ -393,7 +393,7 @@ pub unsafe extern "C" fn get_fb_info(node: u32) -> *mut FbInfo {
     unsafe { lock_registration() };
     let info = unsafe { registered_slot(node as usize).read() };
     if !info.is_null() {
-        unsafe { tk_linux_kapi::memory::refcount_inc_not_zero(&mut (*info).count) };
+        unsafe { tk_linux_kapi::memory::refcount_inc_not_zero(&(*info).count) };
     }
     unsafe { unlock_registration() };
     info
@@ -405,7 +405,7 @@ pub unsafe extern "C" fn put_fb_info(info: *mut FbInfo) {
     if info.is_null() {
         return;
     }
-    let last = unsafe { tk_linux_kapi::memory::refcount_dec_and_test(&mut (*info).count) };
+    let last = unsafe { tk_linux_kapi::memory::refcount_dec_and_test(&(*info).count) };
     if last {
         if let Some(destroy) = unsafe { (*(*info).fbops).fb_destroy } {
             unsafe { destroy(info) };
@@ -586,14 +586,14 @@ unsafe fn state_from_info(info: *mut FbInfo) -> *mut FbDefioState {
 
 unsafe fn state_ref_get(state: *mut FbDefioState) -> bool {
     !state.is_null()
-        && unsafe { tk_linux_kapi::memory::refcount_inc_not_zero(&mut (*state).refs) }
+        && unsafe { tk_linux_kapi::memory::refcount_inc_not_zero(&(*state).refs) }
 }
 
 unsafe fn state_ref_put(state: *mut FbDefioState) {
     if state.is_null() {
         return;
     }
-    if unsafe { tk_linux_kapi::memory::refcount_dec_and_test(&mut (*state).refs) } {
+    if unsafe { tk_linux_kapi::memory::refcount_dec_and_test(&(*state).refs) } {
         unsafe {
             kfree((*state).pagerefs);
             kfree(state);
@@ -1019,7 +1019,7 @@ pub unsafe extern "C" fn fb_deferred_io_init(info: *mut FbInfo) -> c_int {
         return -ENOMEM;
     }
     unsafe {
-        tk_linux_kapi::memory::refcount_set(&mut (*state).refs, 1);
+        tk_linux_kapi::memory::refcount_set(& (*state).refs, 1);
         (*state).info = info;
         (*state).npagerefs = npagerefs as c_ulong;
         (*state).pagerefs = pagerefs;

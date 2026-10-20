@@ -193,7 +193,7 @@ pub unsafe fn i915_dpt_pin_to_ggtt(dpt: *mut IntelDpt, alignment: u32) -> *mut I
 
         let wakeref = intel_runtime_pm_get(ptr::addr_of_mut!((*i915).runtime_pm).cast());
         let pending = i915.cast::<u8>().add(PENDING_FB_PIN_OFFSET).cast::<crate::intel_engine_cs_upstream::AtomicT>();
-        atomic_inc(&mut *pending);
+        atomic_inc(& *pending);
 
         // for_i915_gem_ww(&ww, err, true)
         let mut ww = I915GemWwCtx::default();
@@ -233,7 +233,7 @@ pub unsafe fn i915_dpt_pin_to_ggtt(dpt: *mut IntelDpt, alignment: u32) -> *mut I
 
         (*(*dpt).obj).mm.madv_dirty_bits |= OBJ_MM_DIRTY;
 
-        atomic_dec(&mut *pending);
+        atomic_dec(& *pending);
         intel_runtime_pm_put(ptr::addr_of_mut!((*i915).runtime_pm).cast(), wakeref);
 
         if err != 0 { ERR_PTR(err) } else { vma }

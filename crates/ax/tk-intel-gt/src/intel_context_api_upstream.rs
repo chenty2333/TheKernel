@@ -80,7 +80,7 @@ unsafe fn atomic_cmpxchg(
     new: i32,
 ) -> i32 {
     unsafe {
-        AtomicI32::from_ptr(core::ptr::addr_of_mut!((*value).counter))
+        (*value).counter
             .compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst)
             .unwrap_or_else(|observed| observed)
     }
@@ -168,7 +168,7 @@ pub unsafe fn intel_context_pin_ww(ce: *mut IntelContext, ww: *mut I915GemWwCtx)
 pub unsafe fn __intel_context_pin(ce: *mut IntelContext) {
     unsafe {
         GEM_BUG_ON!(!intel_context_is_pinned(ce));
-        memory::atomic_inc(&mut (*ce).pin_count);
+        memory::atomic_inc(&(*ce).pin_count);
     }
 }
 

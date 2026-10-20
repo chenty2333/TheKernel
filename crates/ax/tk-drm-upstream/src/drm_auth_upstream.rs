@@ -9,6 +9,7 @@
 #![allow(non_snake_case, dead_code, unsafe_code)]
 
 use alloc::boxed::Box;
+use core::sync::atomic::Ordering;
 use tk_linux_kapi::assert::warn_on;
 use tk_linux_kapi::config::{EBUSY, EINVAL, ENOMEM, GFP_KERNEL, CAP_SYS_ADMIN};
 use tk_linux_kapi::kernel_services::capable;
@@ -36,9 +37,23 @@ use crate::uapi_drm_types::DrmAuth;
 const EACCES: i32 = 13;
 
 // upstream: drivers/gpu/drm/drm_auth.c drm_is_current_master_locked()
+//
+// The caller holds dev->master_mutex, which serializes changes to dev->master
+// and to the file's master pointer. The per-file pointer is still read under
+// master_lookup_lock so a concurrent drm_file_get_master() cannot race with
+// the dereference.
 unsafe fn drm_is_current_master_locked(fpriv: *mut DrmFile) -> bool {
     unsafe {
-        (*fpriv).is_master && !(*fpriv).master.is_null() && drm_lease_owner((*fpriv).master) == (*(*fpriv).minor).dev.as_ref().unwrap().master
+        if !(*fpriv).is_master.load(Ordering::Acquire) {
+            return false;
+        }
+        spin_lock_raw(core::ptr::addr_of_mut!((*fpriv).master_lookup_lock));
+        let master = (*fpriv).master;
+        let same = !master.is_null()
+            && drm_lease_owner(master)
+                == (*(*fpriv).minor).dev.as_ref().unwrap().master;
+        spin_unlock_raw(core::ptr::addr_of_mut!((*fpriv).master_lookup_lock));
+        same
     }
 }
 
@@ -49,9 +64,16 @@ pub unsafe extern "C" fn drm_is_current_master(fpriv: *mut DrmFile) -> bool {
         return false;
     }
     unsafe {
-        spin_lock_raw(core::ptr::addr_of_mut!((*fpriv).master_lookup_lock));
+        let Some(minor) = (*fpriv).minor.as_ref() else {
+            return false;
+        };
+        let Some(dev) = minor.dev.as_ref() else {
+            return false;
+        };
+        let dev = dev as *const DrmDevice as *mut DrmDevice;
+        mutex_lock(core::ptr::addr_of_mut!((*dev).master_mutex));
         let ret = drm_is_current_master_locked(fpriv);
-        spin_unlock_raw(core::ptr::addr_of_mut!((*fpriv).master_lookup_lock));
+        mutex_unlock(core::ptr::addr_of_mut!((*dev).master_mutex));
         ret
     }
 }
@@ -68,6 +90,10 @@ pub unsafe extern "C" fn drm_getmagic(
 
     unsafe {
         mutex_lock(core::ptr::addr_of_mut!((*dev).master_mutex));
+        if (*file_priv).master.is_null() {
+            mutex_unlock(core::ptr::addr_of_mut!((*dev).master_mutex));
+            return -EINVAL;
+        }
         if (*file_priv).magic == 0 {
             ret = idr_alloc(
                 core::ptr::addr_of_mut!((*(*file_priv).master).magic_map),
@@ -102,7 +128,7 @@ pub unsafe extern "C" fn drm_authmagic(
             (*auth).magic as core::ffi::c_ulong,
         ).cast::<DrmFile>();
         if !file.is_null() {
-            (*file).authenticated = true;
+            (*file).authenticated.store(true, Ordering::Release);
             idr_replace(
                 core::ptr::addr_of_mut!((*(*file_priv).master).magic_map),
                 core::ptr::null_mut(),
@@ -142,25 +168,25 @@ unsafe fn drm_set_master(dev: *mut DrmDevice, fpriv: *mut DrmFile, new_master: b
                 master_set(dev, fpriv, new_master);
             }
         }
-        (*fpriv).was_master = true;
+        (*fpriv).was_master.store(true, Ordering::Release);
     }
 }
 
 // upstream: drivers/gpu/drm/drm_auth.c drm_new_set_master()
 unsafe fn drm_new_set_master(dev: *mut DrmDevice, fpriv: *mut DrmFile) -> i32 {
     unsafe {
-        warn_on((*fpriv).is_master);
-        let mut old_master = (*fpriv).master;
+        warn_on((*fpriv).is_master.load(Ordering::Relaxed));
         let new_master = drm_master_create(dev);
         if new_master.is_null() {
             return -ENOMEM;
         }
         spin_lock_raw(core::ptr::addr_of_mut!((*fpriv).master_lookup_lock));
+        let mut old_master = (*fpriv).master;
         (*fpriv).master = new_master;
         spin_unlock_raw(core::ptr::addr_of_mut!((*fpriv).master_lookup_lock));
 
-        (*fpriv).is_master = true;
-        (*fpriv).authenticated = true;
+        (*fpriv).is_master.store(true, Ordering::Release);
+        (*fpriv).authenticated.store(true, Ordering::Release);
 
         drm_set_master(dev, fpriv, true);
 
@@ -175,7 +201,7 @@ unsafe fn drm_new_set_master(dev: *mut DrmDevice, fpriv: *mut DrmFile) -> i32 {
 // upstream: drivers/gpu/drm/drm_auth.c drm_master_check_perm()
 unsafe fn drm_master_check_perm(_dev: *mut DrmDevice, file_priv: *mut DrmFile) -> i32 {
     unsafe {
-        if (*file_priv).was_master {
+        if (*file_priv).was_master.load(Ordering::Acquire) {
             return 0;
         }
         if !capable(CAP_SYS_ADMIN) {
@@ -215,7 +241,7 @@ pub unsafe extern "C" fn drm_setmaster_ioctl(
             return -EINVAL;
         }
 
-        if !(*file_priv).is_master {
+        if !(*file_priv).is_master.load(Ordering::Acquire) {
             let res = drm_new_set_master(dev, file_priv);
             mutex_unlock(core::ptr::addr_of_mut!((*dev).master_mutex));
             return res;
@@ -316,7 +342,7 @@ pub unsafe extern "C" fn drm_master_release(file_priv: *mut DrmFile) {
             }
         }
 
-        if drm_core_check_feature(dev, DRIVER_MODESET) && (*file_priv).is_master && !master.is_null() {
+        if drm_core_check_feature(dev, DRIVER_MODESET) && (*file_priv).is_master.load(Ordering::Acquire) && !master.is_null() {
             drm_lease_revoke(master);
         }
 
@@ -431,14 +457,14 @@ mod tests {
             assert!(!file1.is_null());
             assert_eq!(super::drm_master_open(file1), 0);
             assert!(drm_is_current_master(file1));
-            assert!((*file1).authenticated);
+            assert!((*file1).authenticated.load(Ordering::Relaxed));
 
             // 2. Second file opened is not master, and not authenticated
             let file2 = drm_file_alloc((*dev).primary);
             assert!(!file2.is_null());
             assert_eq!(super::drm_master_open(file2), 0);
             assert!(!drm_is_current_master(file2));
-            assert!(!(*file2).authenticated);
+            assert!(!(*file2).authenticated.load(Ordering::Relaxed));
 
             // 3. Magic authentication
             let mut auth_req = DrmAuth { magic: 0 };
@@ -447,7 +473,7 @@ mod tests {
 
             // Master (file1) authenticates file2's magic
             assert_eq!(drm_authmagic(dev, &mut auth_req as *mut _ as *mut _, file1), 0);
-            assert!((*file2).authenticated);
+            assert!((*file2).authenticated.load(Ordering::Relaxed));
 
             // Re-authenticating same magic returns -EINVAL (already consumed)
             assert_eq!(drm_authmagic(dev, &mut auth_req as *mut _ as *mut _, file1), -EINVAL);
@@ -470,7 +496,7 @@ mod tests {
             assert_eq!(drm_setmaster_ioctl(dev, core::ptr::null_mut(), file2), -EACCES);
 
             // With was_master set, file2 has permission but fails because file1 is already master (-EBUSY)
-            (*file2).was_master = true;
+            (*file2).was_master.store(true, Ordering::Relaxed);
             assert_eq!(drm_setmaster_ioctl(dev, core::ptr::null_mut(), file2), -EBUSY);
 
             drm_file_free(file2);

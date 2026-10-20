@@ -6,6 +6,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use core::ffi::{c_int, c_void};
+use core::sync::atomic::Ordering;
 use core::mem::size_of;
 
 use tk_linux_kapi::sync_file::{SyncFile, sync_file_create, sync_file_get_fence};
@@ -1365,6 +1366,12 @@ unsafe fn complete_signaling(
             let crtc_state = (*entry).new_state;
             let event = (*crtc_state).event;
             if !event.is_null() && (!(*event).base.fence.is_null() || !(*event).base.file_priv.is_null()) {
+                // The event owns one out-fence reference (the sync_file holds
+                // another until fput below); cancellation must drop it.
+                if !(*event).base.fence.is_null() {
+                    tk_linux_kapi::dma_fence::dma_fence_put((*event).base.fence);
+                    (*event).base.fence = core::ptr::null_mut();
+                }
                 drm_event_cancel_free(dev_ptr, core::ptr::addr_of_mut!((*event).base));
                 (*crtc_state).event = core::ptr::null_mut();
             }
@@ -1424,7 +1431,7 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
         return -EOPNOTSUPP;
     }
 
-    if unsafe { !(*file_priv).atomic } {
+    if unsafe { !(*file_priv).atomic.load(Ordering::Relaxed) } {
         return -EINVAL;
     }
 
@@ -1460,7 +1467,7 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
         crate::drm_modeset_lock_upstream::drm_modeset_acquire_init(ctx.as_mut_ptr(), DRM_MODESET_ACQUIRE_INTERRUPTIBLE);
         (*state).acquire_ctx = ctx.as_mut_ptr();
         (*state).set_allow_modeset(((*arg).flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0);
-        (*state).set_plane_color_pipeline((*file_priv).plane_color_pipeline);
+        (*state).set_plane_color_pipeline((*file_priv).plane_color_pipeline.load(Ordering::Relaxed));
     }
 
     let objs_ptr = unsafe { (*arg).objs_ptr as *const u32 };

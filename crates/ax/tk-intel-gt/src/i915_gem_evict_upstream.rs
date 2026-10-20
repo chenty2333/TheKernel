@@ -174,7 +174,7 @@ unsafe fn grab_vma(vma: *mut I915Vma, ww: *mut I915GemWwCtx) -> bool {
     } else {
         // Dead objects have no refcount owner left and no locks to acquire.
         unsafe {
-            AtomicI32::from_ptr(ptr::addr_of_mut!((*vma).flags.counter))
+            (*vma).flags.counter
                 .fetch_and(!I915_VMA_PIN_MASK, Ordering::SeqCst);
         }
     }

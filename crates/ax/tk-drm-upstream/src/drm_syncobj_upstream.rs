@@ -323,7 +323,7 @@ impl DrmSyncobj {
             let mut state = self.state.lock();
             core::mem::replace(&mut state.fence, fence)
         };
-        wake_up_all(unsafe { &mut *self.wait.get() });
+        wake_up_all(unsafe { self.wait.get() });
         drop(retired);
         self.notify_pending_eventfds();
     }
@@ -423,7 +423,7 @@ impl DrmSyncobj {
             let base = unsafe { ptr::addr_of_mut!((*chain).base) };
             core::mem::replace(&mut state.fence, Some(FenceRef(base)))
         };
-        wake_up_all(unsafe { &mut *self.wait.get() });
+        wake_up_all(unsafe { self.wait.get() });
         drop(retired);
         self.notify_pending_eventfds();
         0
@@ -949,7 +949,7 @@ pub unsafe extern "C" fn drm_syncobj_find_fence(
                 let timeout =
                     tk_linux_kapi::primitives::msecs_to_jiffies(WAIT_FOR_SUBMIT_TIMEOUT_JIFFIES);
                 let wait = tk_linux_kapi::wait_event_interruptible_timeout!(
-                    unsafe { &mut *(*syncobj).wait.get() },
+                    unsafe { (*syncobj).wait.get() },
                     unsafe { &*syncobj }.point_available(point),
                     timeout,
                 );
@@ -1229,7 +1229,7 @@ impl SyncobjWaitNotifier {
         self.woken.store(true, Ordering::Release);
         // SAFETY: WaitQueueHead operations serialize list mutation with the
         // embedded spinlock; the Arc keeps storage alive during callbacks.
-        unsafe { wake_up_all(&mut *self.wait.get()) };
+        unsafe { wake_up_all(self.wait.get()) };
     }
 }
 
@@ -1279,7 +1279,7 @@ impl SyncobjWaitQueueRegistrations {
             // SAFETY: `head` is the initialized wait queue embedded in a live
             // Arc-owned syncobj; this registration's entry remains stable
             // because the vector reserved space for all objects up front.
-            unsafe { add_wait_queue(&mut *head, &mut registration.entry) };
+            unsafe { add_wait_queue(head, ptr::addr_of_mut!(registration.entry)) };
         }
         Ok(Self(registrations))
     }
@@ -1290,7 +1290,7 @@ impl Drop for SyncobjWaitQueueRegistrations {
         for registration in &mut self.0 {
             // SAFETY: The entry was registered on this live syncobj queue;
             // remove_wait_queue unlinks it while holding the queue lock.
-            unsafe { remove_wait_queue(&mut *registration.head, &mut registration.entry) };
+            unsafe { remove_wait_queue(registration.head, ptr::addr_of_mut!(registration.entry)) };
         }
     }
 }
@@ -1497,7 +1497,7 @@ fn wait_syncobjs(
             .max(1)
             .min(c_long::MAX as u64) as c_long;
         let wait = tk_linux_kapi::wait_event_interruptible_timeout!(
-            unsafe { &mut *notifier.wait.get() },
+            unsafe { notifier.wait.get() },
             tk_linux_kapi::signal::signal_pending_current()
                 || notifier.woken.load(Ordering::Acquire)
                 || matches!(

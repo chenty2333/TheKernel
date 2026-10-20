@@ -73,10 +73,7 @@ const _: [(); 24] = [(); core::mem::size_of::<WaitQueueHead>()];
 /// Atomic view of `i915_sw_fence.pending` (`atomic_t` in Linux).
 #[inline]
 fn pending_atomic(fence: &I915SwFence) -> &AtomicI32 {
-    let counter = core::ptr::addr_of!(fence.pending.counter).cast_mut();
-    // SAFETY: `AtomicT` is the `repr(C)` Linux atomic_t layout (one aligned
-    // i32), and this field is accessed atomically by the sw-fence API.
-    unsafe { AtomicI32::from_ptr(counter) }
+    &fence.pending.counter
 }
 
 /// Atomic view used by Linux `cmpxchg(&fence->error, 0, error)`.

@@ -447,7 +447,7 @@ pub unsafe extern "C" fn __i915_gem_free_object_rcu(head: *mut RcuHead) {
     i915_gem_object_free(obj);
 
     GEM_BUG_ON!(atomic_read(&(*i915).mm.free_count) == 0);
-    atomic_dec(&mut (*i915).mm.free_count);
+    atomic_dec(&(*i915).mm.free_count);
 }
 
 // upstream: i915_gem_object.c __i915_gem_object_free_mmaps()
@@ -501,7 +501,7 @@ pub unsafe fn __i915_gem_object_pages_fini(obj: *mut DrmI915GemObject) {
 
     __i915_gem_object_free_mmaps(obj);
 
-    atomic_set(&mut (*obj).mm.pages_pin_count, 0);
+    atomic_set(&(*obj).mm.pages_pin_count, 0);
 
     // Imported dma-buf unmap requires the reservation to be locked.
     if drm_gem_is_imported(core::ptr::addr_of!((*obj).base).cast::<DrmGemObject>()) {
@@ -604,7 +604,7 @@ unsafe extern "C" fn i915_gem_free_object(gem_obj: *mut DrmGemObject) {
     i915_drm_client_remove_object(obj);
 
     // Complete pure-RCU readers before deferring the release work.
-    atomic_inc(&mut (*i915).mm.free_count);
+    atomic_inc(&(*i915).mm.free_count);
 
     // VMA unbind may sleep, so defer it to the free worker.
     if llist_add(

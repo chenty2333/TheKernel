@@ -9,7 +9,7 @@ use core::{
 
 static BIT_WAITERS: axtask::WaitQueue = axtask::WaitQueue::new();
 
-pub trait BitWord: Copy {
+pub trait BitWord {
     fn to_u64(self) -> u64;
     fn from_u64(value: u64) -> Self;
     fn load(ptr: *const Self) -> u64;
@@ -49,6 +49,34 @@ impl_word!(i32, AtomicU32, u32);
 impl_word!(u64, AtomicU64, u64);
 impl_word!(i64, AtomicU64, u64);
 impl_word!(usize, AtomicU64, u64);
+
+/// Bit operations on a Linux `atomic_t` flags word go through the same atomic
+/// storage instead of a transient integer view.
+impl BitWord for AtomicI32 {
+    fn to_u64(self) -> u64 {
+        self.load(Ordering::Acquire) as u32 as u64
+    }
+
+    fn from_u64(value: u64) -> Self {
+        AtomicI32::new(value as i32)
+    }
+
+    fn load(ptr: *const Self) -> u64 {
+        unsafe { &*ptr }.load(Ordering::Acquire) as u32 as u64
+    }
+
+    fn fetch_or(ptr: *mut Self, mask: u64) -> u64 {
+        unsafe { &*ptr }.fetch_or(mask as u32 as i32, Ordering::AcqRel) as u32 as u64
+    }
+
+    fn fetch_and(ptr: *mut Self, mask: u64) -> u64 {
+        unsafe { &*ptr }.fetch_and(mask as u32 as i32, Ordering::AcqRel) as u32 as u64
+    }
+
+    fn store(ptr: *mut Self, value: u64) {
+        unsafe { &*ptr }.store(value as u32 as i32, Ordering::Release)
+    }
+}
 
 pub trait BitIndex: Copy {
     fn index(self) -> u32;

@@ -678,7 +678,7 @@ impl UpstreamDrmFile {
             (*entry).private = Arc::as_ptr(&self.waiters).cast_mut().cast();
             (*entry).func = Some(wake_poll_waiters);
             tk_linux_kapi::list::INIT_LIST_HEAD(ptr::addr_of_mut!((*entry).entry));
-            add_wait_queue(&mut *ptr::addr_of_mut!((*private).event_wait), &mut *entry);
+            add_wait_queue(ptr::addr_of_mut!((*private).event_wait), entry);
         }
         Ok(())
     }
@@ -793,8 +793,8 @@ impl Drop for UpstreamDrmFile {
             let private = (*raw).private_data.cast::<DrmFile>();
             if !private.is_null() {
                 remove_wait_queue(
-                    &mut *ptr::addr_of_mut!((*private).event_wait),
-                    &mut *self.wait_entry.get(),
+                    ptr::addr_of_mut!((*private).event_wait),
+                    self.wait_entry.get(),
                 );
                 let was_master = !self.render
                     && tk_drm_upstream::drm_auth_upstream::drm_is_current_master(private);
@@ -978,6 +978,12 @@ impl Pollable for UpstreamDrmFile {
 }
 
 fn errno_to_ax(result: i32) -> AxError {
+    // ERESTARTSYS is an internal restart request, not errno 512. Keeping it
+    // distinct lets the syscall layer apply SA_RESTART (or deliver EINTR when
+    // the handler was installed without it).
+    if result == -(tk_linux_kapi::config::ERESTARTSYS as i32) {
+        return AxError::Interrupted;
+    }
     let errno = result.saturating_neg();
     LinuxError::try_from(errno)
         .map(AxError::from)
@@ -1695,7 +1701,7 @@ mod tests {
             // Match the references/accounting normally acquired by
             // drm_minor_acquire() before the helper allocates file-private state.
             drm_dev_get(dev);
-            atomic_inc(&mut (*dev).open_count);
+            atomic_inc(&(*dev).open_count);
             let private = drm_file_alloc(minor);
             assert!(!private.is_null());
             (*file.raw()).private_data = private.cast();
@@ -1715,7 +1721,7 @@ mod tests {
             (*entry).private = Arc::as_ptr(&file.waiters).cast_mut().cast();
             (*entry).func = Some(wake_poll_waiters);
             INIT_LIST_HEAD(ptr::addr_of_mut!((*entry).entry));
-            add_wait_queue(&mut *ptr::addr_of_mut!((*private).event_wait), &mut *entry);
+            add_wait_queue(ptr::addr_of_mut!((*private).event_wait), entry);
         }
         file
     }

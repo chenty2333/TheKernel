@@ -922,8 +922,8 @@ fn clr_ctx_id_mapping(guc: &mut intel_guc, id: u32) {
 
 // upstream: intel_guc_submission.c decr_outstanding_submission_g2h()
 fn decr_outstanding_submission_g2h(guc: &mut intel_guc) {
-    if atomic_dec_and_test(&mut guc.outstanding_submission_g2h) {
-        wake_up_all(&mut guc.ct.wq);
+    if atomic_dec_and_test(& guc.outstanding_submission_g2h) {
+        wake_up_all(core::ptr::addr_of_mut!(guc.ct.wq));
     }
 }
 
@@ -939,13 +939,13 @@ fn guc_submission_send_busy_loop(
     // busy-channel send was requested without looping.
     gem_bug_on!(g2h_len_dw != 0 && !loop_on_busy);
     if g2h_len_dw != 0 {
-        atomic_inc(&mut guc.outstanding_submission_g2h);
+        atomic_inc(& guc.outstanding_submission_g2h);
     }
 
     let ret =
         unsafe { intel_guc_send_busy_loop(guc, action.as_ptr(), len, g2h_len_dw, loop_on_busy) };
     if ret != 0 && g2h_len_dw != 0 {
-        atomic_dec(&mut guc.outstanding_submission_g2h);
+        atomic_dec(& guc.outstanding_submission_g2h);
     }
     ret
 }
@@ -1066,7 +1066,7 @@ fn __guc_add_request(guc: &mut intel_guc, rq: &mut i915_request) -> i32 {
     err = intel_guc_send_nb(guc, &action[..len], g2h_len_dw);
     if !enabled && err == 0 {
         unsafe { trace_intel_context_sched_enable(&mut *ce) };
-        atomic_inc(&mut guc.outstanding_submission_g2h);
+        atomic_inc(& guc.outstanding_submission_g2h);
         set_context_enabled(ce);
 
         // Multi-LRC needs an additional H2G after enabling to move its tails.
@@ -2095,7 +2095,7 @@ extern "C" fn wake_up_all_tlb_invalidate(guc: &mut intel_guc) {
     xa_lock_irq(&mut guc.tlb_lookup);
     xa_for_each!(&mut guc.tlb_lookup, i, wait, {
         let wait: *mut intel_guc_tlb_wait = wait as *mut c_void as *mut intel_guc_tlb_wait;
-        unsafe { wake_up(&mut (*wait).wq) };
+        unsafe { wake_up(core::ptr::addr_of_mut!((*wait).wq)) };
     });
     xa_unlock_irq(&mut guc.tlb_lookup);
 }
@@ -2217,7 +2217,7 @@ extern "C" fn intel_guc_submission_reset_finish(guc: &mut intel_guc) {
             outstanding
         );
     }
-    atomic_set(&mut guc.outstanding_submission_g2h, 0);
+    atomic_set(& guc.outstanding_submission_g2h, 0);
     intel_guc_global_policies_update(&mut *guc);
     enable_submission(guc);
     intel_gt_unpark_heartbeats(unsafe { guc_to_gt(guc) });
@@ -2242,7 +2242,7 @@ fn init_tlb_lookup(guc: &mut intel_guc) -> i32 {
     if wait.is_null() {
         return -ENOMEM;
     }
-    unsafe { init_waitqueue_head(&mut (*wait).wq) };
+    unsafe { init_waitqueue_head(core::ptr::addr_of_mut!((*wait).wq)) };
     // Preallocate the shared id used under memory pressure.
     let err = xa_alloc_cyclic_irq(
         &mut guc.tlb_lookup,
@@ -2520,7 +2520,7 @@ fn pin_guc_id(guc: &mut intel_guc, ce: &mut intel_context) -> i32 {
             if !list_empty(&ce.guc_id.link) {
                 unsafe { list_del_init(&mut ce.guc_id.link) };
             }
-            atomic_inc(&mut ce.guc_id.r#ref);
+            atomic_inc(& ce.guc_id.r#ref);
         }
         spin_unlock_irqrestore(&mut guc.submission_state.lock, flags);
         // -EAGAIN means the ID space is exhausted. Retire outstanding requests;
@@ -3859,7 +3859,7 @@ fn guc_request_alloc(rq: &mut i915_request) -> i32 {
                     disable_submission(&mut *guc);
                     // GPU reset will recover this state.
                 } else {
-                    atomic_dec(&mut ce.guc_id.r#ref);
+                    atomic_dec(& ce.guc_id.r#ref);
                     unpin_guc_id(&mut *guc, &mut *ce);
                     return ret;
                 }
@@ -4681,7 +4681,7 @@ fn wait_wake_outstanding_tlb_g2h(guc: &mut intel_guc, seqno: u32) {
     xa_lock_irqsave(&mut guc.tlb_lookup, &mut flags);
     let wait = xa_load::<_, intel_guc_tlb_wait>(&mut guc.tlb_lookup, seqno);
     if !wait.is_null() {
-        unsafe { wake_up(&mut (*wait).wq) };
+        unsafe { wake_up(core::ptr::addr_of_mut!((*wait).wq)) };
     } else {
         guc_dbg!(
             &mut *guc,
@@ -4755,7 +4755,7 @@ fn guc_send_invalidate_tlb(guc: &mut intel_guc, ty: intel_guc_tlb_invalidation_t
     if !intel_gt_is_enabled(unsafe { &*gt }) {
         return -EINVAL;
     }
-    init_waitqueue_head(&mut local_wait.wq);
+    init_waitqueue_head(core::ptr::addr_of_mut!(local_wait.wq));
     if xa_alloc_cyclic_irq(
         &mut guc.tlb_lookup,
         &mut seqno,
@@ -4778,13 +4778,13 @@ fn guc_send_invalidate_tlb(guc: &mut intel_guc, ty: intel_guc_tlb_invalidation_t
         seqno = guc.serial_slot;
     }
     action[1] = seqno;
-    unsafe { add_wait_queue(&mut (*wq).wq, &mut wait) };
+    unsafe { add_wait_queue(core::ptr::addr_of_mut!((*wq).wq), core::ptr::addr_of_mut!(wait)) };
     // Reclaim is a critical path, so always loop on a busy CT channel.
     let mut err = unsafe {
         intel_guc_send_busy_loop(guc, action.as_ptr(), size, G2H_LEN_DW_INVALIDATE_TLB, true)
     };
     if err != 0 {
-        unsafe { remove_wait_queue(&mut (*wq).wq, &mut wait) };
+        unsafe { remove_wait_queue(core::ptr::addr_of_mut!((*wq).wq), core::ptr::addr_of_mut!(wait)) };
         if seqno != guc.serial_slot {
             xa_erase_irq::<_, intel_guc_tlb_wait>(&mut guc.tlb_lookup, seqno);
         }
@@ -4802,7 +4802,7 @@ fn guc_send_invalidate_tlb(guc: &mut intel_guc, ty: intel_guc_tlb_invalidation_t
         );
         err = -ETIME;
     }
-    unsafe { remove_wait_queue(&mut (*wq).wq, &mut wait) };
+    unsafe { remove_wait_queue(core::ptr::addr_of_mut!((*wq).wq), core::ptr::addr_of_mut!(wait)) };
     if seqno != guc.serial_slot {
         xa_erase_irq::<_, intel_guc_tlb_wait>(&mut guc.tlb_lookup, seqno);
     }

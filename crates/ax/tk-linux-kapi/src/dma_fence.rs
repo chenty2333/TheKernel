@@ -70,6 +70,10 @@ pub unsafe extern "C" fn dma_fence_default_wait(
         return 0;
     }
 
+    // Arm driver completion before parking so a fence that becomes signaled
+    // between the check above and the wait cannot sleep forever.
+    unsafe { dma_fence_enable_sw_signaling(fence) };
+
     let start = axhal::time::monotonic_time_nanos();
     let result = if timeout == crate::config::MAX_SCHEDULE_TIMEOUT as c_long {
         if interruptible {
@@ -118,7 +122,7 @@ pub extern "C" fn dma_fence_get(fence: *mut DmaFence) -> *mut DmaFence {
         return fence;
     }
     let got =
-        unsafe { crate::memory::refcount_inc_not_zero(&mut (*fence).refcount.refcount) };
+        unsafe { crate::memory::refcount_inc_not_zero(&(*fence).refcount.refcount) };
     assert!(got, "dma_fence_get requires an owned live fence reference");
     fence
 }
@@ -130,7 +134,7 @@ pub fn dma_fence_get_rcu(fence: *mut DmaFence) -> *mut DmaFence {
         return fence;
     }
     unsafe {
-        if kref_get_unless_zero(&mut (*fence).refcount) {
+        if kref_get_unless_zero(&(*fence).refcount) {
             fence
         } else {
             core::ptr::null_mut()
@@ -325,7 +329,7 @@ pub unsafe extern "C" fn dma_fence_remove_callback(fence: *mut DmaFence, cb: *mu
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dma_fence_wait_timeout(
     fence: *mut DmaFence,
-    _interruptible: bool,
+    interruptible: bool,
     timeout: c_long,
 ) -> c_long {
     assert!(!fence.is_null());
@@ -337,25 +341,18 @@ pub unsafe extern "C" fn dma_fence_wait_timeout(
         return 0;
     }
     unsafe { dma_fence_enable_sw_signaling(fence) };
-    let tick_ns = axhal::time::NANOS_PER_SEC as u64 / crate::config::CONFIG_HZ as u64;
-    let unbounded = timeout as u64 >= MAX_SCHEDULE_TIMEOUT;
-    let nanos = if unbounded {
-        u64::MAX
-    } else {
-        (timeout as u64).saturating_mul(tick_ns)
+    let ops = unsafe { (*fence).ops.cast::<DmaFenceOps>().as_ref() };
+    let ret = match ops.and_then(|ops| ops.wait) {
+        Some(wait) => unsafe { wait(fence, interruptible, timeout) },
+        None => unsafe { dma_fence_default_wait(fence, interruptible, timeout) },
     };
-    let start = axhal::time::monotonic_time_nanos();
-    let timed_out = wait_until(nanos, || unsafe { dma_fence_is_signaled(fence) }, true);
-    if timed_out {
-        return 0;
+    if ret > 0 && unsafe { dma_fence_is_signaled(fence) } {
+        // The fence completed during the wait; report the full remaining
+        // budget as Linux does for a successful wait.
+        timeout
+    } else {
+        ret
     }
-    if unbounded {
-        // Linux returns the (huge) remaining timeout; returning 1 would make
-        // dma_resv_wait_timeout() time out the next fence after one tick.
-        return timeout;
-    }
-    let elapsed = axhal::time::monotonic_time_nanos().saturating_sub(start);
-    (timeout - (elapsed / tick_ns.max(1)) as c_long).max(1)
 }
 
 /// Linux DMA-fence initializer used by request and fence-work records.
@@ -426,7 +423,7 @@ pub unsafe extern "C" fn dma_fence_is_signaled(fence: *mut DmaFence) -> bool {
 ///
 /// # Safety
 /// `fence` must point to a live fence.
-unsafe fn fence_is_signaled_flag(fence: *mut DmaFence) -> bool {
+pub(crate) unsafe fn fence_is_signaled_flag(fence: *mut DmaFence) -> bool {
     // SAFETY: the live fence contains a naturally aligned flags word.
     unsafe {
         AtomicUsize::from_ptr(ptr::addr_of_mut!((*fence).flags).cast()).load(Ordering::Acquire)
@@ -457,16 +454,16 @@ unsafe fn driver_reports_done(fence: *mut DmaFence) -> bool {
     done
 }
 
-unsafe fn dma_fence_signal_locked_inner(fence: *mut DmaFence) {
+unsafe fn dma_fence_signal_timestamp_locked_inner(fence: *mut DmaFence, timestamp: i64) -> c_int {
     if fence.is_null() {
-        return;
+        return -EINVAL;
     }
     if unsafe {
         AtomicUsize::from_ptr(ptr::addr_of_mut!((*fence).flags).cast()).load(Ordering::Acquire)
             & (1usize << DMA_FENCE_FLAG_SIGNALED_BIT)
             != 0
     } {
-        return;
+        return -EINVAL;
     }
     let mut callback_list = ListHead {
         next: ptr::null_mut(),
@@ -476,7 +473,7 @@ unsafe fn dma_fence_signal_locked_inner(fence: *mut DmaFence) {
         INIT_LIST_HEAD(&mut callback_list);
         let callbacks = ptr::addr_of_mut!((*fence).timestamp_union.cb_list).cast::<ListHead>();
         list_splice_init(callbacks, &mut callback_list);
-        (*fence).timestamp_union.timestamp = ktime_get();
+        (*fence).timestamp_union.timestamp = timestamp;
         AtomicUsize::from_ptr(ptr::addr_of_mut!((*fence).flags).cast()).fetch_or(
             (1usize << DMA_FENCE_FLAG_SIGNALED_BIT) | (1usize << DMA_FENCE_FLAG_TIMESTAMP_BIT),
             Ordering::Release,
@@ -491,18 +488,31 @@ unsafe fn dma_fence_signal_locked_inner(fence: *mut DmaFence) {
         }
     }
     wake_dma_fence_waiters();
+    0
 }
 
-/// Signal a fence and run registered completion callbacks.
+unsafe fn dma_fence_signal_locked_inner(fence: *mut DmaFence) {
+    unsafe { dma_fence_signal_timestamp_locked_inner(fence, ktime_get()) };
+}
+
+/// Signal a fence with the current timestamp and run completion callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dma_fence_signal(fence: *mut DmaFence) {
+    unsafe { dma_fence_signal_timestamp(fence, ktime_get()) };
+}
+
+/// Signal a fence with an explicit completion timestamp, as the DRM event
+/// helper does for page-flip events.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dma_fence_signal_timestamp(fence: *mut DmaFence, timestamp: i64) -> c_int {
     if fence.is_null() {
-        return;
+        return -EINVAL;
     }
     let mut flags = 0;
     unsafe { fence_lock(fence, &mut flags) };
-    unsafe { dma_fence_signal_locked_inner(fence) };
+    let ret = unsafe { dma_fence_signal_timestamp_locked_inner(fence, timestamp) };
     unsafe { fence_unlock(fence, flags) };
+    ret
 }
 
 /// Locked DMA-fence signal entry point used by the i915 request path.
@@ -545,14 +555,14 @@ pub unsafe extern "C" fn dma_fence_add_callback(
 
 /// Synchronous Linux fence wait used by source-order i915 helpers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dma_fence_wait(fence: *mut DmaFence, _intr: bool) -> c_int {
+pub unsafe extern "C" fn dma_fence_wait(fence: *mut DmaFence, intr: bool) -> c_int {
     if fence.is_null() {
         return -EINVAL;
     }
-    while !unsafe { dma_fence_is_signaled(fence) } {
-        axtask::yield_now();
-    }
-    0
+    let ret = unsafe {
+        dma_fence_wait_timeout(fence, intr, MAX_SCHEDULE_TIMEOUT as c_long)
+    };
+    if ret > 0 { 0 } else { ret as c_int }
 }
 
 /// Resolve the Linux driver-name callback, retaining the stable static result.

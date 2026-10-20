@@ -17,6 +17,7 @@
 #![allow(non_snake_case, dead_code, unsafe_code)]
 
 use core::ffi::{c_char, c_void};
+use core::sync::atomic::Ordering;
 use core::mem::{offset_of, size_of, zeroed};
 
 use tk_linux_kapi::assert::warn_on;
@@ -784,7 +785,7 @@ pub unsafe extern "C" fn drm_mode_getplane_res(dev: *mut DrmDevice, data: *mut c
         drm_for_each_plane(dev, |plane| {
             // Unless userspace set the 'universal planes' capability bit, only
             // advertise overlays.
-            if (*plane).r#type != DRM_PLANE_TYPE_OVERLAY && !(*file_priv).universal_planes {
+            if (*plane).r#type != DRM_PLANE_TYPE_OVERLAY && !(*file_priv).universal_planes.load(Ordering::Relaxed) {
                 return true;
             }
 
@@ -793,8 +794,8 @@ pub unsafe extern "C" fn drm_mode_getplane_res(dev: *mut DrmDevice, data: *mut c
             // planes because they'll be broken due to missing cursor hotspot info.
             if (*plane).r#type == DRM_PLANE_TYPE_CURSOR
                 && drm_core_check_feature(dev, DRIVER_CURSOR_HOTSPOT)
-                && (*file_priv).atomic
-                && !(*file_priv).supports_virtualized_cursor_plane
+                && (*file_priv).atomic.load(Ordering::Relaxed)
+                && !(*file_priv).supports_virtualized_cursor_plane.load(Ordering::Relaxed)
             {
                 return true;
             }

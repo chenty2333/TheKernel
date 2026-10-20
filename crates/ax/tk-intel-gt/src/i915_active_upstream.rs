@@ -185,7 +185,7 @@ unsafe fn __i915_active_fence_init(
 pub unsafe fn __i915_active_acquire(ref_: *mut I915Active) {
     unsafe {
         assert!(atomic_read(&(*ref_).count) != 0);
-        atomic_inc(&mut (*ref_).count);
+        atomic_inc(&(*ref_).count);
     }
 }
 
@@ -555,7 +555,7 @@ pub unsafe extern "C" fn __i915_active_init(
         (*ref_).tree.node = ptr::null_mut();
         (*ref_).cache = ptr::null_mut();
         init_llist_head(&mut (*ref_).preallocated_barriers);
-        atomic_set(&mut (*ref_).count, 0);
+        atomic_set(&(*ref_).count, 0);
         __mutex_init(&mut (*ref_).mutex, b"i915_active\0".as_ptr(), mkey);
         __i915_active_fence_init(&mut (*ref_).excl, ptr::null_mut(), Some(excl_retire));
         INIT_WORK_C(&mut (*ref_).work, active_work);
@@ -628,7 +628,7 @@ pub unsafe fn i915_active_add_request(ref_: *mut I915Active, rq: *mut I915Reques
             }
             if replace_barrier(ref_, active) {
                 (*active).fence = ptr::null_mut();
-                atomic_dec(&mut (*ref_).count);
+                atomic_dec(&(*ref_).count);
             }
             if !is_barrier(active) {
                 let old = __i915_active_fence_set(active, fence);
@@ -841,7 +841,7 @@ unsafe fn __await_barrier(ref_: *mut I915Active, fence: *mut I915SwFence) -> c_i
         (*wb).base.func = Some(barrier_wake);
         (*wb).base.private = fence.cast();
         (*wb).ref_ = ref_;
-        add_wait_queue(__var_waitqueue(ref_.cast()), &mut (*wb).base);
+        add_wait_queue(__var_waitqueue(ref_.cast()), core::ptr::addr_of_mut!((*wb).base));
         0
     }
 }
@@ -1010,7 +1010,7 @@ pub unsafe fn i915_active_acquire_preallocate_barrier(
                         while !pos.is_null() {
                             let n = (*pos).next;
                             let old = barrier_from_ll(pos);
-                            atomic_dec(&mut (*ref_).count);
+                            atomic_dec(&(*ref_).count);
                             intel_engine_pm_put(barrier_to_engine(old));
                             kmem_cache_free(SLAB_CACHE, old.cast());
                             pos = n;

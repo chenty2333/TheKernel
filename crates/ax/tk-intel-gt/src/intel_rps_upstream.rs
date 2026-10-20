@@ -1235,7 +1235,7 @@ pub unsafe extern "C" fn intel_rps_dec_waiters(rps: *mut IntelRps) {
             }
             crate::intel_guc_slpc_upstream::intel_guc_slpc_dec_waiters(slpc);
         } else {
-            atomic_dec(&mut (*rps).num_waiters);
+            atomic_dec(&(*rps).num_waiters);
         }
     }
 }
@@ -2090,7 +2090,7 @@ pub unsafe extern "C" fn intel_rps_init_early(rps: *mut IntelRps) {
         mutex_init(ptr::addr_of_mut!((*rps).power.mutex));
         let _ = timer_setup(ptr::addr_of_mut!((*rps).timer), rps_timer, 0);
         INIT_WORK_C(&mut (*rps).work, rps_work);
-        atomic_set(&mut (*rps).num_waiters, 0);
+        atomic_set(&(*rps).num_waiters, 0);
     }
 }
 // upstream: intel_rps.c intel_rps_init()

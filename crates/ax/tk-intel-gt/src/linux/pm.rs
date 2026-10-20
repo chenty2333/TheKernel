@@ -71,7 +71,7 @@ pub fn intel_gt_pm_put(gt: *mut IntelGt, wakeref: IntelWakerefHandle) {
 #[inline]
 unsafe fn wakeref_count(wf: *mut IntelWakeref) -> &'static AtomicI32 {
     assert!(!wf.is_null());
-    unsafe { &*core::ptr::addr_of_mut!((*wf).count.counter).cast::<AtomicI32>() }
+    unsafe { &*core::ptr::addr_of!((*wf).count.counter) }
 }
 
 #[inline]
@@ -100,7 +100,7 @@ pub unsafe fn intel_wakeref_init(
         (*wf).i915 = i915;
         (*wf).ops = ops;
         (*wf).wakeref = core::ptr::null_mut();
-        (*wf).count.counter = 0;
+        (*wf).count.counter.store(0, Ordering::Relaxed);
         crate::linux_mutex::mutex_init(&mut (*wf).mutex);
         crate::linux_workqueue::INIT_DELAYED_WORK(&mut (*wf).work, |work| {
             let wf = container_of!(work, IntelWakeref, work.work);
@@ -142,7 +142,7 @@ pub unsafe fn intel_wakeref_get(wf: *mut IntelWakeref) -> i32 {
     }
     if result == 0 {
         compiler_fence(Ordering::Release);
-        unsafe { atomic_inc(&mut (*wf).count) };
+        unsafe { atomic_inc(&(*wf).count) };
     }
     unsafe { crate::linux_mutex::mutex_unlock(&mut (*wf).mutex) };
     if !runtime_ref.is_null() {
@@ -287,7 +287,7 @@ pub unsafe fn intel_engine_pm_might_put(engine: *mut IntelEngineCs) {
 /// `intel_wakeref_is_active()` from intel_wakeref.h.
 pub unsafe fn intel_wakeref_is_active(wf: *const IntelWakeref) -> bool {
     assert!(!wf.is_null());
-    unsafe { (*wf).count.counter > 0 }
+    unsafe { (*wf).count.counter.load(Ordering::Relaxed) > 0 }
 }
 
 /// `intel_engine_pm_get()` from gt/intel_engine_pm.h.
@@ -333,7 +333,7 @@ pub unsafe fn __intel_gt_pm_get(gt: *mut IntelGt) {
     assert!(!gt.is_null());
     let wf = unsafe { core::ptr::addr_of_mut!((*gt).wakeref) };
     assert!(unsafe { wakeref_count(wf).load(Ordering::Relaxed) } > 0);
-    unsafe { atomic_inc(&mut (*wf).count) };
+    unsafe { atomic_inc(&(*wf).count) };
 }
 
 /// `intel_gt_pm_put_untracked()` from gt/intel_gt_pm.h.
@@ -356,7 +356,7 @@ pub unsafe fn intel_gt_pm_get_if_awake(gt: *mut IntelGt) -> IntelWakerefHandle {
 /// `intel_gt_pm_is_awake()` from gt/intel_gt_pm.h.
 pub unsafe fn intel_gt_pm_is_awake(gt: *const IntelGt) -> bool {
     assert!(!gt.is_null());
-    unsafe { (*gt).wakeref.count.counter > 0 }
+    unsafe { (*gt).wakeref.count.counter.load(Ordering::Relaxed) > 0 }
 }
 
 /// `intel_gt_pm_might_get/put()` are lockdep-only in the target config.

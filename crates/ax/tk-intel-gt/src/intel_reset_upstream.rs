@@ -255,7 +255,7 @@ unsafe fn mark_guilty(rq: *mut I915Request) -> bool {
     }
     rcu_read_lock();
     let ctx = unsafe { rcu_dereference(core::ptr::addr_of!((*ce).gem_context)) };
-    let ctx = if ctx.is_null() || !unsafe { kref_get_unless_zero(&mut (*ctx).r#ref) } {
+    let ctx = if ctx.is_null() || !unsafe { kref_get_unless_zero(&(*ctx).r#ref) } {
         core::ptr::null_mut()
     } else {
         ctx
@@ -264,7 +264,7 @@ unsafe fn mark_guilty(rq: *mut I915Request) -> bool {
     if ctx.is_null() {
         return crate::intel_context_api_upstream::intel_context_is_banned(ce);
     }
-    unsafe { atomic_inc(&mut (*ctx).guilty_count) };
+    unsafe { atomic_inc(&(*ctx).guilty_count) };
     if !crate::linux::bits::test_bit(UCONTEXT_BANNABLE, unsafe { &(*ctx).user_flags }) {
         unsafe { crate::i915_gem_context_upstream::i915_gem_context_put(ctx) };
         return false;
@@ -299,7 +299,7 @@ unsafe fn mark_innocent(rq: *mut I915Request) {
     rcu_read_lock();
     let ctx = unsafe { rcu_dereference(core::ptr::addr_of!((*ce).gem_context)) };
     if !ctx.is_null() {
-        unsafe { atomic_inc(&mut (*ctx).active_count) };
+        unsafe { atomic_inc(&(*ctx).active_count) };
     }
     rcu_read_unlock();
 }
@@ -1101,7 +1101,7 @@ pub unsafe extern "C" fn intel_gt_reset(
         axlog::info!("GPU reset requested: {}", unsafe { log_c_string(reason) });
     }
     let i915 = unsafe { (*gt).i915 };
-    unsafe { atomic_inc(&mut (*i915).gpu_error.reset_count) };
+    unsafe { atomic_inc(&(*i915).gpu_error.reset_count) };
     let awake = unsafe { reset_prepare(gt) };
     if !unsafe { intel_has_gpu_reset(gt) } {
         unsafe { __intel_gt_set_wedged(gt) };
@@ -1330,7 +1330,7 @@ pub unsafe extern "C" fn intel_gt_handle_error(
     }
     clear_bit_unlock(I915_RESET_BACKOFF, unsafe { &mut (*gt).reset.flags });
     crate::linux::primitives::mb();
-    wake_up_all(unsafe { &mut (*gt).reset.queue });
+    wake_up_all(unsafe { core::ptr::addr_of_mut!((*gt).reset.queue) });
     intel_runtime_pm_put(rpm, wakeref);
 }
 
@@ -1459,7 +1459,7 @@ pub unsafe extern "C" fn intel_gt_set_wedged_on_fini(gt: *mut IntelGt) {
 // upstream: intel_reset.c intel_gt_init_reset()
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn intel_gt_init_reset(gt: *mut IntelGt) {
-    init_waitqueue_head(unsafe { &mut (*gt).reset.queue });
+    init_waitqueue_head(unsafe { core::ptr::addr_of_mut!((*gt).reset.queue) });
     unsafe { crate::linux::mutex::mutex_init(&mut (*gt).reset.mutex) };
     let _ = unsafe { init_srcu_struct(core::ptr::addr_of_mut!((*gt).reset.backoff_srcu)) };
     unsafe { INIT_WORK_C(&mut (*gt).wedge, set_wedged_work) };

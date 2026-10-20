@@ -78,7 +78,7 @@ impl SyncFileFd {
         // `sync_file_create` initialised. The entry is removed in `Drop` before
         // the reference is dropped.
         unsafe {
-            add_wait_queue(&mut *sync_file_wait_queue(file), &mut wakeup.entry);
+            add_wait_queue(sync_file_wait_queue(file), core::ptr::addr_of_mut!(wakeup.entry));
         }
         Ok(Self { file, wakeup })
     }
@@ -109,7 +109,7 @@ unsafe extern "C" fn sync_file_wake(
 impl Drop for SyncFileFd {
     fn drop(&mut self) {
         // SAFETY: the reference held by `self` keeps the wait queue live.
-        unsafe { remove_wait_queue(&mut *sync_file_wait_queue(self.file), &mut self.wakeup.entry) };
+        unsafe { remove_wait_queue(sync_file_wait_queue(self.file), core::ptr::addr_of_mut!(self.wakeup.entry)) };
         // SAFETY: this descriptor owns one reference, dropped exactly once here.
         unsafe { fput_file(self.file) };
     }
