@@ -23,7 +23,10 @@ use crate::{
     locks::{spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
     memory::{kref_get_unless_zero, kref_init, kref_put},
     primitives::ktime_get,
-    types::{DmaFence, DmaFenceCb, DmaFenceLock, DmaFenceOps, DmaFenceTimestamp, Kref, ListHead, RcuHead, Spinlock},
+    types::{
+        DmaFence, DmaFenceCb, DmaFenceLock, DmaFenceOps, DmaFenceTimestamp, Kref, ListHead,
+        RcuHead, Spinlock,
+    },
     wait::wait_until,
 };
 
@@ -60,10 +63,11 @@ pub unsafe extern "C" fn dma_fence_default_wait(
     // SAFETY: the caller's live fence reference is retained for the wait.
     let signaled = || unsafe { dma_fence_is_signaled(fence) };
     if signaled() {
-        return timeout;
+        // Linux reports at least one remaining jiffy when a zero-timeout probe
+        // finds an already-completed fence.
+        return if timeout != 0 { timeout } else { 1 };
     }
-    if interruptible && unsafe { crate::signal::signal_pending_state(1, current_task_ptr()) }
-    {
+    if interruptible && unsafe { crate::signal::signal_pending_state(1, current_task_ptr()) } {
         return -512; // -ERESTARTSYS
     }
     if timeout == 0 {
@@ -121,8 +125,7 @@ pub extern "C" fn dma_fence_get(fence: *mut DmaFence) -> *mut DmaFence {
     if fence.is_null() {
         return fence;
     }
-    let got =
-        unsafe { crate::memory::refcount_inc_not_zero(&(*fence).refcount.refcount) };
+    let got = unsafe { crate::memory::refcount_inc_not_zero(&(*fence).refcount.refcount) };
     assert!(got, "dma_fence_get requires an owned live fence reference");
     fence
 }
@@ -294,7 +297,8 @@ unsafe fn enable_signaling_locked(fence: *mut DmaFence) -> bool {
     };
     // SAFETY: a non-null operations table remains live within this RCU section.
     let pending = if previous & bit == 0 {
-        unsafe { ops.as_ref() }.and_then(|ops| ops.enable_signaling)
+        unsafe { ops.as_ref() }
+            .and_then(|ops| ops.enable_signaling)
             // SAFETY: this is the retained fence's enable hook, called with its lock held.
             .is_none_or(|enable| unsafe { enable(fence) })
     } else {
@@ -311,7 +315,10 @@ unsafe fn enable_signaling_locked(fence: *mut DmaFence) -> bool {
 /// Linux `dma_fence_remove_callback()`: true when `cb` was still queued on the
 /// fence (and is now removed), false when it had already run.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dma_fence_remove_callback(fence: *mut DmaFence, cb: *mut DmaFenceCb) -> bool {
+pub unsafe extern "C" fn dma_fence_remove_callback(
+    fence: *mut DmaFence,
+    cb: *mut DmaFenceCb,
+) -> bool {
     assert!(!fence.is_null() && !cb.is_null());
     let mut flags = 0;
     unsafe { dma_fence_lock_irqsave(fence, &mut flags) };
@@ -333,25 +340,15 @@ pub unsafe extern "C" fn dma_fence_wait_timeout(
     timeout: c_long,
 ) -> c_long {
     assert!(!fence.is_null());
-    assert!(timeout >= 0, "dma_fence_wait_timeout() with negative timeout");
-    if unsafe { dma_fence_is_signaled(fence) } {
-        return if timeout != 0 { timeout } else { 1 };
-    }
-    if timeout == 0 {
-        return 0;
-    }
+    assert!(
+        timeout >= 0,
+        "dma_fence_wait_timeout() with negative timeout"
+    );
     unsafe { dma_fence_enable_sw_signaling(fence) };
     let ops = unsafe { (*fence).ops.cast::<DmaFenceOps>().as_ref() };
-    let ret = match ops.and_then(|ops| ops.wait) {
+    match ops.and_then(|ops| ops.wait) {
         Some(wait) => unsafe { wait(fence, interruptible, timeout) },
         None => unsafe { dma_fence_default_wait(fence, interruptible, timeout) },
-    };
-    if ret > 0 && unsafe { dma_fence_is_signaled(fence) } {
-        // The fence completed during the wait; report the full remaining
-        // budget as Linux does for a successful wait.
-        timeout
-    } else {
-        ret
     }
 }
 
@@ -559,9 +556,7 @@ pub unsafe extern "C" fn dma_fence_wait(fence: *mut DmaFence, intr: bool) -> c_i
     if fence.is_null() {
         return -EINVAL;
     }
-    let ret = unsafe {
-        dma_fence_wait_timeout(fence, intr, MAX_SCHEDULE_TIMEOUT as c_long)
-    };
+    let ret = unsafe { dma_fence_wait_timeout(fence, intr, MAX_SCHEDULE_TIMEOUT as c_long) };
     if ret > 0 { 0 } else { ret as c_int }
 }
 
@@ -754,6 +749,96 @@ static PROBE_OPS: DmaFenceOps = DmaFenceOps {
 };
 
 #[cfg(test)]
+use alloc::boxed::Box;
+#[cfg(test)]
+static REMAINING_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static REMAINING_WAIT_TIMEOUT: core::sync::atomic::AtomicI64 =
+    core::sync::atomic::AtomicI64::new(0);
+#[cfg(test)]
+static ZERO_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static ZERO_WAIT_TIMEOUT: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
+#[cfg(test)]
+static ERROR_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static ERROR_WAIT_TIMEOUT: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
+
+#[cfg(test)]
+unsafe extern "C" fn remaining_wait(
+    fence: *mut DmaFence,
+    _interruptible: bool,
+    timeout: c_long,
+) -> c_long {
+    REMAINING_WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+    REMAINING_WAIT_TIMEOUT.store(timeout, Ordering::Relaxed);
+    unsafe { dma_fence_signal(fence) };
+    3
+}
+
+#[cfg(test)]
+unsafe extern "C" fn zero_timeout_wait(
+    _fence: *mut DmaFence,
+    _interruptible: bool,
+    timeout: c_long,
+) -> c_long {
+    ZERO_WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+    ZERO_WAIT_TIMEOUT.store(timeout, Ordering::Relaxed);
+    0
+}
+
+#[cfg(test)]
+unsafe extern "C" fn interrupted_wait(
+    _fence: *mut DmaFence,
+    _interruptible: bool,
+    timeout: c_long,
+) -> c_long {
+    ERROR_WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+    ERROR_WAIT_TIMEOUT.store(timeout, Ordering::Relaxed);
+    -512
+}
+
+#[cfg(test)]
+static REMAINING_WAIT_OPS: DmaFenceOps = DmaFenceOps {
+    get_driver_name: None,
+    get_timeline_name: None,
+    enable_signaling: None,
+    signaled: None,
+    wait: Some(remaining_wait),
+    release: None,
+    set_deadline: None,
+};
+
+#[cfg(test)]
+static ZERO_WAIT_OPS: DmaFenceOps = DmaFenceOps {
+    get_driver_name: None,
+    get_timeline_name: None,
+    enable_signaling: None,
+    signaled: None,
+    wait: Some(zero_timeout_wait),
+    release: None,
+    set_deadline: None,
+};
+
+#[cfg(test)]
+static ERROR_WAIT_OPS: DmaFenceOps = DmaFenceOps {
+    get_driver_name: None,
+    get_timeline_name: None,
+    enable_signaling: None,
+    signaled: None,
+    wait: Some(interrupted_wait),
+    release: None,
+    set_deadline: None,
+};
+
+#[cfg(test)]
+fn leaked_test_fence(ops: &'static DmaFenceOps, context: u64, seqno: u64) -> *mut DmaFence {
+    let fence = Box::leak(Box::new(unsafe { core::mem::zeroed::<DmaFence>() }));
+    unsafe { dma_fence_init(fence, ptr::from_ref(ops), ptr::null_mut(), context, seqno) };
+    fence
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -784,9 +869,7 @@ mod tests {
 
         // SAFETY: Spinlock has a naturally aligned 32-bit atomic word, matching
         // the raw lock implementation in `locks.rs`.
-        let word = unsafe {
-            core::sync::atomic::AtomicU32::from_ptr(inline_lock.cast::<u32>())
-        };
+        let word = unsafe { core::sync::atomic::AtomicU32::from_ptr(inline_lock.cast::<u32>()) };
         assert_eq!(word.load(Ordering::Acquire), 0);
         let mut flags = 0;
         // SAFETY: the initialized fence has a valid inline lock and `flags` is
@@ -826,5 +909,43 @@ mod tests {
         // SAFETY: once signaled, the live fence no longer needs its driver hook.
         assert!(unsafe { dma_fence_is_signaled(&mut fence) });
         assert_eq!(PROBE_CALLS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn wait_timeout_preserves_wait_results_and_zero_timeout() {
+        let signaled = leaked_test_fence(&DMA_FENCE_STUB_OPS, 1, 1);
+        // SAFETY: the leaked fence is live and owned by this test.
+        unsafe {
+            dma_fence_signal(signaled);
+            assert_eq!(dma_fence_wait_timeout(signaled, false, 0), 1);
+            assert_eq!(dma_fence_wait_timeout(signaled, false, 9), 9);
+        }
+
+        REMAINING_WAIT_CALLS.store(0, Ordering::Relaxed);
+        REMAINING_WAIT_TIMEOUT.store(0, Ordering::Relaxed);
+        let completed = leaked_test_fence(&REMAINING_WAIT_OPS, 2, 2);
+        // SAFETY: the scripted callback signals this live fence before returning.
+        unsafe {
+            assert_eq!(dma_fence_wait_timeout(completed, false, 11), 3);
+            assert!(dma_fence_is_signaled(completed));
+        }
+        assert_eq!(REMAINING_WAIT_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(REMAINING_WAIT_TIMEOUT.load(Ordering::Relaxed), 11);
+
+        ZERO_WAIT_CALLS.store(0, Ordering::Relaxed);
+        ZERO_WAIT_TIMEOUT.store(-1, Ordering::Relaxed);
+        let pending = leaked_test_fence(&ZERO_WAIT_OPS, 3, 3);
+        // SAFETY: the zero-timeout callback only records the requested budget.
+        unsafe { assert_eq!(dma_fence_wait_timeout(pending, false, 0), 0) };
+        assert_eq!(ZERO_WAIT_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(ZERO_WAIT_TIMEOUT.load(Ordering::Relaxed), 0);
+
+        ERROR_WAIT_CALLS.store(0, Ordering::Relaxed);
+        ERROR_WAIT_TIMEOUT.store(-1, Ordering::Relaxed);
+        let interrupted = leaked_test_fence(&ERROR_WAIT_OPS, 4, 4);
+        // SAFETY: the scripted callback returns -ERESTARTSYS without sleeping.
+        unsafe { assert_eq!(dma_fence_wait_timeout(interrupted, true, 7), -512) };
+        assert_eq!(ERROR_WAIT_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(ERROR_WAIT_TIMEOUT.load(Ordering::Relaxed), 7);
     }
 }

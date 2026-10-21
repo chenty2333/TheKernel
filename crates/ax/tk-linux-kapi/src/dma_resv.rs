@@ -6,7 +6,10 @@
 
 #![allow(unsafe_code)]
 
-use alloc::{alloc::{alloc, dealloc}, vec::Vec};
+use alloc::{
+    alloc::{alloc, dealloc},
+    vec::Vec,
+};
 use core::{
     ffi::{c_int, c_long, c_void},
     mem::size_of,
@@ -16,7 +19,10 @@ use core::{
 
 use crate::{
     config::{EINVAL, ENOMEM},
-    dma_fence::{dma_fence_context_alloc, dma_fence_get, dma_fence_is_signaled, dma_fence_put, dma_fence_wait_timeout},
+    dma_fence::{
+        dma_fence_context_alloc, dma_fence_get, dma_fence_is_signaled, dma_fence_put,
+        dma_fence_wait_timeout,
+    },
     dma_fence_array::dma_fence_array_create_owned,
     types::{DmaFence, DmaResv},
 };
@@ -141,12 +147,9 @@ pub unsafe fn dma_resv_add_fence_native(resv: *mut DmaResv, fence: *mut DmaFence
     // Completed fences no longer constrain a waiter. Reuse a completed slot
     // with the same usage instead of growing the reservation forever; pending
     // fences are never displaced.
-    let reusable = entries
-        .iter()
-        .position(|entry| {
-            entry.usage == usage
-                && unsafe { crate::dma_fence::fence_is_signaled_flag(entry.fence) }
-        });
+    let reusable = entries.iter().position(|entry| {
+        entry.usage == usage && unsafe { crate::dma_fence::fence_is_signaled_flag(entry.fence) }
+    });
     if let Some(index) = reusable {
         let old = entries[index].fence;
         dma_fence_get(fence);
@@ -281,20 +284,25 @@ pub unsafe extern "C" fn dma_resv_wait_timeout(
     assert!(!resv.is_null());
     let mut cursor = DmaResvIter::new(resv.cast(), usage as u32);
     let mut remaining = timeout;
+    // A zero-timeout probe still reports one jiffy when every fence is already
+    // complete; keep passing the original zero budget to pending fences so the
+    // probe cannot block.
+    let mut ret = if timeout != 0 { timeout } else { 1 };
     loop {
         let fence = unsafe { dma_resv_iter_next(&mut cursor) };
         if fence.is_null() {
             break;
         }
-        let left = unsafe { dma_fence_wait_timeout(fence, intr, remaining) };
-        if left == 0 {
-            unsafe { resv_iter_end(&mut cursor) };
-            return 0;
+        ret = unsafe { dma_fence_wait_timeout(fence, intr, remaining) };
+        if ret <= 0 {
+            break;
         }
-        remaining = left;
+        if timeout != 0 {
+            remaining = ret;
+        }
     }
     unsafe { resv_iter_end(&mut cursor) };
-    if remaining != 0 { remaining } else { 1 }
+    ret
 }
 
 /// Linux `dma_resv_get_singleton()`: one fence that stands for every fence at
@@ -348,12 +356,15 @@ pub unsafe extern "C" fn dma_resv_get_singleton(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use alloc::boxed::Box;
     use core::sync::atomic::AtomicUsize;
+
+    use super::*;
     use crate::{
         config::ENOENT,
-        dma_fence::{dma_fence_add_callback, dma_fence_init, dma_fence_is_signaled, dma_fence_signal},
+        dma_fence::{
+            dma_fence_add_callback, dma_fence_init, dma_fence_is_signaled, dma_fence_signal,
+        },
         locks::spin_lock_init,
         types::{DmaFenceCb, DmaFenceOps, Spinlock},
     };
@@ -377,6 +388,70 @@ mod tests {
         // SAFETY: the leaked fence and lock remain live, and TEST_OPS is static.
         unsafe { dma_fence_init(fence, ptr::addr_of!(TEST_OPS), lock, context, seqno) };
         fence as *mut DmaFence
+    }
+
+    static WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static WAIT_TIMEOUT_0: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
+    static WAIT_TIMEOUT_1: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
+
+    unsafe extern "C" fn scripted_wait(
+        fence: *mut DmaFence,
+        _intr: bool,
+        timeout: c_long,
+    ) -> c_long {
+        match WAIT_CALLS.fetch_add(1, Ordering::Relaxed) {
+            0 => WAIT_TIMEOUT_0.store(timeout, Ordering::Relaxed),
+            1 => WAIT_TIMEOUT_1.store(timeout, Ordering::Relaxed),
+            _ => {}
+        }
+        match unsafe { (*fence).seqno } {
+            1 => {
+                unsafe { dma_fence_signal(fence) };
+                7
+            }
+            2 => {
+                unsafe { dma_fence_signal(fence) };
+                3
+            }
+            3 => -512,
+            4 => 0,
+            _ => unreachable!("unexpected scripted reservation fence"),
+        }
+    }
+
+    static SCRIPTED_WAIT_OPS: DmaFenceOps = DmaFenceOps {
+        get_driver_name: None,
+        get_timeline_name: None,
+        enable_signaling: None,
+        signaled: None,
+        wait: Some(scripted_wait),
+        release: None,
+        set_deadline: None,
+    };
+
+    fn reset_wait_state() {
+        WAIT_CALLS.store(0, Ordering::Relaxed);
+        WAIT_TIMEOUT_0.store(-1, Ordering::Relaxed);
+        WAIT_TIMEOUT_1.store(-1, Ordering::Relaxed);
+    }
+
+    fn leaked_scripted_fence(context: u64, seqno: u64) -> *mut DmaFence {
+        // SAFETY: dma_fence_init initializes the C-layout record before use.
+        let fence = Box::leak(Box::new(unsafe { core::mem::zeroed::<DmaFence>() }));
+        let lock = Box::leak(Box::new(Spinlock::new()));
+        spin_lock_init(lock);
+        // SAFETY: the leaked fence and lock remain live, and the scripted ops
+        // table is static.
+        unsafe {
+            dma_fence_init(
+                fence,
+                ptr::addr_of!(SCRIPTED_WAIT_OPS),
+                lock,
+                context,
+                seqno,
+            )
+        };
+        fence
     }
 
     unsafe extern "C" fn completed(_: *mut DmaFence, _: *mut DmaFenceCb) {
@@ -448,7 +523,10 @@ mod tests {
             assert_eq!(dma_resv_iter_next(&mut cursor), replacement);
             assert!(dma_resv_iter_next(&mut cursor).is_null());
             resv_iter_end(&mut cursor);
-            assert_eq!(crate::memory::atomic_read(&(*completed).refcount.refcount.refs), 1);
+            assert_eq!(
+                crate::memory::atomic_read(&(*completed).refcount.refcount.refs),
+                1
+            );
             dma_resv_fini(&mut resv);
         }
     }
@@ -483,8 +561,14 @@ mod tests {
         // SAFETY: singleton is a newly created fence array whose member storage
         // remains owned by it after the temporary Vec was dropped.
         unsafe {
-            assert_eq!(crate::dma_fence_array::dma_fence_array_first(singleton), first);
-            assert_eq!(crate::dma_fence_array::dma_fence_array_next(singleton, 1), second);
+            assert_eq!(
+                crate::dma_fence_array::dma_fence_array_first(singleton),
+                first
+            );
+            assert_eq!(
+                crate::dma_fence_array::dma_fence_array_next(singleton, 1),
+                second
+            );
             dma_fence_put(singleton);
             dma_resv_fini(&mut resv);
         }
@@ -511,5 +595,105 @@ mod tests {
         assert!(singleton.is_null());
         // SAFETY: no sidecar allocation was created for the empty reservation.
         unsafe { dma_resv_fini(&mut resv) };
+    }
+
+    #[test]
+    fn reservation_wait_decrements_budget_and_stops_on_error() {
+        // SAFETY: all fences and reservations in this test are either leaked or
+        // initialized from writable storage, and every reservation is finalized.
+        unsafe {
+            let first = leaked_scripted_fence(31, 1);
+            let second = leaked_scripted_fence(32, 2);
+            let mut resv: DmaResv = core::mem::zeroed();
+            dma_resv_init(&mut resv);
+            dma_resv_add_fence_native(&mut resv, first, DMA_RESV_USAGE_KERNEL);
+            dma_resv_add_fence_native(&mut resv, second, DMA_RESV_USAGE_KERNEL);
+            reset_wait_state();
+            assert_eq!(
+                dma_resv_wait_timeout(
+                    (&mut resv as *mut DmaResv).cast(),
+                    DMA_RESV_USAGE_KERNEL as c_int,
+                    false,
+                    10,
+                ),
+                3
+            );
+            assert_eq!(WAIT_CALLS.load(Ordering::Relaxed), 2);
+            assert_eq!(WAIT_TIMEOUT_0.load(Ordering::Relaxed), 10);
+            assert_eq!(WAIT_TIMEOUT_1.load(Ordering::Relaxed), 7);
+            dma_resv_fini(&mut resv);
+            assert_eq!(
+                crate::memory::atomic_read(&(*first).refcount.refcount.refs),
+                1
+            );
+            assert_eq!(
+                crate::memory::atomic_read(&(*second).refcount.refcount.refs),
+                1
+            );
+
+            let interrupted = leaked_scripted_fence(33, 3);
+            let untouched = leaked_scripted_fence(34, 1);
+            dma_resv_init(&mut resv);
+            dma_resv_add_fence_native(&mut resv, interrupted, DMA_RESV_USAGE_KERNEL);
+            dma_resv_add_fence_native(&mut resv, untouched, DMA_RESV_USAGE_KERNEL);
+            reset_wait_state();
+            assert_eq!(
+                dma_resv_wait_timeout(
+                    (&mut resv as *mut DmaResv).cast(),
+                    DMA_RESV_USAGE_KERNEL as c_int,
+                    true,
+                    20,
+                ),
+                -512
+            );
+            assert_eq!(WAIT_CALLS.load(Ordering::Relaxed), 1);
+            assert_eq!(WAIT_TIMEOUT_0.load(Ordering::Relaxed), 20);
+            assert_eq!(WAIT_TIMEOUT_1.load(Ordering::Relaxed), -1);
+            // The interrupted reservation released its cursor reference and did
+            // not consume the untouched fence's budget.
+            assert_eq!(
+                crate::memory::atomic_read(&(*untouched).refcount.refcount.refs),
+                2
+            );
+            dma_resv_fini(&mut resv);
+            assert_eq!(
+                crate::memory::atomic_read(&(*untouched).refcount.refcount.refs),
+                1
+            );
+
+            let mut empty: DmaResv = core::mem::zeroed();
+            dma_resv_init(&mut empty);
+            reset_wait_state();
+            assert_eq!(
+                dma_resv_wait_timeout(
+                    (&mut empty as *mut DmaResv).cast(),
+                    DMA_RESV_USAGE_KERNEL as c_int,
+                    false,
+                    0,
+                ),
+                1
+            );
+            dma_resv_fini(&mut empty);
+
+            let complete = leaked_fence(35, 1);
+            let pending = leaked_scripted_fence(36, 4);
+            dma_fence_signal(complete);
+            dma_resv_init(&mut resv);
+            dma_resv_add_fence_native(&mut resv, complete, DMA_RESV_USAGE_KERNEL);
+            dma_resv_add_fence_native(&mut resv, pending, DMA_RESV_USAGE_KERNEL);
+            reset_wait_state();
+            assert_eq!(
+                dma_resv_wait_timeout(
+                    (&mut resv as *mut DmaResv).cast(),
+                    DMA_RESV_USAGE_KERNEL as c_int,
+                    false,
+                    0,
+                ),
+                0
+            );
+            assert_eq!(WAIT_CALLS.load(Ordering::Relaxed), 1);
+            assert_eq!(WAIT_TIMEOUT_0.load(Ordering::Relaxed), 0);
+            dma_resv_fini(&mut resv);
+        }
     }
 }
