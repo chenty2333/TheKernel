@@ -509,7 +509,8 @@ validate_checked_in() {
             grep -qx 'shell=desktop-shell.so' "$REPO_ROOT/config/graphics/overlay/q35-software-desktop/etc/weston/weston-desktop.ini"
             grep -qx 'watch=false' "$REPO_ROOT/config/graphics/overlay/q35-software-desktop/etc/weston/weston-desktop.ini"
             grep -qx 'q35-software-desktop' "$REPO_ROOT/config/graphics/overlay/q35-software-desktop/etc/thekernel-graphics-flavor"
-            grep -q '^/usr/local/bin/drm-uapi-oracle || { echo .*state=FAIL reason=drm_uapi_oracle' "$REPO_ROOT/config/graphics/overlay/q35-software-desktop/etc/init.d/S90q35-weston-smoke"
+            grep -q '^/usr/local/bin/drm-uapi-oracle [$]oracle_args || { echo .*state=FAIL reason=drm_uapi_oracle' "$REPO_ROOT/config/graphics/overlay/q35-software-desktop/etc/init.d/S90q35-weston-smoke"
+            grep -Fq 'oracle_args=--require-execbuf' "$REPO_ROOT/config/graphics/overlay/q35-software-desktop/etc/init.d/S90q35-weston-smoke"
             grep -q '^/usr/local/bin/evdev-uapi-oracle || { echo .*state=FAIL reason=evdev_uapi_oracle' "$REPO_ROOT/config/graphics/overlay/q35-software-desktop/etc/init.d/S90q35-weston-smoke"
             grep -Fq "Seat opened with backend 'seatd'" "$REPO_ROOT/config/graphics/overlay/q35-software-desktop/etc/init.d/S90q35-weston-smoke"
             [ -x "$REPO_ROOT/config/graphics/overlay/q35-software-desktop/etc/init.d/S75q35-virgl-kmscube" ]

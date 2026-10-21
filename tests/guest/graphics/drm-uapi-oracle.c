@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -101,6 +102,7 @@ static void abi_oracle(void) {
 }
 
 static int failures;
+static int require_lease;
 
 static void result(const char *kind, const char *state, int err) {
     if (strcmp(state, "FAIL") == 0) failures++;
@@ -241,6 +243,514 @@ static void ioctl_semantics(int fd)
     printf("TK_GRAPHICS kind=drm.ioctl_semantics state=OK\n");
 }
 
+#define TK_PLANE_TYPE_PRIMARY 1
+#define TK_PLANE_TYPE_CURSOR 2
+
+static int lease_ioctl_einval(int fd, unsigned long request, void *arg)
+{
+    errno = 0;
+    return ioctl(fd, request, arg) == -1 && errno == EINVAL;
+}
+
+static int query_plane_type(int fd, uint32_t plane_id, uint64_t *type)
+{
+    struct drm_mode_obj_get_properties query = {
+        .obj_id = plane_id,
+        .obj_type = DRM_MODE_OBJECT_PLANE,
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &query) != 0)
+        return -1;
+    if (query.count_props == 0) {
+        errno = ENODEV;
+        return -1;
+    }
+    uint32_t *props = calloc(query.count_props, sizeof(*props));
+    uint64_t *values = calloc(query.count_props, sizeof(*values));
+    if (!props || !values) {
+        free(props);
+        free(values);
+        errno = ENOMEM;
+        return -1;
+    }
+    query.props_ptr = (uintptr_t)props;
+    query.prop_values_ptr = (uintptr_t)values;
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &query) != 0) {
+        free(props);
+        free(values);
+        return -1;
+    }
+    for (uint32_t i = 0; i < query.count_props; i++) {
+        struct drm_mode_get_property prop = { .prop_id = props[i] };
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) != 0) {
+            free(props);
+            free(values);
+            return -1;
+        }
+        if (strcmp(prop.name, "type") == 0) {
+            *type = values[i];
+            free(props);
+            free(values);
+            return 0;
+        }
+    }
+    free(props);
+    free(values);
+    errno = ENODEV;
+    return -1;
+}
+
+static int create_lease(int fd, const uint32_t *objects, uint32_t count,
+                        uint32_t *lessee_id, int *lessee_fd)
+{
+    struct drm_mode_create_lease lease = {
+        .object_ids = (uintptr_t)objects,
+        .object_count = count,
+        .flags = O_CLOEXEC,
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_CREATE_LEASE, &lease) != 0)
+        return -1;
+    if ((int)lease.fd < 0) {
+        errno = EPROTO;
+        return -1;
+    }
+    *lessee_id = lease.lessee_id;
+    *lessee_fd = (int)lease.fd;
+    return 0;
+}
+
+static int get_lease_objects(int fd, uint32_t *objects, uint32_t *count)
+{
+    struct drm_mode_get_lease lease = {
+        .count_objects = *count,
+        .objects_ptr = (uintptr_t)objects,
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_GET_LEASE, &lease) != 0)
+        return -1;
+    *count = lease.count_objects;
+    return 0;
+}
+
+static int list_lessees(int fd, uint32_t *lessees, uint32_t *count)
+{
+    struct drm_mode_list_lessees list = {
+        .count_lessees = *count,
+        .lessees_ptr = (uintptr_t)lessees,
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_LIST_LESSEES, &list) != 0)
+        return -1;
+    *count = list.count_lessees;
+    return 0;
+}
+
+static int object_is_listed(const uint32_t *objects, uint32_t count, uint32_t id)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        if (objects[i] == id)
+            return 1;
+    }
+    return 0;
+}
+
+/* SETCRTC resolves the primary plane implicitly.  A legacy lease naming only
+ * the CRTC and connector must therefore pass this full scanout path, not just
+ * enumerate the plane in GET_LEASE. */
+static void lease_scanout(int fd, uint32_t crtc_id, uint32_t connector_id)
+{
+    struct drm_mode_get_connector connector = { .connector_id = connector_id };
+    struct drm_mode_modeinfo modes[16];
+    struct drm_mode_create_dumb dumb = { 0 };
+    struct drm_mode_fb_cmd fb = { 0 };
+    int enabled = 0;
+    int saved_errno = 0;
+    const char *stage = "getconnector";
+
+    if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &connector) != 0) {
+        result("drm.lease.scanout", "FAIL", errno);
+        return;
+    }
+    if (connector.count_modes == 0) {
+        printf("TK_GRAPHICS kind=drm.lease.scanout state=SKIP errno=%d reason=no_mode\n", ENODEV);
+        return;
+    }
+    if (connector.count_modes > 16) {
+        result("drm.lease.scanout", "FAIL", EOVERFLOW);
+        return;
+    }
+    stage = "getconnector_modes";
+    uint32_t count_modes = connector.count_modes;
+    connector.count_encoders = 0;
+    connector.encoders_ptr = 0;
+    connector.count_props = 0;
+    connector.props_ptr = 0;
+    connector.prop_values_ptr = 0;
+    memset(modes, 0, connector.count_modes * sizeof(*modes));
+    connector.modes_ptr = (uintptr_t)modes;
+    connector.count_modes = count_modes;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &connector) != 0) {
+        saved_errno = errno;
+        goto out;
+    }
+    if (connector.count_modes == 0 || modes[0].hdisplay == 0 || modes[0].vdisplay == 0) {
+        saved_errno = ENODEV;
+        goto out;
+    }
+
+    stage = "create_dumb";
+    dumb.width = modes[0].hdisplay;
+    dumb.height = modes[0].vdisplay;
+    dumb.bpp = 32;
+    if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) != 0) {
+        saved_errno = errno;
+        goto out;
+    }
+    stage = "addfb";
+    fb.width = dumb.width;
+    fb.height = dumb.height;
+    fb.pitch = dumb.pitch;
+    fb.bpp = 32;
+    fb.depth = 24;
+    fb.handle = dumb.handle;
+    if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fb) != 0) {
+        saved_errno = errno;
+        goto out;
+    }
+
+    stage = "setcrtc";
+    struct drm_mode_modeinfo mode = modes[0];
+    struct drm_mode_crtc enable = {
+        .set_connectors_ptr = (uintptr_t)&connector_id,
+        .count_connectors = 1,
+        .crtc_id = crtc_id,
+        .fb_id = fb.fb_id,
+        .mode_valid = 1,
+        .mode = mode,
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &enable) != 0) {
+        saved_errno = errno;
+        goto out;
+    }
+    enabled = 1;
+
+    stage = "getcrtc";
+    struct drm_mode_crtc observed = { .crtc_id = crtc_id };
+    if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &observed) != 0) {
+        saved_errno = errno;
+        goto out;
+    }
+    if (!observed.mode_valid || observed.fb_id != fb.fb_id) {
+        saved_errno = EPROTO;
+        goto out;
+    }
+
+    stage = "disable";
+    struct drm_mode_crtc disable = { .crtc_id = crtc_id };
+    if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &disable) != 0) {
+        saved_errno = errno;
+        goto out;
+    }
+    enabled = 0;
+    stage = "rmfb";
+    if (ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id) != 0) {
+        saved_errno = errno;
+        goto out;
+    }
+    fb.fb_id = 0;
+    stage = "destroy_dumb";
+    if (ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &(struct drm_mode_destroy_dumb){ .handle = dumb.handle }) != 0) {
+        saved_errno = errno;
+        goto out;
+    }
+    dumb.handle = 0;
+    printf("TK_GRAPHICS kind=drm.lease.scanout state=OK crtc=%u connector=%u mode=%ux%u\n",
+           crtc_id, connector_id, mode.hdisplay, mode.vdisplay);
+    return;
+
+out:
+    if (enabled) {
+        struct drm_mode_crtc disable = { .crtc_id = crtc_id };
+        (void)ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &disable);
+    }
+    if (fb.fb_id)
+        (void)ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
+    if (dumb.handle) {
+        struct drm_mode_destroy_dumb destroy = { .handle = dumb.handle };
+        (void)ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+    }
+    printf("TK_GRAPHICS kind=drm.lease.scanout state=FAIL errno=%d stage=%s\n",
+           saved_errno, stage);
+    failures++;
+    errno = saved_errno;
+}
+
+/* A plane-less or non-KMS card cannot exercise leases.  Keep the generic
+ * smoke capable of skipping, but let a graphics run require the full path so a
+ * broken lease implementation cannot hide behind a capability skip. */
+static void lease_skip(const char *reason, int error)
+{
+    printf("TK_GRAPHICS kind=drm.lease state=%s errno=%d reason=%s\n",
+           require_lease ? "FAIL" : "SKIP", error, reason);
+    if (require_lease)
+        failures++;
+}
+
+static void lease_semantics(int fd)
+{
+    /* A normal graphics smoke may run after a compositor has taken DRM master,
+     * so leases are only exercised by an explicit lessor run. */
+    if (!require_lease) {
+        printf("TK_GRAPHICS kind=drm.lease state=SKIP errno=0 reason=requires_lessor\n");
+        return;
+    }
+
+    struct drm_mode_card_res resources = { 0 };
+    uint32_t crtcs[16];
+    uint32_t connectors[16];
+    uint32_t planes[32];
+    struct drm_mode_get_plane_res plane_resources = { 0 };
+    uint32_t primary = 0;
+    uint32_t cursor = 0;
+    uint32_t lessee_id = 0;
+    int lessee_fd = -1;
+    struct drm_set_client_cap cap = {
+        .capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES,
+        .value = 1,
+    };
+
+    resources.count_crtcs = 16;
+    resources.crtc_id_ptr = (uintptr_t)crtcs;
+    resources.count_connectors = 16;
+    resources.connector_id_ptr = (uintptr_t)connectors;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &resources) != 0) {
+        result("drm.lease.resources", "FAIL", errno);
+        return;
+    }
+    if (resources.count_crtcs == 0 || resources.count_connectors == 0) {
+        lease_skip("no_kms_resources", ENODEV);
+        return;
+    }
+    if (resources.count_crtcs > 16 || resources.count_connectors > 16) {
+        result("drm.lease.resources", "FAIL", EOVERFLOW);
+        return;
+    }
+
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap) != 0) {
+        result("drm.lease.universal_cap", "FAIL", errno);
+        return;
+    }
+
+    plane_resources.count_planes = 32;
+    plane_resources.plane_id_ptr = (uintptr_t)planes;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &plane_resources) != 0) {
+        result("drm.lease.planes", "FAIL", errno);
+        return;
+    }
+    if (plane_resources.count_planes == 0) {
+        lease_skip("no_planes", ENODEV);
+        return;
+    }
+    if (plane_resources.count_planes > 32) {
+        result("drm.lease.planes", "FAIL", EOVERFLOW);
+        return;
+    }
+    for (uint32_t i = 0; i < plane_resources.count_planes; i++) {
+        uint64_t type = 0;
+        if (query_plane_type(fd, planes[i], &type) != 0) {
+            lease_skip("no_plane_type", errno ? errno : ENODEV);
+            return;
+        }
+        if (type == TK_PLANE_TYPE_PRIMARY && primary == 0)
+            primary = planes[i];
+        else if (type == TK_PLANE_TYPE_CURSOR && cursor == 0)
+            cursor = planes[i];
+    }
+    if (primary == 0) {
+        lease_skip("no_primary_plane", ENODEV);
+        return;
+    }
+
+    cap.value = 0;
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap) != 0) {
+        result("drm.lease.legacy_cap", "FAIL", errno);
+        return;
+    }
+
+    struct drm_mode_list_lessees bad_list = { .pad = 1 };
+    if (!lease_ioctl_einval(fd, DRM_IOCTL_MODE_LIST_LESSEES, &bad_list)) {
+        result("drm.lease.list_padding", "FAIL", EINVAL);
+        return;
+    }
+
+    uint32_t legacy_objects[2] = { crtcs[0], connectors[0] };
+    if (create_lease(fd, legacy_objects, 2, &lessee_id, &lessee_fd) != 0) {
+        result("drm.lease.legacy_create", "FAIL", errno);
+        goto out;
+    }
+
+    uint32_t leased[8];
+    uint32_t leased_count = 0;
+    if (get_lease_objects(lessee_fd, NULL, &leased_count) != 0 ||
+        leased_count < 3 || leased_count > 8) {
+        result("drm.lease.legacy_count", "FAIL", errno ? errno : EPROTO);
+        goto out;
+    }
+    leased_count = 8;
+    if (get_lease_objects(lessee_fd, leased, &leased_count) != 0) {
+        result("drm.lease.legacy_get", "FAIL", errno);
+        goto out;
+    }
+    uint32_t expected_legacy = 3 + (cursor != 0 ? 1 : 0);
+    if (leased_count != expected_legacy ||
+        !object_is_listed(leased, leased_count, crtcs[0]) ||
+        !object_is_listed(leased, leased_count, connectors[0]) ||
+        !object_is_listed(leased, leased_count, primary) ||
+        (cursor != 0 && !object_is_listed(leased, leased_count, cursor))) {
+        result("drm.lease.legacy_implicit_planes", "FAIL", EPROTO);
+        goto out;
+    }
+
+    uint32_t listed[8];
+    uint32_t listed_count = 0;
+    if (list_lessees(fd, NULL, &listed_count) != 0 || listed_count != 1) {
+        result("drm.lease.list_count", "FAIL", errno ? errno : EPROTO);
+        goto out;
+    }
+    listed_count = 8;
+    if (list_lessees(fd, listed, &listed_count) != 0 ||
+        listed_count != 1 || listed[0] != lessee_id) {
+        result("drm.lease.list_id", "FAIL", errno ? errno : EPROTO);
+        goto out;
+    }
+
+    struct drm_mode_get_lease bad_get = { .pad = 1 };
+    if (!lease_ioctl_einval(lessee_fd, DRM_IOCTL_MODE_GET_LEASE, &bad_get)) {
+        result("drm.lease.get_padding", "FAIL", EINVAL);
+        goto out;
+    }
+
+    lease_scanout(lessee_fd, crtcs[0], connectors[0]);
+    close(lessee_fd);
+    lessee_fd = -1;
+
+    listed_count = 0;
+    if (list_lessees(fd, NULL, &listed_count) != 0 || listed_count != 0) {
+        result("drm.lease.legacy_close", "FAIL", errno ? errno : EPROTO);
+        goto out;
+    }
+
+    cap.value = 1;
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap) != 0) {
+        result("drm.lease.universal_cap", "FAIL", errno);
+        goto out;
+    }
+
+    uint32_t missing_plane[2] = { crtcs[0], connectors[0] };
+    if (create_lease(fd, missing_plane, 2, &lessee_id, &lessee_fd) != -1 ||
+        errno != EINVAL) {
+        result("drm.lease.universal_requires_plane", "FAIL",
+               errno ? errno : EINVAL);
+        goto out;
+    }
+
+    listed_count = 0;
+    if (list_lessees(fd, NULL, &listed_count) != 0 || listed_count != 0) {
+        result("drm.lease.universal_rejected_published", "FAIL",
+               errno ? errno : EPROTO);
+        goto out;
+    }
+
+    uint32_t duplicate[4] = { crtcs[0], connectors[0], planes[0], planes[0] };
+    if (create_lease(fd, duplicate, 4, &lessee_id, &lessee_fd) != -1 ||
+        errno != ENOSPC) {
+        result("drm.lease.duplicate", "FAIL", errno ? errno : ENOSPC);
+        goto out;
+    }
+
+    listed_count = 0;
+    if (list_lessees(fd, NULL, &listed_count) != 0 || listed_count != 0) {
+        result("drm.lease.duplicate_published", "FAIL",
+               errno ? errno : EPROTO);
+        goto out;
+    }
+
+    uint32_t explicit_objects[3] = { crtcs[0], connectors[0], planes[0] };
+    if (create_lease(fd, explicit_objects, 3, &lessee_id, &lessee_fd) != 0) {
+        result("drm.lease.retry_after_duplicate", "FAIL", errno);
+        goto out;
+    }
+    leased_count = 0;
+    if (get_lease_objects(lessee_fd, NULL, &leased_count) != 0 ||
+        leased_count != 3) {
+        result("drm.lease.universal_get", "FAIL", errno ? errno : EPROTO);
+        goto out;
+    }
+    leased_count = 8;
+    if (get_lease_objects(lessee_fd, leased, &leased_count) != 0 ||
+        leased_count != 3 ||
+        !object_is_listed(leased, leased_count, crtcs[0]) ||
+        !object_is_listed(leased, leased_count, connectors[0]) ||
+        !object_is_listed(leased, leased_count, planes[0])) {
+        result("drm.lease.universal_objects", "FAIL", errno ? errno : EPROTO);
+        goto out;
+    }
+
+    /* The open lessee already owns these objects, so Linux rejects a second
+     * lease before it reaches the duplicate-IDR check.  The ENOSPC rollback is
+     * covered above; this checks that a conflict cannot replace the live lease. */
+    uint32_t duplicate_explicit[4] = { crtcs[0], connectors[0], planes[0], planes[0] };
+    if (create_lease(fd, duplicate_explicit, 4, &lessee_id, &lessee_fd) != -1 ||
+        errno != EACCES) {
+        result("drm.lease.duplicate_explicit", "FAIL", errno ? errno : EACCES);
+        goto out;
+    }
+    listed_count = 0;
+    if (list_lessees(fd, NULL, &listed_count) != 0 || listed_count != 1) {
+        result("drm.lease.duplicate_explicit_published", "FAIL",
+               errno ? errno : EPROTO);
+        goto out;
+    }
+    listed_count = 8;
+    if (list_lessees(fd, listed, &listed_count) != 0 ||
+        listed_count != 1 || listed[0] != lessee_id) {
+        result("drm.lease.duplicate_explicit_identity", "FAIL",
+               errno ? errno : EPROTO);
+        goto out;
+    }
+
+    close(lessee_fd);
+    lessee_fd = -1;
+    if (create_lease(fd, explicit_objects, 3, &lessee_id, &lessee_fd) != 0) {
+        result("drm.lease.retry_after_explicit_duplicate", "FAIL", errno);
+        goto out;
+    }
+    close(lessee_fd);
+    lessee_fd = -1;
+
+    if (create_lease(fd, NULL, 0, &lessee_id, &lessee_fd) != 0) {
+        result("drm.lease.empty", "FAIL", errno);
+        goto out;
+    }
+    close(lessee_fd);
+    lessee_fd = -1;
+
+    cap.value = 0;
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap) != 0) {
+        result("drm.lease.legacy_restore", "FAIL", errno);
+        goto out;
+    }
+    lessee_id = 0;
+    if (create_lease(fd, legacy_objects, 2, &lessee_id, &lessee_fd) != 0) {
+        result("drm.lease.legacy_retry", "FAIL", errno);
+        goto out;
+    }
+    close(lessee_fd);
+    lessee_fd = -1;
+
+    printf("TK_GRAPHICS kind=drm.lease state=OK legacy_implicit=1 universal_explicit=1 duplicate_enospc=1 padding_einval=1 retry=1\n");
+out:
+    if (lessee_fd >= 0)
+        close(lessee_fd);
+}
+
 /* Exercise the VirtGPU input-fence paths with a real pending fence.  Six
  * 16 MiB transfers are queued first, then an EXECBUFFER output fence is
  * created behind them, so the input wait remains pending while the timer
@@ -249,6 +759,8 @@ static void ioctl_semantics(int fd)
 static volatile sig_atomic_t alarm_count;
 static volatile sig_atomic_t alarm_in_call;
 static volatile sig_atomic_t alarm_restart;
+static volatile sig_atomic_t alarm_watchdog;
+static int require_execbuf;
 
 static void alarm_handler(int sig)
 {
@@ -261,6 +773,7 @@ static void alarm_handler(int sig)
      * EINTR and the caller can report a bounded failure. */
     if (alarm_restart && alarm_count >= 5000) {
         struct sigaction sa;
+        alarm_watchdog = 1;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = alarm_handler;
         sigemptyset(&sa.sa_mask);
@@ -334,75 +847,141 @@ static int virtgpu_queue_transfer(int fd, uint32_t handle)
     return ioctl(fd, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, &transfer);
 }
 
-/* 1: expected restart behavior observed, 0: no interruptible attempt, -1: setup unavailable. */
+static void execbuf_case_failure(const char *stage, int attempt, int ret,
+                                 int error, int queued, int signals,
+                                 long elapsed)
+{
+    printf("TK_GRAPHICS kind=drm.execbuf_eintr.case state=FAIL stage=%s attempt=%d ret=%d errno=%d queued=%d signals=%d elapsed_ms=%ld\n",
+           stage, attempt, ret, error, queued, signals, elapsed);
+}
+
+/* 1: expected restart behavior observed, 0: no valid wait/signal window,
+ * -1: setup failed or the kernel reset/aborted the wait incorrectly. */
 static int virtgpu_input_interrupt_case(int fd, int sync_file, int restart,
                                         uint32_t handle)
 {
-    for (int attempt = 0; attempt < 8; attempt++) {
+    /* A short fence can complete before the timer is delivered; retry only
+     * while no signal landed during a wait, and never retry a real EINTR. */
+    for (int attempt = 0; attempt < 32; attempt++) {
+        const char *case_stage = "syncobj_create";
         int out_fd = -1;
+        int ret = -2;
+        int saved_errno = 0;
+        int timer_armed = 0;
+        int signals = 0;
+        int queued = 0;
+        int watchdog = 0;
+        long elapsed = 0;
         uint32_t syncobj = 0;
         struct drm_syncobj_create create = { .flags = 0 };
         struct drm_syncobj_handle import = { .handle = 0, .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, .fd = -1 };
         struct drm_syncobj_destroy destroy = { 0 };
 
-        if (!sync_file && ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &create) != 0)
-            return -1;
-        int queued = 0;
+        if (!sync_file && ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &create) != 0) {
+            saved_errno = errno;
+            goto attempt_cleanup;
+        }
+        case_stage = "queue_transfers";
         for (int i = 0; i < 6; i++) {
             if (virtgpu_queue_transfer(fd, handle) != 0)
                 break;
             queued++;
         }
-        if (queued != 6 || virtgpu_exec_out_fence(fd, &out_fd) != 0)
-            return -1;
+        if (queued != 6) {
+            saved_errno = errno ? errno : EIO;
+            goto attempt_cleanup;
+        }
+        case_stage = "out_fence";
+        if (virtgpu_exec_out_fence(fd, &out_fd) != 0) {
+            saved_errno = errno;
+            goto attempt_cleanup;
+        }
+        if (out_fd < 0) {
+            saved_errno = EBADF;
+            goto attempt_cleanup;
+        }
         if (!sync_file) {
+            case_stage = "syncobj_import";
             import.handle = create.handle;
             import.fd = out_fd;
             if (ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &import) != 0) {
-                destroy.handle = create.handle;
-                (void)ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
-                close(out_fd);
-                return -1;
+                saved_errno = errno;
+                goto attempt_cleanup;
             }
             syncobj = import.handle;
         }
 
         alarm_count = 0;
+        alarm_watchdog = 0;
         alarm_in_call = 1;
         struct itimerval timer;
         memset(&timer, 0, sizeof(timer));
         timer.it_value.tv_usec = 100;
         timer.it_interval.tv_usec = 100;
         long start = monotonic_milliseconds();
-        (void)setitimer(ITIMER_REAL, &timer, NULL);
-        int ret = virtgpu_exec_input(fd, sync_file ? out_fd : -1, syncobj);
-        int saved_errno = errno;
-        long elapsed = monotonic_milliseconds() - start;
-        memset(&timer, 0, sizeof(timer));
-        (void)setitimer(ITIMER_REAL, &timer, NULL);
-        alarm_in_call = 0;
-        int signals = alarm_count;
+        if (setitimer(ITIMER_REAL, &timer, NULL) != 0) {
+            saved_errno = errno;
+            alarm_in_call = 0;
+            goto attempt_cleanup;
+        }
+        timer_armed = 1;
+        case_stage = "execbuf_wait";
+        errno = 0;
+        ret = virtgpu_exec_input(fd, sync_file ? out_fd : -1, syncobj);
+        saved_errno = errno;
+        elapsed = monotonic_milliseconds() - start;
+        signals = alarm_count;
+        watchdog = alarm_watchdog;
 
-        if (!sync_file) {
-            destroy.handle = syncobj;
+attempt_cleanup:
+        if (timer_armed) {
+            memset(&timer, 0, sizeof(timer));
+            (void)setitimer(ITIMER_REAL, &timer, NULL);
+        }
+        alarm_in_call = 0;
+        if (!sync_file && create.handle != 0) {
+            destroy.handle = create.handle;
             (void)ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
         }
-        close(out_fd);
+        if (out_fd >= 0)
+            close(out_fd);
+        errno = saved_errno;
 
+        if (ret == -2) {
+            if (saved_errno == EAGAIN)
+                continue;
+            execbuf_case_failure(case_stage, attempt, ret, saved_errno, queued,
+                                 signals, elapsed);
+            return -1;
+        }
+        if (saved_errno == EAGAIN)
+            continue;
+        if (watchdog) {
+            execbuf_case_failure(case_stage, attempt, ret, ETIMEDOUT, queued,
+                                 signals, elapsed);
+            errno = ETIMEDOUT;
+            return -1;
+        }
         if (!restart) {
             if (ret < 0 && saved_errno == EINTR && signals > 0)
                 return 1;
             if (ret >= 0)
                 continue;
+            execbuf_case_failure(case_stage, attempt, ret, saved_errno, queued,
+                                 signals, elapsed);
             return -1;
         }
-        if (ret == 0 && signals >= 1 && elapsed >= 1)
-            return 1;
-        if (ret == 0)
+        if (ret == 0) {
+            if (signals >= 1 && elapsed >= 1)
+                return 1;
+            /* The signal landed before the execbuf entered its wait, or the
+             * fence completed immediately.  That is not a restart result;
+             * retry only to obtain a real pending-wait window. */
             continue;
-        if (saved_errno == EINTR)
-            continue;
-        errno = saved_errno;
+        }
+        /* SA_RESTART must not surface EINTR or any other kernel reset. */
+        execbuf_case_failure(case_stage, attempt, ret, saved_errno, queued, signals,
+                             elapsed);
         return -1;
     }
     return 0;
@@ -456,13 +1035,28 @@ static void execbuf_interrupt(int fd)
     };
     uint32_t bo = 0;
     if (ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &params) != 0 || features == 0) {
-        printf("TK_GRAPHICS kind=drm.execbuf_eintr state=SKIP errno=%d stage=getparam features=%llu\n",
-               errno, (unsigned long long)features);
+        int err = errno ? errno : ENODEV;
+        if (require_execbuf) {
+            printf("TK_GRAPHICS kind=drm.execbuf_eintr state=FAIL errno=%d stage=getparam features=%llu\n",
+                   err, (unsigned long long)features);
+            failures++;
+        } else {
+            printf("TK_GRAPHICS kind=drm.execbuf_eintr state=SKIP errno=%d stage=getparam features=%llu\n",
+                   err, (unsigned long long)features);
+        }
         return;
     }
     if (create_render_resource(fd, &bo) != 0) {
-        printf("TK_GRAPHICS kind=drm.execbuf_eintr state=SKIP errno=%d stage=%s\n",
-               errno, resource_stage ? resource_stage : "?");
+        int err = errno ? errno : ENODEV;
+        const char *stage = resource_stage ? resource_stage : "?";
+        if (require_execbuf) {
+            printf("TK_GRAPHICS kind=drm.execbuf_eintr state=FAIL errno=%d stage=%s\n",
+                   err, stage);
+            failures++;
+        } else {
+            printf("TK_GRAPHICS kind=drm.execbuf_eintr state=SKIP errno=%d stage=%s\n",
+                   err, stage);
+        }
         return;
     }
     if (install_alarm_handler(0) != 0) {
@@ -668,7 +1262,16 @@ out:
 
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--dma-buf-sync") == 0) return dma_buf_sync();
-    if (argc != 1) { fputs("usage: drm-uapi-oracle [--dma-buf-sync]\n", stderr); return 2; }
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--require-execbuf") == 0)
+            require_execbuf = 1;
+        else if (strcmp(argv[i], "--require-lease") == 0)
+            require_lease = 1;
+        else {
+            fputs("usage: drm-uapi-oracle [--dma-buf-sync | [--require-execbuf] [--require-lease]]\n", stderr);
+            return 2;
+        }
+    }
 
     char path[64];
     abi_oracle();
@@ -676,9 +1279,10 @@ int main(int argc, char **argv) {
            sizeof(struct drm_mode_card_res), sizeof(struct drm_mode_create_dumb), sizeof(struct drm_mode_map_dumb), sizeof(struct drm_gem_close), sizeof(struct drm_mode_crtc_page_flip), sizeof(struct drm_event), sizeof(struct drm_event_vblank),
            (unsigned long)DRM_IOCTL_MODE_GETRESOURCES, (unsigned long)DRM_IOCTL_MODE_CREATE_DUMB, (unsigned long)DRM_IOCTL_MODE_MAP_DUMB, (unsigned long)DRM_IOCTL_MODE_DESTROY_DUMB, (unsigned long)DRM_IOCTL_GEM_CLOSE, (unsigned long)DRM_IOCTL_MODE_PAGE_FLIP);
     int card = open_drm("card", 0, 15, path, sizeof(path));
-    if (card < 0) result("drm.card", "SKIP", errno); else { printf("TK_GRAPHICS kind=drm.card state=OK node=card\n"); resources(card); dumb_lifetime(card); ioctl_semantics(card); }
+    if (card < 0) result("drm.card", "SKIP", errno); else { printf("TK_GRAPHICS kind=drm.card state=OK node=card\n"); resources(card); dumb_lifetime(card); ioctl_semantics(card); lease_semantics(card); }
     int render = open_drm("renderD", 128, 143, path, sizeof(path));
-    if (render < 0) result("drm.render", "SKIP", errno); else { printf("TK_GRAPHICS kind=drm.render state=OK node=render\n"); execbuf_interrupt(render); close(render); }
+    if (render < 0) result("drm.render", require_execbuf ? "FAIL" : "SKIP", errno);
+    else { printf("TK_GRAPHICS kind=drm.render state=OK node=render\n"); execbuf_interrupt(render); close(render); }
     if (card >= 0) close(card);
     return failures == 0 ? 0 : 1;
 }
