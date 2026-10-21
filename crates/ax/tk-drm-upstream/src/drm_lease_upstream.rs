@@ -8,8 +8,10 @@
 
 #![allow(non_snake_case, dead_code, unsafe_code)]
 
-use core::ffi::{c_int, c_void};
-use core::sync::atomic::Ordering;
+use core::{
+    ffi::{c_int, c_void},
+    sync::atomic::Ordering,
+};
 
 #[cfg(not(test))]
 use tk_linux_kapi::mutex::{mutex_lock, mutex_unlock};
@@ -341,10 +343,11 @@ unsafe fn validate_lease(
     _dev: *mut DrmDevice,
     object_count: i32,
     objects: *mut *mut DrmModeObject,
-    _universal_planes: bool,
+    universal_planes: bool,
 ) -> i32 {
     let mut has_crtc = false;
     let mut has_connector = false;
+    let mut has_plane = false;
 
     for i in 0..object_count as usize {
         let obj = unsafe { *objects.add(i) };
@@ -354,17 +357,34 @@ unsafe fn validate_lease(
         match unsafe { (*obj).r#type } {
             DRM_MODE_OBJECT_CRTC => has_crtc = true,
             DRM_MODE_OBJECT_CONNECTOR => has_connector = true,
-            DRM_MODE_OBJECT_PLANE => {}
+            DRM_MODE_OBJECT_PLANE => has_plane = true,
             _ => return -EINVAL,
         }
     }
     if object_count > 0 && (!has_crtc || !has_connector) {
         return -EINVAL;
     }
+    if object_count > 0 && universal_planes && !has_plane {
+        return -EINVAL;
+    }
     0
 }
 
 // upstream: drivers/gpu/drm/drm_lease.c fill_object_idr()
+unsafe fn insert_lease_object(leases: *mut Idr, object_id: u32) -> i32 {
+    if object_id >= i32::MAX as u32 {
+        return -EINVAL;
+    }
+    unsafe {
+        idr_alloc(
+            leases,
+            core::ptr::addr_of_mut!(DRM_LEASE_IDR_OBJECT).cast(),
+            object_id as i32,
+            object_id as i32 + 1,
+        )
+    }
+}
+
 unsafe fn fill_object_idr(
     dev: *mut DrmDevice,
     lessor_priv: *mut DrmFile,
@@ -376,64 +396,73 @@ unsafe fn fill_object_idr(
     unsafe {
         let mut objects: alloc::vec::Vec<*mut DrmModeObject> =
             alloc::vec::Vec::with_capacity(object_count);
-        for o in 0..object_count {
-            let object_id = *object_ids.add(o);
-            let obj = drm_mode_object_find(dev, lessor_priv, object_id, 0);
-            if obj.is_null() {
-                for &done_obj in &objects {
-                    if !done_obj.is_null() {
-                        drm_mode_object_put(done_obj);
-                    }
-                }
-                return -ENOENT;
-            }
-            if !_drm_lease_held_master(lessor, object_id as i32)
-                || _drm_has_leased(lessor, object_id as i32)
-            {
-                drm_mode_object_put(obj);
-                for &done_obj in &objects {
-                    if !done_obj.is_null() {
-                        drm_mode_object_put(done_obj);
-                    }
-                }
-                return -EACCES;
-            }
-            objects.push(obj);
-        }
+        // Linux snapshots universal_planes once so validation and implicit
+        // plane expansion observe the same client capability.
+        let universal_planes = (*lessor_priv).universal_planes.load(Ordering::Relaxed);
 
-        let ret = validate_lease(
-            dev,
-            object_count as i32,
-            objects.as_mut_ptr(),
-            (*lessor_priv).universal_planes.load(Ordering::Relaxed),
-        );
-        if ret != 0 {
-            for &done_obj in &objects {
-                drm_mode_object_put(done_obj);
-            }
-            return ret;
-        }
+        let ret = (|| -> i32 {
+            for o in 0..object_count {
+                let obj = drm_mode_object_find(dev, lessor_priv, *object_ids.add(o), 0);
+                if obj.is_null() {
+                    return -ENOENT;
+                }
+                objects.push(obj);
 
-        for (o, &_obj) in objects.iter().enumerate() {
-            let object_id = *object_ids.add(o);
-            let ret = idr_alloc(
-                leases,
-                core::ptr::addr_of_mut!(DRM_LEASE_IDR_OBJECT).cast(),
-                object_id as i32,
-                object_id as i32 + 1,
+                let object_id = (*obj).id;
+                if !_drm_lease_held_master(lessor, object_id as i32)
+                    || _drm_has_leased(lessor, object_id as i32)
+                {
+                    return -EACCES;
+                }
+            }
+
+            let ret = validate_lease(
+                dev,
+                object_count as i32,
+                objects.as_mut_ptr(),
+                universal_planes,
             );
-            if ret < 0 {
-                for &done_obj in &objects {
-                    drm_mode_object_put(done_obj);
-                }
+            if ret != 0 {
                 return ret;
             }
-        }
 
-        for &done_obj in &objects {
-            drm_mode_object_put(done_obj);
+            for &obj in &objects {
+                let object_id = (*obj).id;
+                let ret = insert_lease_object(leases, object_id);
+                if ret < 0 {
+                    return ret;
+                }
+
+                // Legacy clients receive the primary and optional cursor plane
+                // that belong to each leased CRTC. Universal-plane clients must
+                // name every plane explicitly.
+                if (*obj).r#type == DRM_MODE_OBJECT_CRTC && !universal_planes {
+                    let crtc = obj
+                        .cast::<u8>()
+                        .sub(core::mem::offset_of!(DrmCrtc, base))
+                        .cast::<DrmCrtc>();
+                    if (*crtc).primary.is_null() {
+                        return -EINVAL;
+                    }
+                    let ret = insert_lease_object(leases, (*(*crtc).primary).base.id);
+                    if ret < 0 {
+                        return ret;
+                    }
+                    if !(*crtc).cursor.is_null() {
+                        let ret = insert_lease_object(leases, (*(*crtc).cursor).base.id);
+                        if ret < 0 {
+                            return ret;
+                        }
+                    }
+                }
+            }
+            0
+        })();
+
+        for &obj in &objects {
+            drm_mode_object_put(obj);
         }
-        0
+        ret
     }
 }
 
@@ -551,6 +580,9 @@ pub unsafe extern "C" fn drm_mode_list_lessees_ioctl(
 ) -> i32 {
     let arg = data.cast::<DrmModeListLessees>();
     unsafe {
+        if (*arg).pad != 0 {
+            return -EINVAL;
+        }
         if !drm_core_check_feature(dev, DRIVER_MODESET) {
             return -EOPNOTSUPP;
         }
@@ -590,7 +622,9 @@ pub unsafe extern "C" fn drm_mode_list_lessees_ioctl(
             }
             cur = (*cur).next;
         }
-        (*arg).count_lessees = count;
+        if ret == 0 {
+            (*arg).count_lessees = count;
+        }
         mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
 
         drm_master_put(core::ptr::addr_of_mut!(lessor));
@@ -607,6 +641,9 @@ pub unsafe extern "C" fn drm_mode_get_lease_ioctl(
 ) -> i32 {
     let arg = data.cast::<DrmModeGetLease>();
     unsafe {
+        if (*arg).pad != 0 {
+            return -EINVAL;
+        }
         if !drm_core_check_feature(dev, DRIVER_MODESET) {
             return -EOPNOTSUPP;
         }
@@ -649,7 +686,9 @@ pub unsafe extern "C" fn drm_mode_get_lease_ioctl(
             next += 1;
         }
 
-        (*arg).count_objects = count;
+        if ret == 0 {
+            (*arg).count_objects = count;
+        }
         mutex_unlock(core::ptr::addr_of_mut!((*dev).mode_config.idr_mutex));
         drm_master_put(core::ptr::addr_of_mut!(lessee));
         ret
@@ -718,6 +757,85 @@ mod tests {
 
             drm_file_free(file_priv);
             drm_dev_put(dev);
+        }
+    }
+
+    #[test]
+    fn lease_validation_requires_explicit_plane_for_universal_clients() {
+        unsafe {
+            let mut crtc: DrmModeObject = core::mem::zeroed();
+            let mut connector: DrmModeObject = core::mem::zeroed();
+            let mut plane: DrmModeObject = core::mem::zeroed();
+            crtc.r#type = DRM_MODE_OBJECT_CRTC;
+            connector.r#type = DRM_MODE_OBJECT_CONNECTOR;
+            plane.r#type = DRM_MODE_OBJECT_PLANE;
+
+            let mut legacy = [
+                &mut crtc as *mut DrmModeObject,
+                &mut connector as *mut DrmModeObject,
+            ];
+            assert_eq!(
+                validate_lease(core::ptr::null_mut(), 2, legacy.as_mut_ptr(), false),
+                0
+            );
+            assert_eq!(
+                validate_lease(core::ptr::null_mut(), 2, legacy.as_mut_ptr(), true),
+                -EINVAL
+            );
+
+            let mut universal = [
+                &mut crtc as *mut DrmModeObject,
+                &mut connector as *mut DrmModeObject,
+                &mut plane as *mut DrmModeObject,
+            ];
+            assert_eq!(
+                validate_lease(core::ptr::null_mut(), 3, universal.as_mut_ptr(), true),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_lease_object_reports_enospc_without_publishing_state() {
+        unsafe {
+            let mut leases: Idr = core::mem::zeroed();
+            idr_init(core::ptr::addr_of_mut!(leases));
+            assert_eq!(insert_lease_object(core::ptr::addr_of_mut!(leases), 42), 42);
+            assert_eq!(
+                insert_lease_object(core::ptr::addr_of_mut!(leases), 42),
+                -tk_linux_kapi::config::ENOSPC
+            );
+            assert_eq!(
+                insert_lease_object(core::ptr::addr_of_mut!(leases), u32::MAX),
+                -EINVAL
+            );
+            idr_destroy(core::ptr::addr_of_mut!(leases));
+        }
+    }
+
+    #[test]
+    fn lease_queries_reject_padding_before_device_access() {
+        unsafe {
+            let mut list: DrmModeListLessees = core::mem::zeroed();
+            let mut get: DrmModeGetLease = core::mem::zeroed();
+            list.pad = 1;
+            get.pad = 1;
+            assert_eq!(
+                drm_mode_list_lessees_ioctl(
+                    core::ptr::null_mut(),
+                    core::ptr::addr_of_mut!(list).cast(),
+                    core::ptr::null_mut(),
+                ),
+                -EINVAL
+            );
+            assert_eq!(
+                drm_mode_get_lease_ioctl(
+                    core::ptr::null_mut(),
+                    core::ptr::addr_of_mut!(get).cast(),
+                    core::ptr::null_mut(),
+                ),
+                -EINVAL
+            );
         }
     }
 }
