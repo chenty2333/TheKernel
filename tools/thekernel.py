@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 from tools import product_boot, product_build, product_graphics, product_state, product_suites
 from tools.product_state import MACHINE_PROFILES, TOOL_PAYLOADS, ProductError
 from tools.qemu_runner import ProcessError, RunnerError
+from tools.qemu_runner.kernel_benchmark import BENCHMARK_SUITES
 from tools.qemu_runner.profiles import BENCHMARK_FAULTS, BENCHMARK_PROFILES, GRAPHICS_PROFILES
 from tools.verification import verify_cmd
 
@@ -177,9 +178,9 @@ def add_graphics_smoke_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def add_graphics_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
+def add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
     add_variant_arguments(parser, profiles=False)
-    parser.add_argument("--rootfs", help="q35-graphics-benchmark rootfs.ext2")
+    parser.add_argument("--rootfs", help="prepared shell rootfs image (or q35-graphics-benchmark image for graphics)")
     parser.add_argument("--accel", choices=("kvm",), default="kvm")
     parser.add_argument("--timeout", type=positive_timeout, default=1800.0)
     parser.add_argument("--fault", choices=tuple(sorted(BENCHMARK_FAULTS)))
@@ -195,6 +196,8 @@ def add_graphics_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
 def test_cmd(args: argparse.Namespace) -> int:
     if getattr(args, "kernel_cmdline", None) is not None and args.suite != "fbcon":
         raise ProductError("test --kernel-cmdline is currently supported only for --suite fbcon")
+    if getattr(args, "app", None) and args.suite != "apps":
+        raise ProductError("test --app requires --suite apps")
     # `fbcon` is deliberately not part of `all`: it asserts on a firmware
     # framebuffer and therefore fixes the graphics profile and the screenshot
     # path, which the other suites select independently.  Run it as
@@ -215,6 +218,10 @@ def test_cmd(args: argparse.Namespace) -> int:
         elif suite == "abi":
             product_build.run_checked([sys.executable, "tools/ci/linux_abi_gate.py", "all", "--final"])
             result = product_suites.abi_test_cmd(args)
+            if result:
+                return result
+        elif suite == "apps":
+            result = product_suites.apps_test_cmd(args)
             if result:
                 return result
         elif suite == "graphics":
@@ -295,7 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_graphics_smoke_arguments(test)
     test.add_argument(
         "--suite",
-        choices=("host", "guest", "abi", "graphics", "cpu", "fbcon", "all"),
+        choices=("host", "guest", "abi", "apps", "graphics", "cpu", "fbcon", "all"),
         required=True,
         help="suite to run; fbcon requires --accel tcg (use graphics for KVM)",
     )
@@ -312,10 +319,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     test.add_argument("--gdb", action="store_true",
                       help="graphics smoke: serve workdir/gdb.sock and pause on guest shutdown/reboot/panic")
-    test.add_argument("--linux-kernel", help="already built Linux 7.2.3 oracle bzImage for ABI differential")
+    test.add_argument("--linux-kernel", help="already built Linux 7.2.3 oracle bzImage for ABI/apps differential")
+    test.add_argument("--app", action="append", help="select one application in the apps suite (repeatable)")
     test.set_defaults(func=test_cmd)
-    bench = sub.add_parser("bench", help="run scheduler or I/O comparison experiments")
-    add_graphics_benchmark_arguments(bench)
+    bench = sub.add_parser("bench", help="run kernel comparison or graphics benchmark experiments")
+    add_benchmark_arguments(bench)
     bench.add_argument("--no-build", action="store_true")
     bench.add_argument("--run-cpus", type=int)
     bench.add_argument("--iterations", type=int, default=1000)
@@ -326,7 +334,8 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--candidate-kernel")
     bench.add_argument("--candidate-esp")
     bench.add_argument("--host-cpus", help="common QEMU CPU affinity mask, e.g. 0,1,2,3")
-    bench.add_argument("--suite", choices=("scheduler", "io", "graphics", "all"), required=True)
+    bench.add_argument("--suite", choices=(*BENCHMARK_SUITES, "graphics"), required=True,
+                       help="native runs syscall/process/ipc/memory/fs/net; all also runs scheduler and io")
     bench.set_defaults(func=bench_cmd)
     return parser
 

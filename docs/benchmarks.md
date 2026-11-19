@@ -1,17 +1,32 @@
-# Scheduler and I/O workload probes
+# Paired workload probes
 
-`tools/thekernel.py bench --suite scheduler|io|all --iterations 1000` runs the
-workload in a KVM guest. It fails if a required operation fails; unavailable
+`tools/thekernel.py bench --suite scheduler|io|native|all --iterations 1000`
+runs the selected workloads in paired KVM guests. It fails if a required operation fails; unavailable
 io_uring, fixed resources, direct I/O or fsync do not silently select another
 path. The benchmark executable is built with the existing guest tools and
 installed at `/opt/thekernel-tests/bin/thekernel-kernel-bench`.
 
-The executable accepts `scheduler|io|all ITERATIONS EXCLUSIVE_DATA_FILE`.
+The executable accepts those suites and the individual native groups below,
+followed by `ITERATIONS EXCLUSIVE_DATA_FILE`.
 Iterations must be 32–1,000,000. The data file must not already exist. Choose
 disk-backed storage, including when invoking the executable on the host. Host
 builds belong under `/home/ava/.cache/thekernel-targets/`. Each result is a JSON
 line emitted after its scenario completes: scheduler produces four rows, I/O
-72 rows, and `all` 76 rows.
+72 rows, and `native` 16 rows. `all` runs these three groups (92 rows);
+the graphics comparison still has its own configuration and correctness gates.
+
+| Suite | Work done per observation |
+|---|---|
+| `syscall` | Raw `getpid`, bypassing libc's userspace implementation if present |
+| `process` | Fork and collect, fork+exec and collect, `posix_spawn` and collect |
+| `ipc` | Verified pipe and shared-futex token round trips; not every futex exchange is guaranteed to sleep |
+| `memory` | Anonymous map/unmap, anonymous first write/read, hot file first touch; scenarios include setup and are not hardware fault counts |
+| `fs` | Hot stat and buffered 4 KiB pread/pwrite on a bounded hot ring; not cold-storage or durability measurements |
+| `net` | TCP, UDP and Unix stream loopback round trips and checked TCP loopback throughput; no physical NIC measurement |
+
+Native workloads use fixed warmups and verify operation counts, bytes and
+payloads. The host-only smoke is not a guest baseline. Application throughput
+and paired graphics confidence intervals are not yet part of this matrix.
 
 For a focused perf resource-lifecycle regression, run
 `/opt/thekernel-tests/bin/thekernel-kernel-bench perf-lifecycle` in the guest.

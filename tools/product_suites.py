@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -131,6 +132,8 @@ def suite_default_timeout(suite: str) -> float:
     is three times the worst measured loaded boot.  The other suites keep 300.
     """
 
+    if suite == "apps":
+        return 900.0
     if suite == "guest" and product_state.selected_tool_payload() in ("nested", "gcc"):
         return 900.0
     return 300.0
@@ -285,24 +288,25 @@ def abi_summary(programs: tuple[str, ...], cases: tuple[str, ...], directory: Pa
             f"passed on both guests; programs={','.join(programs)}; logs={directory}")
 
 
-def abi_test_cmd(args: argparse.Namespace) -> int:
-    if args.accel != "kvm":
-        raise ProductError("ABI differential requires --accel kvm")
-    # Resolve THEKERNEL_ABI_PROGRAMS before any build: an invalid filter must
-    # fail without paying for artifacts, and the summary must name exactly the
-    # programs the differential runs.
-    programs, cases = abi_selection()
+@contextmanager
+def paired_guest(args: argparse.Namespace, lane: str, requested_rootfs: str | None):
+    """Prepare the same drive-rootfs/q35 boot inputs for a comparison lane.
+
+    Keep each lane's Linux ESP separate: an externally supplied oracle for
+    applications must not replace the kernel used by ABI or benchmarks.
+    The caller consumes the paths while the shared build lock is held.
+    """
     artifacts = product_build.artifacts_for(args, "shell")
-    # --rootfs belongs to the graphics suite. ABI always uses the product
-    # shell rootfs, including when test --suite all also exercises graphics.
-    rootfs = artifacts.rootfs
+    rootfs = Path(requested_rootfs).expanduser().resolve() if requested_rootfs else artifacts.rootfs
     if not args.no_build:
-        product_build.build_rootfs(artifacts)
+        if not requested_rootfs:
+            product_build.build_rootfs(artifacts)
         product_build.build_kernel(artifacts, rootfs=rootfs, rootfs_transport="drive")
+    label = {"abi": "ABI differential", "apps": "application comparison", "benchmark": "comparison"}[lane]
     linux_kernel = Path(args.linux_kernel).expanduser().resolve() if args.linux_kernel else None
     if linux_kernel is None:
         if args.no_build:
-            raise ProductError("--no-build ABI differential requires --linux-kernel")
+            raise ProductError(f"--no-build {label} requires --linux-kernel")
         completed = subprocess.run(
             ["bash", str(REPO_ROOT / "tools/build/build-linux-oracle.sh"),
              "--config", str(REPO_ROOT / "config/linux/7.2.3-q35-abi.config"),
@@ -314,26 +318,65 @@ def abi_test_cmd(args: argparse.Namespace) -> int:
         linux_kernel = Path(completed.stdout.strip()).resolve()
     if not linux_kernel.is_file():
         raise ProductError(f"Linux oracle kernel is missing: {linux_kernel}")
-    output = Path(args.workdir).expanduser().resolve() if args.workdir else product_state.state_root() / "runs"
+    output = Path(args.workdir).expanduser().resolve() if args.workdir else artifacts.root / "runs"
     product_state.validate_storage(output)
-    linux_esp = product_state.state_root() / "out/linux-7.2.3/abi.esp"
-    if not args.no_build:
-        with product_state.state_lock("build"):
+    linux_esp = artifacts.root / f"out/linux-7.2.3/{lane}.esp"
+    if args.no_build:
+        if not linux_esp.is_file():
+            raise ProductError(f"--no-build {label} requires existing Linux ESP: {linux_esp}")
+    else:
+        with product_state.state_lock("build", root=artifacts.root):
             linux_esp.parent.mkdir(parents=True, exist_ok=True)
             product_build.run_checked([
                 "bash", str(REPO_ROOT / "tools/build/build-x86-uefi-esp.sh"), "--mode", "linux",
                 "--kernel", str(linux_kernel), "--output", str(linux_esp),
                 "--grub-config", str(REPO_ROOT / "config/x86_64/grub-linux-shell.cfg"),
             ])
-    elif not linux_esp.is_file():
-        raise ProductError(f"--no-build ABI differential requires existing Linux ESP: {linux_esp}")
-    with product_state.state_lock("build", shared=True):
+    with product_state.state_lock("build", shared=True, root=artifacts.root):
         product_state.validate_artifact_config(artifacts, rootfs, "drive")
+        yield (BenchmarkTarget("baseline", artifacts.kernel, artifacts.drive_esp),
+               BenchmarkTarget("linux", linux_kernel, linux_esp)), rootfs, output
+
+
+def apps_test_cmd(args: argparse.Namespace) -> int:
+    if args.accel != "kvm" or args.platform != "q35-uefi":
+        raise ProductError("application comparison requires the q35-uefi platform and --accel kvm")
+    if not args.rootfs or not Path(args.rootfs).expanduser().is_file():
+        raise ProductError("application comparison requires a prepared shared ext4 shell rootfs (--rootfs)")
+    if args.allow_skip:
+        raise ProductError("application comparison does not accept --allow-skip")
+
+    from tools.qemu_runner.app_acceptance import APP_PROGRAMS, AppConfig, run_app_acceptance
+
+    programs = tuple(args.app or APP_PROGRAMS)
+    if len(set(programs)) != len(programs) or set(programs) - set(APP_PROGRAMS):
+        raise ProductError(f"select distinct apps from {', '.join(APP_PROGRAMS)}")
+    with paired_guest(args, "apps", args.rootfs) as (targets, rootfs, output):
+        directory = run_app_acceptance(AppConfig(
+            targets=targets, rootfs=rootfs, workdir=output, programs=programs,
+            cpus=product_boot.resolve_run_cpus(args.smp, args.run_cpus),
+            memory=args.memory, timeout=args.timeout,
+        ))
+    kind = "" if set(programs) == set(APP_PROGRAMS) else "PARTIAL "
+    print(f"application comparison: {kind}{len(programs)}/{len(APP_PROGRAMS)} passed on both guests; "
+          f"programs={','.join(programs)}; logs={directory}")
+    return 0
+
+
+def abi_test_cmd(args: argparse.Namespace) -> int:
+    if args.accel != "kvm":
+        raise ProductError("ABI differential requires --accel kvm")
+    # Resolve THEKERNEL_ABI_PROGRAMS before any build: an invalid filter must
+    # fail without paying for artifacts, and the summary must name exactly the
+    # programs the differential runs.
+    programs, cases = abi_selection()
+    # ABI uses the staged product shell image even if test --suite all
+    # supplies an external image to the graphics smoke.
+    with paired_guest(args, "abi", None) as (targets, rootfs, output):
         directory = run_abi_differential(AbiConfig(
-            targets=(BenchmarkTarget("baseline", artifacts.kernel, artifacts.drive_esp),
-                     BenchmarkTarget("linux", linux_kernel, linux_esp)),
-            rootfs=rootfs, workdir=output,
-            cpus=product_boot.resolve_run_cpus(args.smp, args.run_cpus), memory=args.memory, timeout=args.timeout,
+            targets=targets, rootfs=rootfs, workdir=output,
+            cpus=product_boot.resolve_run_cpus(args.smp, args.run_cpus),
+            memory=args.memory, timeout=args.timeout,
         ))
     print(abi_summary(programs, cases, directory))
     return 0
@@ -346,55 +389,16 @@ def kernel_benchmark_cmd(args: argparse.Namespace) -> int:
         raise ProductError("benchmark requires 32..1000000 iterations and positive trials")
     if bool(args.candidate_kernel) != bool(args.candidate_esp):
         raise ProductError("candidate comparison requires both --candidate-kernel and --candidate-esp")
-    artifacts = product_build.artifacts_for(args, "shell")
-    rootfs = Path(args.rootfs).expanduser().resolve() if args.rootfs else artifacts.rootfs
-    if not args.no_build:
-        if not args.rootfs:
-            product_build.build_rootfs(artifacts)
-        product_build.build_kernel(artifacts, rootfs=rootfs, rootfs_transport="drive")
-    linux_kernel = Path(args.linux_kernel).expanduser().resolve() if args.linux_kernel else None
-    if linux_kernel is None:
-        if args.no_build:
-            raise ProductError("--no-build comparison requires --linux-kernel")
-        completed = subprocess.run(
-            ["bash", str(REPO_ROOT / "tools/build/build-linux-oracle.sh"),
-             "--config", str(REPO_ROOT / "config/linux/7.2.3-q35-abi.config"),
-             "--jobs", os.environ.get("CARGO_BUILD_JOBS", "2")],
-            cwd=REPO_ROOT, capture_output=False, stdout=subprocess.PIPE, text=True,
-            check=False,
-        )
-        if completed.returncode:
-            raise ProductError("Linux oracle build failed")
-        linux_kernel = Path(completed.stdout.strip()).resolve()
-    if not linux_kernel.is_file():
-        raise ProductError(f"Linux oracle kernel is missing: {linux_kernel}")
-    output = Path(args.workdir).expanduser().resolve() if args.workdir else product_state.state_root() / "runs"
-    product_state.validate_storage(output)
-    linux_esp = product_state.state_root() / "out/linux-7.2.3/benchmark.esp"
-    if args.no_build:
-        if not linux_esp.is_file():
-            raise ProductError(f"--no-build comparison requires existing Linux ESP: {linux_esp}")
-    else:
-        with product_state.state_lock("build"):
-            linux_esp.parent.mkdir(parents=True, exist_ok=True)
-            product_build.run_checked([
-                "bash", str(REPO_ROOT / "tools/build/build-x86-uefi-esp.sh"), "--mode", "linux",
-                "--kernel", str(linux_kernel), "--output", str(linux_esp),
-                "--grub-config", str(REPO_ROOT / "config/x86_64/grub-linux-shell.cfg"),
-            ])
-    targets = [BenchmarkTarget("baseline", artifacts.kernel, artifacts.drive_esp),
-               BenchmarkTarget("linux", linux_kernel, linux_esp)]
-    if args.candidate_kernel:
-        targets.append(BenchmarkTarget("candidate", Path(args.candidate_kernel).resolve(),
-                                       Path(args.candidate_esp).resolve()))
     try:
         host_cpus = tuple(int(cpu) for cpu in args.host_cpus.split(",")) if args.host_cpus else ()
     except ValueError as error:
         raise ProductError("--host-cpus must be a comma-separated list of CPU numbers") from error
-    with product_state.state_lock("build", shared=True):
-        product_state.validate_artifact_config(artifacts, rootfs, "drive")
+    with paired_guest(args, "benchmark", args.rootfs) as (targets, rootfs, output):
+        if args.candidate_kernel:
+            targets += (BenchmarkTarget("candidate", Path(args.candidate_kernel).resolve(),
+                                        Path(args.candidate_esp).resolve()),)
         result = run_benchmark_experiment(BenchmarkConfig(
-            targets=tuple(targets), rootfs=rootfs, workdir=output, suite=args.suite,
+            targets=targets, rootfs=rootfs, workdir=output, suite=args.suite,
             iterations=args.iterations, trials=args.trials,
             io_target=getattr(args, "io_target", False), io_trace=getattr(args, "io_trace", False),
             cpus=product_boot.resolve_run_cpus(args.smp, args.run_cpus), memory=args.memory,

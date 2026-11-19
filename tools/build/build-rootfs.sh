@@ -268,13 +268,14 @@ KCONFIG_NOTIMESTAMP=1 make -C "$SOURCE_DIR" O="$BUSYBOX_BUILD" \
     ARCH="$BUSYBOX_ARCH" CROSS_COMPILE="$CROSS_COMPILE" \
     HOSTCFLAGS="-Wno-discarded-qualifiers" silentoldconfig </dev/null
 KCONFIG_NOTIMESTAMP=1 make -C "$BUSYBOX_BUILD" ARCH="$BUSYBOX_ARCH" \
-    CROSS_COMPILE="$CROSS_COMPILE" -j"$(getconf _NPROCESSORS_ONLN)"
+    CROSS_COMPILE="$CROSS_COMPILE" -j"${CARGO_BUILD_JOBS:-2}"
 
 mkdir -p "$STAGE"
 make -C "$BUSYBOX_BUILD" ARCH="$BUSYBOX_ARCH" \
     CROSS_COMPILE="$CROSS_COMPILE" CONFIG_PREFIX="$STAGE" install
 
 mkdir -p "$STAGE/etc/thekernel" \
+    "$STAGE/opt/thekernel-tests/apps" \
     "$STAGE/opt/thekernel-tests/bin" \
     "$STAGE/opt/thekernel-tests/portable" \
     "$STAGE/usr/share/licenses/busybox" \
@@ -366,6 +367,11 @@ for source in "$REPO_ROOT"/tests/guest/portable/*.c; do
     "${CROSS_COMPILE}gcc" -O2 -static -s -std=c11 -Wall -Wextra -Werror \
         -pthread "$source" \
         -o "$STAGE/opt/thekernel-tests/portable/$name"
+done
+
+for source in "$REPO_ROOT"/tests/guest/apps/*.sh "$REPO_ROOT"/tests/guest/apps/*.py; do
+    [ -f "$source" ] || continue
+    install -m 0755 "$source" "$STAGE/opt/thekernel-tests/apps/"
 done
 
 if [ "$TOOLCHAIN" = debug ]; then

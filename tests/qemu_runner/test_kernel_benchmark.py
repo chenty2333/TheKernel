@@ -4,10 +4,12 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import unittest
 from unittest.mock import patch
 
-from tests.support import test_tmpdir
+from tests.support import repo_root, test_tmpdir
 from tools.qemu_runner.kernel_benchmark import (
     BenchmarkConfig, BenchmarkTarget, COMPLETE_MARKER, PRESSURES, IO_TARGET, IO_FIELDS,
     parse_io_trace, _validate_config,
@@ -49,6 +51,22 @@ def write_log(path, rows, version="7.2.3", complete=True):
                     (f"\n{COMPLETE_MARKER}\n" if complete else "\n"))
 
 
+def native_net_rows():
+    return [
+        {"suite": "net", "workload": workload, "work_unit": unit,
+         "iterations": 32, "operations": 32, "bytes": byte_count, "digest": 528,
+         "elapsed_ns": 32000, "measurement": scheduler_rows()[0]["measurement"],
+         **({"rtt_samples": 32, "rtt_p50_ns": 100, "rtt_p95_ns": 200, "rtt_p99_ns": 300}
+            if unit == "round_trip" else {})}
+        for workload, unit, byte_count in (
+            ("tcp_round_trip", "round_trip", 4096),
+            ("tcp_throughput", "chunk", 524288),
+            ("udp_round_trip", "round_trip", 4096),
+            ("unix_stream_round_trip", "round_trip", 4096),
+        )
+    ]
+
+
 class KernelBenchmarkTests(unittest.TestCase):
     def setUp(self):
         validation = patch("tools.qemu_runner.kernel_benchmark.validate_linux_esp_kernel")
@@ -57,6 +75,65 @@ class KernelBenchmarkTests(unittest.TestCase):
         tk_validation = patch("tools.qemu_runner.kernel_benchmark.validate_thekernel_esp_kernel")
         self.validate_tk_boot = tk_validation.start()
         self.addCleanup(tk_validation.stop)
+
+    def test_network_parser_validates_equivalent_work_and_metric_units(self):
+        with test_tmpdir() as temporary:
+            log = Path(temporary) / "console.log"
+            rows = native_net_rows()
+            write_log(log, rows)
+            parsed = parse_benchmark_log(log, "net", 32, linux=True)
+            rtt = _metrics(parsed[("net", "tcp_round_trip")])
+            self.assertEqual(rtt["rtt_p99_ns"], (300, True))
+            self.assertNotIn("payload_bytes_per_second", rtt)
+            throughput = _metrics(parsed[("net", "tcp_throughput")])
+            self.assertEqual(throughput["elapsed_ns_per_operation"], (1000, True))
+            self.assertEqual(throughput["payload_bytes_per_second"], (16384000000, False))
+            for field, value in (("bytes", 4095), ("operations", 31), ("digest", 529),
+                                 ("work_unit", "chunk"), ("rtt_samples", 31), ("rtt_p95_ns", 99),
+                                 ("rtt_p99_ns", 32001), ("elapsed_ns", 32000.0),
+                                 ("iterations", 32.0), ("bytes", 4096.0), ("host_smoke", True)):
+                with self.subTest(field=field, value=value):
+                    write_log(log, [dict(rows[0], **{field: value}), *rows[1:]])
+                    with self.assertRaises(RunnerError):
+                        parse_benchmark_log(log, "net", 32)
+            for invalid in (rows[1:], rows + rows[:1], [dict(rows[0], workload="other"), *rows[1:]]):
+                write_log(log, invalid)
+                with self.assertRaises(RunnerError):
+                    parse_benchmark_log(log, "net", 32)
+
+    @unittest.skipUnless(shutil.which("gcc"), "requires the guest C compiler (gcc)")
+    def test_native_guest_workloads_produce_verified_results_without_kvm(self):
+        with test_tmpdir() as temporary:
+            root = Path(temporary)
+            binary, data, console = (root / name for name in ("kernel-bench", "bench.data", "console.log"))
+            subprocess.run([
+                "gcc", "-std=c11", "-O2", "-static", "-Wall", "-Wextra", "-Werror", "-pthread",
+                "-DKERNEL_BENCH_NATIVE_SMOKE", str(repo_root() / "tests/guest/tools/kernel-bench.c"),
+                "-o", str(binary),
+            ], check=True, timeout=60)
+            # Cross the 64-page corpus/batch boundary, not just the first batch.
+            result = subprocess.run([str(binary), "native", "65", str(data)],
+                                    text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(data.exists())
+            rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"suite":')]
+            self.assertEqual(len(rows), 16)
+            # Smoke builds must not be accepted as formal guest observations.
+            write_log(console, rows)
+            with self.assertRaises(RunnerError):
+                parse_benchmark_log(console, "native", 65)
+            for row in rows:
+                self.assertIs(row.pop("host_smoke"), True)
+            write_log(console, rows)
+            parsed = parse_benchmark_log(console, "native", 65)
+            self.assertEqual({name for _, name in parsed}, {
+                "getpid_raw", "fork_wait", "fork_exec_wait", "posix_spawn_wait", "pipe_round_trip",
+                "futex_shared_round_trip", "anon_mmap_munmap_4k", "anon_first_touch_4k",
+                "file_first_touch_4k_hot", "pread_4k_hot", "pwrite_4k_buffered", "stat_path_hot",
+                "tcp_round_trip", "tcp_throughput", "udp_round_trip", "unix_stream_round_trip",
+            })
+            self.assertEqual(parsed[("fs", "pread_4k_hot")]["bytes"], 266240)
+            self.assertEqual(parsed[("ipc", "futex_shared_round_trip")]["digest"], 2145)
 
     def test_parser_rejects_partial_duplicate_and_starved_pressure(self):
         with test_tmpdir() as temporary:
@@ -258,7 +335,7 @@ class KernelBenchmarkTests(unittest.TestCase):
 
     def test_uart_commands_fit_independent_prompt_lines_at_max_iterations(self):
         with test_tmpdir() as temporary:
-            for suite in ("scheduler", "io", "all"):
+            for suite in ("scheduler", "io", "syscall", "process", "ipc", "memory", "fs", "net", "native", "all"):
                 config = replace(self.config(temporary), suite=suite, iterations=1000000, cpus=4)
                 for linux in (False, True):
                     commands = _benchmark_commands(config, linux=linux)
@@ -267,6 +344,7 @@ class KernelBenchmarkTests(unittest.TestCase):
                     self.assertIn(f'[ "$failed" = 0 ] && echo {COMPLETE_MARKER}', commands)
                     self.assertIn('[ "$failed" != 0 ] || "$b"', commands)
                     self.assertEqual("dmesg -n 4" in commands, linux)
+                    self.assertEqual("ip link set lo up" in commands, linux and suite in {"net", "native", "all"})
                     if linux:
                         self.assertEqual(commands.splitlines()[:2],
                                          ["failed=0", "/bin/busybox dmesg -n 4 || failed=1"])

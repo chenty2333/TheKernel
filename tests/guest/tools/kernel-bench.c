@@ -5,11 +5,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/futex.h>
 #include <linux/io_uring.h>
 #include <linux/magic.h>
 #include <linux/perf_event.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <sched.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -18,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <sys/syscall.h>
@@ -413,7 +418,7 @@ static void transfer(int fd, void *data, size_t size, int writing)
         ssize_t n = writing ? write(fd, (char *)data + done, size - done)
                             : read(fd, (char *)data + done, size - done);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { if (!n) errno = EIO; fail("pipe transfer"); }
+        if (n <= 0) { if (!n) errno = EIO; fail("stream transfer"); }
         done += (size_t)n;
     }
 }
@@ -1249,8 +1254,17 @@ static void diagnostics(void)
     puts("THEKERNEL_LOG_DIAGNOSTICS_OK");
 }
 
+#include "kernel-bench-native.h"
+
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "native-exec-child")) {
+        for (const char *digit = argv[2]; *digit; digit++)
+            if (*digit < '0' || *digit > '9') return 127;
+        char *end;
+        unsigned long status = strtoul(argv[2], &end, 10);
+        _exit(*end || status < 1 || status > 113 ? 127 : (int)status);
+    }
     if (argc == 2 && !strcmp(argv[1], "diagnostics")) {
         diagnostics();
         return 0;
@@ -1261,7 +1275,8 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 4) {
-        fprintf(stderr, "usage: %s scheduler|io|all ITERATIONS EXCLUSIVE_DATA_FILE\n", argv[0]);
+        fprintf(stderr, "usage: %s scheduler|io|syscall|process|ipc|memory|fs|net|native|all"
+                        " ITERATIONS EXCLUSIVE_DATA_FILE\n", argv[0]);
         fprintf(stderr, "       %s perf-lifecycle|diagnostics\n", argv[0]);
         return 2;
     }
@@ -1273,8 +1288,12 @@ int main(int argc, char **argv)
     }
     int sched = !strcmp(argv[1], "scheduler"), io = !strcmp(argv[1], "io");
     int all = !strcmp(argv[1], "all");
-    if (!sched && !io && !all) {
-        fprintf(stderr, "suite must be scheduler, io, or all\n"); return 2;
+    int native = native_selected(argv[1]);
+#ifdef KERNEL_BENCH_NATIVE_SMOKE
+    if (!native || all) return 2;
+#endif
+    if (!sched && !io && !native && !all) {
+        fprintf(stderr, "unknown benchmark suite: %s\n", argv[1]); return 2;
     }
     const char *target = getenv("KERNEL_BENCH_IO_TARGET");
     const char *capture = getenv("KERNEL_BENCH_IO_TRACE");
@@ -1288,5 +1307,6 @@ int main(int argc, char **argv)
     alarm(600);
     if (sched || all) scheduler((unsigned)count, argv[3]);
     if (io || all) io_suite((unsigned)count, argv[3]);
+    if (native || all) native_suite(argv[1], (unsigned)count, argv[0], argv[3]);
     return 0;
 }

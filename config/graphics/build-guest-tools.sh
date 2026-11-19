@@ -68,6 +68,8 @@ chmod 0755 $installed
 # The interactive desktop lets its unprivileged user request a normal init
 # shutdown. The desktop permission table grants only this fixed helper setuid.
 if grep -qx q35-software-desktop "$target/etc/thekernel-graphics-flavor"; then
+    install -D -m 0755 "$source_dir/tests/guest/apps/minibrowser-smoke.py" \
+        "$target/usr/local/bin/thekernel-minibrowser-smoke.py"
     "$compiler" -O2 -std=c11 -Wall -Wextra -Werror \
         "$source_dir/config/graphics/desktop-poweroff.c" \
         -o "$target/usr/local/bin/thekernel-desktop-poweroff"

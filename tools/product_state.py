@@ -326,6 +326,8 @@ ROOTFS_INPUT_GLOBS = (
     "tests/guest/tools/*.c",
     "tests/guest/tools/*.h",
     "tests/guest/portable/*.c",
+    "tests/guest/apps/*.sh",
+    "tests/guest/apps/*.py",
 )
 # Explicit compiler/include overrides, not cache locations or verbosity.
 ROOTFS_INPUT_ENV = (

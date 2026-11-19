@@ -32,6 +32,36 @@ IO_FIELDS = ("workload", "block_bytes", "queue_depth", "resources", "cache", "op
 
 
 @dataclass(frozen=True)
+class NativeWorkload:
+    unit: str
+    # Application bytes transferred or touched, not kernel-internal copies/I/O.
+    bytes_per_operation: int = 0
+    throughput: bool = False
+
+
+NATIVE_WORKLOADS = {
+    ("syscall", "getpid_raw"): NativeWorkload("call"),
+    ("process", "fork_wait"): NativeWorkload("child"),
+    ("process", "fork_exec_wait"): NativeWorkload("child"),
+    ("process", "posix_spawn_wait"): NativeWorkload("child"),
+    ("ipc", "pipe_round_trip"): NativeWorkload("round_trip", 16),
+    ("ipc", "futex_shared_round_trip"): NativeWorkload("round_trip", 8),
+    ("memory", "anon_mmap_munmap_4k"): NativeWorkload("mapping"),
+    ("memory", "anon_first_touch_4k"): NativeWorkload("page", 16),
+    ("memory", "file_first_touch_4k_hot"): NativeWorkload("page", 8),
+    ("fs", "pread_4k_hot"): NativeWorkload("block", 4096, throughput=True),
+    ("fs", "pwrite_4k_buffered"): NativeWorkload("block", 4096, throughput=True),
+    ("fs", "stat_path_hot"): NativeWorkload("lookup"),
+    ("net", "tcp_round_trip"): NativeWorkload("round_trip", 128),
+    ("net", "tcp_throughput"): NativeWorkload("chunk", 16384, throughput=True),
+    ("net", "udp_round_trip"): NativeWorkload("round_trip", 128),
+    ("net", "unix_stream_round_trip"): NativeWorkload("round_trip", 128),
+}
+NATIVE_SUITES = tuple(dict.fromkeys(suite for suite, _ in NATIVE_WORKLOADS))
+BENCHMARK_SUITES = ("scheduler", "io", *NATIVE_SUITES, "native", "all")
+
+
+@dataclass(frozen=True)
 class BenchmarkTarget:
     name: Literal["baseline", "linux", "candidate"]
     kernel: Path
@@ -43,7 +73,7 @@ class BenchmarkConfig:
     targets: tuple[BenchmarkTarget, ...]
     rootfs: Path
     workdir: Path
-    suite: Literal["scheduler", "io", "all"]
+    suite: Literal["scheduler", "io", "syscall", "process", "ipc", "memory", "fs", "net", "native", "all"]
     iterations: int = 1000
     trials: int = 10
     cpus: int = 4
@@ -58,7 +88,9 @@ class BenchmarkConfig:
 def _scenario(row: dict) -> tuple:
     if row.get("suite") == "scheduler":
         return ("scheduler", row.get("pressure"))
-    return ("io", *(row.get(field) for field in IO_FIELDS))
+    if row.get("suite") == "io":
+        return ("io", *(row.get(field) for field in IO_FIELDS))
+    return (row.get("suite"), row.get("workload"))
 
 
 def _expected_scenarios(suite: str, io_target: bool = False) -> set[tuple]:
@@ -66,7 +98,7 @@ def _expected_scenarios(suite: str, io_target: bool = False) -> set[tuple]:
         if suite != "io":
             raise RunnerError("I/O target requires suite io")
         return {IO_TARGET}
-    keys = set()
+    keys = {key for key in NATIVE_WORKLOADS if suite in (key[0], "native", "all")}
     if suite in {"scheduler", "all"}:
         keys.update(("scheduler", pressure) for pressure in PRESSURES)
     if suite in {"io", "all"}:
@@ -86,6 +118,31 @@ def _number(row: dict, name: str, *, positive: bool = True) -> float:
     if (positive and value <= 0) or (not positive and value < 0):
         raise RunnerError(f"benchmark field {name} is outside its valid range")
     return float(value)
+
+
+def _validate_native_row(row: dict, iterations: int) -> None:
+    workload = row.get("workload")
+    scenario = NATIVE_WORKLOADS.get((row["suite"], workload)) if isinstance(workload, str) else None
+    if scenario is None or "host_smoke" in row:
+        raise RunnerError("unknown benchmark workload or host smoke observation")
+    expected = {"work_unit": scenario.unit, "iterations": iterations, "operations": iterations,
+                "bytes": iterations * scenario.bytes_per_operation,
+                "digest": iterations * (iterations + 1) // 2}
+    for field, value in expected.items():
+        if type(row.get(field)) is not type(value) or row[field] != value:
+            raise RunnerError(f"native benchmark {field} differs for {workload}")
+    if type(row.get("elapsed_ns")) is not int:
+        raise RunnerError("native benchmark elapsed_ns must be an integer")
+    rtt_fields = ("rtt_p50_ns", "rtt_p95_ns", "rtt_p99_ns")
+    if scenario.unit == "round_trip":
+        if type(row.get("rtt_samples")) is not int or row["rtt_samples"] != iterations:
+            raise RunnerError("native benchmark round-trip sample count differs")
+        quantiles = [row.get(field) for field in rtt_fields]
+        if (any(type(value) is not int or not 0 < value <= row["elapsed_ns"] for value in quantiles)
+            or quantiles != sorted(quantiles)):
+            raise RunnerError("invalid native benchmark round-trip quantiles")
+    elif any(field in row for field in (*rtt_fields, "rtt_samples")):
+        raise RunnerError("unexpected native benchmark round-trip samples")
 
 
 def parse_benchmark_log(path: Path, suite: str, iterations: int, *, linux: bool = False,
@@ -166,6 +223,8 @@ def parse_benchmark_log(path: Path, suite: str, iterations: int, *, linux: bool 
                 raise RunnerError("I/O byte count differs")
             if row.get("includes_buffer_work") is not True:
                 raise RunnerError("I/O timing semantics differ")
+        elif row.get("suite") in NATIVE_SUITES:
+            _validate_native_row(row, iterations)
         else:
             raise RunnerError("unexpected benchmark suite")
         key = _scenario(row)
@@ -275,6 +334,14 @@ def _metrics(row: dict) -> dict[str, tuple[float, bool]]:
     if row["suite"] == "io":
         metrics["elapsed_ns_per_operation"] = (float(row["elapsed_ns"]) / row["iterations"], True)
         return metrics
+    if row["suite"] in NATIVE_SUITES:
+        scenario = NATIVE_WORKLOADS[_scenario(row)]
+        metrics["elapsed_ns_per_operation"] = (float(row["elapsed_ns"]) / row["operations"], True)
+        if scenario.unit == "round_trip":
+            metrics.update({f"rtt_p{q}_ns": (float(row[f"rtt_p{q}_ns"]), True) for q in (50, 95, 99)})
+        if scenario.throughput:
+            metrics["payload_bytes_per_second"] = (row["bytes"] * 1e9 / row["elapsed_ns"], False)
+        return metrics
     metrics.update({f"handoff_p{q}_ns": (float(row[f"handoff_p{q}_ns"]), True) for q in (50, 95, 99)})
     metrics.update({f"wake_to_run_p{q}_ns": (float(row["wake_trace"][f"wake_to_run_p{q}_ns"]), True) for q in (50, 95, 99)})
     for kind, label in (("lcg_65536", "cpu"), ("write_fsync_read_4k", "io")):
@@ -319,7 +386,7 @@ def _validate_config(config: BenchmarkConfig) -> tuple[int, ...]:
     names = [target.name for target in config.targets]
     if set(names) not in ({"baseline", "linux"}, {"baseline", "linux", "candidate"}) or len(names) != len(set(names)):
         raise RunnerError("benchmark targets must contain baseline and linux, with at most one candidate")
-    if config.suite not in {"scheduler", "io", "all"} or not 32 <= config.iterations <= 1000000:
+    if config.suite not in BENCHMARK_SUITES or not 32 <= config.iterations <= 1000000:
         raise RunnerError("invalid benchmark suite or iteration count")
     if config.trials < 1 or config.cpus not in (1, 4) or not math.isfinite(config.timeout) or config.timeout <= 0:
         raise RunnerError("benchmark needs >=1 trial, 1/4 vCPUs and a positive timeout")
@@ -380,6 +447,8 @@ def _benchmark_commands(config: BenchmarkConfig, *, linux: bool = False) -> str:
         # Preserve the authentic boot banner, then quiet kernel diagnostics
         # before workload JSON shares the serial console.
         lines.append("/bin/busybox dmesg -n 4 || failed=1")
+        if config.suite in ("net", "native", "all"):
+            lines.append("/bin/busybox ip link set lo up || failed=1")
     lines += ["b=/opt/thekernel-tests/bin/thekernel-kernel-bench",
               f"export KERNEL_BENCH_WORKERS={config.cpus}"]
     if config.io_target:
@@ -516,8 +585,15 @@ def run_benchmark_experiment(config: BenchmarkConfig) -> dict:
                           "rootfs_transport": "drive", "rootfs_mode": "private_raw_rw",
                           "graphics_profile": "headless", "linux_version": "7.2.3"},
         "vcpu_affinity_runs": pinning_runs,
+        "native_workloads": [
+            {"suite": suite, "workload": workload, "work_unit": scenario.unit,
+             "bytes_per_operation": scenario.bytes_per_operation}
+            for (suite, workload), scenario in NATIVE_WORKLOADS.items()
+            if config.suite in (suite, "native", "all")
+        ],
         "comparisons": comparisons, "default_policy_selection": "not_performed",
         "limitations": ["I/O and emulator threads retain the common host CPU mask",
                         "Foreground counters exclude background workers; maxRSS is the process lifetime high-water mark",
-                        "Compare fsync_per_batch only at the same queue depth"],
+                        "Compare fsync_per_batch only at the same queue depth",
+                        "Native timings include validation except buffered-write readback; hot cache and loopback are not storage or NIC benchmarks"],
     }

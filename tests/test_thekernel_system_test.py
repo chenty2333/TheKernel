@@ -22,6 +22,14 @@ REPO_ROOT = repo_root()
 
 
 class SystemTestGateTests(unittest.TestCase):
+    def test_app_suite_requires_prepared_rootfs_before_build(self) -> None:
+        args = thekernel.build_parser().parse_args(
+            ["test", "--suite", "apps", "--accel", "kvm", "--app", "python"])
+        with patch.object(product_build, "build_kernel") as build:
+            with self.assertRaisesRegex(product_state.ProductError, "prepared .*rootfs"):
+                thekernel.test_cmd(args)
+        build.assert_not_called()
+
     def test_usb_dbc_is_opt_in_and_has_separate_artifacts(self) -> None:
         variants = []
         for flags in ([], ["--usb-dbc"]):

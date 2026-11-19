@@ -68,8 +68,8 @@ entry points.
 | `thekernel.py build` | Build the kernel and UEFI ESP |
 | `thekernel.py run` | Build and boot (`--profile shell --interactive` for a shell) |
 | `thekernel.py run-gui` | Boot the Weston desktop (`--build` to update images) |
-| `thekernel.py test --suite …` | `host`, `guest`, `abi`, `graphics`, `cpu`, `fbcon`, `all` |
-| `thekernel.py bench --suite …` | `scheduler`, `io`, `graphics`, `all` |
+| `thekernel.py test --suite …` | `host`, `guest`, `abi`, `apps`, `graphics`, `cpu`, `fbcon`, `all` |
+| `thekernel.py bench --suite …` | `scheduler`, `io`, `syscall`, `process`, `ipc`, `memory`, `fs`, `net`, `native`, `graphics`, `all` |
 | `thekernel.py lint` | Clippy for the product kernel configuration |
 | `thekernel.py verify --tier …` | `daily`, `full`, `hardware` (see below) |
 | `thekernel.py clean` | Remove generated run, output and cache directories |
@@ -110,7 +110,10 @@ The guest suite must produce complete KTAP output with no failures or skips
 and shut down cleanly. The ABI suite runs every registered contract on both
 TheKernel and Linux 7.2.3 and compares the results; setting
 `THEKERNEL_ABI_PROGRAMS` narrows a direct run, which is then reported as
-`PARTIAL`. Benchmarks are described in [docs/benchmarks.md](docs/benchmarks.md).
+`PARTIAL`. See [application workloads](tests/guest/apps/README.md) for the
+paired `apps` suite, which needs a prepared image with real application
+packages and is not part of the default gates. Benchmarks are described in
+[docs/benchmarks.md](docs/benchmarks.md).
 
 ## Repository layout
 
@@ -133,7 +136,8 @@ Every workspace package declares its layer in
 `mechanism` crates use only mechanisms, `platform` adds platform crates,
 `linux_abi` adds Linux ABI crates, and `integration` (the kernel) may use all
 of them. Keep Linux objects and product policy out of lower layers.
-`tools/ci/check_kernel_module_edges.py` tracks coupling between modules
+`tools/ci/check_kernel_module_edges.py` gates both imports and inline
+crate-qualified paths between modules
 inside the kernel crate; see
 [docs/design/kernel-module-coupling.md](docs/design/kernel-module-coupling.md).
 
