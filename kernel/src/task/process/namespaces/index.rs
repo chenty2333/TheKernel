@@ -276,7 +276,9 @@ mod tests {
     #[test]
     fn passive_namespace_objects_do_not_keep_active_owner_subtree() {
         let root = UserNamespace::try_new_root().unwrap();
-        let child = root.try_fork(Kuid::ROOT, Kgid::ROOT, true).unwrap();
+        let child = root
+            .try_fork(Kuid::from_raw(0).unwrap(), Kgid::from_raw(0).unwrap(), true)
+            .unwrap();
         let uts = UtsNamespace::try_new_root(child.clone()).unwrap();
         let handle = NamespaceObject::Uts(uts);
         let types = NamespaceTypes::only(NamespaceKind::Uts);

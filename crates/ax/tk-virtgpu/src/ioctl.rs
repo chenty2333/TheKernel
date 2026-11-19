@@ -20,7 +20,6 @@ use axdriver_display::{
 use tk_drm_upstream::{
     drm_file_types::DrmFile,
     drm_gem_shmem_helper_upstream::drm_gem_shmem_pin,
-    drm_gem_types::DrmGemObject,
     drm_gem_upstream::{
         drm_gem_dumb_map_offset, drm_gem_handle_delete, drm_gem_object_lookup, drm_gem_object_put,
     },
