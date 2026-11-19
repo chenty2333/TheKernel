@@ -15,6 +15,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.support import load_script_module, repo_root, test_tmpdir
+from tools import product_boot, product_build, product_graphics, product_state
+from tools.qemu_runner import ProcessError
 from tools.qemu_runner.model import QmpTextCells
 
 ROOT = repo_root()
@@ -29,10 +31,6 @@ def _helpers():
 
 class FbconSuiteContractTests(unittest.TestCase):
     """The suite's declared marker and profile against the tree they describe."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.module = load_script_module("thekernel_product", "tools/thekernel.py")
 
     def test_fbcon_marker_is_what_the_guest_prints(self) -> None:
         """A marker the guest cannot print must fail on the host, not in QEMU.
@@ -50,53 +48,51 @@ class FbconSuiteContractTests(unittest.TestCase):
         first = re.search(r'\{\s*"(\w[\w-]*)",\s*\w+,\s*(\d+)\s*\},', source)
         self.assertIsNotNone(first, "the guest suite no longer declares cases")
         expected = f"# THEKERNEL_TEST_BEGIN 1 {first.group(1)} timeout_seconds={first.group(2)}"
-        self.assertEqual(self.module.FBCON_MARKER, expected)
+        self.assertEqual(product_graphics.FBCON_MARKER, expected)
         # The runner's own gate must accept the literal, or the marker can
         # never fire however correct the guest is.
         self.assertIsNotNone(re.fullmatch(
             r"# THEKERNEL_TEST_BEGIN (\d+) (\S+) timeout_seconds=(\d+)",
-            self.module.FBCON_MARKER,
+            product_graphics.FBCON_MARKER,
         ))
 
     def test_suite_asserts_rendered_text_not_just_ink(self) -> None:
         """The acceptance evidence is readable lines, userspace and kernel."""
 
-        module = self.module
         from tools.qemu_runner.console_font import ConsoleFont
 
         font = ConsoleFont.load()
-        lines = {line.label: line.cells for line in module.fbcon_readable_lines()}
+        lines = {line.label: line.cells for line in product_graphics.fbcon_readable_lines()}
         userspace = [label for label in lines if label.startswith("guest userspace")]
         self.assertEqual(len(userspace), 2, lines.keys())
         # The marker it gates on must be one of the lines it proves is drawn.
-        gated = font.cells(module.FBCON_MARKER.split(" timeout_seconds=")[0])
+        gated = font.cells(product_graphics.FBCON_MARKER.split(" timeout_seconds=")[0])
         self.assertIn(gated, lines.values())
         self.assertIn("kernel log mirror", " ".join(lines))
-        cells = module.fbcon_text_cells()
+        cells = product_graphics.fbcon_text_cells()
         self.assertEqual(len(cells.expected_lines), len(lines))
         self.assertTrue(cells.require_clear_cell_borders)
 
     def test_fbcon_suite_boots_the_firmware_profile_without_a_build(self) -> None:
         """The suite's run must be the serial-less configuration, not a rebuild."""
 
-        module = self.module
         calls: list[object] = []
-        self.assertTrue(module.FBCON_PROFILE == "firmware-fb")
+        self.assertTrue(product_graphics.FBCON_PROFILE == "firmware-fb")
         from tools.qemu_runner.profiles import GRAPHICS_PROFILES
-        topology = GRAPHICS_PROFILES[module.FBCON_PROFILE]
+        topology = GRAPHICS_PROFILES[product_graphics.FBCON_PROFILE]
         # No virtio-gpu: a firmware framebuffer is the only scanout available.
         self.assertNotIn("virtio", topology.device)
         self.assertEqual((topology.display, topology.device), ("none", "bochs-display"))
         with test_tmpdir() as directory, \
-             mock.patch.object(module, "state_root", return_value=Path(directory)), \
-             mock.patch.object(module, "build_kernel") as kernel, \
-             mock.patch.object(module, "build_rootfs") as rootfs, \
-             mock.patch.object(module, "run_product",
+             mock.patch.object(product_state, "state_root", return_value=Path(directory)), \
+             mock.patch.object(product_build, "build_kernel") as kernel, \
+             mock.patch.object(product_build, "build_rootfs") as rootfs, \
+             mock.patch.object(product_boot, "run_product",
                                side_effect=lambda artifacts, spec: calls.append((artifacts, spec)) or 1):
             # The no-build preflight stats the real artifact paths, so give it a
             # state root that holds them: a test that only passes because the
             # developer's own state directory happens to be built is not a test.
-            artifacts = module.Artifacts(Path(directory), module.Variant(memory="512M"), "system")
+            artifacts = product_state.Artifacts(Path(directory), product_state.Variant(memory="512M"), "system")
             artifacts.kernel.parent.mkdir(parents=True, exist_ok=True)
             artifacts.kernel.write_bytes(b"kernel")
             artifacts.esp.write_bytes(b"esp")
@@ -107,7 +103,7 @@ class FbconSuiteContractTests(unittest.TestCase):
                 workdir=directory, graphics_profile="firmware-fb",
                 screenshot=str(Path(directory) / "console.ppm"), qemu_debug=None,
             )
-            self.assertEqual(module.fbcon_suite_cmd(args), 1)
+            self.assertEqual(product_graphics.fbcon_suite_cmd(args), 1)
             kernel.assert_not_called()
             rootfs.assert_not_called()
             # The rootfs travels as the Multiboot module, which is what the
@@ -120,20 +116,18 @@ class FbconSuiteContractTests(unittest.TestCase):
         self.assertEqual(artifacts.variant.name, "mem512m")
         self.assertEqual(spec.graphics_profile, "firmware-fb")
         self.assertEqual(spec.accel, "tcg")
-        self.assertEqual(spec.stop_after_marker, module.FBCON_MARKER)
-        self.assertEqual(spec.qmp_screenshot_after_marker, module.FBCON_MARKER)
-        self.assertEqual(spec.qmp_screenshot_text_cells, module.fbcon_text_cells())
+        self.assertEqual(spec.stop_after_marker, product_graphics.FBCON_MARKER)
+        self.assertEqual(spec.qmp_screenshot_after_marker, product_graphics.FBCON_MARKER)
+        self.assertEqual(spec.qmp_screenshot_text_cells, product_graphics.fbcon_text_cells())
         self.assertTrue(spec.qmp_screenshot_text_cells.expected_lines)
         self.assertIsNone(spec.qmp_screenshot_size)
 
     def test_fbcon_suite_refuses_a_display_it_cannot_assert_on(self) -> None:
-        module = self.module
         args = SimpleNamespace(graphics_profile="headless", screenshot="out.ppm", profile="system")
-        with self.assertRaisesRegex(module.ProductError, "requires --graphics-profile firmware-fb"):
-            module.fbcon_suite_cmd(args)
+        with self.assertRaisesRegex(product_state.ProductError, "requires --graphics-profile firmware-fb"):
+            product_graphics.fbcon_suite_cmd(args)
 
     def test_fbcon_rejects_kvm_before_build_or_screenshot_changes(self) -> None:
-        module = self.module
         with test_tmpdir() as directory:
             screenshot = Path(directory) / "console.ppm"
             screenshot.write_bytes(b"existing screenshot")
@@ -141,10 +135,10 @@ class FbconSuiteContractTests(unittest.TestCase):
                 graphics_profile="firmware-fb", screenshot=str(screenshot),
                 profile="system", accel="kvm",
             )
-            with mock.patch.object(module, "fbcon_artifacts") as artifacts, \
-                 mock.patch.object(module, "run_product") as run, \
-                 self.assertRaisesRegex(module.ProductError, "requires --accel tcg"):
-                module.fbcon_suite_cmd(args)
+            with mock.patch.object(product_graphics, "fbcon_artifacts") as artifacts, \
+                 mock.patch.object(product_boot, "run_product") as run, \
+                 self.assertRaisesRegex(product_state.ProductError, "requires --accel tcg"):
+                product_graphics.fbcon_suite_cmd(args)
             artifacts.assert_not_called()
             run.assert_not_called()
             self.assertEqual(screenshot.read_bytes(), b"existing screenshot")
@@ -152,10 +146,9 @@ class FbconSuiteContractTests(unittest.TestCase):
     def test_fbcon_suite_refuses_a_guest_without_the_marker(self) -> None:
         """A shell guest never prints the KTAP line this suite gates on."""
 
-        module = self.module
         args = SimpleNamespace(graphics_profile="firmware-fb", screenshot="out.ppm", profile="shell")
-        with self.assertRaisesRegex(module.ProductError, "boots the system profile"):
-            module.fbcon_suite_cmd(args)
+        with self.assertRaisesRegex(product_state.ProductError, "boots the system profile"):
+            product_graphics.fbcon_suite_cmd(args)
 
     def test_a_boot_that_never_rendered_names_the_bootloaders_verdict(self) -> None:
         """The pixel oracle cannot tell "no console" from "no framebuffer".
@@ -165,7 +158,6 @@ class FbconSuiteContractTests(unittest.TestCase):
         nothing to draw on.  The kernel says which, so the suite must repeat it.
         """
 
-        module = self.module
         for verdict, expected in (
             ("MB2 framebuffer: absent", "no framebuffer tag at all"),
             ("MB2 framebuffer: declined reason=UnusableAddress",
@@ -175,23 +167,21 @@ class FbconSuiteContractTests(unittest.TestCase):
                 (Path(directory) / "kernel.log").write_text(
                     f"MB2 tag inventory: protocol=Multiboot2 count=4 truncated=0\n{verdict}\n",
                     encoding="utf-8")
-                message = module._fbcon_boot_failure(
-                    Path(directory), module.ProcessError("QMP screenshot oracle did not settle"))
+                message = product_graphics._fbcon_boot_failure(
+                    Path(directory), ProcessError("QMP screenshot oracle did not settle"))
                 self.assertIn(verdict, message)
                 self.assertIn(expected, message)
                 self.assertIn("no console, font or repaint change can fix", message)
 
     def test_a_boot_that_never_reported_a_framebuffer_says_so(self) -> None:
-        module = self.module
         with test_tmpdir() as directory:
             (Path(directory) / "kernel.log").write_text("nothing here\n", encoding="utf-8")
-            message = module._fbcon_boot_failure(Path(directory), module.ProcessError("boom"))
+            message = product_graphics._fbcon_boot_failure(Path(directory), ProcessError("boom"))
             self.assertIn("never reported a framebuffer", message)
 
     def test_a_workdir_that_leaves_no_room_for_the_qmp_socket_is_refused(self) -> None:
         """A unix socket path is bounded, and the failure is opaque otherwise."""
 
-        module = self.module
         with test_tmpdir() as directory:
             deep = Path(directory)
             while len(str(deep)) < 130:
@@ -203,9 +193,9 @@ class FbconSuiteContractTests(unittest.TestCase):
                 workdir=str(deep), graphics_profile="firmware-fb",
                 screenshot=str(Path(directory) / "console.ppm"), qemu_debug=None,
             )
-            with mock.patch.object(module, "fbcon_artifacts", return_value=None), \
-                 self.assertRaisesRegex(module.ProductError, "QMP monitor socket"):
-                module.fbcon_suite_cmd(args)
+            with mock.patch.object(product_graphics, "fbcon_artifacts", return_value=None), \
+                 self.assertRaisesRegex(product_state.ProductError, "QMP monitor socket"):
+                product_graphics.fbcon_suite_cmd(args)
 
     def test_missing_artifacts_name_the_memory_size_that_was_built(self) -> None:
         """A `make build` at its own default must not produce a confusing boot.
@@ -214,44 +204,38 @@ class FbconSuiteContractTests(unittest.TestCase):
         say which size the run wanted.
         """
 
-        module = self.module
         with test_tmpdir() as directory, \
-             mock.patch.object(module, "state_root", return_value=Path(directory)):
+             mock.patch.object(product_state, "state_root", return_value=Path(directory)):
             args = SimpleNamespace(smp=4, memory="512M", no_build=True,
                                    asid_fast_switch=False, m5_candidate=False,
                                    io_submit_batch=False, io_notify_fastpath=False)
-            with self.assertRaisesRegex(module.ProductError,
+            with self.assertRaisesRegex(product_state.ProductError,
                                         r"no mem512m kernel and ESP.*--memory 512m"):
-                module.fbcon_artifacts(args)
+                product_graphics.fbcon_artifacts(args)
 
     def test_marker_gate_reports_the_literal_line_it_waited_for(self) -> None:
         """A marker that never arrives must say which line was missing."""
 
-        source = (ROOT / "tools/qemu_runner/process.py").read_text(encoding="utf-8")
+        source = (ROOT / "tools/qemu_runner/qmp.py").read_text(encoding="utf-8")
         self.assertIn('f"QMP timeout waiting for {description}"', source)
         self.assertIn('f"screenshot marker: {checkpoint.screenshot_after_marker}"', source)
 
     def test_fbcon_uses_the_selected_machine_profile(self) -> None:
-        module = self.module
         args = SimpleNamespace(
             smp=4, memory="1G", platform="n305", net_igc=True,
             no_build=False, asid_fast_switch=False, m5_candidate=False,
             io_submit_batch=False, io_notify_fastpath=False,
         )
         with test_tmpdir() as directory, \
-             mock.patch.object(module, "state_root", return_value=Path(directory)):
-            expected = module.artifacts_for(args, "system")
-            actual = module.fbcon_artifacts(args)
+             mock.patch.object(product_state, "state_root", return_value=Path(directory)):
+            expected = product_build.artifacts_for(args, "system")
+            actual = product_graphics.fbcon_artifacts(args)
             self.assertEqual(actual.kernel, expected.kernel)
             self.assertEqual(actual.esp, expected.esp)
 
 
 class FbconAcceptanceCheckTests(unittest.TestCase):
     """`_check_fbcon_run`: the assertions made after the guest has stopped."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.module = load_script_module("thekernel_product", "tools/thekernel.py")
 
     def run_check(self, directory: Path, *, console_lines: list[str], kernel_lines: list[str],
                   width: int = 16, height: int = 2, inked: int = 32) -> int:
@@ -262,51 +246,51 @@ class FbconAcceptanceCheckTests(unittest.TestCase):
         screenshot = directory / "console.ppm"
         screenshot.write_bytes(helpers.ppm(image_width, image_height, bytes(pixels)))
         artifacts = SimpleNamespace(variant=SimpleNamespace(name="mem512m"))
-        return self.module._check_fbcon_run(directory, screenshot, artifacts)
+        return product_graphics._check_fbcon_run(directory, screenshot, artifacts)
 
     def test_accepts_a_kernel_log_drawn_on_the_surface_it_reported(self) -> None:
         with test_tmpdir() as temporary:
             directory = Path(temporary)
-            with mock.patch.object(self.module, "FBCON_TEXT_CELLS",
+            with mock.patch.object(product_graphics, "FBCON_TEXT_CELLS",
                                    QmpTextCells(min_ink_pixels=1, min_inked_cells=1)):
                 self.assertEqual(self.run_check(
                     directory,
-                    console_lines=["KTAP version 1", self.module.FBCON_MARKER],
+                    console_lines=["KTAP version 1", product_graphics.FBCON_MARKER],
                     kernel_lines=["MB2 framebuffer: addr=0x80000000 128x32 bpp=32 pitch=512 "
                                   "len=0x3000 rgb=(8@16/8@8/8@0)"],
                 ), 0)
 
     def test_rejects_a_run_whose_marker_never_arrived(self) -> None:
         with test_tmpdir() as temporary:
-            with self.assertRaisesRegex(self.module.ProductError, "never saw its marker line"):
+            with self.assertRaisesRegex(product_state.ProductError, "never saw its marker line"):
                 self.run_check(Path(temporary), console_lines=["KTAP version 1"],
                                kernel_lines=["MB2 framebuffer: addr=0x80000000 128x32 bpp=32 pitch=512"])
 
     def test_rejects_a_declined_firmware_framebuffer_and_quotes_the_verdict(self) -> None:
         with test_tmpdir() as temporary:
-            with self.assertRaisesRegex(self.module.ProductError,
+            with self.assertRaisesRegex(product_state.ProductError,
                                         r"declined reason=UnusableAddress"):
-                self.run_check(Path(temporary), console_lines=[self.module.FBCON_MARKER],
+                self.run_check(Path(temporary), console_lines=[product_graphics.FBCON_MARKER],
                                kernel_lines=["MB2 framebuffer: declined reason=UnusableAddress"])
 
     def test_rejects_a_boot_that_reported_no_framebuffer_at_all(self) -> None:
         with test_tmpdir() as temporary:
-            with self.assertRaisesRegex(self.module.ProductError, "no framebuffer report"):
-                self.run_check(Path(temporary), console_lines=[self.module.FBCON_MARKER],
+            with self.assertRaisesRegex(product_state.ProductError, "no framebuffer report"):
+                self.run_check(Path(temporary), console_lines=[product_graphics.FBCON_MARKER],
                                kernel_lines=["MB2 tag inventory: protocol=Multiboot2 count=4 "
                                              "truncated=0"])
 
     def test_rejects_a_screendump_of_a_different_surface(self) -> None:
         with test_tmpdir() as temporary:
-            with self.assertRaisesRegex(self.module.ProductError, "not the surface the kernel"):
-                self.run_check(Path(temporary), console_lines=[self.module.FBCON_MARKER],
+            with self.assertRaisesRegex(product_state.ProductError, "not the surface the kernel"):
+                self.run_check(Path(temporary), console_lines=[product_graphics.FBCON_MARKER],
                                kernel_lines=["MB2 framebuffer: addr=0x80000000 1280x800 bpp=32 "
                                              "pitch=5120"])
 
     def test_rejects_a_pitch_too_small_for_the_reported_depth(self) -> None:
         with test_tmpdir() as temporary:
-            with self.assertRaisesRegex(self.module.ProductError, "unusable firmware framebuffer"):
-                self.run_check(Path(temporary), console_lines=[self.module.FBCON_MARKER],
+            with self.assertRaisesRegex(product_state.ProductError, "unusable firmware framebuffer"):
+                self.run_check(Path(temporary), console_lines=[product_graphics.FBCON_MARKER],
                                kernel_lines=["MB2 framebuffer: addr=0x80000000 128x32 bpp=32 pitch=8"])
 
 

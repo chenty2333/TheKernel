@@ -7,6 +7,7 @@ import glob as glob_module
 import hashlib
 import os
 import re
+import stat
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 from functools import wraps
@@ -304,39 +305,18 @@ def validate_artifact_config(artifacts: Artifacts, rootfs: Path | None, transpor
         raise ProductError("artifact configuration or rootfs changed; rebuild before running")
 
 
-# Inputs that change the published rootfs image.  The BusyBox version and
-# download URL live in build-rootfs.sh itself, so hashing the script covers
-# them.  The payload builders are inputs for the same reason: their pins and
-# staging decisions change the payload the image embeds, and the payload
-# fingerprint only sees the staged result -- editing a pin and reusing an old
-# staging tree would otherwise leave a stamped image in place.
+# Inputs common to every rootfs image. Hash the producers as well as the files
+# they stage: editing a pin or changing how a tree is built must invalidate an
+# image even while the previous staged tree is still on disk.
 ROOTFS_INPUT_FILES = (
+    "LICENSE",
+    "NOTICE",
     "tools/build/build-rootfs.sh",
+    "tools/build/create-rootfs-image.sh",
     "tools/build/stage-rootfs-firmware.sh",
     "tools/build/stage-intel-bt-firmware.sh",
     "tools/build/build-iwx-firmware-payload.sh",
     "tools/hardware/n305-dhcp.script",
-    "tools/build/build-guest-tools.sh",
-    "tools/build/build-nested-payload.sh",
-    "tools/build/build-glibc-payload.sh",
-    "tools/build/build-gcc-payload.sh",
-    "tools/build/build-inspect-payload.sh",
-    "tools/build/build-bluez-payload.sh",
-    "config/guest-bluez-apk-pins.tsv",
-    "config/inspect-apks.lock",
-    "tools/build/build-containers-payload.sh",
-    "tools/build/install-container-filecaps.py",
-    "config/containers-apks.lock",
-    "tests/guest/container-bwrap.sh",
-    "tests/guest/container-crun.sh",
-    "tests/guest/container-podman.sh",
-    "tests/guest/inspect-tools.sh",
-    "tests/guest/block-gpt-tools.sh",
-    "tests/guest/block-partition-mkfs-smoke.sh",
-    "tests/guest/container-namespace.sh",
-    "tools/build/lib/musl-host-compiler.sh",
-    "tools/build/create-rootfs-image.sh",
-    "tools/nested/alpine/build-initramfs.sh",
     "tests/guest/shell-init.sh",
     "tests/guest/bluetooth-bluez-smoke.sh",
     "tests/guest/system-init.c",
@@ -346,40 +326,74 @@ ROOTFS_INPUT_GLOBS = (
     "tests/guest/tools/*.c",
     "tests/guest/tools/*.h",
     "tests/guest/portable/*.c",
-    "tools/nested/hello/*",
 )
-# Environment switches that change the toolchain or image ownership.
+# Explicit compiler/include overrides, not cache locations or verbosity.
 ROOTFS_INPUT_ENV = (
     "THEKERNEL_X86_CROSS_COMPILE",
-    "THEKERNEL_USE_LOCAL_MUSL",
     "THEKERNEL_MUSL_ROOT",
     "THEKERNEL_MUSL_LINUX_UAPI_INCLUDE",
     "THEKERNEL_MUSL_LINUX_ARCH_INCLUDE",
-    "THEKERNEL_ROOTFS_OWNER_MODE",
-    "THEKERNEL_TOOLCHAIN",
-    "THEKERNEL_INTEL_BT_FIRMWARE_DIR",
-    "THEKERNEL_INTEL_BT_FIRMWARE_LICENSE",
+    "PKG_CONFIG_PATH",
+    "PKG_CONFIG_LIBDIR",
+    "PKG_CONFIG_SYSROOT_DIR",
 )
 
-# The optional guest tool payload selected by --toolchain.  `none` keeps the
-# baseline image and is the only selection the ordinary suites use.  A tool
-# payload adds executables and data to the image, which is tens of MiB: `tcc`
-# adds a native C compiler and its musl sysroot, `nested` is a superset of it
-# that also adds a static system emulator and the image it boots, `glibc`
-# stages a dynamic loader and shared libc, and `gcc` is `glibc` plus a real
-# distribution C compiler.  Each selection gets its own image, because the
-# kernel embeds it and the two payloads must never be confused for one another.
-TOOL_PAYLOADS = ("none", "tcc", "nested", "glibc", "gcc", "inspect")
-TOOL_PAYLOADS += ("containers", "debug")
-ROOTFS_INPUT_FILES += ("tools/build/build-debug-payload.sh", "config/guest-debug-apk-pins.tsv")
-ROOTFS_INPUT_GLOBS += ("tests/guest/debugger/*",)
-TOOL_PAYLOADS += ("acpica",)
-TOOL_PAYLOADS += ("wireless",)
-ROOTFS_INPUT_FILES += (
-    "tools/build/build-wireless-payload.sh",
-    "config/guest-wireless-apk-pins.tsv",
-)
-TOOL_PAYLOADS += ("bluez",)
+# Each --toolchain selection has its own image and adds only its own producer
+# dependencies to the common rootfs recipe. Nonempty selections also use
+# build-guest-tools.sh, which contains the TCC producer and dispatches the rest.
+ROOTFS_PAYLOAD_FILES = {
+    "none": (),
+    "tcc": (),
+    "nested": (
+        "tools/build/build-nested-payload.sh",
+        "tools/build/lib/musl-host-compiler.sh",
+        "tools/nested/alpine/build-initramfs.sh",
+        "tools/nested/hello/boot.S",
+        "tools/nested/hello/build.sh",
+        "tools/nested/hello/entry64.S",
+        "tools/nested/hello/hello.c",
+        "tools/nested/hello/kernel64.ld",
+        "tools/nested/hello/linker.ld",
+        "tools/nested/hello/multiboot.h",
+    ),
+    "glibc": ("tools/build/build-glibc-payload.sh",),
+    "gcc": ("tools/build/build-glibc-payload.sh", "tools/build/build-gcc-payload.sh"),
+    "inspect": (
+        "tools/build/build-inspect-payload.sh",
+        "config/inspect-apks.lock",
+        "tests/guest/inspect-tools.sh",
+        "tests/guest/block-gpt-tools.sh",
+        "tests/guest/block-partition-mkfs-smoke.sh",
+        "tests/guest/container-namespace.sh",
+    ),
+    "containers": (
+        "tools/build/build-containers-payload.sh",
+        "tools/build/install-container-filecaps.py",
+        "config/containers-apks.lock",
+        "tests/guest/container-bwrap.sh",
+        "tests/guest/container-crun.sh",
+        "tests/guest/container-podman.sh",
+        "tests/guest/container-namespace.sh",
+    ),
+    "debug": (
+        "tools/build/build-debug-payload.sh",
+        "tools/build/build-power-payload.sh",
+        "config/guest-debug-apk-pins.tsv",
+        "config/guest-power-apk-pins.tsv",
+        "tests/guest/power-tools.sh",
+        "tests/guest/debugger/basic.gdb",
+        "tests/guest/debugger/debug-target.c",
+        "tests/guest/debugger/threads-target.c",
+        "tests/guest/debugger/threads.gdb",
+        "tests/guest/debugger/trace-target.c",
+        "tests/guest/debugger/watch-target.c",
+        "tests/guest/debugger/watch.gdb",
+    ),
+    "acpica": ("tools/build/build-acpica-payload.sh",),
+    "wireless": ("tools/build/build-wireless-payload.sh", "config/guest-wireless-apk-pins.tsv"),
+    "bluez": ("tools/build/build-bluez-payload.sh", "config/guest-bluez-apk-pins.tsv"),
+}
+TOOL_PAYLOADS = tuple(ROOTFS_PAYLOAD_FILES)
 
 
 def selected_tool_payload(requested: str | None = None) -> str:
@@ -435,86 +449,114 @@ def rootfs_stamp_path(artifacts: Artifacts) -> Path:
 
 
 def rootfs_image_fingerprint(artifacts: Artifacts, payload: str) -> str:
-    """The identity of the image a rootfs build would produce.
+    """The rootfs producer inputs and staged data embedded in the image."""
 
-    Two things go into the image and therefore into its identity: the
-    repository-side build inputs, and the staged tool payload the image embeds.
-    They are combined here, in one place, because the writer and the reader of
-    the stamp must agree exactly.  They did not: the build wrote the pair while
-    the validator compared the repository half alone, so every run after a
-    successful build reported "guest test sources or rootfs build inputs
-    changed; rebuild before running" and refused to test an image it had just
-    built correctly.
-    """
-
-    return f"{rootfs_fingerprint()}:{guest_tools_fingerprint(artifacts.root, payload)}"
+    return f"{rootfs_fingerprint(payload)}:{guest_tools_fingerprint(artifacts.root, payload)}"
 
 
-def guest_tools_dir(root, payload: str):
+def guest_tools_dir(root: Path, payload: str) -> Path:
     """Where build-guest-tools.sh stages `payload` under the state root."""
 
     return Path(root) / "guest-tools" / payload
 
 
-def guest_tools_fingerprint(root, payload: str) -> str:
-    """Identify the staged guest tool payload a rootfs image would be built from.
+def _hash_part(digest, value: bytes) -> None:
+    digest.update(len(value).to_bytes(8, "little"))
+    digest.update(value)
 
-    The rootfs image embeds this tree, so a change in it has to change the
-    image.  Without this, rebuilding the payload and rebuilding the image were
-    independent events: an image built from a payload that lacked the compiler
-    was reused for a payload that had it, and the extra case the image's own
-    plan promised then failed inside the guest.  That failure is reported by
-    the suite as a compiler that is not there, which points at the compiler
-    rather than at a stale image.
 
-    Content is hashed, not timestamps.  The payload is rebuilt on every build,
-    so every file it contains gets a fresh modification time even when its
-    bytes are identical -- which is the normal case.  A timestamp-based
-    fingerprint therefore reports a change on every single run, and a check
-    that compares the payload before and after a rebuild can never agree with
-    itself.  Content is what decides whether the embedded image differs, so
-    content is what is hashed.  It costs a few hundred milliseconds over the
-    payload's hundred MiB, and only when a tool payload is selected at all.
-    """
+def _hash_file(digest, path: Path) -> None:
+    with path.open("rb") as source:
+        digest.update(os.fstat(source.fileno()).st_size.to_bytes(8, "little"))
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
 
-    directory = guest_tools_dir(root, payload)
+
+def _staged_tree_fingerprint(directory: Path) -> str:
+    """Hash what cp -a and mke2fs carry into the image, excluding normalized times."""
+
     if not directory.is_dir():
         return "absent"
+    # build-rootfs.sh follows the top-level payload path, but not links inside.
+    directory = directory.resolve()
     digest = hashlib.sha256()
-    entries = sorted(
-        path for path in directory.rglob("*") if path.is_file() or path.is_symlink()
-    )
-    for path in entries:
-        relative = path.relative_to(directory).as_posix().encode()
-        digest.update(len(relative).to_bytes(8, "little"))
-        digest.update(relative)
-        if path.is_symlink():
-            # A symlink's own content is its target; the payload uses them to
-            # deduplicate libc.a and the header tree, so the target matters.
-            digest.update(b"->" + os.readlink(path).encode())
-        elif path.is_file():
-            content = path.read_bytes()
-            digest.update(len(content).to_bytes(8, "little"))
-            digest.update(content)
+    keep_owners = os.environ.get("THEKERNEL_ROOTFS_OWNER_MODE") == "preserve"
+    hardlinks = {}
+    for path in (directory, *sorted(directory.rglob("*"))):
+        relative = os.fsencode(path.relative_to(directory).as_posix())
+        metadata = path.lstat()
+        _hash_part(digest, relative)
+        digest.update(metadata.st_mode.to_bytes(4, "little"))
+        if keep_owners:
+            digest.update(metadata.st_uid.to_bytes(4, "little"))
+            digest.update(metadata.st_gid.to_bytes(4, "little"))
+        if not stat.S_ISDIR(metadata.st_mode) and metadata.st_nlink > 1:
+            first = hardlinks.setdefault((metadata.st_dev, metadata.st_ino), relative)
+            if first != relative:
+                digest.update(b"link")
+                _hash_part(digest, first)
+                continue
+        if stat.S_ISLNK(metadata.st_mode):
+            _hash_part(digest, os.fsencode(os.readlink(path)))
+        elif stat.S_ISREG(metadata.st_mode):
+            _hash_file(digest, path)
+        elif stat.S_ISBLK(metadata.st_mode) or stat.S_ISCHR(metadata.st_mode):
+            digest.update(metadata.st_rdev.to_bytes(8, "little"))
     return digest.hexdigest()
 
 
-def rootfs_fingerprint() -> str:
+def guest_tools_fingerprint(root: Path, payload: str) -> str:
+    """Identify the staged guest trees actually embedded by this selection."""
+
+    if payload == "none":
+        return "absent"
+    main = _staged_tree_fingerprint(guest_tools_dir(root, payload))
+    if payload == "debug":
+        power = _staged_tree_fingerprint(guest_tools_dir(root, "power"))
+        return hashlib.sha256(f"{power}:{main}".encode()).hexdigest()
+    return main
+
+
+def rootfs_fingerprint(payload: str | None = None) -> str:
+    payload = selected_tool_payload(payload)
     digest = hashlib.sha256()
-    inputs = [REPO_ROOT / relative for relative in ROOTFS_INPUT_FILES]
+    files = ROOTFS_INPUT_FILES + ROOTFS_PAYLOAD_FILES[payload]
+    if payload != "none":
+        files += ("tools/build/build-guest-tools.sh",)
+    inputs = [REPO_ROOT / relative for relative in files]
     for pattern in ROOTFS_INPUT_GLOBS:
         inputs.extend(
-            Path(path) for path in sorted(glob_module.glob(str(REPO_ROOT / pattern)))
+            path for match in sorted(glob_module.glob(str(REPO_ROOT / pattern)))
+            if (path := Path(match)).is_file()
         )
     for path in inputs:
-        relative = path.relative_to(REPO_ROOT).as_posix().encode()
-        content = path.read_bytes()
-        digest.update(len(relative).to_bytes(8, "little"))
-        digest.update(relative)
-        digest.update(len(content).to_bytes(8, "little"))
-        digest.update(content)
+        _hash_part(digest, os.fsencode(path.relative_to(REPO_ROOT).as_posix()))
+        digest.update(stat.S_IMODE(path.stat().st_mode).to_bytes(4, "little"))
+        _hash_file(digest, path)
+
+    owner_mode = os.environ.get("THEKERNEL_ROOTFS_OWNER_MODE") or "root"
+    settings = (payload, rootfs_image_bytes(payload), owner_mode,
+                os.environ.get("SOURCE_DATE_EPOCH") or "1704067200",
+                os.environ.get("THEKERNEL_ROOTFS_DIAGNOSTICS") == "1",
+                os.environ.get("THEKERNEL_USE_LOCAL_MUSL") == "1")
+    _hash_part(digest, repr(settings).encode())
+    if owner_mode == "preserve":
+        _hash_part(digest, f"{os.geteuid()}:{os.getegid()}".encode())
+
     for name in ROOTFS_INPUT_ENV:
-        digest.update(f"{name}={os.environ.get(name, '')}".encode())
+        _hash_part(digest, os.fsencode(os.environ.get(name, "")))
+    if payload == "acpica":
+        _hash_part(digest, os.fsencode(os.environ.get("THEKERNEL_ACPICA_CC") or "gcc"))
+    if payload in {"nested", "tcc"}:
+        _hash_part(digest, os.fsencode(os.environ.get("REALGCC") or "gcc"))
+    if payload == "nested":
+        for name, default in (("CC", "gcc"), ("AS", "as"), ("LD", "ld"), ("OBJCOPY", "")):
+            _hash_part(digest, os.fsencode(os.environ.get(name) or default))
+        qemu_tarball = os.environ.get("THEKERNEL_QEMU_TARBALL", "")
+        _hash_part(digest, os.fsencode(qemu_tarball))
+        if qemu_tarball:
+            _hash_file(digest, Path(qemu_tarball))
+
     for variable, names in (
         ("THEKERNEL_RTL8168_FIRMWARE_DIR", ("rtl8168h-2.fw", "LICENSE.r8169")),
         ("THEKERNEL_IWX_FIRMWARE_DIR", (
@@ -528,35 +570,35 @@ def rootfs_fingerprint() -> str:
         )),
     ):
         firmware_dir = os.environ.get(variable, "")
-        digest.update(f"{variable}={firmware_dir}".encode())
+        _hash_part(digest, os.fsencode(firmware_dir))
         if firmware_dir:
             for name in names:
                 path = Path(firmware_dir) / name
                 if not path.is_file():
                     raise ProductError(f"missing firmware input: {path}")
-                digest.update(path.read_bytes())
+                _hash_file(digest, path)
     intel_dir = os.environ.get("THEKERNEL_INTEL_BT_FIRMWARE_DIR", "")
-    intel_license = os.environ.get(
-        "THEKERNEL_INTEL_BT_FIRMWARE_LICENSE", "/usr/share/licenses/linux-firmware/LICENSE.intel"
-    )
-    digest.update(f"intel-bt-firmware={intel_dir};license={intel_license}".encode())
+    _hash_part(digest, os.fsencode(intel_dir))
     if intel_dir:
+        intel_license = (os.environ.get("THEKERNEL_INTEL_BT_FIRMWARE_LICENSE")
+                         or "/usr/share/licenses/linux-firmware/LICENSE.intel")
+        _hash_part(digest, os.fsencode(intel_license))
         source = Path(intel_dir)
         if not source.is_dir():
             raise ProductError(f"Intel Bluetooth firmware directory does not exist: {source}")
         license_path = Path(intel_license)
         if not license_path.is_file():
             raise ProductError(f"missing Intel Bluetooth firmware license: {license_path}")
-        digest.update(license_path.read_bytes())
+        _hash_file(digest, license_path)
         files = set()
         for pattern in (
             "ibt-*.sfi", "ibt-*.sfi.xz", "ibt-*.ddc", "ibt-*.ddc.xz",
             "ibt-*.bseq", "ibt-*.bseq.xz",
         ):
-            files.update(source.glob(pattern))
+            files.update(path for path in source.glob(pattern) if path.is_file())
         if not files:
             raise ProductError(f"no Intel ibt SFI/DDC files found in {source}")
         for path in sorted(files):
-            digest.update(path.name.encode())
-            digest.update(path.read_bytes())
+            _hash_part(digest, os.fsencode(path.name))
+            _hash_file(digest, path)
     return digest.hexdigest()

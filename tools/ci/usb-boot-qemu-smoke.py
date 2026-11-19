@@ -8,7 +8,7 @@ import sys
 import tempfile
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
-from tools import thekernel as product
+from tools import product_build, thekernel
 from tools.product_state import state_root
 
 def validate(console: str, kernel: str):
@@ -30,8 +30,8 @@ def main():
     env=os.environ.copy();runs=state_root()/'runs';runs.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='usb-boot-',dir=runs) as directory:
         directory=Path(directory);image=directory/'usb.img';work=directory/'run'
-        parser=product.build_parser();args=parser.parse_args(['build','--platform','n305','--profile','shell'])
-        artifacts=product.artifacts_for(args)
+        parser=thekernel.build_parser();args=parser.parse_args(['build','--platform','n305','--profile','shell'])
+        artifacts=product_build.artifacts_for(args)
         subprocess.run([sys.executable,str(ROOT/'tools/thekernel.py'),'build','--platform','n305','--profile','shell'],cwd=ROOT,env=env,check=True)
         subprocess.run([sys.executable,str(ROOT/'tools/build/build-usb-boot.py'),'--kernel',str(artifacts.kernel),
                         '--rootfs',str(artifacts.rootfs),'--output',str(image)],cwd=ROOT,env=env,check=True)

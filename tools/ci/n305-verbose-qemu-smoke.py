@@ -11,7 +11,7 @@ import tempfile
 import threading
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
-from tools import thekernel as product
+from tools import product_boot, product_build, product_graphics, thekernel
 from tools.product_state import state_root,selected_tool_payload
 from tools.qemu_runner.model import QmpConsoleLine
 from tools.qemu_runner.console_font import ConsoleFont
@@ -20,7 +20,7 @@ PROBE=b'Initialize alarm'
 def main():
     os.environ['THEKERNEL_TOOLCHAIN']=selected_tool_payload()
     build=['build','--platform','n305','--profile','shell','--smp','8','--memory','8G']
-    args=product.build_parser().parse_args(build);artifacts=product.artifacts_for(args)
+    args=thekernel.build_parser().parse_args(build);artifacts=product_build.artifacts_for(args)
     subprocess.run([sys.executable,str(ROOT/'tools/thekernel.py'),*build],cwd=ROOT,check=True)
     runs=state_root()/'runs';runs.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='verbose-',dir=runs) as directory, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as receiver:
@@ -35,9 +35,9 @@ def main():
                 packets[0]+=1
                 if PROBE in data:seen.set()
         listener=threading.Thread(target=receive);listener.start()
-        oracle=dataclasses.replace(product.FBCON_TEXT_CELLS,expected_lines=(QmpConsoleLine('verbose userspace marker',ConsoleFont.load().cells('A2_USERSPACE_READY')),))
+        oracle=dataclasses.replace(product_graphics.FBCON_TEXT_CELLS,expected_lines=(QmpConsoleLine('verbose userspace marker',ConsoleFont.load().cells('A2_USERSPACE_READY')),))
         try:
-            result=product.run_product(artifacts,product.RunSpec(accel='kvm',timeout=150,workdir=work,interactive=False,
+            result=product_boot.run_product(artifacts,product_boot.RunSpec(accel='kvm',timeout=150,workdir=work,interactive=False,
                 input_after_marker='THEKERNEL_SHELL_READY',stop_after_marker=None,commands=commands,extra_block=None,
                 run_cpus=8,graphics_profile='firmware-fb',kernel_cmdline=f'loglevel=7 boot.progress=1 n305.net=dhcp n305.netconsole=10.0.2.2:{port}',
                 qmp_screenshot=work/'screen.ppm',qmp_screenshot_after_marker='A2_USERSPACE_READY',qmp_screenshot_text_cells=oracle,qmp_timeout_secs=120))

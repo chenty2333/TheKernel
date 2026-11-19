@@ -15,7 +15,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from tests.support import load_script_module, repo_root
+from tests.support import repo_root
+from tools import product_boot, product_build, product_graphics, product_state, thekernel
 
 
 ROOT = repo_root()
@@ -24,7 +25,6 @@ GRAPHICS = ROOT / "config" / "graphics"
 
 class GraphicsRootfsConfigTests(unittest.TestCase):
     def test_failed_repeated_graphics_benchmark_removes_previous_metrics(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
         with test_tmpdir() as directory:
             root = pathlib.Path(directory)
             rootfs, oracle = root / "rootfs.ext2", root / "linux.log"
@@ -35,13 +35,12 @@ class GraphicsRootfsConfigTests(unittest.TestCase):
             args = SimpleNamespace(accel="kvm", smp=4, memory="4G", asid_fast_switch=False,
                 rootfs=str(rootfs), workdir=str(root), linux_oracle_log=str(oracle),
                 no_build=True, timeout=10, graphics_profile="headless", fault=None)
-            with mock.patch.object(module, "run_product", return_value=4):
-                self.assertEqual(module.graphics_benchmark_cmd(args), 4)
+            with mock.patch.object(product_boot, "run_product", return_value=4):
+                self.assertEqual(product_graphics.graphics_benchmark_cmd(args), 4)
             self.assertFalse(result.exists())
             self.assertEqual(oracle.read_text(), "oracle")
 
     def test_graphics_metrics_alias_is_rejected_before_cleanup(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
         with test_tmpdir() as directory:
             root = pathlib.Path(directory)
             rootfs, oracle = root / "rootfs.ext2", root / "linux.log"
@@ -52,9 +51,9 @@ class GraphicsRootfsConfigTests(unittest.TestCase):
             args = SimpleNamespace(accel="kvm", smp=4, memory="4G", asid_fast_switch=False,
                 rootfs=str(rootfs), workdir=str(root), linux_oracle_log=str(oracle),
                 no_build=True, timeout=10, graphics_profile="headless", fault=None)
-            with mock.patch.object(module, "run_product") as run:
-                with self.assertRaisesRegex(module.ProductError, "aliases"):
-                    module.graphics_benchmark_cmd(args)
+            with mock.patch.object(product_boot, "run_product") as run:
+                with self.assertRaisesRegex(product_state.ProductError, "aliases"):
+                    product_graphics.graphics_benchmark_cmd(args)
                 run.assert_not_called()
             self.assertEqual(result.read_text(), "oracle")
             self.assertEqual(oracle.read_text(), "oracle")
@@ -564,19 +563,18 @@ sleep() { echo wait; }
         self.assertIn("q35-graphics-seatd", builder)
 
     def test_graphics_smoke_hands_an_existing_rootfs_to_the_drive_transport_without_building(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
         with test_tmpdir() as directory:
             rootfs = pathlib.Path(directory) / "graphics-rootfs.ext2"
             rootfs.write_bytes(b"rootfs")
             screenshot = pathlib.Path(directory) / "graphics.ppm"
-            args = module.build_parser().parse_args([
+            args = thekernel.build_parser().parse_args([
                 "test", "--suite", "graphics", "--no-build", "--rootfs", str(rootfs),
                 "--screenshot", str(screenshot),
             ])
             calls: dict[str, object] = {}
-            module.build_kernel = lambda *_args, **_kwargs: self.fail("--no-build invoked build_kernel")
-            module.run_product = lambda _artifacts, spec: calls.update(spec=spec) or 0
-            self.assertEqual(module.graphics_smoke_cmd(args), 0)
+            with mock.patch.object(product_build, "build_kernel", side_effect=AssertionError("--no-build invoked build_kernel")), \
+                    mock.patch.object(product_boot, "run_product", side_effect=lambda _, spec: calls.update(spec=spec) or 0):
+                self.assertEqual(product_graphics.graphics_smoke_cmd(args), 0)
         spec = calls["spec"]
         self.assertEqual(spec.rootfs, rootfs.resolve())
         self.assertEqual(spec.rootfs_transport, "drive")
@@ -659,22 +657,20 @@ sleep() { echo wait; }
                         self.assertIn("Buildroot version mismatch", result.stderr)
 
     def test_product_cli_accepts_an_existing_graphics_rootfs(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
-        args = module.build_parser().parse_args([
+        args = thekernel.build_parser().parse_args([
             "run", "--no-build", "--rootfs", "/tmp/graphics-rootfs.ext2",
         ])
         self.assertEqual(args.rootfs, "/tmp/graphics-rootfs.ext2")
 
     def test_graphics_smoke_configures_one_marker_for_qmp_and_stop(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
-        args = module.build_parser().parse_args([
+        args = thekernel.build_parser().parse_args([
             "test", "--suite", "graphics", "--no-build", "--rootfs", "/tmp/graphics-rootfs.ext2",
             "--screenshot", "/tmp/graphics.ppm",
         ])
         calls: dict[str, object] = {}
-        module.run_product = lambda _artifacts, spec: calls.update(spec=spec) or 0
-        with mock.patch.object(pathlib.Path, "is_file", lambda _self: True):
-            self.assertEqual(module.graphics_smoke_cmd(args), 0)
+        with mock.patch.object(pathlib.Path, "is_file", lambda _self: True), \
+                mock.patch.object(product_boot, "run_product", side_effect=lambda _, spec: calls.update(spec=spec) or 0):
+            self.assertEqual(product_graphics.graphics_smoke_cmd(args), 0)
         spec = calls["spec"]
         self.assertEqual(spec.stop_after_marker, "THEKERNEL_GRAPHICS_ABI_SMOKE_READY")
         self.assertEqual(spec.qmp_screenshot_after_marker, "THEKERNEL_GRAPHICS_ABI_SMOKE_READY")
@@ -682,15 +678,14 @@ sleep() { echo wait; }
         self.assertEqual(spec.rootfs_transport, "drive")
 
     def test_n305_iris_smoke_uses_existing_graphics_runner_without_renderer_claim(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
-        args = module.build_parser().parse_args([
+        args = thekernel.build_parser().parse_args([
             "test", "--suite", "graphics", "--no-build", "--rootfs", "/tmp/n305-iris.ext2",
             "--screenshot", "/tmp/n305-iris.ppm", "--flavor", "n305-iris-smoke",
         ])
         calls: dict[str, object] = {}
-        module.run_product = lambda _artifacts, spec: calls.update(spec=spec) or 0
-        with mock.patch.object(pathlib.Path, "is_file", return_value=True):
-            self.assertEqual(module.graphics_smoke_cmd(args), 0)
+        with mock.patch.object(pathlib.Path, "is_file", return_value=True), \
+                mock.patch.object(product_boot, "run_product", side_effect=lambda _, spec: calls.update(spec=spec) or 0):
+            self.assertEqual(product_graphics.graphics_smoke_cmd(args), 0)
         spec = calls["spec"]
         self.assertEqual(spec.stop_after_marker, "THEKERNEL_N305_IRIS_MESA_LOADER_READY")
         self.assertEqual(spec.graphics_profile, "headless")
@@ -698,17 +693,16 @@ sleep() { echo wait; }
         self.assertIsNone(spec.qmp_screenshot_size)
 
     def test_q35_headless_graphics_smoke_keeps_the_software_marker_and_pixel_oracle(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
         screenshot = pathlib.Path("/tmp/graphics.ppm").resolve()
-        args = module.build_parser().parse_args([
+        args = thekernel.build_parser().parse_args([
             "test", "--suite", "graphics", "--no-build", "--rootfs", "/tmp/graphics-rootfs.ext2",
             "--screenshot", str(screenshot), "--flavor", "q35-graphics-seatd",
             "--graphics-profile", "headless",
         ])
         calls: dict[str, object] = {}
-        module.run_product = lambda _artifacts, spec: calls.update(spec=spec) or 0
-        with mock.patch.object(pathlib.Path, "is_file", lambda _self: True):
-            self.assertEqual(module.graphics_smoke_cmd(args), 0)
+        with mock.patch.object(pathlib.Path, "is_file", lambda _self: True), \
+                mock.patch.object(product_boot, "run_product", side_effect=lambda _, spec: calls.update(spec=spec) or 0):
+            self.assertEqual(product_graphics.graphics_smoke_cmd(args), 0)
         spec = calls["spec"]
         self.assertIsNone(spec.stop_after_marker)
         self.assertEqual(spec.completion_after_shutdown, "THEKERNEL_Q35_SOFTWARE_SMOKE_COMPLETE")
@@ -727,7 +721,6 @@ sleep() { echo wait; }
     def test_checkpointed_graphics_smokes_only_plan_unique_screenshot_outputs(self) -> None:
         from tools.qemu_runner.runner import _validate_output_destinations
 
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
         for flavor, graphics_profile in (
             ("q35-graphics-seatd", "headless"),
             ("q35-graphics-logind", "headless"),
@@ -737,17 +730,15 @@ sleep() { echo wait; }
                 rootfs = root / "graphics-rootfs.ext2"
                 rootfs.write_bytes(b"rootfs")
                 screenshot = root / "graphics.ppm"
-                args = module.build_parser().parse_args([
+                args = thekernel.build_parser().parse_args([
                     "test", "--suite", "graphics", "--no-build", "--rootfs", str(rootfs),
                     "--screenshot", str(screenshot), "--flavor", flavor,
                     "--graphics-profile", graphics_profile,
                 ])
                 calls: dict[str, object] = {}
-                module.run_product = lambda _artifacts, spec: calls.update(spec=spec) or 0
-                module.build_kernel = lambda *_args, **_kwargs: self.fail(
-                    "--no-build invoked build_kernel"
-                )
-                self.assertEqual(module.graphics_smoke_cmd(args), 0)
+                with mock.patch.object(product_boot, "run_product", side_effect=lambda _, spec: calls.update(spec=spec) or 0), \
+                        mock.patch.object(product_build, "build_kernel", side_effect=AssertionError("--no-build invoked build_kernel")):
+                    self.assertEqual(product_graphics.graphics_smoke_cmd(args), 0)
 
                 spec = calls["spec"]
                 self.assertTrue(spec.qmp_checkpoints)
@@ -766,31 +757,29 @@ sleep() { echo wait; }
                 )
 
     def test_graphics_smoke_forwards_gdb_without_losing_input_checkpoints(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
-        args = module.build_parser().parse_args([
+        args = thekernel.build_parser().parse_args([
             "test", "--suite", "graphics", "--no-build", "--gdb",
             "--rootfs", "/unused/rootfs.ext2", "--screenshot", "/unused/frame.ppm",
             "--flavor", "q35-graphics-seatd", "--graphics-profile", "headless",
         ])
         with mock.patch.object(pathlib.Path, "is_file", return_value=True), \
-                mock.patch.object(module, "run_product", return_value=0) as run_product:
-            self.assertEqual(module.graphics_smoke_cmd(args), 0)
+                mock.patch.object(product_boot, "run_product", return_value=0) as run_product:
+            self.assertEqual(product_graphics.graphics_smoke_cmd(args), 0)
         spec = run_product.call_args.args[1]
         self.assertTrue(spec.gdb)
         self.assertEqual(len(spec.qmp_checkpoints), 5)
 
     def test_virgl_profiles_keep_the_same_full_marker_and_pixel_oracle(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
         for profile in ("virgl-interactive", "virgl-headless"):
             with self.subTest(profile=profile):
-                args = module.build_parser().parse_args([
+                args = thekernel.build_parser().parse_args([
                     "test", "--suite", "graphics", "--no-build", "--rootfs", "/unused/rootfs.ext2",
                     "--screenshot", "/unused/graphics.ppm", "--flavor", "q35-graphics-seatd",
                     "--graphics-profile", profile, "--timeout", "7200",
                 ])
                 with mock.patch.object(pathlib.Path, "is_file", return_value=True), \
-                        mock.patch.object(module, "run_product", return_value=0) as run_product:
-                    self.assertEqual(module.graphics_smoke_cmd(args), 0)
+                        mock.patch.object(product_boot, "run_product", return_value=0) as run_product:
+                    self.assertEqual(product_graphics.graphics_smoke_cmd(args), 0)
                 spec = run_product.call_args.args[1]
                 self.assertEqual(spec.stop_after_marker, "THEKERNEL_Q35_VIRGL_READY")
                 self.assertIsNone(spec.qmp_screenshot)
@@ -799,17 +788,16 @@ sleep() { echo wait; }
                 self.assertEqual((spec.graphics_width, spec.graphics_height), (800, 600))
                 self.assertEqual(spec.qmp_screenshot_color_blocks, ())
                 self.assertEqual(spec.qmp_timeout_secs, 7200)
-                self.assertEqual(spec.qmp_checkpoints, module._xwayland_smoke_checkpoints(pathlib.Path(args.screenshot)))
+                self.assertEqual(spec.qmp_checkpoints, product_graphics._xwayland_smoke_checkpoints(pathlib.Path(args.screenshot)))
 
     def test_software_smoke_requires_completion_and_natural_shutdown(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
         with test_tmpdir() as directory:
             root = pathlib.Path(directory)
-            artifacts = module.Artifacts(root / "state", module.Variant(memory="128M"))
+            artifacts = product_state.Artifacts(root / "state", product_state.Variant(memory="128M"))
             for path in (artifacts.kernel, artifacts.esp, artifacts.rootfs):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"artifact")
-            spec = module.RunSpec(
+            spec = product_boot.RunSpec(
                 accel="tcg", timeout=30, workdir=root / "run", interactive=False,
                 input_after_marker=None, stop_after_marker=None,
                 completion_after_shutdown="THEKERNEL_Q35_SOFTWARE_SMOKE_COMPLETE",
@@ -830,14 +818,13 @@ sleep() { echo wait; }
                             "log_path": config.log_path, "guest_clean_shutdown": clean,
                             "diagnostic_log_path": config.workdir / "kernel.log",
                         })()
-                    module.run = fake_run
-                    self.assertEqual(module.run_product.__wrapped__(artifacts, spec), expected)
+                    with mock.patch.object(product_boot, "run", side_effect=fake_run):
+                        self.assertEqual(product_boot.run_product.__wrapped__(artifacts, spec), expected)
 
     def test_marker_gated_screenshot_is_forwarded_to_qemu_runner(self) -> None:
-        module = load_script_module("thekernel_product", "tools/thekernel.py")
         with test_tmpdir() as directory:
             root = pathlib.Path(directory)
-            artifacts = module.Artifacts(root / "state", module.Variant(memory="128M"))
+            artifacts = product_state.Artifacts(root / "state", product_state.Variant(memory="128M"))
             for path in (artifacts.kernel, artifacts.esp):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"artifact")
@@ -855,17 +842,17 @@ sleep() { echo wait; }
                     "diagnostic_log_path": config.workdir / "kernel.log",
                 })()
 
-            module.run = fake_run
-            self.assertEqual(module.run_product.__wrapped__(
-                artifacts,
-                module.RunSpec(
-                    accel="tcg", timeout=30, workdir=root / "run", interactive=False,
-                    input_after_marker=None, stop_after_marker="THEKERNEL_GRAPHICS_ABI_SMOKE_READY",
-                    commands=None, extra_block=None, rootfs=rootfs, qmp_screenshot=screenshot,
-                    qmp_screenshot_after_marker="THEKERNEL_GRAPHICS_ABI_SMOKE_READY",
-                    run_cpus=1,
-                ),
-            ), 0)
+            with mock.patch.object(product_boot, "run", side_effect=fake_run):
+                self.assertEqual(product_boot.run_product.__wrapped__(
+                    artifacts,
+                    product_boot.RunSpec(
+                        accel="tcg", timeout=30, workdir=root / "run", interactive=False,
+                        input_after_marker=None, stop_after_marker="THEKERNEL_GRAPHICS_ABI_SMOKE_READY",
+                        commands=None, extra_block=None, rootfs=rootfs, qmp_screenshot=screenshot,
+                        qmp_screenshot_after_marker="THEKERNEL_GRAPHICS_ABI_SMOKE_READY",
+                        run_cpus=1,
+                    ),
+                ), 0)
         config = seen["config"]
         self.assertEqual(config.qmp.screenshot, screenshot.resolve())
         self.assertEqual(config.qmp.screenshot_after_marker, "THEKERNEL_GRAPHICS_ABI_SMOKE_READY")

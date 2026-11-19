@@ -16,8 +16,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tools.qemu_runner.errors import ProcessError
 from tools.qemu_runner.model import Interaction, QmpCheckpoint, QmpColorBlock, QmpPciHotplug, QmpUsbHotplug, RunLimits
-from tools.qemu_runner.process import ProcessError, run_process, _pin_vcpu_threads, _QmpController, _ShellConsoleFilter, _validate_usb_hotplug
+from tools.qemu_runner.process import _ShellConsoleFilter, _validate_usb_hotplug, run_process
+from tools.qemu_runner.qmp import QmpController, _pin_vcpu_threads
 
 # How long the signal tests wait for two fresh Python interpreters to start and
 # then to tear themselves down.  Both bounds are hang detectors, not latency
@@ -325,9 +327,9 @@ class ProcessTests(unittest.TestCase):
             calls.append((tid, mask))
             masks[tid] = mask
         response = [{"cpu-index": 1, "thread-id": 102}, {"cpu-index": 0, "thread-id": 101}]
-        with patch("tools.qemu_runner.process.Path.is_dir", return_value=True), \
-             patch("tools.qemu_runner.process.os.sched_getaffinity", side_effect=lambda tid: masks[tid]), \
-             patch("tools.qemu_runner.process.os.sched_setaffinity", side_effect=set_mask):
+        with patch("tools.qemu_runner.qmp.Path.is_dir", return_value=True), \
+             patch("tools.qemu_runner.qmp.os.sched_getaffinity", side_effect=lambda tid: masks[tid]), \
+             patch("tools.qemu_runner.qmp.os.sched_setaffinity", side_effect=set_mask):
             self.assertEqual(_pin_vcpu_threads(100, response, (4, 2)), ((0, 101, 4), (1, 102, 2)))
         self.assertEqual(calls, [(101, {4}), (102, {2})])
         self.assertEqual(masks[100], {2, 4, 6})
@@ -337,22 +339,22 @@ class ProcessTests(unittest.TestCase):
         invalid = [valid[:1], [valid[0], valid[0]],
                    [valid[0], {"cpu-index": 1, "thread-id": 101}],
                    [valid[0], {"cpu-index": 1, "thread-id": 100}]]
-        with patch("tools.qemu_runner.process.Path.is_dir", return_value=True), \
-             patch("tools.qemu_runner.process.os.sched_getaffinity", return_value={2, 4}), \
-             patch("tools.qemu_runner.process.os.sched_setaffinity") as setter:
+        with patch("tools.qemu_runner.qmp.Path.is_dir", return_value=True), \
+             patch("tools.qemu_runner.qmp.os.sched_getaffinity", return_value={2, 4}), \
+             patch("tools.qemu_runner.qmp.os.sched_setaffinity") as setter:
             for response in invalid:
                 with self.assertRaises(ProcessError):
                     _pin_vcpu_threads(100, response, (2, 4))
             setter.assert_not_called()
-        with patch("tools.qemu_runner.process.Path.is_dir", return_value=False), \
-             patch("tools.qemu_runner.process.os.sched_getaffinity", return_value={2, 4}):
+        with patch("tools.qemu_runner.qmp.Path.is_dir", return_value=False), \
+             patch("tools.qemu_runner.qmp.os.sched_getaffinity", return_value={2, 4}):
             with self.assertRaisesRegex(ProcessError, "outside"):
                 _pin_vcpu_threads(100, valid, (2, 4))
 
     def test_vcpu_affinity_readback_failure_restores_prior_mask(self):
-        with patch("tools.qemu_runner.process.Path.is_dir", return_value=True), \
-             patch("tools.qemu_runner.process.os.sched_getaffinity", return_value={2, 4}), \
-             patch("tools.qemu_runner.process.os.sched_setaffinity") as setter:
+        with patch("tools.qemu_runner.qmp.Path.is_dir", return_value=True), \
+             patch("tools.qemu_runner.qmp.os.sched_getaffinity", return_value={2, 4}), \
+             patch("tools.qemu_runner.qmp.os.sched_setaffinity") as setter:
             with self.assertRaisesRegex(ProcessError, "readback"):
                 _pin_vcpu_threads(100, [{"cpu-index": 0, "thread-id": 101}], (2,))
             self.assertEqual(setter.call_args_list[0].args, (101, {2}))
@@ -370,7 +372,7 @@ class ProcessTests(unittest.TestCase):
             with self.subTest(images=images), test_tmpdir() as directory:
                 root = Path(directory)
                 commands = self.start_qmp_server(root / "qmp.sock", screenshots=images)
-                controller = _QmpController(
+                controller = QmpController(
                     socket_path=root / "qmp.sock", screenshot=root / "screen.ppm",
                     input_events=(), input_after_marker=None, screenshot_after_marker=None,
                     timeout_secs=0.2, screenshot_size=(2, 1),
@@ -396,11 +398,11 @@ class ProcessTests(unittest.TestCase):
             path = Path(temporary) / "qmp.sock"
             commands = self.start_qmp_server(path, responses={"query-status": {"running": False},
                 "query-cpus-fast": [{"cpu-index": 0, "thread-id": 101}]})
-            controller = _QmpController(socket_path=path, screenshot=None, input_events=(),
+            controller = QmpController(socket_path=path, screenshot=None, input_events=(),
                 input_after_marker=None, screenshot_after_marker=None, timeout_secs=2,
                 screenshot_size=None, screenshot_color_blocks=(), checkpoints=(),
                 vcpu_host_cpus=(2,), qemu_pid=100)
-            with patch("tools.qemu_runner.process._pin_vcpu_threads", side_effect=ProcessError("readback")):
+            with patch("tools.qemu_runner.qmp._pin_vcpu_threads", side_effect=ProcessError("readback")):
                 controller.start()
                 self.assertTrue(controller._finished.wait(2))
                 controller.close()
@@ -413,7 +415,7 @@ class ProcessTests(unittest.TestCase):
             path = Path(temporary) / "qmp.sock"
             commands = self.start_qmp_server(path, responses={"query-status": {"running": False},
                 "query-cpus-fast": [{"cpu-index": 0, "thread-id": 101}]})
-            controller = _QmpController(socket_path=path, screenshot=None, input_events=(),
+            controller = QmpController(socket_path=path, screenshot=None, input_events=(),
                 input_after_marker=None, screenshot_after_marker=None, timeout_secs=2,
                 screenshot_size=None, screenshot_color_blocks=(), checkpoints=(),
                 vcpu_host_cpus=(2,), qemu_pid=100)
@@ -421,7 +423,7 @@ class ProcessTests(unittest.TestCase):
                 self.assertEqual([entry["execute"] for entry in commands],
                                  ["qmp_capabilities", "query-status", "query-cpus-fast"])
                 return ((0, 101, 2),)
-            with patch("tools.qemu_runner.process._pin_vcpu_threads", side_effect=pin):
+            with patch("tools.qemu_runner.qmp._pin_vcpu_threads", side_effect=pin):
                 controller.start()
                 self.assertTrue(controller._finished.wait(2))
                 controller.close()

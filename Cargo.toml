@@ -14,7 +14,7 @@ exclude = ["crates/vendor/crab-usb"]
 # Lint policy for TheKernel-owned packages. Reusable components retain their
 # explicit component lint policy.
 #
-# The enforced gate is `make lint`, i.e. `lint_kernel()` in tools/thekernel.py:
+# The enforced gate is `make lint`, i.e. `lint_kernel()` in tools/product_build.py:
 # one `cargo clippy --locked` run over the packages named by `LINT_PACKAGES`,
 # for the product target and the product feature set, denying the `correctness`
 # and `suspicious` Clippy groups.  It does not promote an ordinary warning to an

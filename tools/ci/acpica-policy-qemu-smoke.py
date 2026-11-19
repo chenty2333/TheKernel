@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from tools import thekernel as product
+from tools import product_boot, product_build, thekernel
 from tools.product_state import state_root
 
 
@@ -29,10 +29,10 @@ def main() -> None:
     parser.add_argument("--case", choices=("thermal", "method-button", "fixed-button", "fallback", "routing-failure", "static-rescue", "all"), default="all")
     args = parser.parse_args()
     os.environ["THEKERNEL_TOOLCHAIN"] = "acpica"
-    run_args = product.build_parser().parse_args(["run", "--profile", "shell", "--toolchain", "acpica"])
-    artifacts = product.artifacts_for(run_args)
+    run_args = thekernel.build_parser().parse_args(["run", "--profile", "shell", "--toolchain", "acpica"])
+    artifacts = product_build.artifacts_for(run_args)
     if not args.no_build:
-        product.build_cmd(run_args)
+        product_build.build_cmd(run_args)
     cases = ("thermal", "method-button", "fixed-button", "fallback", "routing-failure", "static-rescue") if args.case == "all" else (args.case,)
     for case in cases:
         run_case(artifacts, case)
@@ -68,7 +68,7 @@ def run_case(artifacts, case: str) -> None:
     if fixture:
         extra = ("-acpitable", "file=" + str(ROOT / "tests/guest/acpi" / fixture))
     commands.write_text("\n".join(lines))
-    result = product.run_product(artifacts, product.RunSpec(
+    result = product_boot.run_product(artifacts, product_boot.RunSpec(
         accel="kvm", timeout=120, workdir=directory, interactive=False,
         input_after_marker="THEKERNEL_SHELL_READY", stop_after_marker=None,
         commands=commands, extra_block=None, run_cpus=4,

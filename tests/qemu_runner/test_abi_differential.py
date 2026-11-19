@@ -159,46 +159,52 @@ class AbiDifferentialTests(unittest.TestCase):
             self.assertFalse(list(directory.glob("abi-*/*/boot.esp")))
 
     def test_no_build_never_rebuilds_linux_esp(self):
-        from tools import thekernel as product
+        from tools import product_build, product_state, product_suites, thekernel
         with test_tmpdir() as temporary, ExitStack() as stack:
             directory = Path(temporary)
             kernel = directory / "linux"
             kernel.write_bytes(b"kernel")
-            args = product.build_parser().parse_args([
+            args = thekernel.build_parser().parse_args([
                 "test", "--suite", "abi", "--no-build", "--accel", "kvm",
                 "--linux-kernel", str(kernel),
                 "--rootfs", str(directory / "graphics.img"),
             ])
-            stack.enter_context(patch.object(product, "state_root", return_value=directory))
-            stack.enter_context(patch.object(product, "state_lock", side_effect=lambda *a, **k: nullcontext()))
-            build = stack.enter_context(patch.object(product, "run_checked"))
-            stack.enter_context(patch.object(product, "validate_artifact_config"))
-            execute = stack.enter_context(patch.object(product, "run_abi_differential", return_value=directory))
-            with self.assertRaisesRegex(product.ProductError, "existing Linux ESP"):
-                product.abi_test_cmd(args)
+            stack.enter_context(patch.object(product_state, "state_root", return_value=directory))
+            stack.enter_context(patch.object(product_state, "state_lock", side_effect=lambda *a, **k: nullcontext()))
+            build = stack.enter_context(patch.object(product_build, "run_checked"))
+            stack.enter_context(patch.object(product_state, "validate_artifact_config"))
+            execute = stack.enter_context(patch.object(product_suites, "run_abi_differential", return_value=directory))
+            with self.assertRaisesRegex(product_state.ProductError, "existing Linux ESP"):
+                product_suites.abi_test_cmd(args)
             execute.assert_not_called()
             esp = directory / "out/linux-7.2.3/abi.esp"
             esp.parent.mkdir(parents=True)
             esp.write_bytes(b"esp")
             with redirect_stdout(StringIO()):
-                self.assertEqual(product.abi_test_cmd(args), 0)
+                self.assertEqual(product_suites.abi_test_cmd(args), 0)
             build.assert_not_called()
             execute.assert_called_once()
             self.assertNotEqual(execute.call_args.args[0].rootfs, Path(args.rootfs))
 
     def test_all_invokes_each_suite_and_propagates_abi_failure(self):
-        from tools import thekernel as product
-        args = product.build_parser().parse_args([
+        from tools import product_boot, product_build, product_graphics, product_suites, thekernel
+        args = thekernel.build_parser().parse_args([
             "test", "--suite", "all", "--rootfs", "graphics.img", "--screenshot", "screen.png",
         ])
         calls = []
         with ExitStack() as stack:
-            for name in ("host_test_cmd", "system_test_cmd", "abi_test_cmd", "graphics_smoke_cmd", "cpu_test_cmd"):
-                stack.enter_context(patch.object(product, name, side_effect=lambda *a, _name=name: calls.append(_name) or 0))
-            stack.enter_context(patch.object(product, "run_checked", side_effect=lambda command: calls.append("static-abi")))
-            self.assertEqual(product.test_cmd(args), 0)
+            for owner, name in (
+                (product_suites, "host_test_cmd"),
+                (product_boot, "system_test_cmd"),
+                (product_suites, "abi_test_cmd"),
+                (product_graphics, "graphics_smoke_cmd"),
+                (product_suites, "cpu_test_cmd"),
+            ):
+                stack.enter_context(patch.object(owner, name, side_effect=lambda *a, _name=name: calls.append(_name) or 0))
+            stack.enter_context(patch.object(product_build, "run_checked", side_effect=lambda command: calls.append("static-abi")))
+            self.assertEqual(thekernel.test_cmd(args), 0)
             self.assertEqual(calls, ["host_test_cmd", "system_test_cmd", "static-abi", "abi_test_cmd", "graphics_smoke_cmd", "cpu_test_cmd"])
             calls.clear()
-            with patch.object(product, "abi_test_cmd", return_value=7):
-                self.assertEqual(product.test_cmd(args), 7)
+            with patch.object(product_suites, "abi_test_cmd", return_value=7):
+                self.assertEqual(thekernel.test_cmd(args), 7)
             self.assertEqual(calls, ["host_test_cmd", "system_test_cmd", "static-abi"])

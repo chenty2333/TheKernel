@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
-from tools import thekernel as product
+from tools import product_boot, product_build, thekernel
 from tools.qemu_runner.model import QmpCheckpoint, QmpUsbHotplug
 from tools.product_state import state_root, selected_tool_payload
 
@@ -20,8 +20,8 @@ def main():
     options=parser.parse_args()
     # Match the public CLI normalization before artifact fingerprint validation.
     os.environ["THEKERNEL_TOOLCHAIN"]=selected_tool_payload()
-    args=product.build_parser().parse_args(['build','--platform','n305','--profile','shell'])
-    artifacts=product.artifacts_for(args)
+    args=thekernel.build_parser().parse_args(['build','--platform','n305','--profile','shell'])
+    artifacts=product_build.artifacts_for(args)
     subprocess.run([sys.executable,str(ROOT/'tools/thekernel.py'),'build','--platform','n305','--profile','shell'],cwd=ROOT,check=True)
     runs=state_root()/'runs';runs.mkdir(parents=True,exist_ok=True)
     context=(nullcontext(options.workdir.expanduser().resolve()) if options.workdir else
@@ -43,11 +43,11 @@ def main():
                 QmpCheckpoint(input_after_marker='N305_USB_HOTPLUG_REPLUG_WAIT',usb_hotplug=(QmpUsbHotplug('add','input-kbd','usb-kbd','xhci.0','1'),)),
                 QmpCheckpoint(input_after_marker='N305_USB_HOTPLUG_KEY_WAIT',input_events=((key('a',True),),(key('a',False),))),
             )
-        spec=product.RunSpec(accel='kvm',timeout=120,workdir=directory/'run',interactive=False,
+        spec=product_boot.RunSpec(accel='kvm',timeout=120,workdir=directory/'run',interactive=False,
             input_after_marker='THEKERNEL_SHELL_READY',stop_after_marker=None,commands=commands,
             extra_block=None,run_cpus=4,input_backend='usb',
             qmp_checkpoints=checkpoints+(QmpCheckpoint(input_after_marker='N305_USB_INPUT_WAIT',input_events=batches),),qmp_timeout_secs=100)
-        if product.run_product(artifacts,spec):raise RuntimeError('USB HID guest did not shut down cleanly')
+        if product_boot.run_product(artifacts,spec):raise RuntimeError('USB HID guest did not shut down cleanly')
         console=(directory/'run/console.log').read_text().replace('\r','')
         if '\nN305_USB_INPUT_PASS keyboard relative absolute\n' not in console:
             raise RuntimeError('no actual USB keyboard/mouse/tablet event verification')

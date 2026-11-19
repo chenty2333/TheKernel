@@ -6,7 +6,7 @@ import unittest
 import importlib.util
 import struct
 
-from tools.product_state import ROOTFS_INPUT_FILES, rootfs_image_bytes, selected_tool_payload, state_root
+from tools.product_state import rootfs_image_bytes, selected_tool_payload, state_root
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,13 +25,11 @@ class ContainersPayloadTests(unittest.TestCase):
                 module.validate_filecaps(invalid)
         builder = (ROOT/'tools/build/build-containers-payload.sh').read_text()
         self.assertIn('SCHILY.xattr.security.capability', builder)
-        self.assertIn('tools/build/install-container-filecaps.py', ROOTFS_INPUT_FILES)
         self.assertIn('install-container-filecaps.py', (ROOT/'tools/build/build-rootfs.sh').read_text())
 
     def test_rootless_guest_setup_keeps_real_identity_and_offline_overlay(self):
         script = (ROOT/'tests/guest/container-podman.sh').read_text()
         helper = (ROOT/'tests/guest/tools/container-rootless-run.c').read_text()
-        self.assertIn('tests/guest/container-podman.sh', ROOTFS_INPUT_FILES)
         self.assertIn('--network=none --pull=never', script)
         self.assertIn('--storage-driver=overlay', script)
         self.assertIn('load --input /opt/thekernel-containers/images/', script)
@@ -67,14 +65,11 @@ class ContainersPayloadTests(unittest.TestCase):
         self.assertIn('pids.events', script)
         self.assertIn('pids.current', script)
         self.assertIn('delete "$pids"', script)
-        self.assertIn('tests/guest/container-crun.sh', ROOTFS_INPUT_FILES)
 
-    def test_separate_payload_and_declared_inputs(self):
+    def test_separate_payload_selection(self):
         self.assertEqual(selected_tool_payload('containers'), 'containers')
         self.assertEqual(rootfs_image_bytes('containers'), 384 * 1024 * 1024)
         self.assertEqual(rootfs_image_bytes('none'), 160 * 1024 * 1024)
-        for name in ['tools/build/build-containers-payload.sh', 'config/containers-apks.lock', 'tests/guest/container-bwrap.sh']:
-            self.assertIn(name, ROOTFS_INPUT_FILES)
 
     def test_signed_closure_has_runtime_and_rootless_helpers(self):
         rows = [line.split('#', 1)[0].strip() for line in

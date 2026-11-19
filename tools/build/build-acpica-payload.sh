@@ -30,12 +30,22 @@ if [ ! -f "$CACHE/$NAME" ]; then
 fi
 printf '%s  %s\n' "$DIGEST" "$CACHE/$NAME" | sha256sum -c --status
 SOURCE=$BUILD/acpica-unix-$VERSION
-if [ ! -d "$SOURCE" ]; then tar -xzf "$CACHE/$NAME" -C "$BUILD"; fi
-if [ ! -f "$BUILD/complete-$VERSION" ]; then
+# A version-only stamp hides recipe and compiler changes from the rootfs
+# producer. Also discard objects built with the previous compiler: make's
+# targets do not depend on the bytes or path of the compiler wrapper.
+STAMP=$BUILD/complete-$VERSION
+RECIPE=$(sha256sum < "${BASH_SOURCE[0]}")
+BUILD_KEY=$(printf '%s\n' "$DIGEST" "$CC_TOOL" "$RECIPE" | sha256sum)
+if [ ! -s "$STAMP" ] || [ "$(cat "$STAMP")" != "$BUILD_KEY" ] ||
+   [ ! -x "$SOURCE/generate/unix/bin/iasl" ] ||
+   [ ! -x "$SOURCE/generate/unix/bin/acpidump" ]; then
+    rm -f -- "$STAMP"
+    rm -rf -- "$SOURCE"
+    tar -xzf "$CACHE/$NAME" -C "$BUILD"
     printf '#!/usr/bin/env bash\nexec %q -static "$@"\n' "$CC_TOOL" > "$BUILD/cc-static"
     chmod +x "$BUILD/cc-static"
     nice -n 10 make -C "$SOURCE" -j"${CARGO_BUILD_JOBS:-6}" iasl acpidump CC="$BUILD/cc-static"
-    : > "$BUILD/complete-$VERSION"
+    printf '%s\n' "$BUILD_KEY" > "$STAMP"
 fi
 for binary in acpidump iasl; do
     source=$SOURCE/generate/unix/bin/$binary

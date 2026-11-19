@@ -3,36 +3,32 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import shutil
 import subprocess
-import tempfile
-from tests.support import test_tmpdir
-from tools.qemu_runner.abi_differential import CONTRACTS
 import tomllib
 import unittest
-from unittest.mock import patch
 from pathlib import Path
+from unittest.mock import patch
 
-from tests.support import load_script_module, repo_root
+from tests.support import repo_root, test_tmpdir
+from tools import product_boot, product_build, product_graphics, product_state, product_suites, thekernel
+from tools.qemu_runner.abi_differential import CONTRACTS
 
 
 REPO_ROOT = repo_root()
 
 
-def load_product():
-    return load_script_module("thekernel_product", "tools/thekernel.py")
-
-
 class SystemTestGateTests(unittest.TestCase):
     def test_usb_dbc_is_opt_in_and_has_separate_artifacts(self) -> None:
-        product = load_product()
         variants = []
         for flags in ([], ["--usb-dbc"]):
-            args = product.build_parser().parse_args(["build", "--platform", "n305", *flags])
-            variants.append(product.artifacts_for(args))
-        self.assertNotIn("usb-dbc", product.kernel_features(variants[0]).split())
-        self.assertIn("usb-dbc", product.kernel_features(variants[1]).split())
+            args = thekernel.build_parser().parse_args(["build", "--platform", "n305", *flags])
+            variants.append(product_build.artifacts_for(args))
+        self.assertNotIn("usb-dbc", product_build.kernel_features(variants[0]).split())
+        self.assertIn("usb-dbc", product_build.kernel_features(variants[1]).split())
         self.assertNotEqual(variants[0].output_dir, variants[1].output_dir)
         self.assertNotEqual(variants[0].cargo_target_dir, variants[1].cargo_target_dir)
 
@@ -46,71 +42,64 @@ class SystemTestGateTests(unittest.TestCase):
         self.assertEqual(referenced - installed, set())
 
     def test_io_submit_batch_is_independent_and_uses_separate_artifacts(self) -> None:
-        product = load_product()
         artifacts = []
         for flags in ([], ["--io-submit-batch"], ["--m5-candidate"],
                       ["--m5-candidate", "--io-submit-batch"]):
-            args = product.build_parser().parse_args(["build", "--profile", "shell", *flags])
-            artifacts.append(product.Artifacts(Path("/unused"), product.parse_variant(args), args.profile))
+            args = thekernel.build_parser().parse_args(["build", "--profile", "shell", *flags])
+            artifacts.append(product_state.Artifacts(Path("/unused"), product_build.parse_variant(args), args.profile))
         self.assertEqual(len({item.output_dir for item in artifacts}), 4)
         self.assertEqual(len({item.cargo_target_dir for item in artifacts}), 4)
-        self.assertEqual(product.kernel_features(artifacts[0]), "x86-product nvme ahci sdhci e1000 intel-hda watchdog-itco boot-shell")
-        self.assertEqual(product.kernel_features(artifacts[1]), "x86-product nvme ahci sdhci e1000 intel-hda watchdog-itco boot-shell io-submit-batch")
-        self.assertEqual(product.kernel_features(artifacts[2]), product.kernel_features(artifacts[3]))
-        self.assertEqual(product.kernel_features(artifacts[3]).split().count("io-submit-batch"), 1)
+        self.assertEqual(product_build.kernel_features(artifacts[0]), "x86-product nvme ahci sdhci e1000 intel-hda watchdog-itco boot-shell")
+        self.assertEqual(product_build.kernel_features(artifacts[1]), "x86-product nvme ahci sdhci e1000 intel-hda watchdog-itco boot-shell io-submit-batch")
+        self.assertEqual(product_build.kernel_features(artifacts[2]), product_build.kernel_features(artifacts[3]))
+        self.assertEqual(product_build.kernel_features(artifacts[3]).split().count("io-submit-batch"), 1)
 
     def test_io_notify_fastpath_is_independent_and_uses_separate_artifacts(self) -> None:
-        product = load_product()
         artifacts = []
         for flags in ([], ["--io-notify-fastpath"], ["--io-submit-batch"],
                       ["--io-submit-batch", "--io-notify-fastpath"]):
-            args = product.build_parser().parse_args(["build", "--profile", "shell", *flags])
-            artifacts.append(product.Artifacts(Path("/unused"), product.parse_variant(args), args.profile))
+            args = thekernel.build_parser().parse_args(["build", "--profile", "shell", *flags])
+            artifacts.append(product_state.Artifacts(Path("/unused"), product_build.parse_variant(args), args.profile))
         self.assertEqual(len({item.output_dir for item in artifacts}), 4)
         self.assertEqual(len({item.cargo_target_dir for item in artifacts}), 4)
-        self.assertEqual(product.kernel_features(artifacts[1]), "x86-product nvme ahci sdhci e1000 intel-hda watchdog-itco boot-shell io-notify-fastpath")
-        self.assertEqual(product.kernel_features(artifacts[3]),
+        self.assertEqual(product_build.kernel_features(artifacts[1]), "x86-product nvme ahci sdhci e1000 intel-hda watchdog-itco boot-shell io-notify-fastpath")
+        self.assertEqual(product_build.kernel_features(artifacts[3]),
                          "x86-product nvme ahci sdhci e1000 intel-hda watchdog-itco boot-shell io-submit-batch io-notify-fastpath")
 
     def test_candidate_flags_cannot_replace_io_or_graphics_benchmark_baseline(self) -> None:
-        product = load_product()
         for suite in ("io", "graphics"):
             for flag in ("--io-submit-batch", "--m5-candidate", "--io-notify-fastpath"):
                 with self.subTest(suite=suite, flag=flag):
-                    args = product.build_parser().parse_args(["bench", "--suite", suite, flag])
-                    with patch.object(product, "graphics_benchmark_cmd") as graphics:
-                        with self.assertRaisesRegex(product.ProductError, "baseline must use default"):
-                            product.bench_cmd(args)
+                    args = thekernel.build_parser().parse_args(["bench", "--suite", suite, flag])
+                    with patch.object(product_graphics, "graphics_benchmark_cmd") as graphics:
+                        with self.assertRaisesRegex(product_state.ProductError, "baseline must use default"):
+                            thekernel.bench_cmd(args)
                     graphics.assert_not_called()
 
     def test_experimental_candidate_cannot_replace_benchmark_baseline(self) -> None:
-        product = load_product()
-        default = product.Artifacts(Path("/unused"), product.Variant("1G"), "shell")
-        candidate = product.Artifacts(Path("/unused"), product.Variant("1G", m5_candidate=True), "shell")
+        default = product_state.Artifacts(Path("/unused"), product_state.Variant("1G"), "shell")
+        candidate = product_state.Artifacts(Path("/unused"), product_state.Variant("1G", m5_candidate=True), "shell")
         self.assertNotEqual(default.output_dir, candidate.output_dir)
         self.assertNotEqual(default.cargo_target_dir, candidate.cargo_target_dir)
-        self.assertNotIn("sched-wake-locality", product.kernel_features(default))
-        self.assertIn("sched-wake-locality", product.kernel_features(candidate))
-        self.assertIn("io-submit-batch", product.kernel_features(candidate))
-        args = product.build_parser().parse_args(["bench", "--suite", "all", "--m5-candidate"])
-        with self.assertRaisesRegex(product.ProductError, "baseline must use default"):
-            product.bench_cmd(args)
+        self.assertNotIn("sched-wake-locality", product_build.kernel_features(default))
+        self.assertIn("sched-wake-locality", product_build.kernel_features(candidate))
+        self.assertIn("io-submit-batch", product_build.kernel_features(candidate))
+        args = thekernel.build_parser().parse_args(["bench", "--suite", "all", "--m5-candidate"])
+        with self.assertRaisesRegex(product_state.ProductError, "baseline must use default"):
+            thekernel.bench_cmd(args)
 
     def test_benchmark_no_build_does_not_create_a_missing_linux_esp(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory, patch.dict(os.environ, {"THEKERNEL_STATE_DIR": directory}):
             kernel = Path(directory) / "linux"
             kernel.write_bytes(b"Linux")
-            args = product.build_parser().parse_args([
+            args = thekernel.build_parser().parse_args([
                 "bench", "--suite", "io", "--no-build", "--linux-kernel", str(kernel)])
-            with patch.object(product, "run_checked") as build:
-                with self.assertRaisesRegex(product.ProductError, "existing Linux ESP"):
-                    product.bench_cmd(args)
+            with patch.object(product_build, "run_checked") as build:
+                with self.assertRaisesRegex(product_state.ProductError, "existing Linux ESP"):
+                    thekernel.bench_cmd(args)
             build.assert_not_called()
 
     def test_rootfs_cache_distinguishes_same_name_in_different_directories(self) -> None:
-        from tools import product_state
-
         with test_tmpdir() as directory:
             root = Path(directory)
             (root / "first").mkdir()
@@ -125,8 +114,6 @@ class SystemTestGateTests(unittest.TestCase):
                 self.assertNotEqual(before, product_state.rootfs_fingerprint())
 
     def test_rootfs_cache_tracks_guest_tool_header_sources(self) -> None:
-        from tools import product_state
-
         with test_tmpdir() as directory:
             root = Path(directory)
             tools = root / "tests" / "guest" / "tools"
@@ -143,8 +130,6 @@ class SystemTestGateTests(unittest.TestCase):
                 self.assertNotEqual(before, product_state.rootfs_fingerprint())
 
     def test_rootfs_cache_tracks_explicit_firmware_bytes_and_notices(self) -> None:
-        from tools import product_state
-
         families = {
             "THEKERNEL_IWX_FIRMWARE_DIR": (
                 "iwlwifi-so-a0-gf-a0-89.ucode", "iwlwifi-so-a0-gf-a0.pnvm",
@@ -180,8 +165,6 @@ class SystemTestGateTests(unittest.TestCase):
                     os.environ[variable] = ""
 
     def test_firmware_stager_is_shared_and_rootfs_fingerprinted(self) -> None:
-        from tools import product_state
-
         self.assertIn("tools/build/stage-rootfs-firmware.sh", product_state.ROOTFS_INPUT_FILES)
         helper = REPO_ROOT / "tools/build/stage-rootfs-firmware.sh"
         self.assertTrue(helper.is_file())
@@ -207,7 +190,6 @@ class SystemTestGateTests(unittest.TestCase):
         reporting success.
         """
 
-        product = load_product()
         for environment, flag, expected in (
             (None, "tcc", "tcc"),
             ("none", "debug", "debug"),
@@ -225,8 +207,8 @@ class SystemTestGateTests(unittest.TestCase):
                         os.environ.pop("THEKERNEL_TOOLCHAIN", None)
                     else:
                         os.environ["THEKERNEL_TOOLCHAIN"] = environment
-                    with patch.object(product, "run_product", return_value=0) as run:
-                        self.assertEqual(product.main(argv), 0)
+                    with patch.object(product_boot, "run_product", return_value=0) as run:
+                        self.assertEqual(thekernel.main(argv), 0)
                     self.assertEqual(os.environ["THEKERNEL_TOOLCHAIN"], expected)
                     rootfs = run.call_args.args[0].rootfs
                     self.assertEqual(
@@ -482,20 +464,18 @@ class SystemTestGateTests(unittest.TestCase):
                 product_state.guest_tools_fingerprint(root, "nested"), with_link)
 
     def test_clean_rejects_an_active_operation(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory, patch.dict(os.environ, {"THEKERNEL_STATE_DIR": directory}):
             output = Path(directory) / "out"
             output.mkdir()
-            with product.state_lock("activity", shared=True):
-                self.assertEqual(product.main(["clean"]), 2)
+            with product_state.state_lock("activity", shared=True):
+                self.assertEqual(thekernel.main(["clean"]), 2)
             self.assertTrue(output.is_dir())
-            self.assertEqual(product.main(["clean"]), 0)
+            self.assertEqual(thekernel.main(["clean"]), 0)
             self.assertFalse(output.exists())
 
     def test_configuration_stamp_rejects_changed_rootfs(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
-            artifacts = product.Artifacts(Path(directory), product.Variant("1G"))
+            artifacts = product_state.Artifacts(Path(directory), product_state.Variant("1G"))
             artifacts.output_dir.mkdir(parents=True)
             artifacts.rootfs.parent.mkdir(parents=True)
             artifacts.rootfs.write_bytes(b"initial")
@@ -504,23 +484,22 @@ class SystemTestGateTests(unittest.TestCase):
             # The stamp records the whole image identity -- repository inputs
             # plus the staged payload -- so it is written the same way the
             # build writes it, through the one function both sides share.
-            product.rootfs_stamp_path(artifacts).write_text(
-                product.rootfs_image_fingerprint(artifacts, "none")
+            product_state.rootfs_stamp_path(artifacts).write_text(
+                product_state.rootfs_image_fingerprint(artifacts, "none")
             )
-            stamp = product.artifact_config_stamp(artifacts, "module")
-            stamp.write_text(product.artifact_config_key(artifacts, None, "module"))
-            product.validate_artifact_config(artifacts, None, "module")
+            stamp = product_state.artifact_config_stamp(artifacts, "module")
+            stamp.write_text(product_state.artifact_config_key(artifacts, None, "module"))
+            product_state.validate_artifact_config(artifacts, None, "module")
             before = artifacts.rootfs.stat()
             artifacts.rootfs.write_bytes(b"changed")
             os.utime(artifacts.rootfs, ns=(before.st_atime_ns, before.st_mtime_ns))
-            with self.assertRaises(product.ProductError):
-                product.validate_artifact_config(artifacts, None, "module")
+            with self.assertRaises(product_state.ProductError):
+                product_state.validate_artifact_config(artifacts, None, "module")
 
     def test_configuration_stamp_rejects_mixed_or_changed_boot_artifacts(self) -> None:
-        product = load_product()
         for changed in ("kernel", "esp"):
             with self.subTest(changed=changed), test_tmpdir() as directory:
-                artifacts = product.Artifacts(Path(directory), product.Variant("1G"))
+                artifacts = product_state.Artifacts(Path(directory), product_state.Variant("1G"))
                 artifacts.output_dir.mkdir(parents=True)
                 artifacts.rootfs.parent.mkdir(parents=True)
                 artifacts.rootfs.write_bytes(b"rootfs")
@@ -529,62 +508,58 @@ class SystemTestGateTests(unittest.TestCase):
                 # The stamp records the whole image identity -- repository
                 # inputs plus the staged payload -- so it is written the same
                 # way the build writes it, through the shared function.
-                product.rootfs_stamp_path(artifacts).write_text(
-                    product.rootfs_image_fingerprint(artifacts, "none")
+                product_state.rootfs_stamp_path(artifacts).write_text(
+                    product_state.rootfs_image_fingerprint(artifacts, "none")
                 )
-                product.artifact_config_stamp(artifacts, "module").write_text(
-                    product.artifact_config_key(artifacts, None, "module"))
+                product_state.artifact_config_stamp(artifacts, "module").write_text(
+                    product_state.artifact_config_key(artifacts, None, "module"))
                 getattr(artifacts, changed).write_bytes(b"different")
-                with self.assertRaises(product.ProductError):
-                    product.validate_artifact_config(artifacts, None, "module")
+                with self.assertRaises(product_state.ProductError):
+                    product_state.validate_artifact_config(artifacts, None, "module")
 
     def test_no_build_rejects_old_guest_programs(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
-            artifacts = product.Artifacts(Path(directory), product.Variant("1G"))
+            artifacts = product_state.Artifacts(Path(directory), product_state.Variant("1G"))
             artifacts.rootfs.parent.mkdir(parents=True)
             artifacts.rootfs.write_bytes(b"rootfs")
-            product.rootfs_stamp_path(artifacts).write_text("old test inputs")
-            with self.assertRaisesRegex(product.ProductError, "guest test sources"):
-                product.validate_artifact_config(artifacts, None, "module")
+            product_state.rootfs_stamp_path(artifacts).write_text("old test inputs")
+            with self.assertRaisesRegex(product_state.ProductError, "guest test sources"):
+                product_state.validate_artifact_config(artifacts, None, "module")
 
     def test_build_inputs_normalize_effective_environment(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
-            artifacts = product.Artifacts(Path(directory), product.Variant("1G"))
+            artifacts = product_state.Artifacts(Path(directory), product_state.Variant("1G"))
             artifacts.rootfs.parent.mkdir(parents=True)
             artifacts.rootfs.write_bytes(b"rootfs")
             with patch.dict(os.environ, {"AX_LOG": "", "AX_BACKTRACE": "", "RUSTFLAGS": "  "}):
-                before = product.artifact_input_key(artifacts, None, "module")
+                before = product_state.artifact_input_key(artifacts, None, "module")
             with patch.dict(os.environ, {"AX_LOG": "info", "AX_BACKTRACE": "n", "RUSTFLAGS": ""}):
-                self.assertEqual(before, product.artifact_input_key(artifacts, None, "module"))
+                self.assertEqual(before, product_state.artifact_input_key(artifacts, None, "module"))
             with patch.dict(os.environ, {"AX_LOG": "debug", "AX_BACKTRACE": "n", "RUSTFLAGS": ""}):
-                self.assertNotEqual(before, product.artifact_input_key(artifacts, None, "module"))
+                self.assertNotEqual(before, product_state.artifact_input_key(artifacts, None, "module"))
 
     def test_n305_backtrace_default_matches_build_and_reuse_settings(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
-            artifacts = product.Artifacts(Path(directory), product.Variant("2G"),
-                                          "shell", product.machine_profile("n305"))
+            artifacts = product_state.Artifacts(Path(directory), product_state.Variant("2G"),
+                                          "shell", product_state.machine_profile("n305"))
             artifacts.rootfs.parent.mkdir(parents=True)
             artifacts.rootfs.write_bytes(b"rootfs")
             with patch.dict(os.environ, {"AX_BACKTRACE": ""}):
-                env = product.command_env(artifacts)
+                env = product_build.command_env(artifacts)
                 self.assertEqual(env["AX_BACKTRACE"], "y")
                 self.assertEqual(env["DWARF"], "y")
-                self.assertIn("axfeat/dwarf", product.kernel_features(artifacts))
-                default = product.artifact_input_key(artifacts, None, "module")
+                self.assertIn("axfeat/dwarf", product_build.kernel_features(artifacts))
+                default = product_state.artifact_input_key(artifacts, None, "module")
             with patch.dict(os.environ, {"AX_BACKTRACE": "y"}):
-                self.assertEqual(default, product.artifact_input_key(artifacts, None, "module"))
+                self.assertEqual(default, product_state.artifact_input_key(artifacts, None, "module"))
             with patch.dict(os.environ, {"AX_BACKTRACE": "n"}):
-                env = product.command_env(artifacts)
+                env = product_build.command_env(artifacts)
                 self.assertEqual(env["AX_BACKTRACE"], "n")
                 self.assertEqual(env["DWARF"], "n")
-                self.assertNotIn("axfeat/dwarf", product.kernel_features(artifacts))
-                self.assertNotEqual(default, product.artifact_input_key(artifacts, None, "module"))
+                self.assertNotIn("axfeat/dwarf", product_build.kernel_features(artifacts))
+                self.assertNotEqual(default, product_state.artifact_input_key(artifacts, None, "module"))
 
     def test_dwarf_embedding_replaces_allocated_sections_after_symbol_strip(self) -> None:
-        product = load_product()
         from types import SimpleNamespace
 
         with test_tmpdir() as directory:
@@ -610,11 +585,11 @@ class SystemTestGateTests(unittest.TestCase):
                 else:
                     Path(argv[-1]).write_bytes(b"stripped ELF with loadable DWARF")
 
-            with patch.object(product.shutil, "which", return_value="readelf"), \
-                    patch.object(product.subprocess, "run", return_value=SimpleNamespace(
+            with patch.object(shutil, "which", return_value="readelf"), \
+                    patch.object(subprocess, "run", return_value=SimpleNamespace(
                         returncode=0, stdout=section_headers, stderr="")), \
-                    patch.object(product, "run_checked", side_effect=execute):
-                product.embed_dwarf_sections(Path("objcopy"), source, output, root, {})
+                    patch.object(product_build, "run_checked", side_effect=execute):
+                product_build.embed_dwarf_sections(Path("objcopy"), source, output, root, {})
 
             self.assertEqual(len(commands), 2)
             self.assertIn("--strip-all", commands[1])
@@ -628,32 +603,28 @@ class SystemTestGateTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), b"stripped ELF with loadable DWARF")
 
     def test_rootfs_cache_tracks_explicit_uapi_header_locations(self) -> None:
-        product = load_product()
         for name in ("THEKERNEL_MUSL_LINUX_UAPI_INCLUDE", "THEKERNEL_MUSL_LINUX_ARCH_INCLUDE"):
             with self.subTest(name=name), patch.dict(os.environ, {name: "/first"}):
-                before = product.rootfs_fingerprint()
+                before = product_state.rootfs_fingerprint()
                 os.environ[name] = "/second"
-                self.assertNotEqual(before, product.rootfs_fingerprint())
+                self.assertNotEqual(before, product_state.rootfs_fingerprint())
 
     def test_encoded_flags_cannot_bypass_product_linker_flags(self) -> None:
-        product = load_product()
-        artifacts = product.Artifacts(Path("/unused"), product.Variant("1G"))
+        artifacts = product_state.Artifacts(Path("/unused"), product_state.Variant("1G"))
         with patch.dict(os.environ, {"CARGO_ENCODED_RUSTFLAGS": "-Cstrip=none", "RUSTFLAGS": "--cfg custom"}):
-            env = product.command_env(artifacts)
+            env = product_build.command_env(artifacts)
         self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", env)
         self.assertIn("--cfg custom", env["RUSTFLAGS"])
         self.assertIn(str(artifacts.linker_script), env["RUSTFLAGS"])
 
     def test_tmpfs_state_is_rejected(self) -> None:
-        product = load_product()
         with patch.dict(os.environ, {"THEKERNEL_STATE_DIR": "/dev/shm/thekernel-test"}):
-            with self.assertRaises(product.ProductError):
-                product.state_root()
+            with self.assertRaises(product_state.ProductError):
+                product_state.state_root()
 
     def test_failed_objcopy_preserves_published_kernel(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
-            artifacts = product.Artifacts(Path(directory), product.Variant("1G"))
+            artifacts = product_state.Artifacts(Path(directory), product_state.Variant("1G"))
             artifacts.output_dir.mkdir(parents=True)
             artifacts.rootfs.parent.mkdir(parents=True)
             artifacts.rootfs.write_bytes(b"rootfs")
@@ -664,15 +635,15 @@ class SystemTestGateTests(unittest.TestCase):
             def execute(argv, **_kwargs):
                 if argv[0] == "/mock/objcopy":
                     Path(argv[-1]).write_bytes(b"partial")
-                    raise product.ProductError("objcopy failed")
+                    raise product_state.ProductError("objcopy failed")
 
-            with patch.object(product, "generate_config"), \
-                    patch.object(product, "llvm_objcopy", return_value=Path("/mock/objcopy")), \
-                    patch.object(product, "run_checked", side_effect=execute):
-                with self.assertRaisesRegex(product.ProductError, "objcopy failed"):
-                    product.build_kernel(artifacts)
+            with patch.object(product_build, "generate_config"), \
+                    patch.object(product_build, "llvm_objcopy", return_value=Path("/mock/objcopy")), \
+                    patch.object(product_build, "run_checked", side_effect=execute):
+                with self.assertRaisesRegex(product_state.ProductError, "objcopy failed"):
+                    product_build.build_kernel(artifacts)
             self.assertEqual(artifacts.kernel.read_bytes(), b"known working kernel")
-            self.assertFalse(product.artifact_config_stamp(artifacts, "module").exists())
+            self.assertFalse(product_state.artifact_config_stamp(artifacts, "module").exists())
 
     def test_rootfs_includes_locked_root_identity_for_busybox_name_lookup(self) -> None:
         script = (REPO_ROOT / "tools/build/build-rootfs.sh").read_text(encoding="utf-8")
@@ -688,44 +659,71 @@ class SystemTestGateTests(unittest.TestCase):
         self.assertIn('chmod 0644 "$STAGE/etc/passwd" "$STAGE/etc/group"', script)
 
     def test_rootfs_inputs_changing_during_build_do_not_publish_success_stamp(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
-            artifacts = product.Artifacts(Path(directory), product.Variant("1G"))
+            artifacts = product_state.Artifacts(Path(directory), product_state.Variant("1G"))
             # The repository half changes while its own image is being built, so
             # the image is a mixture of two revisions and no stamp describes it.
-            with patch.object(product, "rootfs_fingerprint",
+            with patch.object(product_state, "rootfs_fingerprint",
                               side_effect=["before", "after"]), \
-                    patch.object(product, "guest_tools_fingerprint",
+                    patch.object(product_state, "guest_tools_fingerprint",
                                  return_value="payload"), \
-                    patch.object(product, "run_checked"):
-                with self.assertRaisesRegex(product.ProductError, "changed during compilation"):
-                    product.build_rootfs(artifacts)
-            self.assertFalse(product.rootfs_stamp_path(artifacts).exists())
+                    patch.object(product_build, "run_checked"):
+                with self.assertRaisesRegex(product_state.ProductError, "changed during compilation"):
+                    product_build.build_rootfs(artifacts)
+            self.assertFalse(product_state.rootfs_stamp_path(artifacts).exists())
 
     def test_rebuilt_payload_does_not_stop_the_stamp_being_written(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
-            artifacts = product.Artifacts(Path(directory), product.Variant("1G"))
+            artifacts = product_state.Artifacts(Path(directory), product_state.Variant("1G"))
             # The payload is rebuilt during the build, on purpose, and its bytes
             # are not reproducible -- tcc's own archive differs between two
             # builds of identical inputs.  That must not be read as the inputs
             # changing underneath the build, or no tcc image could ever be
             # published.  The stamp has to describe the payload that was
             # actually embedded, which is the post-build read.
-            with patch.object(product, "rootfs_fingerprint",
+            with patch.object(product_state, "rootfs_fingerprint",
                               side_effect=["repo", "repo"]), \
-                    patch.object(product, "guest_tools_fingerprint",
+                    patch.object(product_state, "guest_tools_fingerprint",
                                  return_value="payload"), \
-                    patch.object(product, "run_checked"):
-                product.build_rootfs(artifacts)
-            stamp = product.rootfs_stamp_path(artifacts)
+                    patch.object(product_build, "run_checked"):
+                product_build.build_rootfs(artifacts)
+            stamp = product_state.rootfs_stamp_path(artifacts)
             self.assertTrue(stamp.exists())
             self.assertEqual(stamp.read_text().strip(), "repo:payload")
 
+    def test_rootfs_subprocesses_use_the_resolved_state_and_payload_layout(self) -> None:
+        for payload in ("none", "tcc"):
+            with self.subTest(payload=payload), test_tmpdir() as directory, patch.dict(
+                os.environ,
+                {
+                    "THEKERNEL_STATE_DIR": f"  {directory}  ",
+                    "THEKERNEL_TOOLCHAIN": payload,
+                    "THEKERNEL_ROOTFS_TOOLS_DIR": "/unused/inherited-tools",
+                },
+            ):
+                args = thekernel.build_parser().parse_args(["build"])
+                artifacts = product_build.artifacts_for(args)
+                with patch.object(product_build, "run_checked") as execute:
+                    product_build.build_rootfs(artifacts)
+                commands = execute.call_args_list
+                self.assertEqual(
+                    [Path(call.args[0][1]).name for call in commands],
+                    ["build-rootfs.sh"] if payload == "none"
+                    else ["build-guest-tools.sh", "build-rootfs.sh"],
+                )
+                for call in commands:
+                    self.assertEqual(call.kwargs["env"]["THEKERNEL_STATE_DIR"], directory)
+                image_env = commands[-1].kwargs["env"]
+                if payload == "none":
+                    self.assertNotIn("THEKERNEL_ROOTFS_TOOLS_DIR", image_env)
+                else:
+                    self.assertEqual(
+                        image_env["THEKERNEL_ROOTFS_TOOLS_DIR"], commands[0].args[0][-1]
+                    )
+
     def test_kernel_inputs_changing_during_build_do_not_publish_success_stamp(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
-            artifacts = product.Artifacts(Path(directory), product.Variant("1G"))
+            artifacts = product_state.Artifacts(Path(directory), product_state.Variant("1G"))
             artifacts.rootfs.parent.mkdir(parents=True)
             artifacts.rootfs.write_bytes(b"rootfs")
             artifacts.cargo_elf.parent.mkdir(parents=True)
@@ -735,16 +733,15 @@ class SystemTestGateTests(unittest.TestCase):
                 if argv[0] == "/mock/objcopy":
                     Path(argv[-1]).write_bytes(b"complete kernel")
 
-            with patch.object(product, "artifact_input_key", side_effect=["before", "after"]), \
-                    patch.object(product, "generate_config"), \
-                    patch.object(product, "llvm_objcopy", return_value=Path("/mock/objcopy")), \
-                    patch.object(product, "run_checked", side_effect=execute):
-                with self.assertRaisesRegex(product.ProductError, "changed during build"):
-                    product.build_kernel(artifacts)
-            self.assertFalse(product.artifact_config_stamp(artifacts, "module").exists())
+            with patch.object(product_state, "artifact_input_key", side_effect=["before", "after"]), \
+                    patch.object(product_build, "generate_config"), \
+                    patch.object(product_build, "llvm_objcopy", return_value=Path("/mock/objcopy")), \
+                    patch.object(product_build, "run_checked", side_effect=execute):
+                with self.assertRaisesRegex(product_state.ProductError, "changed during build"):
+                    product_build.build_kernel(artifacts)
+            self.assertFalse(product_state.artifact_config_stamp(artifacts, "module").exists())
 
     def test_host_suite_discovers_reusable_components_separately(self) -> None:
-        product = load_product()
         metadata = {"packages": [
             {"name": "mechanism-example", "metadata": {"thekernel": {"layer": "mechanism"}}},
             {"name": "linux-example", "metadata": {"thekernel": {"layer": "linux_abi"}}},
@@ -755,9 +752,9 @@ class SystemTestGateTests(unittest.TestCase):
         ]}
         from types import SimpleNamespace
         with test_tmpdir() as directory, patch.dict(os.environ, {"THEKERNEL_STATE_DIR": directory}), \
-                patch.object(product.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=product.json.dumps(metadata))), \
-                patch.object(product, "run_checked") as commands:
-            self.assertEqual(product.host_test_cmd(), 0)
+                patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(metadata))), \
+                patch.object(product_build, "run_checked") as commands:
+            self.assertEqual(product_suites.host_test_cmd(), 0)
         invocations = [call.args[0] for call in commands.call_args_list]
         for package in ("mechanism-example", "linux-example"):
             self.assertIn(["cargo", "test", "--locked", "-p", package, "--target", "x86_64-unknown-linux-gnu"], invocations)
@@ -765,7 +762,6 @@ class SystemTestGateTests(unittest.TestCase):
         self.assertTrue(any("tk-axtask" in command and "--features" in command for command in invocations))
 
     def test_host_suite_isolates_product_build_environment(self) -> None:
-        product = load_product()
         from types import SimpleNamespace
         inherited = {"RUSTFLAGS": "-C link-arg=-Tkernel.lds",
                      "CARGO_ENCODED_RUSTFLAGS": "--cfg\x1fproduct",
@@ -773,10 +769,10 @@ class SystemTestGateTests(unittest.TestCase):
                      "RUST_TEST_THREADS": "8", "TMPDIR": "/dev/shm"}
         with test_tmpdir() as directory, \
                 patch.dict(os.environ, {**inherited, "THEKERNEL_STATE_DIR": directory}), \
-                patch.object(product.subprocess, "run", return_value=SimpleNamespace(
-                    returncode=0, stdout=product.json.dumps({"packages": []}))), \
-                patch.object(product, "run_checked") as commands:
-            self.assertEqual(product.host_test_cmd(), 0)
+                patch.object(subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout=json.dumps({"packages": []}))), \
+                patch.object(product_build, "run_checked") as commands:
+            self.assertEqual(product_suites.host_test_cmd(), 0)
             env = commands.call_args_list[-1].kwargs["env"]
             for variable in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"):
                 self.assertNotIn(variable, env)
@@ -785,16 +781,14 @@ class SystemTestGateTests(unittest.TestCase):
             self.assertIn("percpu.x", env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"])
 
     def test_component_host_test_features_are_explicit(self) -> None:
-        product = load_product()
         package = {"name": "allocator", "metadata": {"thekernel": {"host-test": {
             "features": ["full"], "default-features": False,
             "target": "x86_64-unknown-linux-gnu"}}}}
-        self.assertEqual(product.component_host_test_command(package), [
+        self.assertEqual(product_suites.component_host_test_command(package), [
             "cargo", "test", "--locked", "-p", "allocator", "--features", "full",
             "--no-default-features", "--target", "x86_64-unknown-linux-gnu"])
 
     def test_component_host_test_percpu_linker_is_opt_in(self) -> None:
-        product = load_product()
         from types import SimpleNamespace
         metadata = {"packages": [
             {"name": "plain-example", "metadata": {"thekernel": {"host-test": {"selected": True}}}},
@@ -808,113 +802,106 @@ class SystemTestGateTests(unittest.TestCase):
             if command[:3] == ["cargo", "test", "--locked"]:
                 seen[command[4]] = env.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
         with test_tmpdir() as directory, patch.dict(os.environ, {"THEKERNEL_STATE_DIR": directory}), \
-                patch.object(product.subprocess, "run", return_value=SimpleNamespace(
-                    returncode=0, stdout=product.json.dumps(metadata))), \
-                patch.object(product, "run_checked", side_effect=record):
-            self.assertEqual(product.host_test_cmd(), 0)
+                patch.object(subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout=json.dumps(metadata))), \
+                patch.object(product_build, "run_checked", side_effect=record):
+            self.assertEqual(product_suites.host_test_cmd(), 0)
         self.assertIsNone(seen["plain-example"])
         self.assertIn("percpu.x", seen["percpu-example"])
 
     def test_abi_summary_labels_a_narrowed_program_selection(self) -> None:
-        product = load_product()
         with patch.dict(os.environ, {"THEKERNEL_ABI_PROGRAMS": "wait-abi"}):
-            programs, cases = product.abi_selection()
-            summary = product.abi_summary(programs, cases, Path("/logs/abi-run"))
+            programs, cases = product_suites.abi_selection()
+            summary = product_suites.abi_summary(programs, cases, Path("/logs/abi-run"))
         self.assertEqual(programs, ("wait-abi",))
         self.assertEqual(len(cases), 21)
         self.assertIn(f"PARTIAL 21/{len(CONTRACTS)}", summary)
         self.assertIn("programs=wait-abi", summary)
 
     def test_abi_summary_keeps_the_full_registry_unlabelled(self) -> None:
-        product = load_product()
         with patch.dict(os.environ, {}, clear=True):
-            programs, cases = product.abi_selection()
-        self.assertEqual(len(cases), len(product.ABI_CONTRACTS))
-        self.assertNotIn("PARTIAL", product.abi_summary(programs, cases, Path("/logs/abi-run")))
+            programs, cases = product_suites.abi_selection()
+        self.assertEqual(len(cases), len(CONTRACTS))
+        self.assertNotIn("PARTIAL", product_suites.abi_summary(programs, cases, Path("/logs/abi-run")))
 
     def test_abi_test_cmd_reports_only_the_filtered_programs(self) -> None:
-        product = load_product()
         from contextlib import nullcontext, redirect_stdout
         from io import StringIO
         from types import SimpleNamespace
         with test_tmpdir() as directory, \
                 patch.dict(os.environ, {"THEKERNEL_ABI_PROGRAMS": "wait-abi"}), \
-                patch.object(product, "state_root", return_value=Path(directory)), \
-                patch.object(product, "artifacts_for", return_value=SimpleNamespace(
+                patch.object(product_state, "state_root", return_value=Path(directory)), \
+                patch.object(product_build, "artifacts_for", return_value=SimpleNamespace(
                     rootfs=Path(directory) / "rootfs.ext2",
                     kernel=Path(directory) / "kernel",
                     drive_esp=Path(directory) / "boot.esp")), \
-                patch.object(product, "validate_artifact_config"), \
-                patch.object(product, "state_lock", return_value=nullcontext()), \
-                patch.object(product, "run_abi_differential", return_value=Path(directory) / "abi-run") as differential:
+                patch.object(product_state, "validate_artifact_config"), \
+                patch.object(product_state, "state_lock", return_value=nullcontext()), \
+                patch.object(product_suites, "run_abi_differential", return_value=Path(directory) / "abi-run") as differential:
             kernel = Path(directory) / "bzImage"
             kernel.write_bytes(b"oracle")
             linux_esp = Path(directory) / "out/linux-7.2.3/abi.esp"
             linux_esp.parent.mkdir(parents=True)
             linux_esp.write_bytes(b"esp")
-            args = product.build_parser().parse_args(
+            args = thekernel.build_parser().parse_args(
                 ["test", "--suite", "abi", "--accel", "kvm", "--no-build",
                  "--linux-kernel", str(kernel), "--workdir", str(Path(directory) / "runs"), "--smp", "4"])
             stdout = StringIO()
             with redirect_stdout(stdout):
-                self.assertEqual(product.abi_test_cmd(args), 0)
+                self.assertEqual(product_suites.abi_test_cmd(args), 0)
         self.assertEqual(differential.call_count, 1)
         self.assertIn(f"PARTIAL 21/{len(CONTRACTS)}", stdout.getvalue())
         self.assertIn("programs=wait-abi", stdout.getvalue())
 
     def test_product_state_defaults_to_the_host_cache(self) -> None:
-        product = load_product()
         previous = os.environ.pop("THEKERNEL_STATE_DIR", None)
         try:
             self.assertEqual(
-                product.state_root(), Path.home() / ".cache" / "thekernel-targets"
+                product_state.state_root(), Path.home() / ".cache" / "thekernel-targets"
             )
         finally:
             if previous is not None:
                 os.environ["THEKERNEL_STATE_DIR"] = previous
 
     def test_product_feature_aggregation_is_the_standard_build_baseline(self) -> None:
-        product = load_product()
         root_manifest = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
         self.assertNotIn("package", root_manifest)
         self.assertEqual(root_manifest["workspace"]["default-members"], ["kernel"])
 
         kernel_manifest = tomllib.loads((REPO_ROOT / "kernel" / "Cargo.toml").read_text(encoding="utf-8"))
         self.assertEqual(
-            kernel_manifest["features"][product.PRODUCT_FEATURE],
+            kernel_manifest["features"][product_build.PRODUCT_FEATURE],
             ["qemu", "smp", "hwp-uclamp", "pmu", "perf-sampling"],
         )
         self.assertEqual(
             [target["name"] for target in kernel_manifest["bin"]],
             ["thekernel"],
         )
-        self.assertEqual(product.LINT_PACKAGES, ("tk-kernel", "tk-linux-process-adapter", "tk-readiness-adapter"))
-        args = product.build_parser().parse_args(["build"])
+        self.assertEqual(product_build.LINT_PACKAGES, ("tk-kernel", "tk-linux-process-adapter", "tk-readiness-adapter"))
+        args = thekernel.build_parser().parse_args(["build"])
         self.assertEqual(
-            product.kernel_features(product.Artifacts(Path("state"), product.parse_variant(args))),
+            product_build.kernel_features(product_state.Artifacts(Path("state"), product_build.parse_variant(args))),
             "x86-product nvme ahci sdhci e1000 intel-hda watchdog-itco",
         )
 
     def test_product_feature_combines_variant_features_without_repeating_baseline(self) -> None:
-        product = load_product()
-        args = product.build_parser().parse_args(
+        args = thekernel.build_parser().parse_args(
             ["build", "--smp", "1", "--asid-fast-switch", "--profile", "shell"]
         )
 
         self.assertEqual(
-            product.kernel_features(product.Artifacts(Path("state"), product.parse_variant(args), args.profile)),
+            product_build.kernel_features(product_state.Artifacts(Path("state"), product_build.parse_variant(args), args.profile)),
             "x86-product nvme ahci sdhci e1000 intel-hda watchdog-itco boot-shell asid-fast-switch",
         )
 
     def test_product_defaults_and_compile_time_network_match_q35_gate(self) -> None:
-        product = load_product()
-        args = product.build_parser().parse_args(["test", "--suite", "guest"])
+        args = thekernel.build_parser().parse_args(["test", "--suite", "guest"])
         self.assertEqual((args.smp, args.memory), (4, "1G"))
         with test_tmpdir() as directory:
-            artifacts = product.Artifacts(
-                Path(directory), product.parse_variant(args), "system"
+            artifacts = product_state.Artifacts(
+                Path(directory), product_build.parse_variant(args), "system"
             )
-            environment = product.command_env(artifacts)
+            environment = product_build.command_env(artifacts)
         self.assertEqual(environment["AX_IP"], "10.0.2.15")
         self.assertEqual(environment["AX_GW"], "10.0.2.2")
         self.assertEqual(environment["SMOLTCP_IFACE_MAX_ADDR_COUNT"], "4")
@@ -928,34 +915,30 @@ class SystemTestGateTests(unittest.TestCase):
         )
 
     def test_q35_accepts_high_ram_without_expanding_the_low_ram_window(self) -> None:
-        product = load_product()
-        args = product.build_parser().parse_args(["build", "--memory", "4G"])
-        variant = product.parse_variant(args)
-        self.assertEqual(variant.memory_bytes, 4 * product.GIB)
-        self.assertEqual(product.Q35_PCI_HOLE_LOW_RAM_LIMIT, 2 * product.GIB)
-        self.assertEqual(product.Q35_HIGH_MEMORY_BASE, 4 * product.GIB)
+        args = thekernel.build_parser().parse_args(["build", "--memory", "4G"])
+        variant = product_build.parse_variant(args)
+        self.assertEqual(variant.memory_bytes, 4 * product_build.GIB)
+        self.assertEqual(product_build.Q35_PCI_HOLE_LOW_RAM_LIMIT, 2 * product_build.GIB)
+        self.assertEqual(product_build.Q35_HIGH_MEMORY_BASE, 4 * product_build.GIB)
 
     def test_ktap_skip_is_rejected_by_default_gate(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
             log = Path(directory) / "console.log"
             log.write_text(
                 "KTAP version 1\nok 1 - supported\nok 2 - unavailable # SKIP guest ABI\n",
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(product.ProductError, "KTAP SKIP"):
-                product.reject_ktap_skips_in_log(log)
+            with self.assertRaisesRegex(product_state.ProductError, "KTAP SKIP"):
+                product_boot.reject_ktap_skips_in_log(log)
 
     def test_ktap_without_skip_remains_acceptable(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
             log = Path(directory) / "console.log"
             log.write_text("KTAP version 1\nok 1 - supported\n", encoding="utf-8")
-            product.reject_ktap_skips_in_log(log)
+            product_boot.reject_ktap_skips_in_log(log)
 
     def test_graphics_smoke_flavors_come_from_the_dual_parsed_manifest(self) -> None:
-        product = load_product()
-        flavors = product.graphics_flavors()
+        flavors = product_graphics.graphics_flavors()
         self.assertEqual(flavors, (
             "headless-abi-smoke",
             "n305-iris-smoke",
@@ -965,26 +948,25 @@ class SystemTestGateTests(unittest.TestCase):
             "q35-venus-desktop",
             "q35-graphics-logind",
         ))
-        self.assertEqual(product.graphics_smoke_flavors(), (
+        self.assertEqual(product_graphics.graphics_smoke_flavors(), (
             "headless-abi-smoke",
             "n305-iris-smoke",
             "q35-graphics-seatd",
             "q35-graphics-logind",
         ))
-        args = product.build_parser().parse_args([
+        args = thekernel.build_parser().parse_args([
             "test", "--suite", "graphics", "--no-build", "--rootfs", "rootfs.ext2",
             "--screenshot", "graphics.ppm", "--flavor", "q35-graphics-seatd",
         ])
         self.assertEqual(args.flavor, "q35-graphics-seatd")
         with self.assertRaises(SystemExit):
-            product.build_parser().parse_args([
+            thekernel.build_parser().parse_args([
                 "test", "--suite", "graphics", "--no-build", "--rootfs", "rootfs.ext2",
                 "--screenshot", "graphics.ppm", "--flavor", "q35-graphics-benchmark",
             ])
 
     def test_system_test_configures_marker_gated_shutdown_not_runner_stop(self) -> None:
-        product = load_product()
-        args = product.build_parser().parse_args(["test", "--suite", "guest"])
+        args = thekernel.build_parser().parse_args(["test", "--suite", "guest"])
         calls: dict[str, object] = {}
 
         def fake_build(_artifacts, **_kwargs):
@@ -994,18 +976,18 @@ class SystemTestGateTests(unittest.TestCase):
             calls["spec"] = spec
             return 0
 
-        original_build_kernel = product.build_kernel
-        original_build_rootfs = product.build_rootfs
-        original_run_product = product.run_product
+        original_build_kernel = product_build.build_kernel
+        original_build_rootfs = product_build.build_rootfs
+        original_run_product = product_boot.run_product
         try:
-            product.build_kernel = fake_build
-            product.build_rootfs = fake_build
-            product.run_product = fake_run_product
-            self.assertEqual(product.system_test_cmd(args), 0)
+            product_build.build_kernel = fake_build
+            product_build.build_rootfs = fake_build
+            product_boot.run_product = fake_run_product
+            self.assertEqual(product_boot.system_test_cmd(args), 0)
         finally:
-            product.build_kernel = original_build_kernel
-            product.build_rootfs = original_build_rootfs
-            product.run_product = original_run_product
+            product_build.build_kernel = original_build_kernel
+            product_build.build_rootfs = original_build_rootfs
+            product_boot.run_product = original_run_product
 
         spec = calls["spec"]
         self.assertTrue(spec.shutdown_after_marker)
@@ -1014,12 +996,11 @@ class SystemTestGateTests(unittest.TestCase):
         self.assertIsNone(spec.stop_after_marker)
 
     def test_vtd_guest_build_and_boot_use_the_same_drive_transport(self) -> None:
-        product = load_product()
-        args = product.build_parser().parse_args(["test", "--suite", "guest", "--vtd-q35"])
-        with patch.object(product, "build_rootfs"), \
-                patch.object(product, "build_kernel") as build, \
-                patch.object(product, "run_product", return_value=0) as run:
-            self.assertEqual(product.system_test_cmd(args), 0)
+        args = thekernel.build_parser().parse_args(["test", "--suite", "guest", "--vtd-q35"])
+        with patch.object(product_build, "build_rootfs"), \
+                patch.object(product_build, "build_kernel") as build, \
+                patch.object(product_boot, "run_product", return_value=0) as run:
+            self.assertEqual(product_boot.system_test_cmd(args), 0)
         spec = run.call_args.args[1]
         self.assertEqual(build.call_args.kwargs["rootfs_transport"], "drive")
         self.assertEqual(spec.rootfs_transport, "drive")
@@ -1027,24 +1008,22 @@ class SystemTestGateTests(unittest.TestCase):
         self.assertIn("intel-iommu,intremap=on", spec.qemu_extra_args)
 
     def test_guest_cmdline_cli_overrides_acpi_test_environment(self) -> None:
-        product = load_product()
         for flags, expected in (([], "acpi=static"),
                                 (["--guest-kernel-cmdline", "cpuidle.mwait=0"],
                                  "cpuidle.mwait=0"),
                                 (["--guest-kernel-cmdline", ""], "")):
             with self.subTest(flags=flags):
-                args = product.build_parser().parse_args(
+                args = thekernel.build_parser().parse_args(
                     ["test", "--suite", "guest", "--no-build", "--cpu-pm", *flags])
                 with patch.dict(os.environ, {"THEKERNEL_TEST_CMDLINE": "acpi=static"}), \
-                        patch.object(product, "run_product", return_value=0) as run:
-                    self.assertEqual(product.system_test_cmd(args), 0)
+                        patch.object(product_boot, "run_product", return_value=0) as run:
+                    self.assertEqual(product_boot.system_test_cmd(args), 0)
                 spec = run.call_args.args[1]
                 self.assertEqual(spec.kernel_cmdline, expected)
                 self.assertTrue(spec.cpu_pm)
 
     def test_system_test_run_cpus_selects_the_qemu_cpu_count(self) -> None:
-        product = load_product()
-        args = product.build_parser().parse_args(
+        args = thekernel.build_parser().parse_args(
             ["test", "--suite", "guest", "--smp", "4", "--run-cpus", "1", "--no-build"]
         )
         observed: dict[str, object] = {}
@@ -1054,30 +1033,28 @@ class SystemTestGateTests(unittest.TestCase):
             observed["run_cpus"] = spec.run_cpus
             return 0
 
-        original_run_product = product.run_product
+        original_run_product = product_boot.run_product
         try:
-            product.run_product = fake_run_product
-            self.assertEqual(product.system_test_cmd(args), 0)
+            product_boot.run_product = fake_run_product
+            self.assertEqual(product_boot.system_test_cmd(args), 0)
         finally:
-            product.run_product = original_run_product
+            product_boot.run_product = original_run_product
 
         self.assertEqual(observed["variant_name"], "mem1g")
         self.assertEqual(observed["run_cpus"], 1)
 
     def test_qemu_debug_cli_is_optional_for_run_and_test(self) -> None:
-        product = load_product()
         for command in (["run"], ["test", "--suite", "guest"]):
             with self.subTest(command=command):
-                self.assertIsNone(product.build_parser().parse_args(command).qemu_debug)
-                args = product.build_parser().parse_args(command + ["--qemu-debug", "guest_errors,cpu_reset,int"])
+                self.assertIsNone(thekernel.build_parser().parse_args(command).qemu_debug)
+                args = thekernel.build_parser().parse_args(command + ["--qemu-debug", "guest_errors,cpu_reset,int"])
                 self.assertEqual(args.qemu_debug, "guest_errors,cpu_reset,int")
 
     def test_run_product_uses_run_cpu_override_for_qemu_command(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
             root = Path(directory)
-            artifacts = product.Artifacts(
-                root / "state", product.Variant(memory="1G"), "system"
+            artifacts = product_state.Artifacts(
+                root / "state", product_state.Variant(memory="1G"), "system"
             )
             for path in (artifacts.kernel, artifacts.esp, artifacts.rootfs):
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -1096,12 +1073,12 @@ class SystemTestGateTests(unittest.TestCase):
                     "intentionally_stopped": False,
                 })()
 
-            original_run = product.run
+            original_run = product_boot.run
             try:
-                product.run = fake_run
-                self.assertEqual(product.run_product.__wrapped__(
+                product_boot.run = fake_run
+                self.assertEqual(product_boot.run_product.__wrapped__(
                     artifacts,
-                    product.RunSpec(
+                    product_boot.RunSpec(
                         accel="tcg",
                         timeout=30,
                         workdir=root / "run",
@@ -1115,7 +1092,7 @@ class SystemTestGateTests(unittest.TestCase):
                     ),
                 ), 0)
             finally:
-                product.run = original_run
+                product_boot.run = original_run
 
         self.assertEqual(observed["cpus"], 1)
         self.assertEqual(observed["extra_args"], (
@@ -1125,10 +1102,9 @@ class SystemTestGateTests(unittest.TestCase):
         from io import StringIO
         from types import SimpleNamespace
 
-        product = load_product()
         with test_tmpdir() as directory:
             root = Path(directory)
-            artifacts = product.Artifacts(root / "state", product.Variant(memory="1G"), "system")
+            artifacts = product_state.Artifacts(root / "state", product_state.Variant(memory="1G"), "system")
             for path in (artifacts.kernel, artifacts.esp, artifacts.rootfs):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"artifact")
@@ -1137,26 +1113,25 @@ class SystemTestGateTests(unittest.TestCase):
                 log_path=root / "console.log", diagnostic_log_path=root / "kernel.log",
                 intentionally_stopped=False,
             )
-            result.log_path.write_text(product.FBCON_MARKER + "\n", encoding="utf-8")
+            result.log_path.write_text(product_graphics.FBCON_MARKER + "\n", encoding="utf-8")
             stderr = StringIO()
-            with patch.object(product, "run", return_value=result), patch("sys.stderr", stderr):
-                code = product.run_product.__wrapped__(artifacts, product.RunSpec(
+            with patch.object(product_boot, "run", return_value=result), patch("sys.stderr", stderr):
+                code = product_boot.run_product.__wrapped__(artifacts, product_boot.RunSpec(
                     accel="kvm", timeout=30, workdir=root / "run", interactive=False,
-                    input_after_marker=None, stop_after_marker=product.FBCON_MARKER,
+                    input_after_marker=None, stop_after_marker=product_graphics.FBCON_MARKER,
                     commands=None, extra_block=None, run_cpus=4,
                 ))
             self.assertEqual(code, 4)
             self.assertIn(result.error_message, stderr.getvalue())
             self.assertIn("marker-gated stop/acceptance did not complete", stderr.getvalue())
-            self.assertIn(product.FBCON_MARKER, stderr.getvalue())
+            self.assertIn(product_graphics.FBCON_MARKER, stderr.getvalue())
             self.assertNotIn("without completion marker", stderr.getvalue())
 
     def test_run_product_drive_uses_the_separate_drive_esp(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
             root = Path(directory)
-            artifacts = product.Artifacts(
-                root / "state", product.Variant(memory="1G"), "system"
+            artifacts = product_state.Artifacts(
+                root / "state", product_state.Variant(memory="1G"), "system"
             )
             for path in (artifacts.kernel, artifacts.drive_esp, artifacts.rootfs):
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -1174,12 +1149,12 @@ class SystemTestGateTests(unittest.TestCase):
                     "intentionally_stopped": False,
                 })()
 
-            original_run = product.run
+            original_run = product_boot.run
             try:
-                product.run = fake_run
-                self.assertEqual(product.run_product.__wrapped__(
+                product_boot.run = fake_run
+                self.assertEqual(product_boot.run_product.__wrapped__(
                     artifacts,
-                    product.RunSpec(
+                    product_boot.RunSpec(
                         accel="tcg",
                         timeout=30,
                         workdir=root / "run",
@@ -1193,24 +1168,22 @@ class SystemTestGateTests(unittest.TestCase):
                     ),
                 ), 0)
             finally:
-                product.run = original_run
+                product_boot.run = original_run
 
         self.assertEqual(observed["config"].esp, artifacts.drive_esp)
         self.assertEqual(observed["config"].rootfs_transport, "drive")
 
     def test_run_cpus_rejects_values_outside_the_smp_bound(self) -> None:
-        product = load_product()
-        with self.assertRaisesRegex(product.ProductError, "--run-cpus"):
-            product.resolve_run_cpus(4, 0)
-        with self.assertRaisesRegex(product.ProductError, "--run-cpus"):
-            product.resolve_run_cpus(4, 5)
+        with self.assertRaisesRegex(product_state.ProductError, "--run-cpus"):
+            product_boot.resolve_run_cpus(4, 0)
+        with self.assertRaisesRegex(product_state.ProductError, "--run-cpus"):
+            product_boot.resolve_run_cpus(4, 5)
 
     def test_explicit_new_workdir_exists_before_shutdown_commands_are_written(self) -> None:
-        product = load_product()
         with test_tmpdir() as directory:
             root = Path(directory)
-            artifacts = product.Artifacts(
-                root / "state", product.Variant(memory="1G"), "system"
+            artifacts = product_state.Artifacts(
+                root / "state", product_state.Variant(memory="1G"), "system"
             )
             for path in (artifacts.kernel, artifacts.esp, artifacts.rootfs):
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -1223,7 +1196,7 @@ class SystemTestGateTests(unittest.TestCase):
                 self.assertTrue(config.workdir.is_dir())
                 self.assertEqual(
                     config.input_path.read_text(encoding="utf-8"),
-                    product.SYSTEM_TEST_SHUTDOWN_COMMANDS,
+                    product_boot.SYSTEM_TEST_SHUTDOWN_COMMANDS,
                 )
                 return type("Result", (), {
                     "returncode": 0,
@@ -1234,12 +1207,12 @@ class SystemTestGateTests(unittest.TestCase):
                     "intentionally_stopped": False,
                 })()
 
-            original_run = product.run
+            original_run = product_boot.run
             try:
-                product.run = fake_run
-                self.assertEqual(product.run_product.__wrapped__(
+                product_boot.run = fake_run
+                self.assertEqual(product_boot.run_product.__wrapped__(
                     artifacts,
-                    product.RunSpec(
+                    product_boot.RunSpec(
                         accel="tcg",
                         timeout=30,
                         workdir=workdir,
@@ -1253,34 +1226,31 @@ class SystemTestGateTests(unittest.TestCase):
                     ),
                 ), 0)
             finally:
-                product.run = original_run
+                product_boot.run = original_run
 
             self.assertEqual(observed["config"].workdir, workdir.resolve())
 
 
 class DesktopHomeTests(unittest.TestCase):
     def test_run_wires_usb_input_and_storage(self):
-        product = load_product()
-        args = product.build_parser().parse_args([
+        args = thekernel.build_parser().parse_args([
             "run", "--no-build", "--input-backend", "usb", "--usb-disk", "/home/example/usb.img",
         ])
-        with patch.object(product, "run_product", return_value=0) as run:
-            self.assertEqual(product.run_cmd(args), 0)
+        with patch.object(product_boot, "run_product", return_value=0) as run:
+            self.assertEqual(product_boot.run_cmd(args), 0)
             spec = run.call_args.args[1]
             self.assertEqual(spec.input_backend, "usb")
             self.assertEqual(spec.usb_disk, Path("/home/example/usb.img"))
 
     def test_desktop_defaults_to_accelerated_virgl(self):
-        product = load_product()
-        args = product.build_parser().parse_args(["run-gui"])
+        args = thekernel.build_parser().parse_args(["run-gui"])
         self.assertEqual(args.graphics_profile, "virgl-interactive")
         self.assertEqual((args.width, args.height, args.accel, args.audio_backend), (1920, 1080, "kvm", "pa"))
         self.assertEqual(args.memory, "2G")
-        self.assertEqual(product.build_parser().parse_args(["run-gui", "--memory", "4G"]).memory, "4G")
-        self.assertEqual(product.build_parser().parse_args(["run"]).memory, "1G")
+        self.assertEqual(thekernel.build_parser().parse_args(["run-gui", "--memory", "4G"]).memory, "4G")
+        self.assertEqual(thekernel.build_parser().parse_args(["run"]).memory, "1G")
 
     def test_display_and_audio_arguments_reach_no_build_run(self):
-        product = load_product()
         for command, extra, expected in (
             ("run", [], (800, 600, "tcg", None)),
             ("run-gui", [], (1920, 1080, "kvm", "pa")),
@@ -1288,100 +1258,92 @@ class DesktopHomeTests(unittest.TestCase):
                 (1280, 720, "kvm", "wav")),
         ):
             with self.subTest(command=command, extra=extra):
-                args = product.build_parser().parse_args([command, "--no-build", *extra])
-                with patch.object(product, "run_product", return_value=0) as run:
-                    self.assertEqual(product.run_cmd(args), 0)
+                args = thekernel.build_parser().parse_args([command, "--no-build", *extra])
+                with patch.object(product_boot, "run_product", return_value=0) as run:
+                    self.assertEqual(product_boot.run_cmd(args), 0)
                 spec = run.call_args.args[1]
                 self.assertEqual((spec.graphics_width, spec.graphics_height, spec.accel, spec.audio_backend), expected)
 
     def test_invalid_display_dimensions_fail_before_build(self):
-        product = load_product()
-        args = product.build_parser().parse_args(["run-gui", "--width", "0"])
-        with patch.object(product, "build_kernel") as build:
-            with self.assertRaisesRegex(product.ProductError, "must be positive"):
-                product.run_cmd(args)
+        args = thekernel.build_parser().parse_args(["run-gui", "--width", "0"])
+        with patch.object(product_build, "build_kernel") as build:
+            with self.assertRaisesRegex(product_state.ProductError, "must be positive"):
+                product_boot.run_cmd(args)
             build.assert_not_called()
 
     def test_new_home_disk_is_ext4_and_reused_without_reformatting(self):
-        product = load_product()
-        if product.shutil.which("mkfs.ext4") is None:
+        if shutil.which("mkfs.ext4") is None:
             self.skipTest("mkfs.ext4 unavailable")
         with test_tmpdir() as directory:
             disk = Path(directory) / "home.ext4"
-            self.assertEqual(product.prepare_desktop_home(disk), disk)
+            self.assertEqual(product_boot.prepare_desktop_home(disk), disk)
             self.assertEqual(disk.stat().st_size, 1024 * 1024 * 1024)
             with disk.open("rb") as image:
                 image.seek(1024 + 56)
                 self.assertEqual(image.read(2), b"\x53\xef")
             initial_inode = disk.stat().st_ino
-            with patch.object(product, "run_checked") as format_disk:
-                self.assertEqual(product.prepare_desktop_home(disk), disk)
+            with patch.object(product_build, "run_checked") as format_disk:
+                self.assertEqual(product_boot.prepare_desktop_home(disk), disk)
                 format_disk.assert_not_called()
             self.assertEqual(disk.stat().st_ino, initial_inode)
 
     def test_home_creation_failure_leaves_no_partial_disk(self):
-        product = load_product()
         with test_tmpdir() as directory:
             disk = Path(directory) / "home.ext4"
-            with patch.object(product.shutil, "which", return_value="mkfs.ext4"), \
-                    patch.object(product, "run_checked", side_effect=product.ProductError("format failed")):
-                with self.assertRaisesRegex(product.ProductError, "format failed"):
-                    product.prepare_desktop_home(disk)
+            with patch.object(shutil, "which", return_value="mkfs.ext4"), \
+                    patch.object(product_build, "run_checked", side_effect=product_state.ProductError("format failed")):
+                with self.assertRaisesRegex(product_state.ProductError, "format failed"):
+                    product_boot.prepare_desktop_home(disk)
             self.assertFalse(disk.exists())
             self.assertEqual(list(disk.parent.glob(".home-*")), [])
 
     def test_home_creation_never_overwrites_external_creator(self):
-        product = load_product()
         with test_tmpdir() as directory:
             disk = Path(directory) / "home.ext4"
-            with patch.object(product.shutil, "which", return_value="mkfs.ext4"), \
-                    patch.object(product, "run_checked", side_effect=lambda _: disk.write_bytes(b"existing data")):
-                product.prepare_desktop_home(disk)
+            with patch.object(shutil, "which", return_value="mkfs.ext4"), \
+                    patch.object(product_build, "run_checked", side_effect=lambda _: disk.write_bytes(b"existing data")):
+                product_boot.prepare_desktop_home(disk)
             self.assertEqual(disk.read_bytes(), b"existing data")
 
     def test_run_gui_wires_persistent_home_as_extra_disk(self):
-        product = load_product()
-        args = product.build_parser().parse_args([
+        args = thekernel.build_parser().parse_args([
             "run-gui", "--no-build", "--rootfs", "/home/example/rootfs.ext2",
             "--home-disk", "/home/example/home.ext4",
         ])
-        with patch.object(product, "prepare_desktop_home", return_value=Path(args.home_disk)) as prepare, \
-                patch.object(product, "run_cmd", return_value=0) as run:
-            self.assertEqual(product.run_gui_cmd(args), 0)
+        with patch.object(product_boot, "prepare_desktop_home", return_value=Path(args.home_disk)) as prepare, \
+                patch.object(product_boot, "run_cmd", return_value=0) as run:
+            self.assertEqual(product_boot.run_gui_cmd(args), 0)
             prepare.assert_called_once_with(Path("/home/example/home.ext4"))
             self.assertEqual(run.call_args.args[0].extra_block, "/home/example/home.ext4")
             self.assertEqual(run.call_args.args[0].rootfs_transport, "drive")
 
     def test_missing_default_desktop_explains_rebuild_before_touching_home(self):
-        product = load_product()
         with test_tmpdir() as directory:
-            args = product.build_parser().parse_args(["run-gui"])
-            with patch.object(product, "state_root", return_value=Path(directory)), \
-                    patch.object(product, "prepare_desktop_home") as prepare, \
-                    patch.object(product, "build_desktop_rootfs") as build, \
-                    patch.object(product, "run_cmd") as run:
-                with self.assertRaisesRegex(product.ProductError, "make run-gui RUN_ARGS=--build"):
-                    product.run_gui_cmd(args)
+            args = thekernel.build_parser().parse_args(["run-gui"])
+            with patch.object(product_state, "state_root", return_value=Path(directory)), \
+                    patch.object(product_boot, "prepare_desktop_home") as prepare, \
+                    patch.object(product_build, "build_desktop_rootfs") as build, \
+                    patch.object(product_boot, "run_cmd") as run:
+                with self.assertRaisesRegex(product_state.ProductError, "make run-gui RUN_ARGS=--build"):
+                    product_boot.run_gui_cmd(args)
                 prepare.assert_not_called()
                 build.assert_not_called()
                 run.assert_not_called()
 
     def test_run_gui_rejects_conflicting_extra_disk(self):
-        product = load_product()
-        args = product.build_parser().parse_args(["run-gui", "--extra-block", "/home/example/other.ext4"])
-        with patch.object(product, "prepare_desktop_home") as prepare:
-            with self.assertRaisesRegex(product.ProductError, "use --home-disk"):
-                product.run_gui_cmd(args)
+        args = thekernel.build_parser().parse_args(["run-gui", "--extra-block", "/home/example/other.ext4"])
+        with patch.object(product_boot, "prepare_desktop_home") as prepare:
+            with self.assertRaisesRegex(product_state.ProductError, "use --home-disk"):
+                product_boot.run_gui_cmd(args)
             prepare.assert_not_called()
 
     def test_default_home_disk_uses_durable_xdg_data_directory(self):
-        product = load_product()
         with test_tmpdir() as directory:
             disk = Path(directory) / "thekernel/desktop/home.ext4"
             disk.parent.mkdir(parents=True)
             disk.write_bytes(b"existing data")
             with patch.dict(os.environ, {"XDG_DATA_HOME": directory}):
-                self.assertEqual(product.prepare_desktop_home(), disk)
+                self.assertEqual(product_boot.prepare_desktop_home(), disk)
 
 
 if __name__ == "__main__":
@@ -1389,13 +1351,12 @@ if __name__ == "__main__":
 
 class KernelArgumentInputProtectionTests(unittest.TestCase):
     def test_nvme_image_and_hardlink_cannot_alias_boot_argument_outputs(self):
-        product = load_product()
         for output, hardlink in (("kernel-cmdline.esp", False),
                                  ("grub-cmdline.cfg", False), ("grub-cmdline.cfg", True)):
             with self.subTest(output=output, hardlink=hardlink), test_tmpdir() as directory:
                 root = Path(directory)
-                args = product.build_parser().parse_args(["build", "--profile", "shell"])
-                artifacts = product.Artifacts(root / "state", product.parse_variant(args), "shell")
+                args = thekernel.build_parser().parse_args(["build", "--profile", "shell"])
+                artifacts = product_state.Artifacts(root / "state", product_build.parse_variant(args), "shell")
                 for path in (artifacts.kernel, artifacts.esp, artifacts.rootfs):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(b"fixture")
@@ -1406,12 +1367,12 @@ class KernelArgumentInputProtectionTests(unittest.TestCase):
                 image.write_bytes(original)
                 if hardlink:
                     os.link(image, run_dir / output)
-                spec = product.RunSpec(accel="kvm", timeout=1, workdir=run_dir,
+                spec = product_boot.RunSpec(accel="kvm", timeout=1, workdir=run_dir,
                     interactive=False, input_after_marker=None, stop_after_marker=None,
                     commands=None, extra_block=None, run_cpus=1, nvme_disk=image,
                     kernel_cmdline="nvme.allow_write=1")
-                with patch.object(product, "run_checked") as builder:
-                    with self.assertRaises(product.ProductError):
-                        product.run_product.__wrapped__(artifacts, spec)
+                with patch.object(product_build, "run_checked") as builder:
+                    with self.assertRaises(product_state.ProductError):
+                        product_boot.run_product.__wrapped__(artifacts, spec)
                     builder.assert_not_called()
                 self.assertEqual(image.read_bytes(), original)

@@ -98,7 +98,15 @@ class BuildWorkflowTests(unittest.TestCase):
         import ast
         import re
 
-        for rel_path in ("tools/thekernel.py", "tools/product_state.py", "tools/verification.py"):
+        for rel_path in (
+            "tools/thekernel.py",
+            "tools/product_boot.py",
+            "tools/product_build.py",
+            "tools/product_graphics.py",
+            "tools/product_state.py",
+            "tools/product_suites.py",
+            "tools/verification.py",
+        ):
             source = (ROOT / rel_path).read_text(encoding="utf-8")
             self.assertNotRegex(
                 source,

@@ -18,15 +18,16 @@ from unittest import mock
 
 from tests.support import load_script_module, repo_root, test_tmpdir
 from tools.qemu_runner.console_font import ConsoleFont, ConsoleFontError
-from tools.qemu_runner.model import QmpCheckpoint, QmpConsoleLine, QmpTextCells
-from tools.qemu_runner.process import (
-    ProcessError,
+from tools.qemu_runner.errors import ProcessError
+from tools.qemu_runner.model import QmpCheckpoint, QmpColorBlock, QmpConsoleLine, QmpTextCells
+from tools.qemu_runner.process import validate_qmp_controls
+from tools.qemu_runner.qmp import QmpController
+from tools.qemu_runner.screenshot import (
+    ScreenshotMismatch,
     TextGridInk,
-    _ScreenshotColorMismatch,
-    _validate_ppm,
-    _validate_text_cells,
     measure_text_cells,
-    validate_qmp_controls,
+    validate_screendump,
+    validate_text_cells,
 )
 
 ROOT = repo_root()
@@ -122,25 +123,30 @@ class TextCellOracleTests(unittest.TestCase):
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "empty.ppm", b"")
             with self.assertRaisesRegex(ProcessError, "empty"):
-                _validate_ppm(path, None, (), QmpTextCells())
+                validate_screendump(path, None, (), QmpTextCells())
 
     def test_missing_image_file_is_rejected(self) -> None:
         with test_tmpdir() as directory:
             with self.assertRaisesRegex(ProcessError, "was not created"):
-                _validate_ppm(Path(directory) / "absent.ppm", None, (), QmpTextCells())
+                validate_screendump(Path(directory) / "absent.ppm", None, (), QmpTextCells())
 
     def test_truncated_pixel_payload_is_rejected(self) -> None:
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "short.ppm", b"P6\n4 4\n255\n" + bytes(4 * 4 * 3 - 3))
             with self.assertRaisesRegex(ProcessError, "incomplete"):
-                _validate_ppm(path, None, (), QmpTextCells())
+                validate_screendump(path, None, (), QmpTextCells())
+
+    def test_ppm_header_does_not_consume_pixel_bytes_that_look_like_whitespace_or_comments(self) -> None:
+        with test_tmpdir() as directory:
+            path = write_ppm(Path(directory), "delimited.ppm", b"P6\r\n# header\r\n1 1\r\n255\r\n #\t")
+            validate_screendump(path, (1, 1), (QmpColorBlock(0, 0, 1, 1, (32, 35, 9)),))
 
     def test_all_background_image_is_rejected(self) -> None:
         width, height, image = console(16, 2)
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "black.ppm", ppm(width, height, bytes(image)))
-            with self.assertRaisesRegex(_ScreenshotColorMismatch, "0 ink pixels"):
-                _validate_ppm(path, None, (), QmpTextCells())
+            with self.assertRaisesRegex(ScreenshotMismatch, "0 ink pixels"):
+                validate_screendump(path, None, (), QmpTextCells())
             # The screen is a perfectly valid picture of nothing; only the ink
             # floor distinguishes it from a rendered console.
             self.assertFalse(any_non_background_pixel(bytes(image)))
@@ -149,8 +155,8 @@ class TextCellOracleTests(unittest.TestCase):
         width, height, image = console(16, 2, inked_cells=1)
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "one.ppm", ppm(width, height, bytes(image)))
-            with self.assertRaisesRegex(_ScreenshotColorMismatch, "below the 512"):
-                _validate_ppm(path, None, (), QmpTextCells())
+            with self.assertRaisesRegex(ScreenshotMismatch, "below the 512"):
+                validate_screendump(path, None, (), QmpTextCells())
             # One glyph is real ink: a run whose screen holds a single glyph
             # must pass, which is what makes the default floor a policy rather
             # than a proxy for "is the image non-blank".
@@ -162,7 +168,7 @@ class TextCellOracleTests(unittest.TestCase):
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "text.ppm", ppm(width, height, bytes(image)))
             cells = QmpTextCells(min_ink_pixels=512, min_inked_cells=32)
-            _validate_ppm(path, (width, height), (), cells)
+            validate_screendump(path, (width, height), (), cells)
             measured = measure_text_cells(path, cells)
             self.assertEqual((measured.columns, measured.rows), (40, 4))
             self.assertEqual(measured.inked_cells, 40)
@@ -180,11 +186,11 @@ class TextCellOracleTests(unittest.TestCase):
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "right.ppm", ppm(width, height, bytes(image)))
             cells = QmpTextCells(columns=8, min_ink_pixels=1, min_inked_cells=1)
-            with self.assertRaisesRegex(_ScreenshotColorMismatch, "outside the 8x2-cell text grid"):
-                _validate_ppm(path, None, (), cells)
+            with self.assertRaisesRegex(ScreenshotMismatch, "outside the 8x2-cell text grid"):
+                validate_screendump(path, None, (), cells)
             # The same image passes once the grid covers where the ink is,
             # which proves the rejection was about location and not ink count.
-            _validate_ppm(path, None, (), cells.__class__(columns=16, min_ink_pixels=1,
+            validate_screendump(path, None, (), cells.__class__(columns=16, min_ink_pixels=1,
                                                           min_inked_cells=1))
 
     def test_ink_in_the_unpainted_margin_is_rejected(self) -> None:
@@ -195,28 +201,28 @@ class TextCellOracleTests(unittest.TestCase):
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "margin.ppm", ppm(width, height, bytes(image)))
             cells = QmpTextCells(rows=1, min_ink_pixels=1, min_inked_cells=1)
-            with self.assertRaisesRegex(_ScreenshotColorMismatch, "outside the 16x1-cell text grid"):
-                _validate_ppm(path, None, (), cells)
+            with self.assertRaisesRegex(ScreenshotMismatch, "outside the 16x1-cell text grid"):
+                validate_screendump(path, None, (), cells)
 
     def test_wrong_dimensions_are_rejected(self) -> None:
         width, height, image = console(16, 2, inked_cells=32)
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "size.ppm", ppm(width, height, bytes(image)))
             with self.assertRaisesRegex(ProcessError, "expected 800x600"):
-                _validate_ppm(path, (800, 600), (), QmpTextCells())
+                validate_screendump(path, (800, 600), (), QmpTextCells())
             # An image that is not a whole number of character cells cannot be
             # the grid the console draws on at all.
             odd = write_ppm(Path(directory), "odd.ppm", ppm(width, height - 1,
                                                            bytes(blank(width, height - 1))))
             with self.assertRaisesRegex(ProcessError, "not a whole number of 16-pixel"):
-                _validate_ppm(odd, None, (), QmpTextCells())
+                validate_screendump(odd, None, (), QmpTextCells())
 
     def test_declared_grid_larger_than_the_image_is_rejected(self) -> None:
         width, height, image = console(16, 2, inked_cells=32)
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "small.ppm", ppm(width, height, bytes(image)))
             with self.assertRaisesRegex(ProcessError, "does not fit"):
-                _validate_ppm(path, None, (), QmpTextCells(columns=17))
+                validate_screendump(path, None, (), QmpTextCells(columns=17))
 
     def test_wrong_stride_render_is_rejected_while_a_blank_check_accepts_it(self) -> None:
         """The bug class this oracle exists for, reproduced end to end.
@@ -252,9 +258,9 @@ class TextCellOracleTests(unittest.TestCase):
             path = write_ppm(Path(directory), "stride.ppm", image)
             # A blank/not-blank check accepts this frame outright.
             self.assertTrue(any_non_background_pixel(pixels))
-            with self.assertRaisesRegex(_ScreenshotColorMismatch,
+            with self.assertRaisesRegex(ScreenshotMismatch,
                                         "wrong stride for the surface's pixel depth"):
-                _validate_ppm(path, None, (), QmpTextCells(min_ink_pixels=1, min_inked_cells=1))
+                validate_screendump(path, None, (), QmpTextCells(min_ink_pixels=1, min_inked_cells=1))
 
     def test_ink_on_a_cell_border_is_rejected_only_when_the_font_guarantees_it(self) -> None:
         """A misaligned render keeps the exact colours and still paints off-grid.
@@ -279,13 +285,13 @@ class TextCellOracleTests(unittest.TestCase):
             path = write_ppm(Path(directory), "shifted.ppm", ppm(width, height, bytes(image)))
             strict = QmpTextCells(min_ink_pixels=1, min_inked_cells=1,
                                   require_clear_cell_borders=True)
-            with self.assertRaisesRegex(_ScreenshotColorMismatch, "on a character cell's border"):
-                _validate_ppm(path, None, (), strict)
+            with self.assertRaisesRegex(ScreenshotMismatch, "on a character cell's border"):
+                validate_screendump(path, None, (), strict)
             # Without the rule the frame is indistinguishable from real text:
             # the colours are exactly the console's, and the shift is
             # sub-cell.  That gap is why the rule exists.
             lenient = QmpTextCells(min_ink_pixels=1, min_inked_cells=1)
-            _validate_ppm(path, None, (), lenient)
+            validate_screendump(path, None, (), lenient)
             measured = measure_text_cells(path, strict)
             self.assertGreater(measured.border_ink_pixels, 0)
 
@@ -297,10 +303,10 @@ class TextCellOracleTests(unittest.TestCase):
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "splash.ppm", ppm(width, height, bytes(image)))
             cells = QmpTextCells(min_ink_pixels=1, min_inked_cells=1)
-            with self.assertRaisesRegex(_ScreenshotColorMismatch, "neither ink"):
-                _validate_ppm(path, None, (), cells)
+            with self.assertRaisesRegex(ScreenshotMismatch, "neither ink"):
+                validate_screendump(path, None, (), cells)
             # A declared budget is the only way to accept a known exception.
-            _validate_ppm(path, None, (), QmpTextCells(min_ink_pixels=1, min_inked_cells=1,
+            validate_screendump(path, None, (), QmpTextCells(min_ink_pixels=1, min_inked_cells=1,
                                                        max_foreign_pixels=1))
 
     def test_threshold_failures_are_retryable_and_structural_ones_are_not(self) -> None:
@@ -309,11 +315,11 @@ class TextCellOracleTests(unittest.TestCase):
         width, height, image = console(16, 2, inked_cells=32)
         with test_tmpdir() as directory:
             path = write_ppm(Path(directory), "retry.ppm", ppm(width, height, bytes(image)))
-            with self.assertRaises(_ScreenshotColorMismatch):
-                _validate_ppm(path, None, (), QmpTextCells(min_ink_pixels=1 << 20))
+            with self.assertRaises(ScreenshotMismatch):
+                validate_screendump(path, None, (), QmpTextCells(min_ink_pixels=1 << 20))
             with self.assertRaises(ProcessError) as caught:
-                _validate_ppm(path, None, (), QmpTextCells(columns=99))
-            self.assertNotIsInstance(caught.exception, _ScreenshotColorMismatch)
+                validate_screendump(path, None, (), QmpTextCells(columns=99))
+            self.assertNotIsInstance(caught.exception, ScreenshotMismatch)
 
     def test_an_unsettled_oracle_reports_the_deadline_and_what_was_missing(self) -> None:
         """A poll that expires must never look like a bare mismatch.
@@ -323,26 +329,22 @@ class TextCellOracleTests(unittest.TestCase):
         waited and what it was waiting for.
         """
 
-        from tools.qemu_runner.process import _QmpController
-
-        controller = _QmpController(
+        controller = QmpController(
             socket_path=Path("/nonexistent/qmp.sock"), screenshot=None, input_events=(),
             input_after_marker=None, screenshot_after_marker=None, timeout_secs=12.5,
             screenshot_size=None, screenshot_color_blocks=(), checkpoints=(),
         )
         error = controller._unsettled(
-            _ScreenshotColorMismatch("does not show the expected console text: 'ok 1 - mounts'"))
+            ScreenshotMismatch("does not show the expected console text: 'ok 1 - mounts'"))
         self.assertIsInstance(error, ProcessError)
         self.assertIn("did not settle within 12.5s", str(error))
         self.assertIn("ok 1 - mounts", str(error))
 
     def test_qmp_disconnect_retains_only_the_current_unsettled_oracle(self) -> None:
-        from tools.qemu_runner.process import _QmpController
-
         for settled in (False, True):
             with self.subTest(settled=settled), test_tmpdir() as directory:
                 root = Path(directory)
-                controller = _QmpController(
+                controller = QmpController(
                     socket_path=root / "qmp.sock", screenshot=None, input_events=(),
                     input_after_marker=None, screenshot_after_marker=None, timeout_secs=5,
                     screenshot_size=None, screenshot_color_blocks=(), checkpoints=(
@@ -350,8 +352,8 @@ class TextCellOracleTests(unittest.TestCase):
                         QmpCheckpoint(input_after_marker="", screenshot=root / "next.ppm"),
                     ),
                 )
-                first = _ScreenshotColorMismatch("first frame lacks expected text")
-                latest = _ScreenshotColorMismatch("latest frame still lacks expected text")
+                first = ScreenshotMismatch("first frame lacks expected text")
+                latest = ScreenshotMismatch("latest frame still lacks expected text")
                 # Capabilities, two screendumps, then either another retry or
                 # the next checkpoint loses its monitor connection.
                 with mock.patch.object(controller, "_connect"), \
@@ -359,7 +361,7 @@ class TextCellOracleTests(unittest.TestCase):
                      mock.patch.object(controller, "_request", side_effect=[
                          {}, {}, {}, ProcessError("QMP disconnected during screendump"),
                      ]), \
-                     mock.patch("tools.qemu_runner.process._validate_ppm",
+                     mock.patch("tools.qemu_runner.screenshot.validate_screendump",
                                 side_effect=[first, None if settled else latest]):
                     controller._run()
                 self.assertFalse(controller.complete)
@@ -383,7 +385,7 @@ class TextCellOracleTests(unittest.TestCase):
             (QmpTextCells(max_foreign_pixels=-1), "budget must be non-negative"),
         ):
             with self.subTest(cells=cells), self.assertRaisesRegex(ProcessError, message):
-                _validate_text_cells(cells)
+                validate_text_cells(cells)
 
     def test_oracle_without_a_screenshot_is_rejected(self) -> None:
         with self.assertRaisesRegex(ProcessError, "requires a screenshot"):
@@ -448,7 +450,7 @@ class ExpectedTextTests(unittest.TestCase):
             path = write_ppm(Path(directory), "lines.ppm", ppm(width, height, bytes(image)))
             measured = measure_text_cells(path, self.cells("ok 1 - mounts", "KTAP version 1"))
             self.assertEqual(measured.missing_lines, ())
-            _validate_ppm(path, None, (), self.cells("ok 1 - mounts"))
+            validate_screendump(path, None, (), self.cells("ok 1 - mounts"))
 
     def test_reports_a_line_the_console_never_drew(self) -> None:
         """A frame one repaint behind is a retry, and says what was missing."""
@@ -460,14 +462,14 @@ class ExpectedTextTests(unittest.TestCase):
             cells = self.cells("KTAP version 1", "ok 1 - mounts")
             measured = measure_text_cells(path, cells)
             self.assertEqual(measured.missing_lines, ("ok 1 - mounts",))
-            with self.assertRaisesRegex(_ScreenshotColorMismatch,
+            with self.assertRaisesRegex(ScreenshotMismatch,
                                         "does not show the expected console text"):
-                _validate_ppm(path, None, (), cells)
+                validate_screendump(path, None, (), cells)
             # The same frame passes once the line the console was still
             # painting arrives, which is what the controller's poll does.
             put_text(image, width, 0, 1, "ok 1 - mounts")
             write_ppm(Path(directory), "late.ppm", ppm(width, height, bytes(image)))
-            _validate_ppm(Path(directory) / "late.ppm", None, (), cells)
+            validate_screendump(Path(directory) / "late.ppm", None, (), cells)
 
     def test_a_line_must_match_cell_for_cell(self) -> None:
         """Ink in the right place is not enough: the characters must match."""
@@ -490,9 +492,9 @@ class ExpectedTextTests(unittest.TestCase):
 
     def test_expectation_shape_is_validated(self) -> None:
         with self.assertRaisesRegex(ProcessError, "needs a label and cells"):
-            _validate_text_cells(QmpTextCells(expected_lines=(QmpConsoleLine("x", ()),)))
+            validate_text_cells(QmpTextCells(expected_lines=(QmpConsoleLine("x", ()),)))
         with self.assertRaisesRegex(ProcessError, "rows, not the grid's 16"):
-            _validate_text_cells(QmpTextCells(
+            validate_text_cells(QmpTextCells(
                 expected_lines=(QmpConsoleLine("x", ((0,) * 15,)),)))
 
 

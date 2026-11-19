@@ -68,11 +68,11 @@ class NetbootTests(unittest.TestCase):
             self.assertIn('state=EXIT status=137', log.read_text())
 
     def test_n305_has_no_compile_time_slirp_address_or_default_gateway(self):
-        from tools import thekernel as product
-        parser=product.build_parser()
+        from tools import product_build, thekernel
+        parser=thekernel.build_parser()
         for platform,expected in [("n305",("","")),("q35-uefi",("10.0.2.15","10.0.2.2"))]:
-            artifacts=product.artifacts_for(parser.parse_args(["build","--platform",platform]))
-            env=product.command_env(artifacts)
+            artifacts=product_build.artifacts_for(parser.parse_args(["build","--platform",platform]))
+            env=product_build.command_env(artifacts)
             self.assertEqual((env["AX_IP"],env["AX_GW"]),expected)
 
     def test_lease_hook_flushes_scoped_defaults_before_replacing_source_address(self):

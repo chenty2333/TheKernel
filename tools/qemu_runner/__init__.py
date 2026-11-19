@@ -1,8 +1,8 @@
 """Internal QEMU command construction and process execution primitives."""
 
 from .command import build_qemu_command, drive_options
+from .errors import ProcessError
 from .model import Drive, Interaction, RunLimits, RunResult
-from .process import ProcessError
 from .runner import RunConfig, RunnerError, run
 
 __all__ = [

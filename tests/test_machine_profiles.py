@@ -25,8 +25,8 @@ from pathlib import Path
 WORKTREE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(WORKTREE))
 
-from tools import thekernel as product  # noqa: E402
-from tools.product_state import MACHINE_PROFILES, REPO_ROOT, machine_profile  # noqa: E402
+from tools import product_build, thekernel  # noqa: E402
+from tools.product_state import MACHINE_PROFILES, REPO_ROOT, ProductError, machine_profile  # noqa: E402
 
 PAGE_SIZE = 0x1000
 # The exclusive end of the kernel address space: kernel-aspace-base plus
@@ -59,20 +59,20 @@ def contains(outer: tuple[int, int], inner: tuple[int, int]) -> bool:
 
 class MachineProfileTests(unittest.TestCase):
     def test_n305_compiles_both_candidate_nics_and_rtl_flag_is_not_ignored(self):
-        args = product.build_parser().parse_args(["build", "--platform", "n305"])
-        self.assertIn("net-n305", product.kernel_features(product.artifacts_for(args)).split())
-        rtl = product.parse_variant(product.build_parser().parse_args(["build", "--net-rtl8125"]))
+        args = thekernel.build_parser().parse_args(["build", "--platform", "n305"])
+        self.assertIn("net-n305", product_build.kernel_features(product_build.artifacts_for(args)).split())
+        rtl = product_build.parse_variant(thekernel.build_parser().parse_args(["build", "--net-rtl8125"]))
         self.assertTrue(rtl.net_rtl8125)
         self.assertIn("-net-rtl8125", rtl.name)
 
     def test_rtl8168_feature_has_its_own_variant_and_is_in_n305(self):
-        args = product.build_parser().parse_args(["build", "--net-rtl8168"])
-        artifacts = product.artifacts_for(args)
+        args = thekernel.build_parser().parse_args(["build", "--net-rtl8168"])
+        artifacts = product_build.artifacts_for(args)
         self.assertTrue(artifacts.variant.net_rtl8168)
         self.assertIn("-net-rtl8168", artifacts.variant.name)
-        self.assertIn("net-rtl8168", product.kernel_features(artifacts).split())
-        args = product.build_parser().parse_args(["build", "--platform", "n305"])
-        self.assertIn("net-rtl8168", product.kernel_features(product.artifacts_for(args)).split())
+        self.assertIn("net-rtl8168", product_build.kernel_features(artifacts).split())
+        args = thekernel.build_parser().parse_args(["build", "--platform", "n305"])
+        self.assertIn("net-rtl8168", product_build.kernel_features(product_build.artifacts_for(args)).split())
 
     def test_every_selectable_profile_exists_and_generates_a_config(self) -> None:
         self.assertEqual(set(MACHINE_PROFILES), {"q35-uefi", "n305"})
@@ -81,7 +81,7 @@ class MachineProfileTests(unittest.TestCase):
             self.assertTrue((REPO_ROOT / profile.config).is_file(), profile.config)
             self.assertGreaterEqual(profile.max_cpus, 1)
         # The parser exposes exactly the profiles the artifact layout knows.
-        parser = product.build_parser()
+        parser = thekernel.build_parser()
         for name in MACHINE_PROFILES:
             args = parser.parse_args(["build", "--platform", name])
             self.assertEqual(args.platform, name)
@@ -89,19 +89,19 @@ class MachineProfileTests(unittest.TestCase):
     def test_default_platform_stays_q35_uefi(self) -> None:
         # Every existing command line and artifact path must be unaffected by
         # the introduction of a second profile.
-        args = product.build_parser().parse_args(["build"])
+        args = thekernel.build_parser().parse_args(["build"])
         self.assertEqual(args.platform, "q35-uefi")
-        self.assertEqual(product.artifacts_for(args).machine.name, "q35-uefi")
+        self.assertEqual(product_build.artifacts_for(args).machine.name, "q35-uefi")
 
     def test_smp_bound_follows_the_selected_profile(self) -> None:
-        parser = product.build_parser()
-        with self.assertRaises(product.ProductError):
-            product.parse_variant(parser.parse_args(["build", "--smp", "8"]))
-        product.parse_variant(
+        parser = thekernel.build_parser()
+        with self.assertRaises(ProductError):
+            product_build.parse_variant(parser.parse_args(["build", "--smp", "8"]))
+        product_build.parse_variant(
             parser.parse_args(["build", "--platform", "n305", "--smp", "8"])
         )
-        with self.assertRaises(product.ProductError):
-            product.parse_variant(
+        with self.assertRaises(ProductError):
+            product_build.parse_variant(
                 parser.parse_args(["build", "--platform", "n305", "--smp", "9"])
             )
 

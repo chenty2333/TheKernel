@@ -4,19 +4,15 @@ import subprocess
 import tempfile
 import unittest
 
-from tools.product_state import ROOTFS_INPUT_FILES, rootfs_image_bytes, selected_tool_payload, state_root
+from tools.product_state import rootfs_image_bytes, selected_tool_payload, state_root
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class InspectPayloadTests(unittest.TestCase):
-    def test_separate_selection_and_all_build_inputs(self):
+    def test_separate_payload_selection(self):
         self.assertEqual(selected_tool_payload('inspect'), 'inspect')
         self.assertEqual(rootfs_image_bytes('inspect'), 192 * 1024 * 1024)
-        for name in ['tools/build/build-inspect-payload.sh', 'config/inspect-apks.lock',
-                     'tests/guest/inspect-tools.sh', 'tests/guest/block-gpt-tools.sh']:
-            self.assertIn(name, ROOTFS_INPUT_FILES)
-        self.assertIn('tests/guest/block-partition-mkfs-smoke.sh', ROOTFS_INPUT_FILES)
 
     def test_e2fsprogs_and_partition_tools_are_pinned_and_staged(self):
         lines = [line.split('#', 1)[0].strip()
@@ -30,7 +26,6 @@ class InspectPayloadTests(unittest.TestCase):
         self.assertIn('partition-mkfs-smoke.sh', builder)
 
     def test_namespace_acceptance_is_staged_as_an_optional_guest_script(self):
-        self.assertIn('tests/guest/container-namespace.sh', ROOTFS_INPUT_FILES)
         builder = (ROOT/'tools/build/build-inspect-payload.sh').read_text()
         self.assertIn("out/'opt/thekernel-tools/container-namespace.sh'", builder)
         script = ROOT/'tests/guest/container-namespace.sh'

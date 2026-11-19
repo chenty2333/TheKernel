@@ -7,10 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tests.support import load_script_module, test_tmpdir
-
-
-product = load_script_module("thekernel_cpu_capability", "tools/thekernel.py")
+from tests.support import test_tmpdir
+from tools import product_boot, product_build, product_suites
+from tools.product_state import ProductError
 
 
 VISIBLE = {
@@ -68,20 +67,20 @@ class CpuCapabilityReportTests(unittest.TestCase):
                 (run / "kernel.log").write_text(report(cpus))
                 logs[cpus] = console
             args = SimpleNamespace(accel="kvm", smp=4)
-            with patch.object(product, "run_checked"), patch.object(
-                product, "guest_tool_run", side_effect=lambda _a, _c, _m, cpus: (0, logs[cpus])
+            with patch.object(product_build, "run_checked"), patch.object(
+                product_boot, "guest_tool_run", side_effect=lambda _a, _c, _m, cpus: (0, logs[cpus])
             ):
-                self.assertEqual(product.cpu_test_cmd(args), 0)
+                self.assertEqual(product_suites.cpu_test_cmd(args), 0)
                 # A userspace transcript must not replace absent boot diagnostics.
                 logs[1].write_text(logs[1].read_text() + report(1))
                 logs[1].with_name("kernel.log").write_text("")
-                with self.assertRaisesRegex(product.ProductError, "missing.*VISIBLE"):
-                    product.cpu_test_cmd(args)
+                with self.assertRaisesRegex(ProductError, "missing.*VISIBLE"):
+                    product_suites.cpu_test_cmd(args)
 
     def test_visible_features_may_remain_disabled_by_the_kernel(self) -> None:
         # Hardware visibility is a prerequisite for enablement, not a promise
         # that every optional privileged feature is turned on.
-        product._validate_cpu_capability_reports(report(cpus=4), 4)
+        product_suites._validate_cpu_capability_reports(report(cpus=4), 4)
 
     def test_enabled_state_requires_its_visible_prerequisites(self) -> None:
         cases = (
@@ -102,23 +101,23 @@ class CpuCapabilityReportTests(unittest.TestCase):
         )
         for enabled, visible, expected in cases:
             with self.subTest(expected=expected):
-                with self.assertRaisesRegex(product.ProductError, expected):
-                    product._validate_cpu_capability_reports(
+                with self.assertRaisesRegex(ProductError, expected):
+                    product_suites._validate_cpu_capability_reports(
                         report(visible=visible, enabled=enabled), 1
                     )
 
     def test_reports_require_complete_unique_machine_state(self) -> None:
         missing = {key: value for key, value in VISIBLE.items() if key != "pcid"}
-        with self.assertRaisesRegex(product.ProductError, "missing.*pcid"):
-            product._validate_cpu_capability_reports(report(visible=missing), 1)
+        with self.assertRaisesRegex(ProductError, "missing.*pcid"):
+            product_suites._validate_cpu_capability_reports(report(visible=missing), 1)
 
         duplicate = report() + report()
-        with self.assertRaisesRegex(product.ProductError, "duplicate"):
-            product._validate_cpu_capability_reports(duplicate, 1)
+        with self.assertRaisesRegex(ProductError, "duplicate"):
+            product_suites._validate_cpu_capability_reports(duplicate, 1)
 
         malformed = report(enabled={**ENABLED, "xcr0": "not-a-number"})
-        with self.assertRaisesRegex(product.ProductError, "invalid xcr0"):
-            product._validate_cpu_capability_reports(malformed, 1)
+        with self.assertRaisesRegex(ProductError, "invalid xcr0"):
+            product_suites._validate_cpu_capability_reports(malformed, 1)
 
 
 if __name__ == "__main__":

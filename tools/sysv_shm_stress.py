@@ -376,7 +376,7 @@ def heavy_command(inner: Sequence[str], heavy_run: Path) -> list[str]:
 def single_boot(args: argparse.Namespace) -> int:
     """Boot once, run the stress invocations, and report where the log landed."""
 
-    from tools import thekernel  # imported lazily: a boot is the only user
+    from tools.product_boot import guest_tool_run  # only used for a boot
 
     if not args.workdir:
         print("--single-boot requires --workdir", file=sys.stderr)
@@ -400,7 +400,7 @@ def single_boot(args: argparse.Namespace) -> int:
     )
     failure = ""
     try:
-        thekernel.guest_tool_run(namespace, command, BOOT_MARKER, args.smp)
+        guest_tool_run(namespace, command, BOOT_MARKER, args.smp)
     except ProductError as error:
         failure = str(error)
     logs = sorted(workdir.glob("*/console.log"), key=lambda path: path.stat().st_mtime)

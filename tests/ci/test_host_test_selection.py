@@ -4,7 +4,7 @@ import subprocess
 import unittest
 
 from tests.support import repo_root
-from tools import thekernel as product
+from tools.product_suites import host_test_selection
 from tools.product_state import ProductError
 
 
@@ -16,7 +16,7 @@ def package(name, layer, selected=None):
 
 
 def names(packages):
-    return sorted(item["name"] for item in product.host_test_selection(packages))
+    return sorted(item["name"] for item in host_test_selection(packages))
 
 
 class HostTestSelectionTests(unittest.TestCase):
@@ -33,16 +33,16 @@ class HostTestSelectionTests(unittest.TestCase):
 
     def test_undeclared_platform_component_fails_instead_of_vanishing(self):
         with self.assertRaises(ProductError) as raised:
-            product.host_test_selection([package("task", "platform")])
+            host_test_selection([package("task", "platform")])
         self.assertIn("task", str(raised.exception))
 
     def test_a_non_boolean_declaration_is_not_a_declaration(self):
         with self.assertRaises(ProductError):
-            product.host_test_selection([package("task", "platform", "true")])
+            host_test_selection([package("task", "platform", "true")])
 
     def test_every_undeclared_component_is_named_at_once(self):
         with self.assertRaises(ProductError) as raised:
-            product.host_test_selection(
+            host_test_selection(
                 [package("task", "platform"), package("driver", "platform")])
         message = str(raised.exception)
         self.assertIn("driver", message)
@@ -52,7 +52,7 @@ class HostTestSelectionTests(unittest.TestCase):
         metadata = subprocess.run(
             ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"],
             cwd=repo_root(), capture_output=True, text=True, check=True)
-        product.host_test_selection(json.loads(metadata.stdout)["packages"])
+        host_test_selection(json.loads(metadata.stdout)["packages"])
 
 
 if __name__ == "__main__":
