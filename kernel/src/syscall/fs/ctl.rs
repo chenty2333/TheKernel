@@ -84,6 +84,10 @@ const FS_IOC_GETFSUUID: u32 = 0x8011_1500;
 /// `struct fs_sysfs_path { __u8 len; char name[128]; }` is 129 bytes.
 const FS_IOC_GETFSSYSFSPATH: u32 = 0x8081_1501;
 
+// _IOR(NSIO, 5/13, __u64) in Linux uapi/linux/nsfs.h.
+const NS_GET_MNTNS_ID_WIRE: u32 = 0x8008_b705;
+const NS_GET_ID_WIRE: u32 = 0x8008_b70d;
+
 /// Implements the obsolete `sysfs(2)` filesystem-type catalog syscall.
 pub fn sys_sysfs<M: UserMemory + ?Sized>(
     memory: &mut UserMemoryContext<'_, M>,
@@ -247,6 +251,12 @@ fn proc_namespace_ioctl(
             }
             _ => Err(AxError::InvalidInput),
         },
+        NS_GET_MNTNS_ID_WIRE if kind != ProcNamespaceKind::Mount => Err(AxError::InvalidInput),
+        NS_GET_ID_WIRE | NS_GET_MNTNS_ID_WIRE => context
+            .user_memory()
+            .write_value(arg as *mut u64, object.id().get())
+            .map_err(|_| AxError::BadAddress)
+            .map(|_| 0),
         NS_GET_NSTYPE => Ok(match kind {
             ProcNamespaceKind::Cgroup => CLONE_NEWCGROUP,
             ProcNamespaceKind::Ipc => CLONE_NEWIPC,
