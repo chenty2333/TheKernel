@@ -158,13 +158,20 @@ int main(void) {
           lseek(fd, 2, SEEK_SET) == 2, "write-file-and-set-offset");
     check(symlink(basename_data, linkname) == 0, "create-relative-symlink");
 
-    struct raw_stat original;
+    struct raw_stat original = {0};
     struct { struct raw_stat value; uint64_t guard; } st;
     begin("stat.raw-differential");
-    check(syscall(NR_STAT, file, &original) == 0 && original.mode == (S_IFREG | 0640) &&
+    long stat_result = syscall(NR_STAT, file, &original);
+    int inode_matches = stat_result == 0 && original.mode == (S_IFREG | 0640) &&
           original.ino != 0 && original.nlink == 1 && original.size == (int64_t)sizeof(data) - 1 &&
-          original.uid == geteuid() && original.rdev == 0 && original.blksize > 0,
-          "regular-inode-metadata");
+          original.uid == geteuid() && original.rdev == 0 && original.blksize > 0;
+    if (!inode_matches)
+        fprintf(stderr, "stat-family inode: ret=%ld mode=%o ino=%llu nlink=%llu "
+                "size=%lld uid=%u rdev=%llu blksize=%lld\n",
+                stat_result, original.mode, (unsigned long long)original.ino,
+                (unsigned long long)original.nlink, (long long)original.size, original.uid,
+                (unsigned long long)original.rdev, (long long)original.blksize);
+    check(inode_matches, "regular-inode-metadata");
     memset(&st, POISON, sizeof(st));
     check(syscall(NR_STAT, linkname, &st.value) == 0 && same_file(&original, &st.value) &&
           st.value.nlink == 1, "stat-follows-final-symlink");

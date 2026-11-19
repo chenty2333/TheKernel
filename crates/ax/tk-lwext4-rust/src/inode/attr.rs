@@ -168,6 +168,15 @@ impl<Hal: SystemHal> InodeRef<Hal> {
     }
 
     pub fn rdev(&self) -> u64 {
+        // Only special device inodes encode a device number in i_block.
+        // For regular files and symlinks those words are extent/block or
+        // inline target data, not st_rdev (Linux ext4_iget, fs/ext4/inode.c).
+        if !matches!(
+            self.inode_type(),
+            InodeType::CharacterDevice | InodeType::BlockDevice
+        ) {
+            return 0;
+        }
         unsafe { ext4_inode_get_dev(self.inner.inode) as u64 }
     }
 

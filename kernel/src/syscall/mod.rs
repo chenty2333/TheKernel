@@ -15,7 +15,7 @@ mod sys;
 pub(crate) mod task;
 mod time;
 
-use core::time::Duration;
+use core::{fmt, time::Duration};
 
 use axerrno::{AxError, LinuxError};
 use axhal::uspace::UserContext;
@@ -129,10 +129,29 @@ fn maybe_request_syscall_restart(thr: &Thread, result: &Result<isize, AxError>) 
     let _ = thr.request_syscall_restart();
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 enum NativeSyscall {
     Standard(Sysno),
     Extended(dispatch::LaterSyscall),
+}
+
+impl fmt::Debug for NativeSyscall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Standard(sysno) => fmt::Debug::fmt(sysno, f),
+            Self::Extended(_) => fmt::Display::fmt(self, f),
+        }
+    }
+}
+
+impl fmt::Display for NativeSyscall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Standard(sysno) => fmt::Display::fmt(sysno, f),
+            Self::Extended(dispatch::LaterSyscall::Listns) => f.write_str("listns"),
+            Self::Extended(dispatch::LaterSyscall::RseqSliceYield) => f.write_str("rseq_slice_yield"),
+        }
+    }
 }
 
 pub fn handle_syscall(uctx: &mut UserContext) {
@@ -174,7 +193,7 @@ pub fn handle_syscall(uctx: &mut UserContext) {
     // point, and policy work is safe in the current task context.
     axtask::run_deferred_work();
     maybe_request_syscall_restart(thr, &result);
-    debug!("Syscall {syscall:?} return {result:?}");
+    debug!("Syscall {syscall} return {result:?}");
 
     if thr.take_resume_restored_context() {
         thr.clear_saved_syscall();
@@ -185,4 +204,22 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
     }
     thr.clear_saved_syscall();
+}
+
+#[cfg(test)]
+mod syscall_name_tests {
+    use alloc::format;
+
+    use super::*;
+
+    #[test]
+    fn diagnostic_names_do_not_include_dispatch_variants() {
+        let sysno = Sysno::getpid;
+        let standard = NativeSyscall::Standard(sysno);
+        assert_eq!(format!("{standard:?}"), format!("{sysno:?}"));
+        assert_eq!(format!("{standard}"), format!("{sysno}"));
+        let listns = NativeSyscall::Extended(dispatch::LaterSyscall::Listns);
+        assert_eq!(format!("{listns:?}"), "listns");
+        assert_eq!(format!("{listns}"), "listns");
+    }
 }
