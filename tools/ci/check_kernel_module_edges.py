@@ -1,24 +1,14 @@
 #!/usr/bin/env python3
-"""Keep module-level coupling inside the kernel crate from spreading sideways.
+"""Ratchet kernel module coupling in imports and inline crate-qualified paths.
 
-`tools/ci/check_cargo_dependency_layers.py` can only see edges between cargo
-packages.  Within the `thekernel` crate the same freedom is invisible to it: any
-module may `use crate::<other>` and reach into another subsystem without a
-manifest line changing, which is exactly why `kernel/src/drm` is 61 274 lines
-of kernel that cannot be lifted into a crate of its own -- the measurement, and
-the five dependencies that make it so, are in
-`docs/design/kernel-module-coupling.md`.  This gate pins the set of
-module-level `use crate::…` edges to the reviewed baseline in
-`config/kernel-module-edges.toml`: a new edge fails the run, and an edge that has
-been retired is reported so the baseline can shrink.
-
-Self-edges (`drm` using `crate::drm`) are not coupling and are not recorded.
-The unit counted is a `use crate::…` statement, not every path expression: a
-module that spells a foreign item out inline is still coupled, so retiring a
-baseline edge proves the import is gone, not the dependency.
+This is a source-level check, not name resolution. It scans every configuration
+(including test sources) together and does not resolve aliases or relative paths.
+The default verification gate checks both graphs; --audit-inline explains which
+inline paths are not also represented by an import.
 """
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 import tomllib
@@ -32,182 +22,163 @@ from linux_abi_gate import mask_rust_noncode  # noqa: E402
 
 KERNEL_SRC = ROOT / "kernel/src"
 BASELINE = ROOT / "config/kernel-module-edges.toml"
-USE_CRATE = re.compile(r"\buse\s+(?:pub(?:\([^)]*\))?\s+)?crate::")
+USE = re.compile(r"\buse\s+(?=[{*:\w])([^;]+);")
+CRATE_ROOT = re.compile(r"\bcrate\s*::\s*")
 IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*")
+INLINE = re.compile(CRATE_ROOT.pattern + "(" + IDENTIFIER.pattern + r")\b")
+
+Graph = dict[str, set[str]]
 
 
 def module_of(path: Path) -> str:
     relative = path.relative_to(KERNEL_SRC)
-    if len(relative.parts) == 1:
-        return relative.stem
-    return relative.parts[0]
+    return relative.stem if len(relative.parts) == 1 else relative.parts[0]
 
 
-def statement(text: str, start: int) -> str:
-    """Return the `use …;` statement beginning at `start`, or up to the line end."""
-    end = text.find(";", start)
-    if end < 0:
-        end = text.find("\n", start)
-    return text[start:min(end, len(text))]
-
-
-def split_top_level(group: str) -> list[str]:
-    """Split a use tree on the commas that are not inside braces."""
-    entries, depth, current = [], 0, []
-    for char in group:
+def group_items(tree: str):
+    """The children of a leading braced use list, ignoring nested commas."""
+    depth = 0
+    start = 1
+    for index, char in enumerate(tree[1:], 1):
         if char == "{":
             depth += 1
         elif char == "}":
+            if depth == 0:
+                yield tree[start:index]
+                return
             depth -= 1
-        if char == "," and depth == 0:
-            entries.append("".join(current))
-            current = []
-        else:
-            current.append(char)
-    if "".join(current).strip():
-        entries.append("".join(current))
-    return entries
+        elif char == "," and depth == 0:
+            yield tree[start:index]
+            start = index + 1
+    raise ValueError("unclosed group in use declaration")
 
 
-def head(text: str) -> set[str]:
-    """The module names a use tree reaches at the crate root."""
-    text = text.strip()
-    if text.startswith("{"):
-        end = text.rindex("}")
-        return {name for entry in split_top_level(text[1:end]) for name in head(entry)}
-    match = IDENTIFIER.match(text)
-    if not match or match.group(0) == "self":
-        return set()
-    # `crate::file::Table` names the module `file`; anything past the first `::`
-    # is an item inside it, not a module of its own.
-    return {match.group(0)}
+def imports(tree: str, absolute: bool = False) -> set[str]:
+    tree = tree.strip()
+    if tree.startswith("{"):
+        return {module for entry in group_items(tree) for module in imports(entry, absolute)}
+    # A leading '::' addresses the extern prelude, not this crate's module tree.
+    if not absolute:
+        root = CRATE_ROOT.match(tree)
+        return imports(tree[root.end():], True) if root else set()
+    match = IDENTIFIER.match(tree)
+    return {match[0]} if match and match[0] != "self" else set()
 
 
-def targets(statement_text: str) -> set[str]:
-    index = statement_text.find("crate::")
-    return set() if index < 0 else head(statement_text[index + len("crate::"):])
+def targets(statement: str) -> set[str]:
+    """Top-level crate targets from an already masked use statement."""
+    return {module for match in USE.finditer(statement) for module in imports(match[1])}
 
 
-def edges() -> dict[str, set[str]]:
-    """Collect `module -> {crate targets}` from every Rust file in the crate."""
-    result: dict[str, set[str]] = {}
+def source_edges(source: str) -> tuple[set[str], set[str]]:
+    masked = mask_rust_noncode(source)
+    uses, inline = set(), set()
+    previous = 0
+    for statement in USE.finditer(masked):
+        uses.update(imports(statement[1]))
+        # Exclude exactly the declaration, not the whole line or enclosing
+        # block. For example a scoped visibility path preceding 'use' is still
+        # an inline dependency.
+        inline.update(match[1] for match in INLINE.finditer(masked, previous, statement.start()))
+        previous = statement.end()
+    inline.update(match[1] for match in INLINE.finditer(masked, previous))
+    return uses, inline
+
+
+def collect_edges() -> tuple[Graph, Graph]:
+    use_graph: Graph = {}
+    inline_graph: Graph = {}
     for path in sorted(KERNEL_SRC.rglob("*.rs")):
-        source = mask_rust_noncode(path.read_text(encoding="utf-8"))
-        source_module = module_of(path)
-        for match in USE_CRATE.finditer(source):
-            for target in targets(statement(source, match.start())):
-                if target != source_module:
-                    result.setdefault(source_module, set()).add(target)
-    return result
+        uses, inline = source_edges(path.read_text(encoding="utf-8"))
+        module = module_of(path)
+        for graph, targets_ in ((use_graph, uses), (inline_graph, inline)):
+            others = targets_ - {module}
+            if others:
+                graph.setdefault(module, set()).update(others)
+    return use_graph, inline_graph
 
 
-INLINE_CRATE = re.compile(r"\bcrate::([a-z_][a-z0-9_]*)")
+def pairs(graph: Graph) -> set[tuple[str, str]]:
+    return {(source, target) for source, targets_ in graph.items() for target in targets_}
 
 
-def inline_edges() -> dict[str, set[str]]:
-    """Collect inline `crate::<target>::...` edges that occur outside `use` statements."""
-    result: dict[str, set[str]] = {}
-    for path in sorted(KERNEL_SRC.rglob("*.rs")):
-        source = mask_rust_noncode(path.read_text(encoding="utf-8"))
-        source_module = module_of(path)
-        lines = source.splitlines()
-        in_use = False
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith("use ") or stripped.startswith("pub use ") or stripped.startswith("pub(crate) use "):
-                in_use = True
-            if in_use:
-                if ";" in stripped:
-                    in_use = False
-                continue
-            for match in INLINE_CRATE.finditer(line):
-                target = match.group(1)
-                if target != source_module:
-                    result.setdefault(source_module, set()).add(target)
-    return result
+def reciprocal(edges: set[tuple[str, str]]) -> int:
+    return sum((target, source) in edges for source, target in edges) // 2
 
 
-def all_edges() -> dict[str, set[str]]:
-    """Union of `use crate::` edges and inline `crate::` edges."""
-    res = {k: set(v) for k, v in edges().items()}
-    for mod, targets_ in inline_edges().items():
-        res.setdefault(mod, set()).update(targets_)
-    return res
-
-
-def pair_set(pairs: list[str]) -> dict[str, set[str]]:
-    graph: dict[str, set[str]] = {}
-    for pair in pairs:
+def pair_set(entries: object) -> set[tuple[str, str]]:
+    if not isinstance(entries, list):
+        raise ValueError("edge inventory must be a list")
+    result = set()
+    for pair in entries:
+        if not isinstance(pair, str):
+            raise ValueError("baseline edge must be a string")
         source, separator, target = (part.strip() for part in pair.partition("->"))
         if not separator or not source or not target:
             raise ValueError(f'edge {pair!r} must read "source -> target"')
         if target.startswith("crate::"):
             raise ValueError(f'edge {pair!r} repeats the crate root: both sides name a module under kernel/src')
-        if not (IDENTIFIER.fullmatch(source) and IDENTIFIER.fullmatch(target)):
-            raise ValueError(f'edge {pair!r} must name exactly one module on each side')
-        graph.setdefault(source, set()).add(target)
-    if len(pairs) != len(set(pairs)):
-        raise ValueError("baseline declares a duplicate edge")
-    return graph
+        if not (IDENTIFIER.fullmatch(source) and IDENTIFIER.fullmatch(target)) or source == target:
+            raise ValueError(f"edge {pair!r} must name exactly one distinct module on each side")
+        if (source, target) in result:
+            raise ValueError("baseline declares a duplicate edge")
+        result.add((source, target))
+    return result
 
 
 def label(path: Path) -> str:
-    """How the baseline is named in a message: repo-relative when it is in the repo."""
     return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
 
 
+def describe(edges: set[tuple[str, str]]) -> list[str]:
+    return [f"{source} -> {target}" for source, target in sorted(edges)]
+
+
 def main(argv: list[str] | None = None) -> int:
-    import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--audit-inline", action="store_true", help="audit inline crate::<target>:: cross-module paths")
+    parser.add_argument("--audit-inline", action="store_true", help="list inline paths not covered by imports")
     args = parser.parse_args([] if argv is None else argv)
 
+    try:
+        if not args.audit_inline:
+            declared = tomllib.loads(BASELINE.read_text(encoding="utf-8"))
+            if declared.get("schema") != 2:
+                raise ValueError("baseline schema must be 2")
+            baseline_use = pair_set(declared["edges"])
+            baseline_inline = pair_set(declared["inline_edges"])
+        use_graph, inline_graph = collect_edges()
+        use, inline = pairs(use_graph), pairs(inline_graph)
+    except (OSError, KeyError, ValueError) as error:
+        print(f"kernel module edges: {label(BASELINE)} or kernel source is unusable: {error}", file=sys.stderr)
+        return 1
+
+    summary = (f"imports={len(use)} ({reciprocal(use)} reciprocal), "
+               f"inline={len(inline)} ({reciprocal(inline)} reciprocal), "
+               f"union={len(use | inline)} ({reciprocal(use | inline)} reciprocal)")
     if args.audit_inline:
-        current_use = edges()
-        current_inline = inline_edges()
-        all_inline_pairs = sorted(f"{s} -> {t}" for s, ts in current_inline.items() for t in ts)
-        hidden_pairs = sorted(
-            f"{s} -> {t}"
-            for s, ts in current_inline.items()
-            for t in ts
-            if t not in current_use.get(s, set())
-        )
-        print(f"kernel module inline audit: {len(all_inline_pairs)} inline cross-module edges across {len(current_inline)} modules")
-        print(f"kernel module inline audit: {len(hidden_pairs)} edges bypass use declarations (hidden coupling):")
-        for edge in hidden_pairs:
+        hidden = inline - use
+        print(f"kernel module inline audit: {summary}")
+        print(f"kernel module inline audit: {len(hidden)} edges bypass use declarations (hidden coupling):")
+        for edge in describe(hidden):
             print(f"  {edge}")
         return 0
 
-    try:
-        declared = tomllib.loads(BASELINE.read_text(encoding="utf-8"))
-        baseline = pair_set(declared["edges"])
-    except (OSError, KeyError, TypeError, ValueError, tomllib.TOMLDecodeError) as error:
-        print(f"kernel module edges: {label(BASELINE)} is unusable: {error}", file=sys.stderr)
-        return 1
-    if not isinstance(declared.get("schema"), int) or declared["schema"] != 1:
-        print("kernel module edges: baseline schema must be 1", file=sys.stderr)
-        return 1
-    current = edges()
-    fresh = sorted(f"{source} -> {target}"
-                   for source, targets_ in current.items()
-                   for target in targets_ - baseline.get(source, set()))
-    retired = sorted(f"{source} -> {target}"
-                     for source, targets_ in baseline.items()
-                     for target in targets_ - current.get(source, set()))
-    total = sum(len(items) for items in current.values())
+    fresh = [(kind, edges - baseline) for kind, edges, baseline in
+             (("import", use, baseline_use), ("inline", inline, baseline_inline)) if edges - baseline]
     if fresh:
-        print(f"kernel module edges: {len(fresh)} new module-level `use crate::` edges "
-              f"({total} total, baseline {sum(len(items) for items in baseline.values())}):",
-              file=sys.stderr)
-        print(*fresh, sep="\n", file=sys.stderr)
+        for kind, edges in fresh:
+            print(f"kernel module edges: {len(edges)} new {kind} edges ({summary}):", file=sys.stderr)
+            print(*describe(edges), sep="\n", file=sys.stderr)
         print(f"Lift the boundary instead of widening it, or record the edge in "
               f"{label(BASELINE)} with the reason it is acceptable.", file=sys.stderr)
         return 1
+    retired = [f"{kind}: {edge}" for kind, edges in
+               (("import", baseline_use - use), ("inline", baseline_inline - inline))
+               for edge in describe(edges)]
     if retired:
-        print(f"kernel module edges: {total} edges ({len(current)} modules); "
-              f"{len(retired)} baseline edges are gone and may leave the list: {retired}")
+        print(f"kernel module edges: {summary}; retired edges may leave the list: {retired}")
     else:
-        print(f"kernel module edges: {total} edges across {len(current)} modules, exactly the committed baseline")
+        print(f"kernel module edges: {summary}, exactly the committed baseline")
     return 0
 
 

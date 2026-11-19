@@ -49,10 +49,8 @@ def plan(tier: str, state: Path) -> list[Stage]:
         Stage("dependency-layers", "static", (sys.executable, "tools/ci/check_cargo_dependency_layers.py"), 120),
         # The layer gate can only see edges between cargo packages, so inside
         # the one `thekernel` crate a subsystem may reach another without a
-        # manifest line changing.  This pins the module-level `use crate::…`
-        # edges to config/kernel-module-edges.toml: a new edge fails, a retired
-        # one is reported, and the widening that would make `kernel/src/drm`
-        # unliftable again cannot happen unnoticed.
+        # manifest line changing. Both import and inline crate-qualified
+        # edges have a reviewed baseline; new edges in either fail the gate.
         Stage("kernel-module-edges", "static", (sys.executable, "tools/ci/check_kernel_module_edges.py"), 120),
         # The other half of the same promise: `docs/debugging.md` says a kernel
         # diagnostic is a record with a severity and a target, and a destination

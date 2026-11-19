@@ -10,7 +10,7 @@ files along with it, or a citation range drifted.  Reconcile the prose and this
 baseline in the same commit, and say which numbers moved.
 
 These are the only tests in `tests/ci` that read the whole Linux source tree --
-one hash pass per threshold covers ~15M lines -- so they skip when no tree is
+one pass covers ~15M lines for every scope and threshold -- so they skip when no tree is
 materialized, the same discovery rule and the same advisory standing the ABI
 gate's citation check uses (`find_linux_tree`).
 """
@@ -36,7 +36,7 @@ WINDOW = 14
 # these totals measure line identity, not licensing/source attribution.
 # for the scope and threshold named. Re-scan 2026-10-09: `tk-intel-display` adds
 # 184 / 250 outside-fence matches at >=40 / >=25 (39 / 105 code lines); these
-# hash-matched lines occur in the display crate's Linux 7.2.3 i915 translations,
+# matched lines occur in the display crate's Linux 7.2.3 i915 translations,
 # whose MIT license, per-module source mapping, and grant are recorded in its
 # `NOTICE` and `LICENSE-MIT`. The `kernel/src` increase is separately measured;
 # it includes DRM-core and non-i915 Linux-derived matches and is not attributed
@@ -44,7 +44,10 @@ WINDOW = 14
 SCAN_BASELINE: dict[tuple[str, int], tuple[int, ...]] = {
     ("crates/linux", 40): (110, 49, 20, 25, 0, 18, 21),
     ("kernel/src", 40): (85, 41, 19, 130, 8, 0, 0),
-    ("crates/ax", 40): (0, 0, 0, 1213, 1179, 0, 0),
+    # DRM/VirtGPU follow-ups already on main after the V2 reconciliation
+    # changed outside-fence/code matches by +7 at 40 and +15 at 25.
+    # Identity counts are not source attribution.
+    ("crates/ax", 40): (0, 0, 0, 1220, 1186, 0, 0),
     ("crates/linux", 25): (211, 59, 22, 41, 3, 20, 21),
     ("kernel/src", 25): (157, 50, 24, 301, 16, 0, 0),
 # 2026-10-16 (V2: legacy kernel DRM core deleted in bc5bc89a; DRM moved onto
@@ -110,7 +113,7 @@ SCAN_BASELINE: dict[tuple[str, int], tuple[int, ...]] = {
 # lines in the newly translated FreeBSD drivers and the OpenBSD iwx/net80211
 # translations, plus one FreeBSD ig4 register line. Those have BSD-source
 # provenance, not Linux provenance; see `docs/upstream-provenance.md`.
-    ("crates/ax", 25): (18, 15, 4, 3192, 3149, 0, 0),
+    ("crates/ax", 25): (18, 15, 4, 3207, 3164, 0, 0),
 }
 
 # Cites the auditor reaches per scope, which is how many ranges sit next to their
@@ -128,9 +131,9 @@ AUDIT_ALLOWLIST = {
 }
 
 
-def totals(scope: Path, hashes: set[bytes], threshold: int) -> tuple[int, ...]:
+def totals(inventory: scanner.Inventory) -> tuple[int, ...]:
     """The header line of a `scanner.scan()` run, as a tuple."""
-    results, marks = scanner.scan(scope, hashes, threshold, False)
+    results, marks = inventory.files, inventory.marks
     fenced = sum(counter["fenced"] for counter in results.values())
     blocks = sum(counter["blocks"] for counter in results.values())
     files = sum(1 for counter in results.values() if counter["blocks"])
@@ -143,7 +146,7 @@ def totals(scope: Path, hashes: set[bytes], threshold: int) -> tuple[int, ...]:
 class LinuxExcerptBaselineTests(unittest.TestCase):
     """The counts the `NOTICE` files quote, re-derived from the tree itself."""
 
-    references: dict[int, set[bytes]] = {}
+    inventories: dict[tuple[Path, int], scanner.Inventory] | None = None
     tree: Path | None = None
 
     @classmethod
@@ -154,11 +157,13 @@ class LinuxExcerptBaselineTests(unittest.TestCase):
         if self.tree is None:
             self.skipTest("no materialized Linux reference tree")
 
-    def reference(self, threshold: int) -> set[bytes]:
-        if threshold not in type(self).references:
-            hashes, _ = scanner.reference(self.tree, threshold, True)
-            type(self).references[threshold] = hashes
-        return type(self).references[threshold]
+    def inventory(self, scope: str, threshold: int) -> scanner.Inventory:
+        cls = type(self)
+        root = repo_root()
+        if cls.inventories is None:
+            cls.inventories, _ = scanner.scan(self.tree, (root / name for name in SCOPES),
+                                             {value for _, value in SCAN_BASELINE}, quiet=True)
+        return cls.inventories[root / scope, threshold]
 
     def test_scanner_categories_are_the_ones_the_baseline_adds_up(self) -> None:
         """So a renamed counter key fails loudly instead of summing to a smaller number.
@@ -167,17 +172,17 @@ class LinuxExcerptBaselineTests(unittest.TestCase):
         40 no match in that scope is Rust `code`, so an absent key would pass for
         the wrong reason.
         """
-        results, marks = scanner.scan(repo_root() / "crates/linux", self.reference(25), 25, False)
+        inventory = self.inventory("crates/linux", 25)
+        results, marks = inventory.files, inventory.marks
         keys = set().union(*(set(counter) for counter in results.values()))
         self.assertEqual(keys, {"fenced", "unfenced-doc", "line-comment", "code",
                                 "blocks", "marked_blocks"})
         self.assertEqual(set(marks), {"markers", "marked_blocks"})
 
     def test_scan_totals_match_the_documented_inventory(self) -> None:
-        root = repo_root()
         for (scope, threshold), expected in SCAN_BASELINE.items():
             with self.subTest(scope=scope, threshold=threshold):
-                got = totals(root / scope, self.reference(threshold), threshold)
+                got = totals(self.inventory(scope, threshold))
                 self.assertEqual(
                     got, expected,
                     f"{scope} at >={threshold} no longer prints {expected}: "

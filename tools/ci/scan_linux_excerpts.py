@@ -21,9 +21,9 @@ package, which is what a per-crate `NOTICE` must quote.
 The matching rule, stated so a disagreement can be localized:
 
 * The reference set is every line of every `*.c` and `*.h` under the release
-  root with **all** whitespace removed, kept at the requested length and hashed
-  with blake2b to 8 bytes.  A match is therefore byte-identity modulo a 64-bit
-  digest, whose collision chance over a kernel tree is on the order of 1e-12.
+  root with **all** whitespace removed, kept at the requested byte length.
+  The scanner keeps only exact reference keys that occur in the Rust scope;
+  the size of the lookup does not grow with the Linux tree.
 * A Rust line is a candidate when, after removing its leading whitespace, its
   comment marker, and any remaining whitespace, it matches a reference line.
 * A candidate is classified by where it sits: `fenced` (inside a fenced block in
@@ -41,9 +41,10 @@ The matching rule, stated so a disagreement can be localized:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 RULE_CHARS = "-=#*_+| "
@@ -65,10 +66,10 @@ def candidate(text: str) -> bytes:
     return norm(text.lstrip(GUTTER))
 
 
-def reference(root: Path, minimum: int, quiet: bool) -> tuple[set[bytes], int]:
-    """Hash every reference line of at least `minimum` characters in `root`."""
-    hashes: set[bytes] = set()
-    seen = 0
+def reference(root: Path, keys: set[bytes], minimum: int, quiet: bool) -> tuple[set[bytes], Counter[int]]:
+    """Find the scoped keys and count eligible Linux lines by byte length."""
+    matches: set[bytes] = set()
+    lengths: Counter[int] = Counter()
     files = sorted(root.rglob("*.c")) + sorted(root.rglob("*.h"))
     for index, path in enumerate(files):
         try:
@@ -77,12 +78,14 @@ def reference(root: Path, minimum: int, quiet: bool) -> tuple[set[bytes], int]:
             continue
         for line in data.split(b"\n"):
             key = norm(line.decode("utf-8", errors="replace"))
-            if len(key) >= minimum:
-                seen += 1
-                hashes.add(hashlib.blake2b(key, digest_size=8).digest())
+            size = len(key)
+            if size >= minimum:
+                lengths[size] += 1
+                if key in keys:
+                    matches.add(key)
         if not quiet and index and index % 20000 == 0:
             print(f"  reference: {index}/{len(files)} files", file=sys.stderr)
-    return hashes, seen
+    return matches, lengths
 
 
 def classify(path: Path) -> tuple[list[tuple[str, str, int, int]], set[int]]:
@@ -137,44 +140,66 @@ def classify(path: Path) -> tuple[list[tuple[str, str, int, int]], set[int]]:
     return out, marked
 
 
-def scan(scope: Path, hashes: set[bytes], minimum: int, include_rules: bool,
-         show: list[tuple[str, int, str]] | None = None) -> tuple[dict[str, Counter], Counter]:
-    """Per-file counts of verbatim Linux lines, plus scope-wide citation counts.
+@dataclass
+class Inventory:
+    files: dict[str, Counter[str]] = field(default_factory=dict)
+    # All Excerpt: markers, and how many of them have at least one match.
+    marks: Counter[str] = field(default_factory=Counter)
+    # (relative file, line number, "category: text"), only on request.
+    lines: list[tuple[str, int, str]] = field(default_factory=list)
 
-    When `show` is given it also receives `(relative file, line number,
-    "category: text")` for every match, which is what an inventory table needs.
-    The second return value holds `markers` (fenced blocks opened by an
-    `Excerpt:` line) and `marked_blocks` (of those, how many hold a match), which
-    is what the "citation precision" claim in `docs/upstream-provenance.md` needs.
-    """
-    results: dict[str, Counter] = {}
-    marks: Counter = Counter()
-    for path in sorted(scope.rglob("*.rs")):
-        counter: Counter = Counter()
-        blocks: set[int] = set()
-        rel = str(path.relative_to(scope))
-        lines, marked = classify(path)
-        marks["markers"] += len(marked)
-        for category, text, region, number in lines:
+
+def scan(linux: Path, scopes: Iterable[Path], thresholds: Iterable[int], *,
+         include_rules: bool = False, quiet: bool = False,
+         show_lines: bool = False) -> tuple[dict[tuple[Path, int], Inventory], dict[int, tuple[int, int]]]:
+    """Return per-scope inventories and (eligible Linux lines, distinct scoped matches) by threshold."""
+    thresholds = tuple(sorted(set(thresholds)))
+    minimum = min(thresholds)
+    files = {scope: sorted(scope.rglob("*.rs")) for scope in scopes}
+    keys: set[bytes] = set()
+    for path in {path for paths in files.values() for path in paths}:
+        lines, _ = classify(path)
+        for _, text, _, _ in lines:
             key = candidate(text)
-            if len(key) < minimum:
-                continue
-            if not include_rules and not key.decode().strip(RULE_CHARS):
-                continue
-            if hashlib.blake2b(key, digest_size=8).digest() not in hashes:
-                continue
-            counter[category] += 1
-            if show is not None:
-                show.append((rel, number, f"{category}: {text[:88]}"))
-            if category == "fenced":
-                blocks.add(region)
-        matched = blocks & marked
-        marks["marked_blocks"] += len(matched)
-        if counter:
-            counter["blocks"] = len(blocks)
-            counter["marked_blocks"] = len(matched)
-            results[rel] = counter
-    return results, marks
+            if len(key) >= minimum and (include_rules or key.decode().strip(RULE_CHARS)):
+                keys.add(key)
+    seen, lengths = reference(linux, keys, minimum, quiet)
+    del keys
+    reference_stats = {
+        threshold: (sum(count for size, count in lengths.items() if size >= threshold),
+                    sum(len(key) >= threshold for key in seen))
+        for threshold in thresholds
+    }
+    inventories = {(scope, threshold): Inventory() for scope in files for threshold in thresholds}
+    for scope, paths in files.items():
+        for path in paths:
+            # Re-read Rust one file at a time instead of storing every Rust
+            # line's text and location while scanning the Linux release.
+            lines, marked = classify(path)
+            rel = str(path.relative_to(scope))
+            matches = [(category, text, region, number, len(key))
+                       for category, text, region, number in lines
+                       if (key := candidate(text)) in seen]
+            for threshold in thresholds:
+                inventory = inventories[scope, threshold]
+                counter: Counter[str] = Counter()
+                blocks: set[int] = set()
+                for category, text, region, number, size in matches:
+                    if size < threshold:
+                        continue
+                    counter[category] += 1
+                    if show_lines:
+                        inventory.lines.append((rel, number, f"{category}: {text[:88]}"))
+                    if category == "fenced":
+                        blocks.add(region)
+                matched = blocks & marked
+                inventory.marks["markers"] += len(marked)
+                inventory.marks["marked_blocks"] += len(matched)
+                if counter:
+                    counter["blocks"] = len(blocks)
+                    counter["marked_blocks"] = len(matched)
+                    inventory.files[rel] = counter
+    return inventories, reference_stats
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -194,11 +219,14 @@ def main(argv: list[str] | None = None) -> int:
         if not path.is_dir():
             print(f"scan: {name} path is not a directory: {path}", file=sys.stderr)
             return 1
-    hashes, lines = reference(args.linux, args.threshold, args.quiet)
+    inventories, stats = scan(args.linux, (args.scope,), (args.threshold,),
+                              include_rules=args.include_rules, quiet=args.quiet,
+                              show_lines=args.show_lines)
+    lines, distinct = stats[args.threshold]
     print(f"reference: {lines} whitespace-free Linux lines of at least {args.threshold} "
-          f"characters, {len(hashes)} distinct")
-    show: list[tuple[str, int, str]] = [] if args.show_lines else None
-    results, marks = scan(args.scope, hashes, args.threshold, args.include_rules, show)
+          f"bytes, {distinct} distinct scoped matches")
+    inventory = inventories[args.scope, args.threshold]
+    results, marks = inventory.files, inventory.marks
     total: Counter = Counter()
     for counter in results.values():
         total.update(counter)
@@ -221,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
                   f"unfenced-doc={counter['unfenced-doc']} "
                   f"line-comment={counter['line-comment']} code={counter['code']}")
     if args.show_lines:
-        for rel, number, category in show:
+        for rel, number, category in inventory.lines:
             print(f"  {args.scope}/{rel}:{number} {category}")
         return 0
     for name, counter in sorted(results.items(), key=lambda item: -sum(item[1].values()))[:args.limit]:

@@ -1332,7 +1332,7 @@ Its measured seven-field tuples, re-derived for this tree and pinned by
 | --- | --- | --- |
 | `crates/linux` | `(110,49,20,25,0,18,21)` | `(211,59,22,41,3,20,21)` |
 | `kernel/src` | `(85,41,19,130,8,0,0)` | `(157,50,24,301,16,0,0)` |
-| `crates/ax` | `(0,0,0,1213,1179,0,0)` | `(18,15,4,3192,3149,0,0)` |
+| `crates/ax` | `(0,0,0,1220,1186,0,0)` | `(18,15,4,3207,3164,0,0)` |
 
 Compared with the pre-migration baseline, `kernel/src` loses matches from the
 removed custom core while gaining adapter-code matches; `crates/ax` gains

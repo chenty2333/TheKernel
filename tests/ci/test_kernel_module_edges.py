@@ -27,28 +27,15 @@ class KernelModuleEdgeTests(unittest.TestCase):
 
     def test_a_new_module_edge_fails_the_run(self):
         """Reaching a new subsystem from inside the crate is a review decision."""
-        measured = edges_gate.edges
-
-        def widened():
-            graph = measured()
-            graph.setdefault("drm", set()).add("nfs_transport")
-            return graph
-
-        with mock.patch.object(edges_gate, "edges", widened):
+        with mock.patch.object(edges_gate, "collect_edges",
+                               return_value=({"drm": {"nfs_transport"}}, {})):
             status, output = run()
         self.assertEqual(status, 1, output)
         self.assertIn("drm -> nfs_transport", output)
         self.assertIn("Lift the boundary instead of widening it", output)
 
     def test_a_retired_edge_is_reported_so_the_baseline_can_shrink(self):
-        measured = edges_gate.edges
-
-        def narrowed():
-            graph = measured()
-            graph["bpf"].discard("mm")
-            return graph
-
-        with mock.patch.object(edges_gate, "edges", narrowed):
+        with mock.patch.object(edges_gate, "collect_edges", return_value=({}, {})):
             status, output = run()
         self.assertEqual(status, 0, output)
         self.assertIn("bpf -> mm", output)
@@ -67,12 +54,12 @@ class KernelModuleEdgeTests(unittest.TestCase):
 
     def test_a_baseline_that_would_silently_stop_counting_is_rejected(self):
         for body, reason in (
-            ('schema = 1\nedges = ["drm -> mm -> task"]\n', "exactly one module on each side"),
-            ('schema = 1\nedges = ["drm"]\n', 'must read "source -> target"'),
-            ('schema = 1\nedges = ["drm -> crate::mm"]\n', "repeats the crate root"),
-            ('schema = 1\nedges = ["drm -> mm", "drm -> mm"]\n', "duplicate edge"),
-            ('schema = 2\nedges = ["drm -> mm"]\n', "schema must be 1"),
-            ('edges = ["drm -> mm"]\n', "schema must be 1"),
+            ('schema = 2\nedges = ["drm -> mm -> task"]\ninline_edges = []\n', "exactly one distinct module on each side"),
+            ('schema = 2\nedges = ["drm"]\ninline_edges = []\n', 'must read "source -> target"'),
+            ('schema = 2\nedges = ["drm -> crate::mm"]\ninline_edges = []\n', "repeats the crate root"),
+            ('schema = 2\nedges = ["drm -> mm", "drm -> mm"]\ninline_edges = []\n', "duplicate edge"),
+            ('schema = 1\nedges = ["drm -> mm"]\n', "schema must be 2"),
+            ('edges = ["drm -> mm"]\n', "schema must be 2"),
         ):
             with self.subTest(body=body), test_tmpdir() as directory:
                 baseline = Path(directory) / "edges.toml"
@@ -94,6 +81,30 @@ class KernelModuleEdgeTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertIn("kernel module inline audit", output)
         self.assertIn("bypass use declarations (hidden coupling)", output)
+
+    def test_grouped_use_and_inline_on_same_line_are_distinguished(self):
+        uses, inline = edges_gate.source_edges("""
+            pub(in crate::drm) use {crate::{mm, file as fd}, super::state};
+            use crate /* comment */ :: readiness;
+            fn f() { use crate::time::wall_time; crate :: task :: try_tasks(); }
+            const NOT_A_PATH: &str = r"crate::syscall::call";
+            fn takes_lifetime<'a>() -> crate::entry::T<'a> { panic!() }
+        """)
+        self.assertEqual(uses, {"mm", "file", "readiness", "time"})
+        self.assertEqual(inline, {"drm", "task", "entry"})
+
+    def test_new_inline_dependency_fails_the_default_gate(self):
+        with test_tmpdir() as directory:
+            baseline = Path(directory) / "edges.toml"
+            baseline.write_text('schema = 2\nedges = []\ninline_edges = []\n',
+                                encoding="utf-8")
+            with mock.patch.object(edges_gate, "BASELINE", baseline), mock.patch.object(
+                edges_gate, "collect_edges", return_value=({}, {"drm": {"nfs_transport"}})
+            ):
+                status, output = run()
+        self.assertEqual(status, 1, output)
+        self.assertIn("drm -> nfs_transport", output)
+        self.assertIn("inline", output)
 
 
 if __name__ == "__main__":

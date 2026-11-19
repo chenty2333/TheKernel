@@ -6,8 +6,12 @@ The fixtures are a miniature Linux tree and a miniature Rust scope, which lets o
 test state a rule and its exception in the same place: what counts as a fenced
 block, what a quote gutter costs, and when a citation range is a lie.
 """
-import unittest
+from collections import Counter
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+import unittest
+from unittest.mock import patch
 
 from tests.support import load_script_module, test_tmpdir
 
@@ -18,7 +22,7 @@ LONG = "if (unlikely(flags & ~(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE))) {"
 SHORT = "if (nr_args > IO_RINGFD_REG_MAX)"
 RULE = "--------------- ----------------"
 ENUM = "MPOL_WEIGHTED_INTERLEAVE,"
-LINUX_LINES = (LONG, SHORT, RULE, ENUM)
+LINUX_LINES = (LONG, SHORT, RULE, ENUM, "```c")
 
 
 def fixture(tmp: Path, rust: str) -> tuple[Path, Path]:
@@ -36,8 +40,49 @@ class ScanTests(unittest.TestCase):
         """`(per-file counts, scope marks)` for one Rust file against `fake.c`."""
         with test_tmpdir() as tmp:
             linux, scope = fixture(Path(tmp), rust)
-            hashes, _ = scanner.reference(linux, 1, True)
-            return scanner.scan(scope, hashes, minimum, include_rules)
+            inventories, _ = scanner.scan(linux, (scope,), (minimum,),
+                                          include_rules=include_rules, quiet=True)
+            inventory = inventories[scope, minimum]
+            return inventory.files, inventory.marks
+
+    def test_shared_reference_reads_c_and_headers_once_for_both_thresholds_and_scopes(self):
+        with test_tmpdir() as tmp:
+            root = Path(tmp)
+            linux, first = fixture(root, f"// {LONG}\n// {SHORT}\n// {LONG} extra\n")
+            c = linux / "mm" / "fake.c"
+            h = c.with_suffix(".h")
+            h.write_text(LONG.replace(" ", " \t") + "\n", encoding="utf-8")
+            c.with_suffix(".txt").write_text(LONG + " extra\n", encoding="utf-8")
+            second = root / "second"
+            second.mkdir()
+            (second / "other.rs").write_text(f"/// {LONG}\n/// {SHORT}\n", encoding="utf-8")
+            read = Path.read_bytes
+            visited = Counter()
+
+            def read_reference(path):
+                if path.is_relative_to(linux):
+                    visited[path] += 1
+                return read(path)
+
+            with patch.object(Path, "read_bytes", read_reference):
+                inventories, reference = scanner.scan(linux, (first, second), (25, 40), quiet=True)
+
+            self.assertEqual(visited, {c: 1, h: 1})
+            self.assertEqual(reference, {25: (5, 2), 40: (2, 1)})
+            for scope, file, category in ((first, "lib.rs", "line-comment"),
+                                          (second, "other.rs", "unfenced-doc")):
+                self.assertEqual(inventories[scope, 25].files[file][category], 2)
+                self.assertEqual(inventories[scope, 40].files[file][category], 1)
+
+    def test_standalone_cli_lists_the_exact_matching_rust_location(self):
+        with test_tmpdir() as tmp:
+            linux, scope = fixture(Path(tmp), f"// no match\n///  {LONG}\n")
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                self.assertEqual(scanner.main(["--linux", str(linux), "--scope", str(scope),
+                                               "--threshold", "40", "--show-lines", "--quiet"]), 0)
+            self.assertIn("1 distinct scoped match", stdout.getvalue())
+            self.assertIn(f"{scope}/lib.rs:2 unfenced-doc: {LONG}", stdout.getvalue())
 
     def test_a_fenced_quote_counts_its_lines_and_exactly_one_block(self):
         results, _ = self.counts(
