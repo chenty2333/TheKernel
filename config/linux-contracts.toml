@@ -477,7 +477,7 @@ contract = "linux-listns"
 handler = "kernel/src/syscall/task/listns.rs:sys_listns"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/listns-differential.c:main"]
-validation_gaps = ["Paired Linux 7.2.3 execution of the live namespace, cursor, output fault, and nsfs lifetime assertions is still required; nested-PID and unprivileged visibility are not covered by that program"]
+validation_gaps = ["Paired Linux 7.2.3 tests cover the privileged namespace, cursor, copyout faults and nsfs lifetime cases; nested-PID and unprivileged visibility are not covered"]
 limitations = ["TheKernel uses bounded live-object admission and its own task/nsfs retirement; concurrent lifetime and allocation behavior have not been shown equivalent"]
 
 [[cell]]
@@ -488,7 +488,7 @@ contract = "linux-rseq-slice-disabled"
 handler = "kernel/src/syscall/dispatch.rs:sys_ni_syscall"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/rseq-differential.c:main"]
-validation_gaps = ["The disabled-profile rejection is registered but not verified by a current paired guest run"]
+validation_gaps = ["The disabled-profile rejection passed on both guests; the enabled Linux grant and yield semantics are outside this profile"]
 limitations = ["Linux 7.2.3 implements this syscall with CONFIG_RSEQ_SLICE_EXTENSION=y; TheKernel does not implement the grant, expiry, revocation or yield protocol"]
 
 [[contract]]
@@ -1594,7 +1594,7 @@ contract = "linux-stat"
 handler = "kernel/src/syscall/fs/stat.rs:sys_stat"
 conditional = "explicit-none"
 tests = ["kernel/src/syscall/fs/stat.rs:empty_path_fd_detection_requires_the_flag_and_an_empty_path", "kernel/src/syscall/fs/stat_ids.rs:wire_records_project_only_owner_fields", "tests/guest/portable/stat-access-differential.c:mapped_inode_dac", "tests/guest/portable/stat-family-differential.c:main"]
-validation_gaps = ["Raw stat-family assertions are registered; paired Linux 7.2.3 guest execution and wider provider coverage remain pending"]
+validation_gaps = ["The paired Linux 7.2.3 stat-family program covers ext4 and its specified lookup/copyout cases; the other filesystem providers lack a matching matrix"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -1617,7 +1617,7 @@ contract = "linux-fstat"
 handler = "kernel/src/syscall/fs/stat.rs:sys_fstat"
 conditional = "explicit-none"
 tests = ["kernel/src/syscall/fs/stat.rs:empty_path_fd_detection_requires_the_flag_and_an_empty_path", "kernel/src/pseudofs/proc_ownership.rs:retained_directory_tracks_effective_not_real_or_filesystem_ids", "tests/guest/tools/container-rootless-run.c:main", "kernel/src/syscall/fs/stat_ids.rs:wire_records_project_only_owner_fields", "tests/guest/portable/stat-access-differential.c:mapped_inode_dac", "tests/guest/portable/stat-family-differential.c:main"]
-validation_gaps = ["Raw stat-family assertions are registered; paired Linux 7.2.3 guest execution and wider provider coverage remain pending"]
+validation_gaps = ["The paired Linux 7.2.3 stat-family program covers ext4 and its specified lookup/copyout cases; the other filesystem providers lack a matching matrix"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -1640,7 +1640,7 @@ contract = "linux-lstat"
 handler = "kernel/src/syscall/fs/stat.rs:sys_lstat"
 conditional = "explicit-none"
 tests = ["kernel/src/syscall/fs/stat.rs:empty_path_fd_detection_requires_the_flag_and_an_empty_path", "kernel/src/syscall/fs/stat_ids.rs:wire_records_project_only_owner_fields", "tests/guest/portable/stat-access-differential.c:mapped_inode_dac", "tests/guest/portable/stat-family-differential.c:main"]
-validation_gaps = ["Raw stat-family assertions are registered; paired Linux 7.2.3 guest execution and wider provider coverage remain pending"]
+validation_gaps = ["The paired Linux 7.2.3 stat-family program covers ext4 and its specified lookup/copyout cases; the other filesystem providers lack a matching matrix"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -1778,7 +1778,7 @@ contract = "linux-statfs"
 handler = "kernel/src/syscall/fs/stat.rs:sys_statfs"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/stat-family-differential.c:main"]
-validation_gaps = ["Raw stat-family assertions are registered; paired Linux 7.2.3 guest execution and wider provider coverage remain pending"]
+validation_gaps = ["The paired Linux 7.2.3 stat-family program covers ext4 and its specified lookup/copyout cases; the other filesystem providers lack a matching matrix"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -1801,7 +1801,7 @@ contract = "linux-fstatfs"
 handler = "kernel/src/syscall/fs/stat.rs:sys_fstatfs"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/stat-family-differential.c:main"]
-validation_gaps = ["Raw stat-family assertions are registered; paired Linux 7.2.3 guest execution and wider provider coverage remain pending"]
+validation_gaps = ["The paired Linux 7.2.3 stat-family program covers ext4 and its specified lookup/copyout cases; the other filesystem providers lack a matching matrix"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -7161,7 +7161,7 @@ contract = "linux-sched_getaffinity"
 handler = "kernel/src/syscall/task/schedule.rs:sys_sched_getaffinity"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/scheduler-basic-differential.c:main"]
-validation_gaps = ["Wrapped unsigned length and copyout/lookup order are registered, but not rerun on the paired guests"]
+validation_gaps = ["The paired scheduler-basic case checks wrapped length, PID lookup and copyout precedence; zombie and scheduler-security behavior are not covered"]
 limitations = ["an exited-but-not-yet-reaped target is resolved by Linux and its cpumask is returned, because the helper reaches the task through find_process_by_pid() with no exit-state filter at all (Linux kernel/sched/syscalls.c:1278-1296, whose find_process_by_pid() is Linux kernel/sched/syscalls.c:215-218), while this kernel resolves the pid through get_visible_task(), which rejects every thread reporting pending_exit() and therefore answers ESRCH where Linux succeeds (kernel/src/syscall/task/schedule.rs:live_sched_target calling kernel/src/task/ops.rs:get_visible_task)", "TheKernel does not run the scheduler-query LSM hook on this path"]
 
 [[contract]]
@@ -8633,7 +8633,7 @@ contract = "linux-rseq"
 handler = "kernel/src/syscall/sync/rseq.rs:sys_rseq"
 conditional = "explicit-none"
 tests = ["tests/guest/tools/rseq-smoke.c:test_registration", "tests/guest/portable/rseq-differential.c:main"]
-validation_gaps = ["New restart and disabled-profile assertions have not completed paired guest execution"]
+validation_gaps = ["The normal restart and disabled-profile assertions passed on both guests; descriptor validation outside those cases remains incomplete"]
 limitations = ["Descriptor version, flags and abort-address validation in the normal kernel path is stricter than the selected Linux release"]
 
 [[contract]]
