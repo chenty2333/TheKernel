@@ -4,13 +4,13 @@
 //! this provider owns only the distinct namespace, capacity reservation and
 //! superblock identity.  It never aliases a hugetlbfs mount to tmpfs.
 
-use alloc::{format, string::String};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use axerrno::{AxError, AxResult};
 use axfs_ng_vfs::{Filesystem, Location, NodePermission};
 use axhal::paging::PageSize;
 use axtask::current;
+use tk_linux_pseudofs::memory::HugePagePool;
 
 use super::tmp::MemoryFs;
 use crate::{
@@ -61,23 +61,15 @@ pub(crate) static HSTATES: [Hstate; 2] = [
     Hstate::new(HUGETLB_1G_PAGE_SIZE, "hugepages-1048576kB"),
 ];
 
-/// Linux `hugetlb_report_meminfo()`: the `HugePages_*`, `Hugepagesize` and
-/// `Hugetlb` lines of `/proc/meminfo`, with the same field widths.
-pub(crate) fn hugetlb_meminfo_lines() -> String {
-    let default = &HSTATES[0];
-    let total: u64 = HSTATES
-        .iter()
-        .map(|h| h.size_bytes / 1024 * h.nr_hugepages.load(Ordering::Relaxed))
-        .sum();
-    format!(
-        "HugePages_Total:   {:>5}\nHugePages_Free:    {:>5}\nHugePages_Rsvd:    {:>5}\nHugePages_Surp:    {:>5}\nHugepagesize:   {:>8} kB\nHugetlb:        {:>8} kB\n",
-        default.nr_hugepages.load(Ordering::Relaxed),
-        default.free_hugepages.load(Ordering::Relaxed),
-        default.resv_hugepages.load(Ordering::Relaxed),
-        default.surplus_hugepages.load(Ordering::Relaxed),
-        default.size_bytes / 1024,
-        total,
-    )
+/// Snapshots the pools for `/proc/meminfo`; index 0 is the default pool.
+pub(super) fn meminfo_pools() -> [HugePagePool; HSTATES.len()] {
+    HSTATES.each_ref().map(|pool| HugePagePool {
+        size_kb: pool.size_bytes / 1024,
+        total: pool.nr_hugepages.load(Ordering::Relaxed),
+        free: pool.free_hugepages.load(Ordering::Relaxed),
+        reserved: pool.resv_hugepages.load(Ordering::Relaxed),
+        surplus: pool.surplus_hugepages.load(Ordering::Relaxed),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -227,4 +219,25 @@ pub(crate) fn prepare_mmap(
         return Ok(None);
     }
     super::tmp::prepare_hugetlbfs_mmap(location, request)
+}
+
+#[cfg(test)]
+mod tests {
+    use tk_linux_pseudofs::memory::render_hugetlb_meminfo;
+
+    use super::*;
+
+    #[test]
+    fn hugetlb_meminfo_sums_pool_bytes_across_hstates() {
+        let hstate = &HSTATES[0];
+        hstate.nr_hugepages.store(3, Ordering::Relaxed);
+        hstate.free_hugepages.store(2, Ordering::Relaxed);
+        let pools = meminfo_pools();
+        let text = render_hugetlb_meminfo(pools[0], &pools[1..]);
+        hstate.nr_hugepages.store(0, Ordering::Relaxed);
+        hstate.free_hugepages.store(0, Ordering::Relaxed);
+        assert!(text.contains("HugePages_Total:       3\n"), "{text}");
+        assert!(text.contains("HugePages_Free:        2\n"), "{text}");
+        assert!(text.contains("Hugetlb:            6144 kB\n"), "{text}");
+    }
 }

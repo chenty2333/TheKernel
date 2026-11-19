@@ -95,7 +95,7 @@ pub enum MmError {
     InvalidUffdZeroPageMode,
     /// COPY/ZEROPAGE progress is zero, non-page-aligned, or out of range.
     InvalidUffdProgress,
-    /// A remap segment is outside the source prefix or otherwise inconsistent.
+    /// Remap options or extents are incompatible with the requested operation.
     InvalidRemap,
     /// Mapping segments supplied for pin revalidation are not contiguous.
     NonContiguousCoverage,

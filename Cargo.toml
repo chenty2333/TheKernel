@@ -116,6 +116,7 @@ tk-linux-io-uring = { path = "crates/linux/io-uring", version = "0.1.0", default
 tk-linux-mm = { path = "crates/linux/mm", version = "0.1.0", default-features = false }
 tk-linux-packet = { path = "crates/linux/packet", version = "0.1.0", default-features = false }
 tk-linux-process = { path = "crates/linux/process", version = "0.1.0", default-features = false }
+tk-linux-pseudofs = { path = "crates/linux/pseudofs", version = "0.1.0", default-features = false }
 tk-linux-rseq = { path = "crates/linux/rseq", version = "0.1.0", default-features = false }
 tk-linux-seccomp = { path = "crates/linux/seccomp", version = "0.1.0", default-features = false }
 tk-linux-signal = { path = "crates/linux/signal", version = "0.1.0", default-features = false }

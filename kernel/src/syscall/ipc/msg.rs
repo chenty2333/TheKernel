@@ -1,9 +1,4 @@
-use alloc::{
-    collections::{BTreeMap, VecDeque},
-    string::String,
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, string::String, sync::Arc};
 use core::{
     fmt::Write as _,
     mem::{align_of, offset_of, size_of},
@@ -19,8 +14,11 @@ use linux_raw_sys::{
     general::*,
 };
 use tk_linux_ipc::{
-    IpcId, IpcIdTable, MessageSelection, ipcid_compose, ipcid_is_stale, ipcid_to_idx,
-    select_message,
+    IpcId, IpcIdTable, ipcid_compose, ipcid_is_stale, ipcid_to_idx,
+    sysv_msg::{
+        Message, MessageQueue as QueueMessages, MessageSelection, MessageType, ReceiveError,
+        SendError,
+    },
 };
 use tk_linux_process_adapter::Pid;
 use tk_linux_usercopy::{UserMemory, UserMemoryContext, VmMutPtr, VmPtr, vm_load, vm_write_slice};
@@ -113,11 +111,28 @@ fn write_msqid_ds<M: UserMemory + ?Sized>(
     VmMutPtr::vm_write(ptr, memory, value).map_err(map_usercopy_error)
 }
 
-impl msqid_ds {
-    fn new(key: i32, mode: __kernel_mode_t, _pid: __kernel_pid_t, uid: u32, gid: u32) -> Self {
-        let now = ipc_time_secs();
+struct ReceivedMessage {
+    message: Message,
+    removed_waiters: Option<Arc<axtask::WaitQueue>>,
+}
+
+/// Kernel identity, metadata, and waiters for one SysV queue.
+pub struct MessageQueue {
+    permission: IpcPerm,
+    send_time: __kernel_time_t,
+    receive_time: __kernel_time_t,
+    change_time: __kernel_time_t,
+    last_sender: __kernel_pid_t,
+    last_receiver: __kernel_pid_t,
+    messages: QueueMessages,
+    mark_removed: bool,
+    waiters: Arc<axtask::WaitQueue>,
+}
+
+impl MessageQueue {
+    fn new(key: i32, mode: __kernel_mode_t, uid: u32, gid: u32) -> Self {
         Self {
-            msg_perm: IpcPerm {
+            permission: IpcPerm {
                 key,
                 uid,
                 gid,
@@ -131,187 +146,32 @@ impl msqid_ds {
                 unused0: 0,
                 unused1: 0,
             },
-            msg_stime: 0,
-            msg_rtime: 0,
-            msg_ctime: now,
-            msg_cbytes: 0,
-            msg_qnum: 0,
-            msg_qbytes: MSGMNB as __kernel_size_t,
-            msg_lspid: 0,
-            msg_lrpid: 0,
-            unused4: 0,
-            unused5: 0,
-        }
-    }
-}
-
-/// Single message in the queue
-pub struct Message {
-    /// message type
-    pub mtype: i64,
-    /// message data
-    pub data: Vec<u8>,
-}
-
-struct ReceivedMessage {
-    message: Message,
-    copy_len: usize,
-    removed_waiters: Option<Arc<axtask::WaitQueue>>,
-}
-
-fn snapshot_message(message: &Message) -> AxResult<Message> {
-    let mut data = Vec::new();
-    data.try_reserve_exact(message.data.len())
-        .map_err(|_| AxError::NoMemory)?;
-    data.extend_from_slice(&message.data);
-    Ok(Message {
-        mtype: message.mtype,
-        data,
-    })
-}
-
-/// This struct is used to maintain the message queue in kernel.
-pub struct MessageQueue {
-    /// Message queue data structure
-    pub msqid_ds: msqid_ds,
-    /// FIFO queue of messages
-    pub messages: VecDeque<Message>,
-    /// Total bytes in queue
-    pub total_bytes: usize,
-    /// Marked for removal
-    pub mark_removed: bool,
-    waiters: Arc<axtask::WaitQueue>,
-}
-
-impl MessageQueue {
-    /// Creates a new [`MessageQueue`].
-    pub fn new(key: i32, mode: __kernel_mode_t, pid: Pid, uid: u32, gid: u32) -> Self {
-        MessageQueue {
-            msqid_ds: msqid_ds::new(key, mode, pid as __kernel_pid_t, uid, gid),
-            messages: VecDeque::new(),
-            total_bytes: 0,
+            send_time: 0,
+            receive_time: 0,
+            change_time: ipc_time_secs(),
+            last_sender: 0,
+            last_receiver: 0,
+            messages: QueueMessages::new(MSGMNB),
             mark_removed: false,
             waiters: Arc::new(axtask::WaitQueue::new()),
         }
     }
 
-    /// Add a message to the queue
-    pub fn enqueue_message(&mut self, mtype: i64, data: Vec<u8>) -> AxResult<()> {
-        let data_len = data.len();
-        if message_queue_would_exceed(self, data_len) {
-            return Err(AxError::from(LinuxError::ENOSPC)); // ENOSPC
+    fn snapshot(&self) -> msqid_ds {
+        msqid_ds {
+            msg_perm: self.permission,
+            msg_stime: self.send_time,
+            msg_rtime: self.receive_time,
+            msg_ctime: self.change_time,
+            msg_cbytes: self.messages.bytes() as _,
+            msg_qnum: self.messages.len() as _,
+            msg_qbytes: self.messages.limit() as _,
+            msg_lspid: self.last_sender,
+            msg_lrpid: self.last_receiver,
+            unused4: 0,
+            unused5: 0,
         }
-        self.messages
-            .try_reserve(1)
-            .map_err(|_| AxError::NoMemory)?;
-        let total_bytes = self
-            .total_bytes
-            .checked_add(data_len)
-            .ok_or(AxError::NoMemory)?;
-        let msg_cbytes = self
-            .msqid_ds
-            .msg_cbytes
-            .checked_add(data_len as __kernel_size_t)
-            .ok_or(AxError::NoMemory)?;
-        let msg_qnum = self
-            .msqid_ds
-            .msg_qnum
-            .checked_add(1)
-            .ok_or(AxError::NoMemory)?;
-
-        let message = Message { mtype, data };
-
-        self.messages.push_back(message);
-        self.total_bytes = total_bytes;
-        self.msqid_ds.msg_cbytes = msg_cbytes;
-        self.msqid_ds.msg_qnum = msg_qnum;
-
-        Ok(())
     }
-
-    /// Find the first message (without removing)
-    pub fn find_first_message(&self) -> Option<(usize, i64, &[u8])> {
-        self.messages
-            .front()
-            .map(|message| (0, message.mtype, &message.data[..]))
-    }
-
-    /// Find message by type (without removing)
-    pub fn find_message_by_type(&self, msgtyp: i64) -> Option<(usize, i64, &[u8])> {
-        self.messages
-            .iter()
-            .enumerate()
-            .find(|(_, message)| message.mtype == msgtyp)
-            .map(|(index, message)| (index, message.mtype, &message.data[..]))
-    }
-
-    /// Find the first message with a type not equal to the specified value
-    /// (without removing)
-    pub fn find_message_not_equal(&self, msgtyp: i64) -> Option<(usize, i64, &[u8])> {
-        self.messages
-            .iter()
-            .enumerate()
-            .find(|(_, message)| message.mtype != msgtyp)
-            .map(|(index, message)| (index, message.mtype, &message.data[..]))
-    }
-
-    /// Find the first message with a type less than or equal to |msgtyp|
-    /// (without removing)
-    pub fn find_message_less_equal(&self, abs_typ: i64) -> Option<(usize, i64, &[u8])> {
-        let mut candidate = None;
-
-        for (index, message) in self.messages.iter().enumerate() {
-            if message.mtype <= abs_typ
-                && candidate.is_none_or(|(_, candidate_type)| message.mtype < candidate_type)
-            {
-                candidate = Some((index, message.mtype));
-                if message.mtype == 1 {
-                    break;
-                }
-            }
-        }
-
-        candidate.map(|(index, mtype)| (index, mtype, &self.messages[index].data[..]))
-    }
-
-    /// Get total number of messages in the queue (for MSG_COPY)
-    pub fn get_total_message_count(&self) -> usize {
-        self.messages.len()
-    }
-
-    /// Get message by index (for MSG_COPY)
-    pub fn get_message_by_index(&self, index: usize) -> Option<&Message> {
-        self.messages.get(index)
-    }
-
-    /// Remove the message by FIFO index
-    pub fn remove_message_by_index(&mut self, index: usize) -> AxResult<Message> {
-        let removed_msg = if index == 0 {
-            self.messages.pop_front()
-        } else {
-            self.messages.remove(index)
-        }
-        .ok_or(AxError::from(LinuxError::ENOMSG))?;
-
-        self.total_bytes -= removed_msg.data.len();
-        self.msqid_ds.msg_cbytes -= removed_msg.data.len() as __kernel_size_t;
-        self.msqid_ds.msg_qnum -= 1;
-
-        Ok(removed_msg)
-    }
-}
-
-fn message_queue_would_exceed(queue: &MessageQueue, data_len: usize) -> bool {
-    let byte_limit = queue.msqid_ds.msg_qbytes as usize;
-    let would_exceed_bytes = queue
-        .total_bytes
-        .checked_add(data_len)
-        .is_none_or(|total| total > byte_limit);
-    let would_exceed_messages = usize::try_from(queue.msqid_ds.msg_qnum)
-        .ok()
-        .and_then(|messages| messages.checked_add(1))
-        .is_none_or(|messages| messages > byte_limit);
-    would_exceed_bytes || would_exceed_messages
 }
 
 /// Message queue manager
@@ -356,7 +216,7 @@ impl MsgManager {
             return None;
         }
         let queue = self.get_queue_by_index(ipcid_to_idx(msqid))?;
-        let sequence = queue.lock().msqid_ds.msg_perm.seq as i32;
+        let sequence = queue.lock().permission.seq as i32;
         if ipcid_is_stale(msqid, sequence) {
             return None;
         }
@@ -413,7 +273,7 @@ impl MsgManager {
         self.iter_active_queues()
             .map(|(_, queue)| {
                 let guard = queue.lock();
-                guard.total_bytes
+                guard.messages.bytes()
             })
             .sum()
     }
@@ -423,7 +283,7 @@ impl MsgManager {
         self.iter_active_queues()
             .map(|(_, queue)| {
                 let guard = queue.lock();
-                guard.get_total_message_count()
+                guard.messages.len()
             })
             .sum()
     }
@@ -468,14 +328,14 @@ struct MsgSetRequest {
 #[derive(Clone, Copy)]
 struct PreparedMsgSet {
     permission: PreparedIpcPermissionUpdate,
-    qbytes: __kernel_size_t,
+    qbytes: usize,
     ctime: __kernel_time_t,
 }
 
 impl PreparedMsgSet {
     fn prepare(
         context: &IpcAccessContext,
-        current: &msqid_ds,
+        current: &IpcPerm,
         request: MsgSetRequest,
         ctime: __kernel_time_t,
     ) -> AxResult<Self> {
@@ -500,22 +360,22 @@ impl PreparedMsgSet {
             return Err(AxError::OperationNotPermitted);
         }
         let permission = context.prepare_permission_update(
-            &current.msg_perm,
+            current,
             context.map_permission_update(request.uid, request.gid, request.mode)?,
         )?;
         Ok(Self {
             permission,
             // `msq->q_qbytes = msg_qbytes;` widens the signed `int` back into
             // the `unsigned long` queue field.
-            qbytes: request.qbytes as i64 as __kernel_size_t,
+            qbytes: request.qbytes as i64 as usize,
             ctime,
         })
     }
 
     fn commit(self, queue: &mut MessageQueue) {
-        self.permission.commit(&mut queue.msqid_ds.msg_perm);
-        queue.msqid_ds.msg_qbytes = self.qbytes;
-        queue.msqid_ds.msg_ctime = self.ctime;
+        self.permission.commit(&mut queue.permission);
+        queue.messages.set_limit(self.qbytes);
+        queue.change_time = self.ctime;
     }
 }
 
@@ -567,7 +427,7 @@ pub(crate) fn sysvipc_msg_snapshot() -> String {
     let msg_manager = ipc_ns.msg_manager().lock();
     for (index, queue) in msg_manager.iter_active_queues() {
         let queue = queue.lock();
-        let ds = queue.msqid_ds;
+        let ds = queue.snapshot();
         // The table is keyed by index; `ipcs` prints the published identifier.
         let msqid = ipcid_compose(index, ds.msg_perm.seq as i32);
         let _ = writeln!(
@@ -655,7 +515,7 @@ bitflags::bitflags! {
         const IPC_NOWAIT = 0o4000;
         /// Truncate message if too long (instead of failing)
         const MSG_NOERROR = 0o10000;
-        /// For internal use - mark as COPIED
+        /// Copy the message at a zero-based ordinal without removing it
         const MSG_COPY = 0o40000;
         /// Receive any message except of specified type (Linux extension)
         const MSG_EXCEPT = 0o20000;
@@ -681,12 +541,10 @@ pub struct UserMsgbuf {
 pub fn sys_msgget(key: i32, msgflg: i32) -> AxResult<isize> {
     let current = current();
     let thread = current.as_thread();
-    let proc_data = &thread.proc_data;
     let ipc_ns = thread.ipc_ns();
     let context = IpcAccessContext::for_ipc_namespace(thread.current_cred(), &ipc_ns);
     let current_uid = context.effective_uid_raw();
     let current_gid = context.effective_gid_raw();
-    let current_pid = proc_data.proc.pid();
 
     let mut msg_manager = ipc_ns.msg_manager().lock();
 
@@ -696,14 +554,8 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> AxResult<isize> {
             return Err(AxError::from(LinuxError::ENOSPC)); // ENOSPC
         }
         let id = msg_manager.allocate_id(ipc_ns.next_msg_id())?;
-        let mut queue = MessageQueue::new(
-            key,
-            (msgflg & 0o777) as _,
-            current_pid,
-            current_uid,
-            current_gid,
-        );
-        queue.msqid_ds.msg_perm.seq = id.sequence() as _;
+        let mut queue = MessageQueue::new(key, (msgflg & 0o777) as _, current_uid, current_gid);
+        queue.permission.seq = id.sequence() as _;
         let msg_queue = Arc::new(Mutex::new(queue));
 
         msg_manager.insert_msqid_queues(id.index(), msg_queue);
@@ -729,7 +581,7 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> AxResult<isize> {
         // not merely the mode used on creation.  In particular, a write-only
         // opener must not be forced to have read permission, and a zero-mode
         // lookup does not manufacture a read request.
-        if !context.allows_requested_mode(&msg_queue.msqid_ds.msg_perm, msgflg as _) {
+        if !context.allows_requested_mode(&msg_queue.permission, msgflg as _) {
             return Err(AxError::from(LinuxError::EACCES)); // EACCES
         }
 
@@ -753,14 +605,8 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> AxResult<isize> {
     }
 
     let id = msg_manager.allocate_id(ipc_ns.next_msg_id())?;
-    let mut queue = MessageQueue::new(
-        key,
-        (msgflg & 0o777) as _,
-        current_pid,
-        current_uid,
-        current_gid,
-    );
-    queue.msqid_ds.msg_perm.seq = id.sequence() as _;
+    let mut queue = MessageQueue::new(key, (msgflg & 0o777) as _, current_uid, current_gid);
+    queue.permission.seq = id.sequence() as _;
     let msg_queue = Arc::new(Mutex::new(queue));
 
     msg_manager.insert_key_msqid(key, id.raw());
@@ -791,9 +637,7 @@ pub fn sys_msgsnd<M: UserMemory + ?Sized>(
     if msgsz > MSGMAX || msqid < 0 {
         return Err(AxError::from(LinuxError::EINVAL)); // EINVAL
     }
-    if mtype <= 0 {
-        return Err(AxError::from(LinuxError::EINVAL)); // EINVAL - invalid message type
-    }
+    let mtype = MessageType::new(mtype).ok_or(AxError::from(LinuxError::EINVAL))?;
     let current = current();
     let thread = current.as_thread();
     let proc_data = &thread.proc_data;
@@ -807,6 +651,7 @@ pub fn sys_msgsnd<M: UserMemory + ?Sized>(
         .wrapping_byte_add(offset_of!(UserMsgbuf, mtext))
         .cast::<u8>();
     let data_vec = vm_load(memory, mtext_ptr.cast::<u8>(), msgsz).map_err(map_usercopy_error)?;
+    let mut message = Message::new(mtype, data_vec);
 
     let msg_queue = {
         let msg_manager = ipc_ns.msg_manager().lock();
@@ -819,7 +664,7 @@ pub fn sys_msgsnd<M: UserMemory + ?Sized>(
         let waiters = {
             let mut msg_queue = msg_queue.lock();
 
-            if !context.allows(&msg_queue.msqid_ds.msg_perm, IpcAccess::Write) {
+            if !context.allows(&msg_queue.permission, IpcAccess::Write) {
                 return Err(AxError::from(LinuxError::EACCES)); // EACCES
             }
 
@@ -827,14 +672,15 @@ pub fn sys_msgsnd<M: UserMemory + ?Sized>(
                 return Err(AxError::from(LinuxError::EIDRM));
             }
 
-            // Note: According to Linux manpage, both byte count and message count
-            // are limited by msg_qbytes field (this appears to be the actual behavior)
-            if !message_queue_would_exceed(&msg_queue, data_vec.len()) {
-                msg_queue.enqueue_message(mtype, data_vec)?;
-                msg_queue.msqid_ds.msg_lspid = current_pid as _;
-                msg_queue.msqid_ds.msg_stime = ipc_time_secs();
-                msg_queue.waiters.notify_all(false);
-                return Ok(0);
+            match msg_queue.messages.try_send(message) {
+                Ok(()) => {
+                    msg_queue.last_sender = current_pid as _;
+                    msg_queue.send_time = ipc_time_secs();
+                    msg_queue.waiters.notify_all(false);
+                    return Ok(0);
+                }
+                Err(SendError::Full(unsent)) => message = unsent,
+                Err(SendError::Allocation) => return Err(AxError::NoMemory),
             }
 
             if flags.contains(MsgSndFlags::IPC_NOWAIT) {
@@ -851,7 +697,7 @@ pub fn sys_msgsnd<M: UserMemory + ?Sized>(
             waiters.wait_until_interruptible(|| {
                 let queue = msg_queue.lock();
                 queue.mark_removed
-                    || !message_queue_would_exceed(&queue, data_vec.len())
+                    || queue.messages.can_send(message.payload().len())
                     || has_pending_syscall_signal(thread)
             })
         })
@@ -859,94 +705,36 @@ pub fn sys_msgsnd<M: UserMemory + ?Sized>(
     }
 }
 
-fn find_msgrcv_message(
-    msg_queue: &MessageQueue,
-    msgtyp: i64,
-    selection: MessageSelection,
-    flags: &MsgRcvFlags,
-) -> Option<(usize, bool)> {
-    if flags.contains(MsgRcvFlags::MSG_COPY) {
-        let index = msgtyp as usize;
-        msg_queue.get_message_by_index(index)?;
-        return Some((index, false));
-    }
-
-    let matched_message = match selection {
-        MessageSelection::First => msg_queue.find_first_message(),
-        MessageSelection::Exact(typ) => {
-            if flags.contains(MsgRcvFlags::MSG_EXCEPT) {
-                msg_queue.find_message_not_equal(typ) // Type not equal to msgtyp
-            } else {
-                msg_queue.find_message_by_type(typ) // Type equal to msgtyp
-            }
-        }
-        // Linux's negative msgtyp selection chooses the lowest message type
-        // not greater than |msgtyp|.  The ABI crate classifies the wire value;
-        // the queue still owns the actual lookup.
-        MessageSelection::LowestAtLeast(typ) => msg_queue.find_message_less_equal(typ),
-        MessageSelection::LowestType => msg_queue.find_message_less_equal(i64::MAX),
-    };
-
-    matched_message.map(|(index, ..)| (index, true))
-}
-
 fn prepare_received_message(
     msg_queue: &mut MessageQueue,
-    msgtyp: i64,
     selection: MessageSelection,
     msgsz: usize,
-    flags: &MsgRcvFlags,
+    truncate: bool,
     current_pid: __kernel_pid_t,
 ) -> AxResult<Option<ReceivedMessage>> {
-    let Some((index, should_remove)) = find_msgrcv_message(msg_queue, msgtyp, selection, flags)
-    else {
+    // The store removes or snapshots under lock so user copy can run outside
+    // it. EFAULT consumes a normal receive; MSG_COPY changes neither storage
+    // nor receive metadata.
+    let received = msg_queue
+        .messages
+        .try_receive(selection, msgsz, truncate)
+        .map_err(|error| match error {
+            ReceiveError::TooLarge => AxError::from(LinuxError::E2BIG),
+            ReceiveError::CopyBufferTooSmall => AxError::from(LinuxError::EINVAL),
+            ReceiveError::Allocation => AxError::NoMemory,
+        })?;
+    let Some(received) = received else {
         return Ok(None);
     };
 
-    let data_len = msg_queue
-        .get_message_by_index(index)
-        .ok_or(AxError::from(LinuxError::ENOMSG))?
-        .data
-        .len();
-    if data_len > msgsz && !flags.contains(MsgRcvFlags::MSG_NOERROR) {
-        return Err(AxError::from(LinuxError::E2BIG));
-    }
-    if flags.contains(MsgRcvFlags::MSG_COPY) {
-        // `do_msgrcv()` builds the destination with
-        // `prepare_copy(buf, min_t(size_t, bufsz, ns->msg_ctlmax))`, which sets
-        // `copy->m_ts` to that bounded length, and `copy_msg()` then refuses a
-        // source larger than the destination with EINVAL
-        // (`ipc/msgutil.c:132-133`).  `MSG_NOERROR` only suppresses the E2BIG
-        // above; it does not license a truncated copy.
-        if data_len > msgsz.min(MSGMAX) {
-            return Err(AxError::from(LinuxError::EINVAL));
-        }
-    }
-
-    // Snapshot the selected message while the queue is locked, then perform
-    // all potentially faulting usercopy after the lock is released. A normal
-    // receive unlinks the message before copyout, so EFAULT still consumes it.
-    // MSG_COPY is nondestructive: retain an owned snapshot but leave queue
-    // contents and receive metadata unchanged even on EFAULT.
-    let message = if should_remove {
-        msg_queue.remove_message_by_index(index)?
-    } else {
-        snapshot_message(
-            msg_queue
-                .get_message_by_index(index)
-                .ok_or(AxError::from(LinuxError::ENOMSG))?,
-        )?
-    };
-
-    if should_remove {
-        msg_queue.msqid_ds.msg_lrpid = current_pid as _;
-        msg_queue.msqid_ds.msg_rtime = ipc_time_secs();
+    if received.removed {
+        msg_queue.last_receiver = current_pid;
+        msg_queue.receive_time = ipc_time_secs();
     }
 
     Ok(Some(ReceivedMessage {
-        copy_len: message.data.len().min(msgsz),
-        message,
-        removed_waiters: should_remove.then(|| msg_queue.waiters.clone()),
+        message: received.message,
+        removed_waiters: received.removed.then(|| msg_queue.waiters.clone()),
     }))
 }
 
@@ -960,19 +748,16 @@ fn copy_received_message<M: UserMemory + ?Sized>(
     let mtype_ptr = msgp
         .wrapping_byte_add(offset_of!(UserMsgbuf, mtype))
         .cast::<i64>();
-    VmMutPtr::vm_write(mtype_ptr, memory, received.message.mtype).map_err(map_usercopy_error)?;
+    VmMutPtr::vm_write(mtype_ptr, memory, received.message.mtype().get())
+        .map_err(map_usercopy_error)?;
 
     let data_ptr = msgp
         .wrapping_byte_add(offset_of!(UserMsgbuf, mtext))
         .cast::<u8>();
-    vm_write_slice(
-        memory,
-        data_ptr.cast::<u8>(),
-        &received.message.data[..received.copy_len],
-    )
-    .map_err(map_usercopy_error)?;
+    vm_write_slice(memory, data_ptr.cast::<u8>(), received.message.payload())
+        .map_err(map_usercopy_error)?;
 
-    Ok(received.copy_len as isize)
+    Ok(received.message.payload().len() as isize)
 }
 
 pub fn sys_msgrcv<M: UserMemory + ?Sized>(
@@ -983,10 +768,7 @@ pub fn sys_msgrcv<M: UserMemory + ?Sized>(
     msgtyp: i64,
     msgflg: i32,
 ) -> AxResult<isize> {
-    // Parse flags and get current process information
-
     let flags = MsgRcvFlags::from_bits_truncate(msgflg);
-    let selection = select_message(msgtyp).map_err(|_| AxError::InvalidInput)?;
 
     // Linux `ipc/msg.c:do_msgrcv()`:
     //
@@ -1003,7 +785,7 @@ pub fn sys_msgrcv<M: UserMemory + ?Sized>(
     if msqid < 0 || (msgsz as isize) < 0 {
         return Err(AxError::from(LinuxError::EINVAL)); // EINVAL
     }
-    if flags.contains(MsgRcvFlags::MSG_COPY) {
+    let selection = if flags.contains(MsgRcvFlags::MSG_COPY) {
         if !flags.contains(MsgRcvFlags::IPC_NOWAIT) {
             return Err(AxError::from(LinuxError::EINVAL)); // EINVAL - MSG_COPY must be used with IPC_NOWAIT
         }
@@ -1016,7 +798,13 @@ pub fn sys_msgrcv<M: UserMemory + ?Sized>(
         // therefore EFAULT even when the identifier names nothing.
         let probe_len = msgsz.min(MSGMAX);
         vm_load(memory, msgp.cast::<u8>(), probe_len).map_err(map_usercopy_error)?;
-    }
+        MessageSelection::CopyAt {
+            index: msgtyp as usize,
+            max_len: probe_len,
+        }
+    } else {
+        MessageSelection::by_type(msgtyp, flags.contains(MsgRcvFlags::MSG_EXCEPT))
+    };
 
     let current = current();
     let thread = current.as_thread();
@@ -1038,7 +826,7 @@ pub fn sys_msgrcv<M: UserMemory + ?Sized>(
             let mut msg_queue = msg_queue.lock();
 
             // Permission check
-            if !context.allows(&msg_queue.msqid_ds.msg_perm, IpcAccess::Read) {
+            if !context.allows(&msg_queue.permission, IpcAccess::Read) {
                 return Err(AxError::from(LinuxError::EACCES)); // EACCES
             }
 
@@ -1048,10 +836,9 @@ pub fn sys_msgrcv<M: UserMemory + ?Sized>(
 
             if let Some(received) = prepare_received_message(
                 &mut msg_queue,
-                msgtyp,
                 selection,
                 msgsz,
-                &flags,
+                flags.contains(MsgRcvFlags::MSG_NOERROR),
                 current_pid as __kernel_pid_t,
             )? {
                 (Some(received), None)
@@ -1077,7 +864,7 @@ pub fn sys_msgrcv<M: UserMemory + ?Sized>(
             waiters.wait_until_interruptible(|| {
                 let queue = msg_queue.lock();
                 queue.mark_removed
-                    || find_msgrcv_message(&queue, msgtyp, selection, &flags).is_some()
+                    || queue.messages.has_match(selection)
                     || has_pending_syscall_signal(thread)
             })
         })
@@ -1142,17 +929,17 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
             let guard = queue.lock();
             // `MSG_STAT_ANY` is the unprivileged probe and skips the mode
             // check; `MSG_STAT` requires read permission.
-            if cmd == MSG_STAT && !context.allows(&guard.msqid_ds.msg_perm, IpcAccess::Read) {
+            if cmd == MSG_STAT && !context.allows(&guard.permission, IpcAccess::Read) {
                 return Err(AxError::from(LinuxError::EACCES));
             }
             // Linux checks `ipc_valid_object()` after the permission test, so
-            // a queue that is already gone reports EIDRM rather than EACCES.
+            // EIDRM comes after any EACCES from the test above.
             if guard.mark_removed {
                 return Err(AxError::from(LinuxError::EIDRM));
             }
             (
-                guard.msqid_ds,
-                ipcid_compose(index, guard.msqid_ds.msg_perm.seq as i32),
+                guard.snapshot(),
+                ipcid_compose(index, guard.permission.seq as i32),
             )
         };
         write_msqid_ds(memory, buf as *mut msqid_ds, snapshot)?;
@@ -1194,7 +981,7 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
         // *before* it takes the object lock and runs `ipc_valid_object()`
         // (`ipc/msg.c:544-560`), so a queue already marked for removal is
         // still EACCES for a caller that may not read it.
-        if !context.allows(&msg_queue.msqid_ds.msg_perm, IpcAccess::Read) {
+        if !context.allows(&msg_queue.permission, IpcAccess::Read) {
             return Err(AxError::from(LinuxError::EACCES)); // EACCES
         }
         if msg_queue.mark_removed {
@@ -1203,7 +990,7 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
 
         // Copy queue status to user space
         let ptr = buf as *mut msqid_ds;
-        let snapshot = msg_queue.msqid_ds;
+        let snapshot = msg_queue.snapshot();
         drop(msg_queue);
         write_msqid_ds(memory, ptr, snapshot)?;
 
@@ -1213,7 +1000,7 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
     if msg_queue.mark_removed {
         return Err(AxError::from(LinuxError::EIDRM)); // EIDRM - Queue has been removed
     }
-    if !context.may_control(&msg_queue.msqid_ds.msg_perm) {
+    if !context.may_control(&msg_queue.permission) {
         return Err(AxError::from(LinuxError::EPERM)); // EPERM
     }
 
@@ -1226,7 +1013,7 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
             qbytes: user_buf.msg_qbytes as i32,
         };
         let prepared =
-            PreparedMsgSet::prepare(&context, &msg_queue.msqid_ds, request, ipc_time_secs())?;
+            PreparedMsgSet::prepare(&context, &msg_queue.permission, request, ipc_time_secs())?;
         prepared.commit(&mut msg_queue);
         msg_queue.waiters.notify_all(false);
 
@@ -1235,7 +1022,7 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
     if cmd == IPC_RMID {
         // Mark the queue as removed
         msg_queue.mark_removed = true;
-        msg_queue.msqid_ds.msg_ctime = ipc_time_secs();
+        msg_queue.change_time = ipc_time_secs();
         msg_queue.waiters.notify_all(false);
 
         drop(msg_queue); // Release the lock to avoid deadlock
@@ -1270,8 +1057,8 @@ mod credential_caller_tests {
             manager.allocate_id(&AtomicI32::new(ipcid_compose(index, sequence))),
             Ok(IpcId::from_parts(index, sequence))
         );
-        let mut queue = MessageQueue::new(1, 0o600, 1, 0, 0);
-        queue.msqid_ds.msg_perm.seq = sequence as _;
+        let mut queue = MessageQueue::new(1, 0o600, 0, 0);
+        queue.permission.seq = sequence as _;
         manager.insert_msqid_queues(index, Arc::new(Mutex::new(queue)));
 
         let published = ipcid_compose(index, sequence);
@@ -1301,14 +1088,14 @@ mod credential_caller_tests {
         let mut context = IpcAccessContext::new(actor, root_ns);
         context.authority.resource_override = false;
 
-        let mut queue = MessageQueue::new(1, 0o600, 1, 0, 0);
-        queue.msqid_ds.msg_ctime = 41;
+        let mut queue = MessageQueue::new(1, 0o600, 0, 0);
+        queue.change_time = 41;
         let before = (
-            queue.msqid_ds.msg_perm.uid,
-            queue.msqid_ds.msg_perm.gid,
-            queue.msqid_ds.msg_perm.mode,
-            queue.msqid_ds.msg_qbytes,
-            queue.msqid_ds.msg_ctime,
+            queue.permission.uid,
+            queue.permission.gid,
+            queue.permission.mode,
+            queue.messages.limit(),
+            queue.change_time,
         );
         let request = MsgSetRequest {
             uid: context.effective_uid_raw(),
@@ -1317,16 +1104,16 @@ mod credential_caller_tests {
             qbytes: MSGMNB as i32 + 1,
         };
 
-        let result = PreparedMsgSet::prepare(&context, &queue.msqid_ds, request, 99)
+        let result = PreparedMsgSet::prepare(&context, &queue.permission, request, 99)
             .map(|prepared| prepared.commit(&mut queue));
         assert_eq!(result, Err(AxError::OperationNotPermitted));
         assert_eq!(
             (
-                queue.msqid_ds.msg_perm.uid,
-                queue.msqid_ds.msg_perm.gid,
-                queue.msqid_ds.msg_perm.mode,
-                queue.msqid_ds.msg_qbytes,
-                queue.msqid_ds.msg_ctime,
+                queue.permission.uid,
+                queue.permission.gid,
+                queue.permission.mode,
+                queue.messages.limit(),
+                queue.change_time,
             ),
             before
         );
@@ -1348,12 +1135,12 @@ mod credential_caller_tests {
             qbytes: MSGMNB as i32 + 1,
         };
 
-        let owned = MessageQueue::new(1, 0o600, 1, 0, 0);
-        assert!(PreparedMsgSet::prepare(&context, &owned.msqid_ds, request, 99).is_ok());
+        let owned = MessageQueue::new(1, 0o600, 0, 0);
+        assert!(PreparedMsgSet::prepare(&context, &owned.permission, request, 99).is_ok());
 
-        let foreign = MessageQueue::new(1, 0o600, 1, 2000, 200);
+        let foreign = MessageQueue::new(1, 0o600, 2000, 200);
         assert!(matches!(
-            PreparedMsgSet::prepare(&context, &foreign.msqid_ds, request, 99),
+            PreparedMsgSet::prepare(&context, &foreign.permission, request, 99),
             Err(AxError::OperationNotPermitted)
         ));
     }
@@ -1381,20 +1168,29 @@ mod receive_copyout_tests {
     }
 
     fn queue_with_one_message() -> MessageQueue {
-        let mut queue = MessageQueue::new(1, 0o600, 1, 0, 0);
-        queue.enqueue_message(7, b"payload".to_vec()).unwrap();
+        let mut queue = MessageQueue::new(1, 0o600, 0, 0);
+        queue
+            .messages
+            .try_send(Message::new(
+                MessageType::new(7).unwrap(),
+                b"payload".to_vec(),
+            ))
+            .unwrap();
         queue
     }
 
     #[test]
     fn receive_fault_consumes_normal_message_before_copyout() {
         let mut queue = queue_with_one_message();
-        let flags = MsgRcvFlags::empty();
-        let received =
-            prepare_received_message(&mut queue, 0, select_message(0).unwrap(), 64, &flags, 77)
-                .unwrap()
-                .unwrap();
-        assert_eq!(queue.messages.len(), 0);
+        let received = prepare_received_message(&mut queue, MessageSelection::First, 64, false, 77)
+            .unwrap()
+            .unwrap();
+        let status = queue.snapshot();
+        assert_eq!(
+            (status.msg_qnum, status.msg_cbytes, status.msg_lrpid),
+            (0, 0, 77)
+        );
+        assert!(received.removed_waiters.is_some());
 
         let mut provider = FaultMemory;
         let mut memory = UserMemoryContext::new(&mut provider);
@@ -1406,19 +1202,26 @@ mod receive_copyout_tests {
             ),
             Err(AxError::BadAddress)
         );
-        assert_eq!(queue.messages.len(), 0);
+        let status = queue.snapshot();
+        assert_eq!((status.msg_qnum, status.msg_cbytes), (0, 0));
     }
 
     #[test]
     fn msg_copy_fault_leaves_message_queued() {
         let mut queue = queue_with_one_message();
-        let flags = MsgRcvFlags::MSG_COPY | MsgRcvFlags::IPC_NOWAIT;
-        let received =
-            prepare_received_message(&mut queue, 0, select_message(0).unwrap(), 64, &flags, 77)
-                .unwrap()
-                .unwrap();
-        assert_eq!(queue.messages.len(), 1);
-        assert_eq!(queue.total_bytes, b"payload".len());
+        let selection = MessageSelection::CopyAt {
+            index: 0,
+            max_len: 64,
+        };
+        let received = prepare_received_message(&mut queue, selection, 64, false, 77)
+            .unwrap()
+            .unwrap();
+        let status = queue.snapshot();
+        assert_eq!(
+            (status.msg_qnum, status.msg_cbytes, status.msg_lrpid),
+            (1, 7, 0)
+        );
+        assert!(received.removed_waiters.is_none());
 
         let mut provider = FaultMemory;
         let mut memory = UserMemoryContext::new(&mut provider);
@@ -1430,7 +1233,7 @@ mod receive_copyout_tests {
             ),
             Err(AxError::BadAddress)
         );
-        assert_eq!(queue.messages.len(), 1);
-        assert_eq!(queue.total_bytes, b"payload".len());
+        let status = queue.snapshot();
+        assert_eq!((status.msg_qnum, status.msg_cbytes), (1, 7));
     }
 }

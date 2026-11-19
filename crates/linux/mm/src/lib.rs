@@ -20,6 +20,7 @@ mod memfd;
 mod mempolicy;
 mod mincore;
 mod mmap;
+mod mremap;
 mod msync;
 mod pin;
 mod plan;
@@ -81,6 +82,7 @@ pub use mmap::{
     LEGACY_MAP_MASK, MAP_SYNC, PAGE_SIZE, data_limit_admits_growth, is_data_mapping,
     map_shared_validate_errno,
 };
+pub use mremap::{MremapAddressSpaceCharge, MremapFixedStage, MremapOptions, MremapShape};
 pub use msync::{
     MS_ASYNC, MS_INVALIDATE, MS_SYNC, MsyncResult, MsyncStep, msync_flags_valid, msync_result,
     msync_step,

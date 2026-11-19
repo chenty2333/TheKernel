@@ -34,10 +34,12 @@ Version 0.1.0 provides:
 - a Linux v6.12 userfaultfd policy core with transactional API negotiation,
   anonymous-private MISSING registrations, O(1)-stack multi-VMA
   preflight/commit and mapping-refresh transactions, and checked
-  COPY/ZEROPAGE mode and signed-prefix progress; and
+  COPY/ZEROPAGE mode and signed-prefix progress;
 - arithmetic-only page-covering, memlock, affine-origin, and remap-fragment
   planners, including canonical low-address rebasing and one whole-remap
-  backend anchor pair for every fragment.
+  backend anchor pair for every fragment; and
+- decoded mremap options, checked page-rounded lengths, fixed destination
+  admission, and address-space charge ordering.
 
 ## Layer boundary
 
@@ -60,6 +62,23 @@ MM/file/syscall adapters to expose a bounded anonymous-private 4-KiB MISSING
 profile. That consumer integration is not part of this crate, does not make it
 available to every embedding kernel, and is not a claim of complete
 `userfaultfd(2)` coverage.
+
+## Remap admission
+
+The adapter decodes raw flags and builds `MremapOptions` and `MremapShape`
+using the base page size. DONTUNMAP compares the rounded lengths. After
+locating and checking the initial source VMA, the adapter re-rounds at that
+VMA's page size before probing a fixed destination. The seal probe uses the
+rounded old length (including zero for shared duplication), while relocation
+checks the nonempty source actually copied. This preserves seal-error
+precedence without letting the final operation overwrite its source. The
+caller performs the actual address-space bounds and seal checks.
+
+`MremapAddressSpaceCharge` distinguishes ordinary growth admission from
+FIXED + DONTUNMAP, which vacates the old destination before charging the full
+duplicate. A subsequent error does not restore that old destination. VMA
+replacement, page-table publication, and rollback of an unsuccessful new
+mapping stay in the adapter.
 
 ## Initial userfaultfd profile
 

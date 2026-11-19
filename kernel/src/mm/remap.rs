@@ -7,13 +7,16 @@ use axhal::paging::{MappingFlags, PageSize};
 use linux_raw_sys::general::RLIMIT_MEMLOCK;
 use memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange};
 use memory_set::{DeferredUnmapBackend, MappingLineage};
-use tk_linux_mm::{MemlockLimit, MemlockPlan, PageRange as LinuxPageRange, RemapGeometry};
+use tk_linux_mm::{
+    MemlockLimit, MemlockPlan, MremapAddressSpaceCharge, MremapFixedStage, MremapShape,
+    PageRange as LinuxPageRange, RemapGeometry,
+};
 
 use crate::{
     mm::{
         AddrSpace, Backend, BackendOps, DeferredUffdWake, ExistingLineageMapError,
         LockExternalUffdOutcome, check_rlimit_as_growth, check_rlimit_as_replacement,
-        checked_align_up, ensure_4k_granularity_across_aliases,
+        ensure_4k_granularity_across_aliases,
     },
     syscall::ipc::{
         SysvMremapDuplicateAdmission, prepare_sysv_mremap_duplicate_admission,
@@ -303,98 +306,34 @@ fn automatic_remap_destination(
     }
 }
 
-fn validate_fixed_remap_dst(
-    aspace: &AddrSpace,
-    src: VirtAddr,
-    src_size: usize,
-    dst: VirtAddr,
-    dst_size: usize,
-) -> AxResult<()> {
-    let src_range =
-        VirtAddrRange::try_from_start_size(src, src_size).ok_or(AxError::InvalidInput)?;
-    let dst_range =
-        VirtAddrRange::try_from_start_size(dst, dst_size).ok_or(AxError::InvalidInput)?;
-    if src_range.overlaps(dst_range) {
-        return Err(AxError::InvalidInput);
-    }
-    if !aspace.contains_range(dst, dst_size) {
-        return Err(AxError::NoMemory);
-    }
-    aspace.check_no_seal_overlap(dst, dst_size)?;
-    Ok(())
-}
-
-/// Returns the destination range whose seal must be checked before mremap
-/// validates the complete source extent.  Linux uses a zero-length source
-/// interval for the `old_size == 0` duplication form when checking whether a
-/// fixed destination overlaps its source.
-fn fixed_destination_seal_probe_range(
-    request: MremapRequest,
-    page_size: usize,
-) -> AxResult<Option<(VirtAddr, usize)>> {
-    if !request.fixed {
-        return Ok(None);
-    }
-    if !request.new_addr.is_aligned(page_size) {
-        return Err(AxError::InvalidInput);
-    }
-
-    let destination = VirtAddrRange::try_from_start_size(request.new_addr, request.new_size)
-        .ok_or(AxError::InvalidInput)?;
-    let overlap_size = if request.old_size == 0 {
-        0
-    } else {
-        request.old_size
-    };
-    let source = VirtAddrRange::try_from_start_size(request.addr, overlap_size)
-        .ok_or(AxError::InvalidInput)?;
-    if source.overlaps(destination) {
-        return Err(AxError::InvalidInput);
-    }
-
-    Ok(Some((request.new_addr, request.new_size)))
-}
-
-fn probe_fixed_destination_seal(
+fn check_fixed_remap_destination(
     aspace: &AddrSpace,
     request: MremapRequest,
-    page_size: usize,
+    stage: MremapFixedStage,
 ) -> AxResult {
-    let Some((destination, destination_size)) =
-        fixed_destination_seal_probe_range(request, page_size)?
+    let Some(destination) = request
+        .shape
+        .fixed_destination(request.addr.as_usize(), request.new_addr.as_usize(), stage)
+        .map_err(|_| AxError::InvalidInput)?
     else {
         return Ok(());
     };
-    if !aspace.contains_range(destination, destination_size) {
+    let start = VirtAddr::from(destination.start());
+    let len = destination.len();
+    if !aspace.contains_range(start, len) {
         return Err(AxError::NoMemory);
     }
-    aspace.check_no_seal_overlap(destination, destination_size)
-}
-
-fn source_address_matches_initial_page_size(address: VirtAddr, page_size: PageSize) -> bool {
-    address.is_aligned(page_size)
+    aspace.check_no_seal_overlap(start, len)
 }
 
 fn check_initial_remap_source(aspace: &AddrSpace, address: VirtAddr) -> AxResult<PageSize> {
     let area = aspace.find_area(address).ok_or(AxError::BadAddress)?;
     aspace.check_vma_at_not_sealed(address)?;
     let page_size = area.backend().page_size();
-    if !source_address_matches_initial_page_size(address, page_size) {
+    if !address.is_aligned(page_size) {
         return Err(AxError::InvalidInput);
     }
     Ok(page_size)
-}
-
-fn normalize_remap_request_geometry(
-    mut request: MremapRequest,
-    page_size: PageSize,
-) -> AxResult<MremapRequest> {
-    let page_size = page_size as usize;
-    request.old_size =
-        checked_align_up(request.old_size, page_size).ok_or(AxError::InvalidInput)?;
-    request.new_size =
-        checked_align_up(request.new_size, page_size).ok_or(AxError::InvalidInput)?;
-    Ok(request)
 }
 
 struct PreparedRemapSegment {
@@ -753,43 +692,17 @@ fn check_mremap_locked_growth_limit(
     Ok(())
 }
 
-fn mremap_address_space_growth(request: MremapRequest) -> usize {
-    if request.old_size == 0 || request.dont_unmap {
-        request.new_size
-    } else {
-        request.new_size.saturating_sub(request.old_size)
-    }
-}
-
 fn check_mremap_address_space_limit(
     proc_data: &ProcessData,
     aspace: &AddrSpace,
     request: MremapRequest,
-) -> AxResult<()> {
-    if request.fixed && request.dont_unmap {
-        // Linux's mremap_to() destroys a fixed destination before charging
-        // the full retained-source duplicate.  The commit path below checks
-        // that post-unmap total once the exact covered destination is known.
-        return Ok(());
-    }
-    let growth = mremap_address_space_growth(request);
-    if growth == 0 {
-        Ok(())
-    } else {
-        check_rlimit_as_growth(proc_data, aspace, growth)
-    }
-}
-
-fn check_mremap_commit_address_space_limit(
-    proc_data: &ProcessData,
-    aspace: &AddrSpace,
-    request: MremapRequest,
-) -> AxResult<()> {
-    if request.fixed && request.dont_unmap {
-        let released = aspace.mapped_bytes_in_range(request.new_addr, request.new_size)?;
-        check_rlimit_as_replacement(proc_data, aspace, released, request.new_size)
-    } else {
-        check_mremap_address_space_limit(proc_data, aspace, request)
+) -> AxResult {
+    match request.shape.address_space_charge() {
+        MremapAddressSpaceCharge::Growth(0)
+        | MremapAddressSpaceCharge::AfterFixedDestinationUnmap(_) => Ok(()),
+        MremapAddressSpaceCharge::Growth(growth) => {
+            check_rlimit_as_growth(proc_data, aspace, growth)
+        }
     }
 }
 
@@ -824,19 +737,19 @@ fn accept_published_lineage_growth(result: Result<(), ExistingLineageMapError>) 
 #[derive(Clone, Copy)]
 struct MremapRequest {
     addr: VirtAddr,
-    old_size: usize,
-    new_size: usize,
-    may_move: bool,
-    fixed: bool,
-    dont_unmap: bool,
     new_addr: VirtAddr,
+    shape: MremapShape,
 }
 
-const fn effective_source_size(request: MremapRequest) -> usize {
-    if request.old_size == 0 {
-        request.new_size
-    } else {
-        request.old_size
+impl MremapRequest {
+    fn with_source_page_size(self, page_size: PageSize) -> AxResult<Self> {
+        Ok(Self {
+            shape: self
+                .shape
+                .with_source_page_size(page_size as usize)
+                .map_err(|_| AxError::InvalidInput)?,
+            ..self
+        })
     }
 }
 
@@ -866,7 +779,7 @@ const fn growth_prepare_is_discardable(shared_backend: bool) -> bool {
 
 impl RemapPlan {
     fn supports_unlocked_prepare(&self, request: MremapRequest) -> bool {
-        if request.fixed {
+        if request.shape.is_fixed() {
             return false;
         }
         let segments = match self {
@@ -893,7 +806,7 @@ impl RemapPlan {
                     | Self::Move {
                         source_segments,
                         ..
-                    } if request.new_size > request.old_size
+                    } if request.shape.new_size() > request.shape.old_size()
                         && !growth_prepare_is_discardable(matches!(
                             source_segments[0].backend,
                             Backend::Shared(_)
@@ -908,15 +821,16 @@ fn build_remap_plan(
     has_ipc_lock: bool,
     request: MremapRequest,
 ) -> AxResult<(MremapRequest, RemapPlan)> {
-    if request.old_size == 0 {
-        if !request.may_move {
+    if request.shape.old_size() == 0 {
+        if !request.shape.may_move() {
             return Err(AxError::InvalidInput);
         }
 
         let source_page_size = check_initial_remap_source(aspace, request.addr)?;
-        let request = normalize_remap_request_geometry(request, source_page_size)?;
-        probe_fixed_destination_seal(aspace, request, source_page_size as usize)?;
-        let source_segments = collect_remap_segments(aspace, request.addr, request.new_size)?;
+        let request = request.with_source_page_size(source_page_size)?;
+        check_fixed_remap_destination(aspace, request, MremapFixedStage::SealProbe)?;
+        let source_segments =
+            collect_remap_segments(aspace, request.addr, request.shape.new_size())?;
         if !source_segments
             .iter()
             .all(|segment| segment.backend.is_shareable())
@@ -925,29 +839,24 @@ fn build_remap_plan(
         }
         check_mremap_address_space_limit(proc_data, aspace, request)?;
         let page_size = source_segments[0].backend.page_size();
-        let destination = if request.fixed {
+        let destination = if request.shape.is_fixed() {
             if !request.new_addr.is_aligned(page_size) {
                 return Err(AxError::InvalidInput);
             }
-            validate_fixed_remap_dst(
-                aspace,
-                request.addr,
-                request.new_size,
-                request.new_addr,
-                request.new_size,
-            )?;
+            check_fixed_remap_destination(aspace, request, MremapFixedStage::Relocation)?;
             request.new_addr
         } else {
             automatic_remap_destination(
                 aspace,
                 request.addr,
-                request.new_size,
+                request.shape.new_size(),
                 page_size as usize,
                 &source_segments,
             )?
         };
 
-        let duplicated_locked = aspace.locked_bytes_in_range(request.addr, request.new_size);
+        let duplicated_locked =
+            aspace.locked_bytes_in_range(request.addr, request.shape.new_size());
         if duplicated_locked != 0 {
             check_mremap_locked_growth_limit(proc_data, has_ipc_lock, aspace, duplicated_locked)?;
         }
@@ -964,14 +873,16 @@ fn build_remap_plan(
     }
 
     let source_page_size = check_initial_remap_source(aspace, request.addr)?;
-    let request = normalize_remap_request_geometry(request, source_page_size)?;
-    probe_fixed_destination_seal(aspace, request, source_page_size as usize)?;
-    let source_segments = collect_remap_segments(aspace, request.addr, request.old_size)?;
+    let request = request.with_source_page_size(source_page_size)?;
+    check_fixed_remap_destination(aspace, request, MremapFixedStage::SealProbe)?;
+    let source_segments = collect_remap_segments(aspace, request.addr, request.shape.old_size())?;
     let page_size = source_segments[0].backend.page_size();
-    if !page_size.is_aligned(request.old_size) || !page_size.is_aligned(request.new_size) {
+    if !page_size.is_aligned(request.shape.old_size())
+        || !page_size.is_aligned(request.shape.new_size())
+    {
         return Err(AxError::InvalidInput);
     }
-    if request.fixed && !request.new_addr.is_aligned(page_size) {
+    if request.shape.is_fixed() && !request.new_addr.is_aligned(page_size) {
         return Err(AxError::InvalidInput);
     }
     check_mremap_address_space_limit(proc_data, aspace, request)?;
@@ -981,35 +892,25 @@ fn build_remap_plan(
     // with the same backend snapshot.  This is intentionally after source
     // collection: Linux still validates the original VMA before choosing an
     // automatic destination.
-    if request.dont_unmap {
+    if request.shape.dont_unmap() {
         if source_segments
             .iter()
             .any(|segment| !supports_dontunmap(&segment.backend))
         {
             return Err(AxError::InvalidInput);
         }
-        let destination = if request.fixed {
-            validate_fixed_remap_dst(
-                aspace,
-                request.addr,
-                request.old_size,
-                request.new_addr,
-                request.new_size,
-            )?;
+        let destination = if request.shape.is_fixed() {
+            check_fixed_remap_destination(aspace, request, MremapFixedStage::Relocation)?;
             request.new_addr
         } else {
             automatic_remap_destination(
                 aspace,
                 request.addr,
-                request.new_size,
+                request.shape.new_size(),
                 page_size as usize,
                 &source_segments,
             )?
         };
-        let duplicated_locked = aspace.locked_bytes_in_range(request.addr, request.old_size);
-        if duplicated_locked != 0 && !request.dont_unmap {
-            check_mremap_locked_growth_limit(proc_data, has_ipc_lock, aspace, duplicated_locked)?;
-        }
         let sysv_sources =
             collect_sysv_duplicate_sources(aspace, &source_segments, request.addr, destination)?;
         return Ok((
@@ -1022,25 +923,28 @@ fn build_remap_plan(
         ));
     }
 
-    if !request.fixed && request.new_size == request.old_size {
+    if !request.shape.is_fixed() && request.shape.new_size() == request.shape.old_size() {
         return Ok((request, RemapPlan::Return(request.addr)));
     }
-    if !request.fixed && request.new_size < request.old_size {
+    if !request.shape.is_fixed() && request.shape.new_size() < request.shape.old_size() {
         return Ok((
             request,
             RemapPlan::Shrink {
-                start: request.addr + request.new_size,
-                size: request.old_size - request.new_size,
+                start: request.addr + request.shape.new_size(),
+                size: request.shape.old_size() - request.shape.new_size(),
             },
         ));
     }
 
-    let grow = request.new_size.saturating_sub(request.old_size);
-    let grow_locked = request.new_size > request.old_size
-        && aspace.range_is_fully_locked(request.addr, request.old_size);
-    let after = request.addr + request.old_size;
-    if !request.fixed
-        && request.new_size > request.old_size
+    let grow = request
+        .shape
+        .new_size()
+        .saturating_sub(request.shape.old_size());
+    let grow_locked = request.shape.new_size() > request.shape.old_size()
+        && aspace.range_is_fully_locked(request.addr, request.shape.old_size());
+    let after = request.addr + request.shape.old_size();
+    if !request.shape.is_fixed()
+        && request.shape.new_size() > request.shape.old_size()
         && range_is_free_avoiding_shadow_stack_guards(aspace, after, grow, page_size as usize)
     {
         if grow_locked {
@@ -1049,24 +953,18 @@ fn build_remap_plan(
         return Ok((request, RemapPlan::GrowInPlace { source_segments }));
     }
 
-    if !request.may_move {
+    if !request.shape.may_move() {
         return Err(AxError::NoMemory);
     }
 
-    let destination = if request.fixed {
-        validate_fixed_remap_dst(
-            aspace,
-            request.addr,
-            request.old_size,
-            request.new_addr,
-            request.new_size,
-        )?;
+    let destination = if request.shape.is_fixed() {
+        check_fixed_remap_destination(aspace, request, MremapFixedStage::Relocation)?;
         request.new_addr
     } else {
         automatic_remap_destination(
             aspace,
             request.addr,
-            request.new_size,
+            request.shape.new_size(),
             page_size as usize,
             &source_segments,
         )?
@@ -1115,9 +1013,12 @@ fn executable_growth_tail(
     destination: VirtAddr,
     primary_flags: MappingFlags,
 ) -> Option<ExecutableGrowthTail> {
-    let size = request.new_size.checked_sub(request.old_size)?;
+    let size = request
+        .shape
+        .new_size()
+        .checked_sub(request.shape.old_size())?;
     (size != 0 && primary_flags.contains(MappingFlags::EXECUTE)).then_some(ExecutableGrowthTail {
-        start: destination + request.old_size,
+        start: destination + request.shape.old_size(),
         size,
         flags: primary_flags,
     })
@@ -1154,7 +1055,7 @@ fn prepare_remap_plan(
     aspace_handle: &Arc<axsync::Mutex<AddrSpace>>,
     proc_data: &ProcessData,
 ) -> AxResult<PreparedRemapPlan> {
-    debug_assert!(!request.fixed);
+    debug_assert!(!request.shape.is_fixed());
     match plan {
         RemapPlan::Duplicate {
             source_segments,
@@ -1164,9 +1065,9 @@ fn prepare_remap_plan(
             let mut destination_segments = prepare_relocated_segments(
                 aspace_handle,
                 request.addr,
-                request.new_size,
+                request.shape.new_size(),
                 destination,
-                request.new_size,
+                request.shape.new_size(),
                 &source_segments,
                 false,
             )?;
@@ -1193,7 +1094,7 @@ fn prepare_remap_plan(
             let primary = source_segments.first().ok_or(AxError::BadState)?;
             primary
                 .backend
-                .ensure_range_covered(request.addr, request.new_size)?;
+                .ensure_range_covered(request.addr, request.shape.new_size())?;
             let tail_backend =
                 primary
                     .backend
@@ -1207,20 +1108,23 @@ fn prepare_remap_plan(
             source_segments,
             destination,
         } => {
-            let preserve_size = request.old_size.min(request.new_size);
+            let preserve_size = request.shape.old_size().min(request.shape.new_size());
             let moved_segments = prefix_segments(&source_segments, preserve_size)?;
-            let grow = request.new_size.saturating_sub(request.old_size);
+            let grow = request
+                .shape
+                .new_size()
+                .saturating_sub(request.shape.old_size());
             if grow != 0 {
                 source_segments[0]
                     .backend
-                    .ensure_range_covered(request.addr, request.new_size)?;
+                    .ensure_range_covered(request.addr, request.shape.new_size())?;
             }
             let destination_segments = prepare_relocated_segments(
                 aspace_handle,
                 request.addr,
-                request.old_size,
+                request.shape.old_size(),
                 destination,
-                request.new_size,
+                request.shape.new_size(),
                 &moved_segments,
                 true,
             )?;
@@ -1246,7 +1150,7 @@ fn prepare_remap_plan(
 
 impl PreparedRemapPlan {
     fn revalidate(&self, aspace: &AddrSpace, request: MremapRequest) -> bool {
-        debug_assert!(!request.fixed);
+        debug_assert!(!request.shape.is_fixed());
         match self {
             Self::Duplicate {
                 source_segments,
@@ -1254,12 +1158,16 @@ impl PreparedRemapPlan {
                 sysv_sources,
                 ..
             } => {
-                remap_segments_match(aspace, request.addr, request.new_size, source_segments)
-                    && sysv_duplicate_sources_match(aspace, sysv_sources)
+                remap_segments_match(
+                    aspace,
+                    request.addr,
+                    request.shape.new_size(),
+                    source_segments,
+                ) && sysv_duplicate_sources_match(aspace, sysv_sources)
                     && remap_destination_is_free(
                         aspace,
                         *destination,
-                        request.new_size,
+                        request.shape.new_size(),
                         source_segments[0].backend.page_size() as usize,
                         source_segments,
                     )
@@ -1267,28 +1175,39 @@ impl PreparedRemapPlan {
             Self::GrowInPlace {
                 source_segments, ..
             } => {
-                let grow = request.new_size.saturating_sub(request.old_size);
-                remap_segments_match(aspace, request.addr, request.old_size, source_segments)
-                    && range_is_free_avoiding_shadow_stack_guards(
-                        aspace,
-                        request.addr + request.old_size,
-                        grow,
-                        source_segments[0].backend.page_size() as usize,
-                    )
+                let grow = request
+                    .shape
+                    .new_size()
+                    .saturating_sub(request.shape.old_size());
+                remap_segments_match(
+                    aspace,
+                    request.addr,
+                    request.shape.old_size(),
+                    source_segments,
+                ) && range_is_free_avoiding_shadow_stack_guards(
+                    aspace,
+                    request.addr + request.shape.old_size(),
+                    grow,
+                    source_segments[0].backend.page_size() as usize,
+                )
             }
             Self::Move {
                 source_segments,
                 destination,
                 ..
             } => {
-                remap_segments_match(aspace, request.addr, request.old_size, source_segments)
-                    && remap_destination_is_free(
-                        aspace,
-                        *destination,
-                        request.new_size,
-                        source_segments[0].backend.page_size() as usize,
-                        source_segments,
-                    )
+                remap_segments_match(
+                    aspace,
+                    request.addr,
+                    request.shape.old_size(),
+                    source_segments,
+                ) && remap_destination_is_free(
+                    aspace,
+                    *destination,
+                    request.shape.new_size(),
+                    source_segments[0].backend.page_size() as usize,
+                    source_segments,
+                )
             }
         }
     }
@@ -1301,7 +1220,7 @@ fn commit_prepared_remap(
     request: MremapRequest,
     prepared: PreparedRemapPlan,
 ) -> LockExternalUffdOutcome<isize, AxError> {
-    debug_assert!(!request.fixed);
+    debug_assert!(!request.shape.is_fixed());
     #[cfg(target_arch = "x86_64")]
     let cet_duplicate = matches!(&prepared, PreparedRemapPlan::Duplicate { .. });
     let mut sidecars = match &prepared {
@@ -1311,10 +1230,10 @@ fn commit_prepared_remap(
         {
             Some(aspace.prepare_remap_madvise_sidecars(
                 request.addr,
-                effective_source_size(request),
+                request.shape.source_size(),
                 *destination,
-                request.new_size,
-                request.dont_unmap,
+                request.shape.new_size(),
+                request.shape.dont_unmap(),
             ))
         }
         _ => None,
@@ -1325,7 +1244,7 @@ fn commit_prepared_remap(
         #[cfg(target_arch = "x86_64")]
         aspace.prepare_cet_default_shadow_stacks_for_mremap(
             request.addr,
-            effective_source_size(request),
+            request.shape.source_size(),
             cet_duplicate,
         )?;
         match prepared {
@@ -1337,8 +1256,8 @@ fn commit_prepared_remap(
                 ..
             } => {
                 let duplicated_locked =
-                    aspace.locked_bytes_in_range(request.addr, request.new_size);
-                if duplicated_locked != 0 && !request.dont_unmap {
+                    aspace.locked_bytes_in_range(request.addr, request.shape.new_size());
+                if duplicated_locked != 0 && !request.shape.dont_unmap() {
                     check_mremap_locked_growth_limit(
                         proc_data,
                         has_ipc_lock,
@@ -1346,7 +1265,7 @@ fn commit_prepared_remap(
                         duplicated_locked,
                     )?;
                 }
-                let mut source_pte_retirements = if request.dont_unmap {
+                let mut source_pte_retirements = if request.shape.dont_unmap() {
                     Some(prepare_dontunmap_source_pte_retirements(
                         aspace,
                         &source_segments,
@@ -1357,9 +1276,9 @@ fn commit_prepared_remap(
                 let staged_fragments = destination_segments.len();
                 let duplicate = aspace.duplicate_mapping_into_empty_transaction(
                     request.addr,
-                    request.new_size,
+                    request.shape.new_size(),
                     destination,
-                    request.new_size,
+                    request.shape.new_size(),
                     staged_fragments,
                     move |aspace, destination_lineage| {
                         map_prepared_relocated_segments(
@@ -1379,17 +1298,17 @@ fn commit_prepared_remap(
                     rollback_dontunmap_destination(
                         aspace,
                         destination,
-                        request.new_size,
+                        request.shape.new_size(),
                         &mut wake,
                     )?;
                     return Err(error);
                 }
                 commit_sysv_duplicate_admissions(&mut sysv_admissions);
-                if request.dont_unmap {
+                if request.shape.dont_unmap() {
                     // Linux transfers VM_LOCKED/VM_LOCKONFAULT ownership to
                     // the new VMA and clears it from the retained source, so
                     // DONTUNMAP does not double RLIMIT_MEMLOCK accounting.
-                    aspace.clear_locked_range(request.addr, request.new_size);
+                    aspace.clear_locked_range(request.addr, request.shape.new_size());
                 }
                 Ok(destination.as_usize() as isize)
             }
@@ -1397,14 +1316,15 @@ fn commit_prepared_remap(
                 source_segments,
                 tail_backend,
             } => {
-                let grow = request.new_size - request.old_size;
+                let grow = request.shape.new_size() - request.shape.old_size();
                 let primary = &source_segments[0];
-                let grow_locked = aspace.range_is_fully_locked(request.addr, request.old_size);
+                let grow_locked =
+                    aspace.range_is_fully_locked(request.addr, request.shape.old_size());
                 if grow_locked {
                     check_mremap_locked_growth_limit(proc_data, has_ipc_lock, aspace, grow)?;
                 }
                 accept_published_lineage_growth(aspace.extend_mapping_tail_with_existing_lineage(
-                    request.addr + request.old_size,
+                    request.addr + request.shape.old_size(),
                     grow,
                     staged_growth_tail_flags(primary.flags),
                     grow_locked,
@@ -1420,9 +1340,12 @@ fn commit_prepared_remap(
                 tail_backend,
                 destination,
             } => {
-                let grow = request.new_size.saturating_sub(request.old_size);
-                let grow_locked =
-                    grow != 0 && aspace.range_is_fully_locked(request.addr, request.old_size);
+                let grow = request
+                    .shape
+                    .new_size()
+                    .saturating_sub(request.shape.old_size());
+                let grow_locked = grow != 0
+                    && aspace.range_is_fully_locked(request.addr, request.shape.old_size());
                 if grow_locked {
                     check_mremap_locked_growth_limit(proc_data, has_ipc_lock, aspace, grow)?;
                 }
@@ -1433,9 +1356,9 @@ fn commit_prepared_remap(
                     .ok_or(AxError::NoMemory)?;
                 let moved = aspace.move_mapping_into_empty_transaction(
                     request.addr,
-                    request.old_size,
+                    request.shape.old_size(),
                     destination,
-                    request.new_size,
+                    request.shape.new_size(),
                     staged_fragments,
                     move |aspace, destination_lineage| {
                         map_prepared_relocated_segments(
@@ -1445,7 +1368,7 @@ fn commit_prepared_remap(
                         )?;
                         if let Some(tail_backend) = tail_backend {
                             aspace.stage_mapping_fragment(
-                                destination + request.old_size,
+                                destination + request.shape.old_size(),
                                 grow,
                                 staged_growth_tail_flags(primary_flags),
                                 grow_locked,
@@ -1461,8 +1384,8 @@ fn commit_prepared_remap(
                 wake.merge(transaction_wake);
                 moved?;
 
-                proc_data.clear_mempolicy_range(request.addr.as_usize(), request.old_size);
-                proc_data.clear_mempolicy_range(destination.as_usize(), request.new_size);
+                proc_data.clear_mempolicy_range(request.addr.as_usize(), request.shape.old_size());
+                proc_data.clear_mempolicy_range(destination.as_usize(), request.shape.new_size());
                 Ok(destination.as_usize() as isize)
             }
         }
@@ -1482,8 +1405,8 @@ fn commit_prepared_remap(
         #[cfg(target_arch = "x86_64")]
         aspace.rebase_cet_default_shadow_stacks_after_mremap(
             request.addr,
-            effective_source_size(request),
-            request.new_size,
+            request.shape.source_size(),
+            request.shape.new_size(),
             destination,
             cet_duplicate,
         );
@@ -1509,29 +1432,35 @@ fn commit_locked_remap(
         {
             Some(aspace.prepare_remap_madvise_sidecars(
                 request.addr,
-                effective_source_size(request),
+                request.shape.source_size(),
                 *destination,
-                request.new_size,
-                request.dont_unmap,
+                request.shape.new_size(),
+                request.shape.dont_unmap(),
             ))
         }
         _ => None,
     };
     let mut wake = DeferredUffdWake::empty();
     let outcome = (|| {
-        if request.fixed && request.dont_unmap {
-            // Linux mremap_to() performs this destination munmap before its
-            // full-source may_expand_vm() check.  Keep that intentionally
-            // destructive ordering: ENOMEM or a later copy failure leaves
-            // the old destination absent while the source remains intact.
-            wake.merge(aspace.unmap(request.new_addr, request.new_size)?);
-            proc_data.clear_mempolicy_range(request.new_addr.as_usize(), request.new_size);
+        match request.shape.address_space_charge() {
+            MremapAddressSpaceCharge::AfterFixedDestinationUnmap(added) => {
+                // Linux mremap_to() performs this destination munmap before
+                // may_expand_vm(). A later failure leaves the old destination
+                // absent, while the source remains intact.
+                wake.merge(aspace.unmap(request.new_addr, added)?);
+                proc_data.clear_mempolicy_range(request.new_addr.as_usize(), added);
+                let released = aspace.mapped_bytes_in_range(request.new_addr, added)?;
+                check_rlimit_as_replacement(proc_data, aspace, released, added)?;
+            }
+            MremapAddressSpaceCharge::Growth(0) => {}
+            MremapAddressSpaceCharge::Growth(growth) => {
+                check_rlimit_as_growth(proc_data, aspace, growth)?;
+            }
         }
-        check_mremap_commit_address_space_limit(proc_data, aspace, request)?;
         #[cfg(target_arch = "x86_64")]
         aspace.prepare_cet_default_shadow_stacks_for_mremap(
             request.addr,
-            effective_source_size(request),
+            request.shape.source_size(),
             cet_duplicate,
         )?;
         match plan {
@@ -1547,8 +1476,8 @@ fn commit_locked_remap(
                 ..
             } => {
                 let duplicated_locked =
-                    aspace.locked_bytes_in_range(request.addr, request.new_size);
-                if duplicated_locked != 0 && !request.dont_unmap {
+                    aspace.locked_bytes_in_range(request.addr, request.shape.new_size());
+                if duplicated_locked != 0 && !request.shape.dont_unmap() {
                     check_mremap_locked_growth_limit(
                         proc_data,
                         has_ipc_lock,
@@ -1556,7 +1485,7 @@ fn commit_locked_remap(
                         duplicated_locked,
                     )?;
                 }
-                let mut source_pte_retirements = if request.dont_unmap {
+                let mut source_pte_retirements = if request.shape.dont_unmap() {
                     Some(prepare_dontunmap_source_pte_retirements(
                         aspace,
                         &source_segments,
@@ -1565,22 +1494,22 @@ fn commit_locked_remap(
                     None
                 };
                 let staged_fragments = source_segments.len();
-                let duplicate = if request.fixed && !request.dont_unmap {
+                let duplicate = if request.shape.is_fixed() && !request.shape.dont_unmap() {
                     aspace
                         .replace_and_duplicate_mapping_transaction(
                             request.addr,
-                            request.new_size,
+                            request.shape.new_size(),
                             destination,
-                            request.new_size,
+                            request.shape.new_size(),
                             staged_fragments,
                             |aspace, destination_lineage| {
                                 map_locked_relocated_segments(
                                     aspace,
                                     aspace_handle,
                                     request.addr,
-                                    request.new_size,
+                                    request.shape.new_size(),
                                     destination,
-                                    request.new_size,
+                                    request.shape.new_size(),
                                     &source_segments,
                                     destination_lineage,
                                     false,
@@ -1592,7 +1521,7 @@ fn commit_locked_remap(
                             if error.mapping_changed() {
                                 proc_data.clear_mempolicy_range(
                                     destination.as_usize(),
-                                    request.new_size,
+                                    request.shape.new_size(),
                                 );
                             }
                             error.into_error()
@@ -1600,18 +1529,18 @@ fn commit_locked_remap(
                 } else {
                     aspace.duplicate_mapping_into_empty_transaction(
                         request.addr,
-                        request.new_size,
+                        request.shape.new_size(),
                         destination,
-                        request.new_size,
+                        request.shape.new_size(),
                         staged_fragments,
                         |aspace, destination_lineage| {
                             map_locked_relocated_segments(
                                 aspace,
                                 aspace_handle,
                                 request.addr,
-                                request.new_size,
+                                request.shape.new_size(),
                                 destination,
-                                request.new_size,
+                                request.shape.new_size(),
                                 &source_segments,
                                 destination_lineage,
                                 false,
@@ -1630,36 +1559,38 @@ fn commit_locked_remap(
                     rollback_dontunmap_destination(
                         aspace,
                         destination,
-                        request.new_size,
+                        request.shape.new_size(),
                         &mut wake,
                     )?;
                     return Err(error);
                 }
                 commit_sysv_duplicate_admissions(sysv_admissions);
-                if request.dont_unmap {
-                    aspace.clear_locked_range(request.addr, request.new_size);
+                if request.shape.dont_unmap() {
+                    aspace.clear_locked_range(request.addr, request.shape.new_size());
                 }
-                if request.fixed {
-                    proc_data.clear_mempolicy_range(destination.as_usize(), request.new_size);
+                if request.shape.is_fixed() {
+                    proc_data
+                        .clear_mempolicy_range(destination.as_usize(), request.shape.new_size());
                 }
                 Ok(destination.as_usize() as isize)
             }
             RemapPlan::GrowInPlace { source_segments } => {
-                let grow = request.new_size - request.old_size;
+                let grow = request.shape.new_size() - request.shape.old_size();
                 let primary = &source_segments[0];
-                let grow_locked = aspace.range_is_fully_locked(request.addr, request.old_size);
+                let grow_locked =
+                    aspace.range_is_fully_locked(request.addr, request.shape.old_size());
                 if grow_locked {
                     check_mremap_locked_growth_limit(proc_data, has_ipc_lock, aspace, grow)?;
                 }
                 primary
                     .backend
-                    .ensure_range_covered(request.addr, request.new_size)?;
+                    .ensure_range_covered(request.addr, request.shape.new_size())?;
                 let tail_backend =
                     primary
                         .backend
                         .relocate(request.addr, request.addr, aspace_handle)?;
                 accept_published_lineage_growth(aspace.extend_mapping_tail_with_existing_lineage(
-                    request.addr + request.old_size,
+                    request.addr + request.shape.old_size(),
                     grow,
                     staged_growth_tail_flags(primary.flags),
                     grow_locked,
@@ -1673,40 +1604,43 @@ fn commit_locked_remap(
                 source_segments,
                 destination,
             } => {
-                let preserve_size = request.old_size.min(request.new_size);
+                let preserve_size = request.shape.old_size().min(request.shape.new_size());
                 let moved_segments = prefix_segments(&source_segments, preserve_size)?;
-                let grow = request.new_size.saturating_sub(request.old_size);
+                let grow = request
+                    .shape
+                    .new_size()
+                    .saturating_sub(request.shape.old_size());
                 let primary = &source_segments[0];
-                let grow_locked =
-                    grow != 0 && aspace.range_is_fully_locked(request.addr, request.old_size);
+                let grow_locked = grow != 0
+                    && aspace.range_is_fully_locked(request.addr, request.shape.old_size());
                 if grow_locked {
                     check_mremap_locked_growth_limit(proc_data, has_ipc_lock, aspace, grow)?;
                 }
                 if grow != 0 {
                     primary
                         .backend
-                        .ensure_range_covered(request.addr, request.new_size)?;
+                        .ensure_range_covered(request.addr, request.shape.new_size())?;
                 }
                 let staged_fragments = moved_segments
                     .len()
                     .checked_add(usize::from(grow != 0))
                     .ok_or(AxError::NoMemory)?;
-                let moved = if request.fixed {
+                let moved = if request.shape.is_fixed() {
                     aspace
                         .replace_and_move_mapping_transaction(
                             request.addr,
-                            request.old_size,
+                            request.shape.old_size(),
                             destination,
-                            request.new_size,
+                            request.shape.new_size(),
                             staged_fragments,
                             |aspace, destination_lineage| {
                                 map_locked_relocated_segments(
                                     aspace,
                                     aspace_handle,
                                     request.addr,
-                                    request.old_size,
+                                    request.shape.old_size(),
                                     destination,
-                                    request.new_size,
+                                    request.shape.new_size(),
                                     &moved_segments,
                                     destination_lineage,
                                     true,
@@ -1719,7 +1653,7 @@ fn commit_locked_remap(
                                         aspace_handle,
                                     )?;
                                     aspace.stage_mapping_fragment(
-                                        destination + request.old_size,
+                                        destination + request.shape.old_size(),
                                         grow,
                                         staged_growth_tail_flags(primary.flags),
                                         grow_locked,
@@ -1735,7 +1669,7 @@ fn commit_locked_remap(
                             if error.mapping_changed() {
                                 proc_data.clear_mempolicy_range(
                                     destination.as_usize(),
-                                    request.new_size,
+                                    request.shape.new_size(),
                                 );
                             }
                             error.into_error()
@@ -1743,18 +1677,18 @@ fn commit_locked_remap(
                 } else {
                     aspace.move_mapping_into_empty_transaction(
                         request.addr,
-                        request.old_size,
+                        request.shape.old_size(),
                         destination,
-                        request.new_size,
+                        request.shape.new_size(),
                         staged_fragments,
                         |aspace, destination_lineage| {
                             map_locked_relocated_segments(
                                 aspace,
                                 aspace_handle,
                                 request.addr,
-                                request.old_size,
+                                request.shape.old_size(),
                                 destination,
-                                request.new_size,
+                                request.shape.new_size(),
                                 &moved_segments,
                                 destination_lineage,
                                 true,
@@ -1767,7 +1701,7 @@ fn commit_locked_remap(
                                     aspace_handle,
                                 )?;
                                 aspace.stage_mapping_fragment(
-                                    destination + request.old_size,
+                                    destination + request.shape.old_size(),
                                     grow,
                                     staged_growth_tail_flags(primary.flags),
                                     grow_locked,
@@ -1783,8 +1717,8 @@ fn commit_locked_remap(
                 let (moved, transaction_wake) = moved.into_parts();
                 wake.merge(transaction_wake);
                 moved?;
-                proc_data.clear_mempolicy_range(request.addr.as_usize(), request.old_size);
-                proc_data.clear_mempolicy_range(destination.as_usize(), request.new_size);
+                proc_data.clear_mempolicy_range(request.addr.as_usize(), request.shape.old_size());
+                proc_data.clear_mempolicy_range(destination.as_usize(), request.shape.new_size());
                 Ok(destination.as_usize() as isize)
             }
         }
@@ -1797,18 +1731,21 @@ fn commit_locked_remap(
             );
         }
         #[cfg(target_arch = "x86_64")]
-        if request.fixed {
+        if request.shape.is_fixed() {
             // MREMAP_FIXED destroys the old destination through an internal
             // remap transaction rather than AddrSpace::unmap. Remove those
             // owners before publishing any relocated/duplicated source
             // extents at the same addresses.
-            aspace.remove_cet_default_shadow_stack_extents_for_unmap(destination, request.new_size);
+            aspace.remove_cet_default_shadow_stack_extents_for_unmap(
+                destination,
+                request.shape.new_size(),
+            );
         }
         #[cfg(target_arch = "x86_64")]
         aspace.rebase_cet_default_shadow_stacks_after_mremap(
             request.addr,
-            effective_source_size(request),
-            request.new_size,
+            request.shape.source_size(),
+            request.shape.new_size(),
             destination,
             cet_duplicate,
         );
@@ -1829,28 +1766,32 @@ fn try_optimistic_mremap(
     request: MremapRequest,
 ) -> AxResult<OptimisticRemapOutcome> {
     let aspace_handle = proc_data.aspace();
-    let source_size = if request.old_size == 0 {
-        request.new_size
-    } else {
-        request.old_size
-    };
+    let source_size = request.shape.source_size();
     {
         let aspace = aspace_handle.lock();
         aspace.reject_special_mapping_mutation(request.addr, source_size)?;
-        if request.fixed {
-            aspace.reject_special_mapping_overlap(request.new_addr, request.new_size)?;
+        if request.shape.is_fixed() {
+            aspace.reject_special_mapping_overlap(request.new_addr, request.shape.new_size())?;
         }
         crate::uprobe::invalidate_xol_range_locked(&aspace, request.addr, source_size);
-        if request.fixed {
-            crate::uprobe::invalidate_xol_range_locked(&aspace, request.new_addr, request.new_size);
+        if request.shape.is_fixed() {
+            crate::uprobe::invalidate_xol_range_locked(
+                &aspace,
+                request.new_addr,
+                request.shape.new_size(),
+            );
         }
     }
     ensure_4k_granularity_across_aliases(&aspace_handle, request.addr, source_size)?;
-    if request.fixed {
+    if request.shape.is_fixed() {
         // MREMAP_FIXED replaces the destination through AddrSpace's ordinary
         // single-mm unmap transaction.  Demote a shared compound destination
         // across every alias before entering that path.
-        ensure_4k_granularity_across_aliases(&aspace_handle, request.new_addr, request.new_size)?;
+        ensure_4k_granularity_across_aliases(
+            &aspace_handle,
+            request.new_addr,
+            request.shape.new_size(),
+        )?;
     }
     let mut aspace = aspace_handle.lock();
     if !proc_data.image_matches(&aspace_handle) {
@@ -1859,14 +1800,18 @@ fn try_optimistic_mremap(
     // Revalidate after the lock-external alias-demotion phase. A concurrent
     // #BP may have allocated a fresh XOL special VMA in either range.
     aspace.reject_special_mapping_mutation(request.addr, source_size)?;
-    if request.fixed {
-        aspace.reject_special_mapping_overlap(request.new_addr, request.new_size)?;
+    if request.shape.is_fixed() {
+        aspace.reject_special_mapping_overlap(request.new_addr, request.shape.new_size())?;
     }
     // A remap may relocate, duplicate, shrink, or replace either range. Kill
     // any XOL identity before planner-side 4KiB demotion or VMA mutation.
     crate::uprobe::invalidate_xol_range_locked(&aspace, request.addr, source_size);
-    if request.fixed {
-        crate::uprobe::invalidate_xol_range_locked(&aspace, request.new_addr, request.new_size);
+    if request.shape.is_fixed() {
+        crate::uprobe::invalidate_xol_range_locked(
+            &aspace,
+            request.new_addr,
+            request.shape.new_size(),
+        );
     }
     // A source range may start or end inside a promoted private-COW PMD.
     // mremap's move/duplicate machinery is VMA/page granular, so restore PTE
@@ -1883,8 +1828,8 @@ fn try_optimistic_mremap(
             #[cfg(target_arch = "x86_64")]
             aspace.rebase_cet_default_shadow_stacks_after_mremap(
                 request.addr,
-                request.old_size,
-                request.new_size,
+                request.shape.old_size(),
+                request.shape.new_size(),
                 request.addr,
                 false,
             );
@@ -1911,8 +1856,8 @@ fn try_optimistic_mremap(
     // `prepare_remap_plan` is lock-external. Recheck special VMA identity at
     // the final commit edge so a concurrent uprobe cannot be relocated.
     aspace.reject_special_mapping_mutation(request.addr, source_size)?;
-    if request.fixed {
-        aspace.reject_special_mapping_overlap(request.new_addr, request.new_size)?;
+    if request.shape.is_fixed() {
+        aspace.reject_special_mapping_overlap(request.new_addr, request.shape.new_size())?;
     }
     let transfer = match &prepared {
         PreparedRemapPlan::Duplicate { destination, .. } => Some((
@@ -1923,7 +1868,7 @@ fn try_optimistic_mremap(
                 request.addr,
                 source_size,
                 *destination,
-                request.new_size,
+                request.shape.new_size(),
             )?,
         )),
         PreparedRemapPlan::Move { destination, .. } => Some((
@@ -1934,7 +1879,7 @@ fn try_optimistic_mremap(
                 request.addr,
                 source_size,
                 *destination,
-                request.new_size,
+                request.shape.new_size(),
             )?,
         )),
         PreparedRemapPlan::GrowInPlace { .. } => None,
@@ -1960,7 +1905,7 @@ fn try_optimistic_mremap(
             request.addr,
             source_size,
             destination,
-            request.new_size,
+            request.shape.new_size(),
             duplicate,
             commit_succeeded,
         );
@@ -1993,32 +1938,29 @@ fn run_locked_mremap(
 ) -> AxResult<isize> {
     loop {
         let aspace_handle = proc_data.aspace();
-        let source_size = if request.old_size == 0 {
-            request.new_size
-        } else {
-            request.old_size
-        };
+        let source_size = request.shape.source_size();
         {
             let aspace = aspace_handle.lock();
             aspace.reject_special_mapping_mutation(request.addr, source_size)?;
-            if request.fixed {
-                aspace.reject_special_mapping_overlap(request.new_addr, request.new_size)?;
+            if request.shape.is_fixed() {
+                aspace
+                    .reject_special_mapping_overlap(request.new_addr, request.shape.new_size())?;
             }
             crate::uprobe::invalidate_xol_range_locked(&aspace, request.addr, source_size);
-            if request.fixed {
+            if request.shape.is_fixed() {
                 crate::uprobe::invalidate_xol_range_locked(
                     &aspace,
                     request.new_addr,
-                    request.new_size,
+                    request.shape.new_size(),
                 );
             }
         }
         ensure_4k_granularity_across_aliases(&aspace_handle, request.addr, source_size)?;
-        if request.fixed {
+        if request.shape.is_fixed() {
             ensure_4k_granularity_across_aliases(
                 &aspace_handle,
                 request.new_addr,
-                request.new_size,
+                request.shape.new_size(),
             )?;
         }
         let mut aspace = aspace_handle.lock();
@@ -2029,12 +1971,16 @@ fn run_locked_mremap(
         // newly installed XOL VMA while this final destructive transaction is
         // still exclusively owned.
         aspace.reject_special_mapping_mutation(request.addr, source_size)?;
-        if request.fixed {
-            aspace.reject_special_mapping_overlap(request.new_addr, request.new_size)?;
+        if request.shape.is_fixed() {
+            aspace.reject_special_mapping_overlap(request.new_addr, request.shape.new_size())?;
         }
         crate::uprobe::invalidate_xol_range_locked(&aspace, request.addr, source_size);
-        if request.fixed {
-            crate::uprobe::invalidate_xol_range_locked(&aspace, request.new_addr, request.new_size);
+        if request.shape.is_fixed() {
+            crate::uprobe::invalidate_xol_range_locked(
+                &aspace,
+                request.new_addr,
+                request.shape.new_size(),
+            );
         }
         // The outer planner probe is intentionally lock-external so it can
         // sleep.  Recheck after acquiring the mutation lock: a pageout fence
@@ -2044,9 +1990,13 @@ fn run_locked_mremap(
             .file_eviction_retry_for_range(request.addr, source_size)
             .or_else(|| {
                 request
-                    .fixed
+                    .shape
+                    .is_fixed()
                     .then(|| {
-                        aspace.file_eviction_retry_for_range(request.new_addr, request.new_size)
+                        aspace.file_eviction_retry_for_range(
+                            request.new_addr,
+                            request.shape.new_size(),
+                        )
                     })
                     .flatten()
             });
@@ -2067,8 +2017,8 @@ fn run_locked_mremap(
                 #[cfg(target_arch = "x86_64")]
                 aspace.rebase_cet_default_shadow_stacks_after_mremap(
                     request.addr,
-                    request.old_size,
-                    request.new_size,
+                    request.shape.old_size(),
+                    request.shape.new_size(),
                     request.addr,
                     false,
                 );
@@ -2094,11 +2044,11 @@ fn run_locked_mremap(
             if !proc_data.image_matches(&aspace_handle)
                 || !remap_segments_match(&aspace, request.addr, source_size, source_segments)
                 || !sysv_duplicate_sources_match(&aspace, &sources)
-                || (!request.fixed
+                || (!request.shape.is_fixed()
                     && !remap_destination_is_free(
                         &aspace,
                         *destination,
-                        request.new_size,
+                        request.shape.new_size(),
                         source_segments[0].backend.page_size() as usize,
                         source_segments,
                     ))
@@ -2106,8 +2056,9 @@ fn run_locked_mremap(
                 continue;
             }
             aspace.reject_special_mapping_mutation(request.addr, source_size)?;
-            if request.fixed {
-                aspace.reject_special_mapping_overlap(request.new_addr, request.new_size)?;
+            if request.shape.is_fixed() {
+                aspace
+                    .reject_special_mapping_overlap(request.new_addr, request.shape.new_size())?;
             }
             admissions
         } else {
@@ -2122,7 +2073,7 @@ fn run_locked_mremap(
                     request.addr,
                     source_size,
                     *destination,
-                    request.new_size,
+                    request.shape.new_size(),
                 )?,
             )),
             RemapPlan::Move { destination, .. } => Some((
@@ -2133,7 +2084,7 @@ fn run_locked_mremap(
                     request.addr,
                     source_size,
                     *destination,
-                    request.new_size,
+                    request.shape.new_size(),
                 )?,
             )),
             RemapPlan::Return(_) | RemapPlan::Shrink { .. } | RemapPlan::GrowInPlace { .. } => None,
@@ -2166,7 +2117,7 @@ fn run_locked_mremap(
                 request.addr,
                 source_size,
                 destination,
-                request.new_size,
+                request.shape.new_size(),
                 duplicate,
                 commit_succeeded,
             );
@@ -2193,23 +2144,15 @@ pub(crate) fn remap_user_mapping(
     proc_data: &ProcessData,
     has_ipc_lock: bool,
     addr: VirtAddr,
-    old_size: usize,
-    new_size: usize,
-    may_move: bool,
-    fixed: bool,
-    dont_unmap: bool,
     new_addr: VirtAddr,
+    shape: MremapShape,
 ) -> AxResult<isize> {
     const OPTIMISTIC_RETRIES: usize = 2;
 
     let request = MremapRequest {
         addr,
-        old_size,
-        new_size,
-        may_move,
-        fixed,
-        dont_unmap,
         new_addr,
+        shape,
     };
     // Moving/copying a file VMA can publish aliases in both the source and
     // fixed destination ranges.  Wait outside the mm mutex and restart the
@@ -2220,12 +2163,19 @@ pub(crate) fn remap_user_mapping(
         let retry = {
             let aspace = aspace_handle.lock();
             aspace
-                .file_eviction_retry_for_range(request.addr, request.old_size.max(request.new_size))
+                .file_eviction_retry_for_range(
+                    request.addr,
+                    request.shape.old_size().max(request.shape.new_size()),
+                )
                 .or_else(|| {
                     request
-                        .fixed
+                        .shape
+                        .is_fixed()
                         .then(|| {
-                            aspace.file_eviction_retry_for_range(request.new_addr, request.new_size)
+                            aspace.file_eviction_retry_for_range(
+                                request.new_addr,
+                                request.shape.new_size(),
+                            )
                         })
                         .flatten()
                 })
@@ -2239,7 +2189,7 @@ pub(crate) fn remap_user_mapping(
     // global uprobe registration. Successful paths reconcile while still
     // holding the mm lock, before another thread can execute a moved INT3.
     let _uprobe_topology = crate::uprobe::registration_topology_gate();
-    if fixed {
+    if shape.is_fixed() {
         return run_locked_mremap(proc_data, has_ipc_lock, request);
     }
     for _ in 0..OPTIMISTIC_RETRIES {
@@ -2259,6 +2209,7 @@ pub(crate) fn remap_user_mapping(
 mod tests {
     use axhal::paging::{MappingFlags, PageSize};
     use memory_addr::PAGE_SIZE_4K;
+    use tk_linux_mm::MremapOptions;
 
     use super::*;
 
@@ -2417,16 +2368,40 @@ mod tests {
         };
         let request = MremapRequest {
             addr: VirtAddr::from(0x4000),
-            old_size: PAGE_SIZE_4K,
-            new_size: 2 * PAGE_SIZE_4K,
-            may_move: true,
-            fixed: true,
-            dont_unmap: false,
             new_addr: VirtAddr::from(0),
+            shape: MremapShape::new(
+                MremapOptions::new(true, true, false).unwrap(),
+                PAGE_SIZE_4K,
+                2 * PAGE_SIZE_4K,
+                PAGE_SIZE_4K,
+            )
+            .unwrap(),
         };
         assert!(!grow.supports_unlocked_prepare(request));
         assert!(growth_prepare_is_discardable(false));
         assert!(!growth_prepare_is_discardable(true));
+    }
+
+    #[test]
+    fn huge_initial_vma_requires_huge_aligned_source_address() {
+        let source = VirtAddr::from(0x20_0000);
+        let page_size = PageSize::Size2M;
+        let len = page_size as usize;
+        let mut aspace = AddrSpace::new_empty(source, len).unwrap();
+        aspace
+            .map(
+                source,
+                len,
+                MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE,
+                false,
+                Backend::new_alloc(source, page_size),
+            )
+            .unwrap();
+        assert_eq!(check_initial_remap_source(&aspace, source), Ok(page_size));
+        assert_eq!(
+            check_initial_remap_source(&aspace, source + PAGE_SIZE_4K),
+            Err(AxError::InvalidInput)
+        );
     }
 
     #[test]
@@ -2456,12 +2431,14 @@ mod tests {
 
         let request = MremapRequest {
             addr: source,
-            old_size: PAGE_SIZE_4K * 2,
-            new_size: PAGE_SIZE_4K,
-            may_move: true,
-            fixed: true,
-            dont_unmap: false,
             new_addr: destination,
+            shape: MremapShape::new(
+                MremapOptions::new(true, true, false).unwrap(),
+                PAGE_SIZE_4K * 2,
+                PAGE_SIZE_4K,
+                PAGE_SIZE_4K,
+            )
+            .unwrap(),
         };
 
         // The initial lookup succeeds, but the requested extent crosses the
@@ -2472,99 +2449,12 @@ mod tests {
             Ok(PageSize::Size4K)
         );
         assert_eq!(
-            probe_fixed_destination_seal(&aspace, request, PAGE_SIZE_4K),
+            check_fixed_remap_destination(&aspace, request, MremapFixedStage::SealProbe),
             Err(AxError::OperationNotPermitted)
         );
         assert!(matches!(
-            collect_remap_segments(&aspace, source, request.old_size),
+            collect_remap_segments(&aspace, source, request.shape.old_size()),
             Err(AxError::BadAddress)
         ));
-    }
-
-    #[test]
-    fn fixed_destination_probe_uses_zero_length_old_size_for_overlap() {
-        let request = MremapRequest {
-            addr: VirtAddr::from(0x4000),
-            old_size: 0,
-            new_size: PAGE_SIZE_4K,
-            may_move: true,
-            fixed: true,
-            dont_unmap: false,
-            new_addr: VirtAddr::from(0x4000),
-        };
-
-        assert_eq!(
-            fixed_destination_seal_probe_range(request, PAGE_SIZE_4K).unwrap(),
-            Some((request.new_addr, request.new_size))
-        );
-    }
-
-    #[test]
-    fn fixed_destination_probe_honors_initial_huge_page_alignment() {
-        let request = MremapRequest {
-            addr: VirtAddr::from(0x20_0000),
-            old_size: PageSize::Size2M as usize,
-            new_size: PAGE_SIZE_4K,
-            may_move: true,
-            fixed: true,
-            dont_unmap: false,
-            new_addr: VirtAddr::from(0x6000),
-        };
-
-        assert_eq!(
-            fixed_destination_seal_probe_range(request, PageSize::Size2M as usize),
-            Err(AxError::InvalidInput)
-        );
-    }
-
-    #[test]
-    fn huge_initial_vma_requires_huge_aligned_source_address() {
-        assert!(!source_address_matches_initial_page_size(
-            VirtAddr::from(0x20_1000),
-            PageSize::Size2M
-        ));
-        assert!(source_address_matches_initial_page_size(
-            VirtAddr::from(0x20_0000),
-            PageSize::Size2M
-        ));
-    }
-
-    #[test]
-    fn huge_initial_vma_normalizes_fixed_destination_geometry_before_seal_probe() {
-        let request = MremapRequest {
-            addr: VirtAddr::from(0x20_0000),
-            old_size: PageSize::Size2M as usize,
-            new_size: PAGE_SIZE_4K,
-            may_move: true,
-            fixed: true,
-            dont_unmap: false,
-            new_addr: VirtAddr::from(0x40_0000),
-        };
-        let request = normalize_remap_request_geometry(request, PageSize::Size2M).unwrap();
-
-        assert_eq!(request.new_size, PageSize::Size2M as usize);
-        assert_eq!(
-            fixed_destination_seal_probe_range(request, PageSize::Size2M as usize).unwrap(),
-            Some((request.new_addr, PageSize::Size2M as usize))
-        );
-    }
-
-    #[test]
-    fn huge_initial_vma_normalization_catches_fixed_overlap() {
-        let request = MremapRequest {
-            addr: VirtAddr::from(0x20_1000),
-            old_size: PageSize::Size2M as usize - PAGE_SIZE_4K,
-            new_size: PAGE_SIZE_4K,
-            may_move: true,
-            fixed: true,
-            dont_unmap: false,
-            new_addr: VirtAddr::from(0x40_0000),
-        };
-        let request = normalize_remap_request_geometry(request, PageSize::Size2M).unwrap();
-
-        assert_eq!(
-            fixed_destination_seal_probe_range(request, PageSize::Size2M as usize),
-            Err(AxError::InvalidInput)
-        );
     }
 }

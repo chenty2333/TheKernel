@@ -1,6 +1,11 @@
-//! Pure System V IPC and POSIX mqueue policy. It owns neither managers, queues, nor VM.
+//! System V IPC and POSIX mqueue policy, plus the payload store for SysV queues.
+//! Namespace managers, permissions context, and user memory stay with the caller.
 #![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod sysv_msg;
 
 pub const IPC_NOWAIT: u16 = 0o4000;
 pub const SEM_UNDO: u16 = 0x1000;
@@ -296,7 +301,6 @@ pub const fn authorize_mq_unlink(request: MqUnlinkRequest) -> Result<(), MqUnlin
 pub enum IpcError {
     PermissionDenied,
     InvalidMode,
-    InvalidSelection,
     InvalidOperation,
     WouldBlock,
     InvalidAddress,
@@ -645,29 +649,6 @@ pub const fn authorize(c: &Credentials<'_>, p: &IpcPermission, a: Access) -> Res
         Err(IpcError::PermissionDenied)
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MessageSelection {
-    First,
-    Exact(i64),
-    LowestAtLeast(i64),
-    LowestType,
-}
-pub const fn select_message(request: i64) -> Result<MessageSelection, IpcError> {
-    if request == 0 {
-        Ok(MessageSelection::First)
-    } else if request > 0 {
-        Ok(MessageSelection::Exact(request))
-    } else if request == i64::MIN {
-        // Linux treats the unrepresentable absolute value as the largest
-        // admissible type bound, so this still selects the lowest message
-        // type rather than rejecting the receive request.
-        Ok(MessageSelection::LowestType)
-    } else if request == -0x7fff_ffff_ffff_ffff {
-        Ok(MessageSelection::LowestType)
-    } else {
-        Ok(MessageSelection::LowestAtLeast(-request))
-    }
-}
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SemBuf {
@@ -858,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn permissions_and_selection() {
+    fn permissions_match_effective_group() {
         // The effective gid matches the owning group: the group bits (6/3/0
         // shift 3) grant the write, like `in_group_p(ipcp->gid)`
         // (`ipc/util.c:565`).
@@ -881,7 +862,6 @@ mod tests {
             ),
             Ok(())
         );
-        assert_eq!(select_message(i64::MIN), Ok(MessageSelection::LowestType));
     }
 
     #[test]

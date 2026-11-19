@@ -90,39 +90,6 @@ pub(crate) fn set_global_enabled(mode: GlobalEnabled) {
     ENABLED.store(mode.index(), Ordering::Relaxed);
 }
 
-/// Linux `enabled_show()`: the active mode is bracketed.
-pub(crate) fn enabled_text() -> String {
-    let active = global_enabled().index() as usize;
-    bracketed(&GlobalEnabled::NAMES, active)
-}
-
-/// Linux `sysfs_match_string()` as used by the `*_store()` helpers: an exact
-/// name with an optional single trailing newline.
-pub(crate) fn match_choice(buf: &[u8], names: &[&str]) -> Option<usize> {
-    let buf = buf.strip_suffix(b"\n").unwrap_or(buf);
-    let text = core::str::from_utf8(buf).ok()?;
-    names.iter().position(|name| *name == text)
-}
-
-/// Linux `sysfs_emit()` of a `[active] other ...` list.
-pub(crate) fn bracketed(names: &[&str], active: usize) -> String {
-    let mut out = String::new();
-    for (index, name) in names.iter().enumerate() {
-        if index != 0 {
-            out.push(' ');
-        }
-        if index == active {
-            out.push('[');
-            out.push_str(name);
-            out.push(']');
-        } else {
-            out.push_str(name);
-        }
-    }
-    out.push('\n');
-    out
-}
-
 #[derive(Clone, Copy)]
 struct KhugepagedCursor {
     mm_index: usize,
@@ -187,25 +154,4 @@ pub(crate) fn init_khugepaged() {
     name.push_str("khugepaged");
     axtask::try_spawn_with_name(khugepaged_worker, name)
         .expect("failed to start khugepaged worker");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn enabled_text_matches_linux_bracket_format() {
-        assert_eq!(bracketed(&GlobalEnabled::NAMES, 0), "[always] madvise never\n");
-        assert_eq!(bracketed(&GlobalEnabled::NAMES, 1), "always [madvise] never\n");
-        assert_eq!(bracketed(&GlobalEnabled::NAMES, 2), "always madvise [never]\n");
-    }
-
-    #[test]
-    fn choice_match_accepts_one_trailing_newline_only() {
-        assert_eq!(match_choice(b"madvise\n", &GlobalEnabled::NAMES), Some(1));
-        assert_eq!(match_choice(b"never", &GlobalEnabled::NAMES), Some(2));
-        assert_eq!(match_choice(b"never\n\n", &GlobalEnabled::NAMES), None);
-        assert_eq!(match_choice(b"Never", &GlobalEnabled::NAMES), None);
-        assert_eq!(match_choice(b"", &GlobalEnabled::NAMES), None);
-    }
 }

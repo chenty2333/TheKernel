@@ -10,6 +10,8 @@ use alloc::{
 use axerrno::{AxError, AxResult, LinuxError};
 use axfs_ng_vfs::{DeviceId, Location, Metadata, NodeType};
 use axsync::{Mutex, MutexGuard};
+pub(crate) use linux_vfs::QuotaRecord;
+use linux_vfs::{QuotaAccountingError, QuotaDelta, QuotaGrace, QuotaRecords, QuotaReservation};
 
 // The kernel-internal `QC_*` field specifiers both wire protocols translate
 // into (include/linux/quota.h:369-389).  These are the bits `do_set_dqblk()`
@@ -53,20 +55,6 @@ const QUOTA_BLOCK: usize = 1024;
 // stream.  Keep activation memory bounded; the sparse v2 tree itself is also
 // limited by this cap.
 const MAX_QUOTA_FILE_BYTES: usize = 64 * 1024 * 1024;
-
-/// In-memory quota counters are bytes and inode counts, independent of the
-/// units and layouts used by either quotactl ABI.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct QuotaRecord {
-    pub(crate) bhardlimit: u64,
-    pub(crate) bsoftlimit: u64,
-    pub(crate) curspace: u64,
-    pub(crate) ihardlimit: u64,
-    pub(crate) isoftlimit: u64,
-    pub(crate) curinodes: u64,
-    pub(crate) btime: u64,
-    pub(crate) itime: u64,
-}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct QuotaInfo {
@@ -677,12 +665,6 @@ fn check_set_dqblk(qc: u32, record: &QuotaRecord, format: QuotaFormat) -> AxResu
     }
     Ok(())
 }
-fn mark_dirty(root: &Location) {
-    if let Ok(state) = QuotaState::for_root(root) {
-        state.0.lock().dirty = true;
-    }
-}
-
 pub(crate) fn root_for_location(loc: &Location) -> Location {
     loc.mountpoint().root_location()
 }
@@ -733,133 +715,107 @@ fn seed_usage(root: &Location, data: &mut QuotaData, ty: usize) -> AxResult<()> 
     Ok(())
 }
 
-fn limit_reached(
-    record: &mut QuotaRecord,
-    info: QuotaInfo,
-    space: i128,
-    inodes: i128,
-) -> AxResult<()> {
-    let now = crate::time::wall_time().as_secs();
-    let next_space = (record.curspace as i128)
-        .checked_add(space)
-        .ok_or(LinuxError::ENOSPC)?;
-    let next_inodes = (record.curinodes as i128)
-        .checked_add(inodes)
-        .ok_or(LinuxError::ENOSPC)?;
-    if next_space < 0 || next_inodes < 0 {
-        return Err(AxError::BadState);
+fn accounting_error(error: QuotaAccountingError) -> AxError {
+    match error {
+        QuotaAccountingError::LimitExceeded => LinuxError::EDQUOT.into(),
+        QuotaAccountingError::Overflow => LinuxError::ENOSPC.into(),
+        QuotaAccountingError::Underflow => AxError::BadState,
     }
-    let check = |next: u64, hard: u64, soft: u64, time: &mut u64, grace: u64| -> AxResult<()> {
-        // `mem_dqblk` counts bytes (`qsize_t`), so a limit and the usage it
-        // bounds are directly comparable.
-        if hard != 0 && next > hard {
-            return Err(LinuxError::EDQUOT.into());
-        }
-        if soft != 0 && next > soft {
-            if *time == 0 {
-                *time = now.saturating_add(grace);
-            } else if now >= *time {
-                return Err(LinuxError::EDQUOT.into());
-            }
-        } else {
-            *time = 0;
-        }
-        Ok(())
-    };
-    check(
-        next_space as u64,
-        record.bhardlimit,
-        record.bsoftlimit,
-        &mut record.btime,
-        info.bgrace,
-    )?;
-    // inode limits are counts, not KiB blocks.
-    if record.ihardlimit != 0 && next_inodes as u64 > record.ihardlimit {
-        return Err(LinuxError::EDQUOT.into());
-    }
-    if record.isoftlimit != 0 && next_inodes as u64 > record.isoftlimit {
-        if record.itime == 0 {
-            record.itime = now.saturating_add(info.igrace);
-        } else if now >= record.itime {
-            return Err(LinuxError::EDQUOT.into());
-        }
-    } else {
-        record.itime = 0;
-    }
-    record.curspace = next_space as u64;
-    record.curinodes = next_inodes as u64;
-    Ok(())
 }
 
-/// A charged VFS mutation.  Charges are made before the backend mutation and
+type ChargedOwners = [Option<u32>; 3];
+
+impl QuotaData {
+    fn charge_records(&self, owners: ChargedOwners) -> QuotaRecords {
+        core::array::from_fn(|kind| {
+            owners[kind].map(|id| {
+                self.records
+                    .get(&(kind as u8, id))
+                    .copied()
+                    .unwrap_or_default()
+            })
+        })
+    }
+
+    fn grace(&self) -> [QuotaGrace; 3] {
+        self.info.map(|info| QuotaGrace {
+            bytes: info.bgrace,
+            inodes: info.igrace,
+        })
+    }
+
+    fn publish_charge_records(&mut self, owners: ChargedOwners, records: QuotaRecords) {
+        for (kind, (id, record)) in owners.into_iter().zip(records).enumerate() {
+            if let (Some(id), Some(record)) = (id, record) {
+                self.records.insert((kind as u8, id), record);
+            }
+        }
+    }
+}
+
+/// A charged VFS mutation. Charges are made before the backend mutation and
 /// are undone unless the caller commits after that mutation succeeds.
 pub(crate) struct QuotaCharge {
-    root: Location,
-    owners: [u32; 3],
-    enabled: [bool; 3],
-    space: i128,
+    state: Arc<QuotaState>,
+    owners: ChargedOwners,
+    reservation: Option<QuotaReservation>,
     baseline_space: Option<i128>,
-    inodes: i128,
-    committed: bool,
 }
 impl QuotaCharge {
     pub(crate) fn commit(mut self) {
-        mark_dirty(&self.root);
-        self.committed = true;
+        self.state.0.lock().dirty = true;
+        self.reservation = None;
     }
+
     /// Settles a conservative write reservation to the filesystem's actual
     /// 512-byte allocation count after publication.
     pub(crate) fn commit_actual_blocks(mut self, location: &Location) -> AxResult<()> {
-        if let Some(before) = self.baseline_space {
-            let actual = location.metadata()?.blocks as i128 * 512 - before;
-            let adjustment = actual - self.space;
-            if adjustment != 0 {
-                let state = QuotaState::for_root(&self.root)?;
-                let mut data = state.0.lock();
-                for (kind, id) in self.owners.iter().copied().enumerate() {
-                    if !self.enabled[kind] {
-                        continue;
-                    }
-                    let info = data.info[kind];
-                    limit_reached(
-                        data.records.entry((kind as u8, id)).or_default(),
-                        info,
-                        adjustment,
-                        0,
-                    )?;
-                }
-            }
+        let actual = self
+            .baseline_space
+            .map(|before| {
+                location
+                    .metadata()
+                    .map(|m| i128::from(m.blocks) * 512 - before)
+            })
+            .transpose()?;
+        let mut data = self.state.0.lock();
+        if let (Some(actual), Some(reservation)) = (actual, self.reservation.as_mut()) {
+            let mut records = data.charge_records(self.owners);
+            reservation
+                .settle_space(
+                    &mut records,
+                    data.grace(),
+                    actual,
+                    crate::time::wall_time().as_secs(),
+                )
+                .map_err(accounting_error)?;
+            data.publish_charge_records(self.owners, records);
         }
-        self.committed = true;
-        mark_dirty(&self.root);
+        data.dirty = true;
+        self.reservation = None;
         Ok(())
     }
 }
+
 impl Drop for QuotaCharge {
     fn drop(&mut self) {
-        if self.committed {
+        let Some(reservation) = self.reservation.take() else {
             return;
-        }
-        if let Ok(state) = QuotaState::for_root(&self.root) {
-            let mut data = state.0.lock();
-            for (kind, id) in self.owners.iter().copied().enumerate() {
-                if !self.enabled[kind] {
-                    continue;
-                }
-                let info = data.info[kind];
-                let record = data.records.entry((kind as u8, id)).or_default();
-                // Reversal cannot cross a limit; an internal inconsistency is
-                // deliberately contained rather than escaping Drop.
-                let _ = limit_reached(record, info, -self.space, -self.inodes);
-            }
+        };
+        let mut data = self.state.0.lock();
+        let mut records = data.charge_records(self.owners);
+        // Keep reversal atomic on an accounting inconsistency rather than
+        // changing only some owners from Drop.
+        if reservation.rollback(&mut records).is_ok() {
+            data.publish_charge_records(self.owners, records);
         }
     }
 }
 
-fn charge(loc: &Location, metadata: &Metadata, space: i128, inodes: i128) -> AxResult<QuotaCharge> {
+fn charge(loc: &Location, metadata: &Metadata, delta: QuotaDelta) -> AxResult<QuotaCharge> {
     let root = root_for_location(loc);
     let state = QuotaState::for_root(&root)?;
-    let owners = owners(metadata);
+    let owner_ids = owners(metadata);
     let mut data = state.0.lock();
     if data
         .quota_files
@@ -867,72 +823,52 @@ fn charge(loc: &Location, metadata: &Metadata, space: i128, inodes: i128) -> AxR
         .flatten()
         .any(|file| file.same_node(loc))
     {
+        drop(data);
         return Ok(QuotaCharge {
-            root,
-            owners,
-            enabled: [false; 3],
-            space: 0,
+            state,
+            owners: [None; 3],
+            reservation: None,
             baseline_space: None,
-            inodes: 0,
-            committed: true,
         });
     }
-    // All enabled dimensions are admitted as one transaction.  Roll back the
-    // dimensions already charged when a later one rejects the operation.
-    let mut charged = 0;
-    for (kind, id) in owners.iter().copied().enumerate() {
-        if !data.enabled[kind] {
-            continue;
-        }
-        let info = data.info[kind];
-        let record = data.records.entry((kind as u8, id)).or_default();
-        // Grace deadlines are part of the transaction too: never leave a
-        // failed later dimension with a freshly armed deadline.
-        let mut updated = *record;
-        if let Err(error) = limit_reached(&mut updated, info, space, inodes) {
-            for (rollback_kind, rollback_owner) in owners.iter().copied().take(charged).enumerate()
-            {
-                if !data.enabled[rollback_kind] {
-                    continue;
-                }
-                let rollback_info = data.info[rollback_kind];
-                let rollback = data
-                    .records
-                    .entry((rollback_kind as u8, rollback_owner))
-                    .or_default();
-                let _ = limit_reached(rollback, rollback_info, -space, -inodes);
-            }
-            return Err(error);
-        }
-        *record = updated;
-        charged = kind + 1;
-    }
+    let owners = core::array::from_fn(|kind| data.enabled[kind].then_some(owner_ids[kind]));
+    let mut records = data.charge_records(owners);
+    let reservation = QuotaReservation::reserve(
+        &mut records,
+        data.grace(),
+        delta,
+        crate::time::wall_time().as_secs(),
+    )
+    .map_err(accounting_error)?;
+    data.publish_charge_records(owners, records);
+    drop(data);
     Ok(QuotaCharge {
-        root,
+        state,
         owners,
-        enabled: data.enabled,
-        space,
+        reservation: Some(reservation),
         baseline_space: None,
-        inodes,
-        committed: false,
     })
 }
 
 pub(crate) fn admit_inode_create(parent: &Location, metadata: &Metadata) -> AxResult<QuotaCharge> {
-    charge(parent, metadata, 0, 1)
+    charge(parent, metadata, QuotaDelta::new(0, 1))
 }
 pub(crate) fn admit_resize(loc: &Location, _old_len: u64, new_len: u64) -> AxResult<QuotaCharge> {
     let metadata = loc.metadata()?;
-    let before = metadata.blocks as i128 * 512;
+    let before = i128::from(metadata.blocks) * 512;
     // This is a bound, not an assertion about allocation: sparse backends may
     // allocate less and are settled from Metadata.blocks after success.
-    let predicted = (new_len.div_ceil(512) as i128 * 512).max(before);
-    let mut charge = charge(loc, &metadata, predicted - before, 0)?;
+    let predicted = (i128::from(new_len.div_ceil(512)) * 512).max(before);
+    let mut charge = charge(loc, &metadata, QuotaDelta::new(predicted - before, 0))?;
     charge.baseline_space = Some(before);
     Ok(charge)
 }
 pub(crate) fn admit_unlink(loc: &Location, metadata: &Metadata) -> AxResult<QuotaCharge> {
-    charge(loc, metadata, -(metadata.blocks as i128 * 512), -1)
+    charge(
+        loc,
+        metadata,
+        QuotaDelta::new(-(i128::from(metadata.blocks) * 512), -1),
+    )
 }
 pub(crate) fn admit_chown(
     loc: &Location,
@@ -941,8 +877,11 @@ pub(crate) fn admit_chown(
 ) -> AxResult<(QuotaCharge, QuotaCharge)> {
     // Transfer is reserved against the new owner first; both guards make the
     // operation rollback-safe if metadata publication fails.
-    let space = old.blocks as i128 * 512;
-    Ok((charge(loc, new, space, 1)?, charge(loc, old, -space, -1)?))
+    let space = i128::from(old.blocks) * 512;
+    Ok((
+        charge(loc, new, QuotaDelta::new(space, 1))?,
+        charge(loc, old, QuotaDelta::new(-space, -1))?,
+    ))
 }
 
 #[cfg(test)]
@@ -953,14 +892,20 @@ mod tests {
     fn hard_limits_are_byte_counts() {
         // `mem_dqblk` stores `qsize_t` bytes, so a 1 KiB limit admits exactly
         // one KiB and refuses the next byte.
-        let mut record = QuotaRecord {
+        let record = QuotaRecord {
             bhardlimit: stoqb(1024) * 1024,
             ..Default::default()
         };
         assert_eq!(record.bhardlimit, 1024);
-        assert!(limit_reached(&mut record, QuotaInfo::default(), 1024, 0).is_ok());
+        let mut records = [Some(record), None, None];
+        let grace = [QuotaGrace::default(); 3];
+        assert!(
+            QuotaReservation::reserve(&mut records, grace, QuotaDelta::new(1024, 0), 1,).is_ok()
+        );
         assert_eq!(
-            limit_reached(&mut record, QuotaInfo::default(), 1, 0),
+            QuotaReservation::reserve(&mut records, grace, QuotaDelta::new(1, 0), 1)
+                .map(|_| ())
+                .map_err(accounting_error),
             Err(LinuxError::EDQUOT.into())
         );
     }
@@ -988,13 +933,21 @@ mod tests {
 
     #[test]
     fn inode_hard_limit_is_a_count() {
-        let mut record = QuotaRecord {
-            ihardlimit: 1,
-            ..Default::default()
-        };
-        assert!(limit_reached(&mut record, QuotaInfo::default(), 0, 1).is_ok());
+        let mut records = [
+            Some(QuotaRecord {
+                ihardlimit: 1,
+                ..Default::default()
+            }),
+            None,
+            None,
+        ];
+        let grace = [QuotaGrace::default(); 3];
+        let delta = QuotaDelta::new(0, 1);
+        assert!(QuotaReservation::reserve(&mut records, grace, delta, 1).is_ok());
         assert_eq!(
-            limit_reached(&mut record, QuotaInfo::default(), 0, 1),
+            QuotaReservation::reserve(&mut records, grace, delta, 1)
+                .map(|_| ())
+                .map_err(accounting_error),
             Err(LinuxError::EDQUOT.into())
         );
     }

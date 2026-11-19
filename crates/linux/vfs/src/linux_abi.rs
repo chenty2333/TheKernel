@@ -9,7 +9,6 @@ pub enum LinuxVfsError {
     XattrTooLarge,
     InvalidXattrName,
     SealDenied,
-    QuotaOverflow,
 }
 
 /// `AT_SYMLINK_NOFOLLOW`, accepted by the v6.18 xattr-at and file-attribute
@@ -403,22 +402,6 @@ impl XattrValuePlan {
         self.length
     }
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct QuotaUsage {
-    pub bytes: u64,
-    pub inodes: u64,
-}
-impl QuotaUsage {
-    pub const fn checked_charge(self, bytes: u64, inodes: u64) -> Result<Self, LinuxVfsError> {
-        match (
-            self.bytes.checked_add(bytes),
-            self.inodes.checked_add(inodes),
-        ) {
-            (Some(bytes), Some(inodes)) => Ok(Self { bytes, inodes }),
-            _ => Err(LinuxVfsError::QuotaOverflow),
-        }
-    }
-}
 /// The subset of `lookup_bdev()` and `user_get_super()` that `quotactl` uses
 /// to name its target filesystem, as an ordered policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -511,8 +494,9 @@ mod tests {
 
     #[test]
     fn quota_write_table_matches_quotactl_cmd_write() {
-        for command in [0x80_0001, 0x80_0004, 0x80_0005, 0x58_03, 0x58_05, 0x58_07, 0x58_08, 0x58_09]
-        {
+        for command in [
+            0x80_0001, 0x80_0004, 0x80_0005, 0x58_03, 0x58_05, 0x58_07, 0x58_08, 0x58_09,
+        ] {
             assert!(!quota_command_is_write(command));
         }
         // Q_GETQUOTA is a write command even though it needs no privilege.
@@ -572,14 +556,6 @@ mod tests {
         assert_eq!(
             XattrValuePlan::new(1, 65537),
             Err(LinuxVfsError::XattrTooLarge)
-        );
-        assert_eq!(
-            QuotaUsage {
-                bytes: u64::MAX,
-                inodes: 0
-            }
-            .checked_charge(1, 0),
-            Err(LinuxVfsError::QuotaOverflow)
         );
     }
 

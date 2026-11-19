@@ -10,8 +10,8 @@ use linux_raw_sys::general::*;
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use tk_linux_arch_x86_64::{ArchPolicyError, PKEY_RIGHTS_MASK, PkeyPlan};
 use tk_linux_mm::{
-    MappingKind, MsyncResult, MsyncStep, ReserveRequest, advice_valid, msync_flags_valid,
-    msync_result, msync_step, plan_reserve,
+    MappingKind, MremapOptions, MremapShape, MsyncResult, MsyncStep, ReserveRequest, advice_valid,
+    msync_flags_valid, msync_result, msync_step, plan_reserve,
 };
 
 use crate::{
@@ -2259,16 +2259,14 @@ pub fn sys_mremap(
         return Err(AxError::InvalidInput);
     }
 
-    let may_move = flags & MREMAP_MAYMOVE != 0;
     let fixed = flags & MREMAP_FIXED != 0;
-    let dont_unmap = flags & MREMAP_DONTUNMAP != 0;
-    if fixed && !may_move {
-        return Err(AxError::InvalidInput);
-    }
+    let options = MremapOptions::new(
+        flags & MREMAP_MAYMOVE != 0,
+        fixed,
+        flags & MREMAP_DONTUNMAP != 0,
+    )
+    .map_err(|_| AxError::InvalidInput)?;
     if fixed && !new_addr.is_multiple_of(PageSize::Size4K as usize) {
-        return Err(AxError::InvalidInput);
-    }
-    if dont_unmap && !may_move {
         return Err(AxError::InvalidInput);
     }
 
@@ -2276,23 +2274,14 @@ pub fn sys_mremap(
     let thread = curr.as_thread();
     let proc_data = &thread.proc_data;
     let has_ipc_lock = thread.has_effective_capability(CAP_IPC_LOCK);
-    let old_size = checked_align_up_4k(old_size).ok_or(AxError::InvalidInput)?;
-    let new_size = checked_align_up_4k(new_size).ok_or(AxError::InvalidInput)?;
-    // Linux compares the page-rounded lengths.  Byte lengths which differ
-    // inside the same final page are therefore a valid DONTUNMAP duplicate.
-    if dont_unmap && old_size != new_size {
-        return Err(AxError::InvalidInput);
-    }
+    let shape = MremapShape::new(options, old_size, new_size, PAGE_SIZE_4K)
+        .map_err(|_| AxError::InvalidInput)?;
     remap_user_mapping(
         proc_data,
         has_ipc_lock,
         VirtAddr::from(addr),
-        old_size,
-        new_size,
-        may_move,
-        fixed,
-        dont_unmap,
         VirtAddr::from(new_addr),
+        shape,
     )
 }
 

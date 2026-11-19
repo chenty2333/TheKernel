@@ -13,7 +13,10 @@ walker and thin syscall entry code. It provides:
 - sticky-directory and SGID/umask create policy;
 - move-only, exact-snapshot `chmod`/`chown` plans that preserve UID/GID
   omission across the inode-hook boundary and produce backend-ready committed
-  facts; and
+  facts;
+- atomic quota admission across user, group, and project owners, with checked
+  byte/inode counters, explicit grace time, rollback, and settlement against
+  actual allocation; and
 - an RAII mutation transaction that revalidates, runs final policy admission,
   publishes at most once, and rolls every prepared failure back.
 
@@ -41,6 +44,12 @@ adapter derives its typed hook proposal from the plan, runs the hook, consumes
 the same plan for owner/capability/SGID authorization, and performs killpriv
 and publication through filesystem-specific mechanisms.
 
+Quota accounting operates on caller-supplied records and time. The kernel
+selects enabled owners, holds the quota-provider lock while reading and
+publishing records, and owns mount and quota-file discovery, persistence,
+administrative commands, and the decision to commit or roll back after a VFS
+mutation.
+
 ## Error mapping
 
 The kernel adapter normally maps:
@@ -49,9 +58,10 @@ The kernel adapter normally maps:
 - `WalkError::SymbolicLinkLoop` to `ELOOP`;
 - `WalkError::RetryWithoutCached` to `EAGAIN`;
 - path byte/component limits to the corresponding pathname error;
-- `DacError::AccessDenied` to `EACCES`; and
-- `DacError::StickyDenied` to `EPERM`; and
-- every `SetattrError` variant to `EPERM`.
+- `DacError::AccessDenied` to `EACCES`;
+- `DacError::StickyDenied` and every `SetattrError` variant to `EPERM`;
+- `QuotaAccountingError::LimitExceeded` to `EDQUOT`; and
+- `QuotaAccountingError::Overflow` to `ENOSPC`.
 
 Unknown or incompatible `openat2()` resolve flags are rejected during context
 construction; they are never accepted and ignored.

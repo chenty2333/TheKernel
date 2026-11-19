@@ -3900,6 +3900,7 @@ dependencies = [
  "tk-linux-process",
  "tk-linux-process-adapter",
  "tk-linux-profile",
+ "tk-linux-pseudofs",
  "tk-linux-random",
  "tk-linux-rseq",
  "tk-linux-sched",
@@ -4050,6 +4051,10 @@ dependencies = [
 
 [[package]]
 name = "tk-linux-profile"
+version = "0.1.0"
+
+[[package]]
+name = "tk-linux-pseudofs"
 version = "0.1.0"
 
 [[package]]

@@ -142,6 +142,7 @@ tk-linux-cred.workspace = true
 tk-linux-fd.workspace = true
 tk-linux-io-uring.workspace = true
 tk-linux-mm.workspace = true
+tk-linux-pseudofs.workspace = true
 tk-linux-packet.workspace = true
 tk-linux-process.workspace = true
 tk-linux-rseq.workspace = true

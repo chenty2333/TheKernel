@@ -2305,3 +2305,126 @@ fn remap_fragments_share_one_anchor_and_low_address_affine_rebases() {
         Err(MmError::InvalidRemap)
     );
 }
+
+#[test]
+fn mremap_admission_uses_page_rounded_lengths_for_dontunmap() {
+    assert_eq!(
+        MremapOptions::new(false, true, false),
+        Err(MmError::InvalidRemap)
+    );
+    assert_eq!(
+        MremapOptions::new(false, false, true),
+        Err(MmError::InvalidRemap)
+    );
+
+    let keep_source = MremapOptions::new(true, false, true).unwrap();
+    let shape = MremapShape::new(keep_source, 1, PAGE, PAGE).unwrap();
+    assert_eq!((shape.old_size(), shape.new_size()), (PAGE, PAGE));
+    assert_eq!(
+        MremapShape::new(keep_source, PAGE, PAGE + 1, PAGE),
+        Err(MmError::InvalidRemap)
+    );
+    assert_eq!(
+        MremapShape::new(keep_source, PAGE, 0, PAGE),
+        Err(MmError::ZeroLength)
+    );
+    assert_eq!(
+        MremapShape::new(keep_source, usize::MAX, PAGE, PAGE),
+        Err(MmError::Overflow)
+    );
+
+    let movable = MremapOptions::new(true, false, false).unwrap();
+    let huge_page = 2 * 1024 * 1024;
+    let shape = MremapShape::new(movable, 0, PAGE, PAGE).unwrap();
+    assert_eq!(
+        shape
+            .with_source_page_size(huge_page)
+            .unwrap()
+            .source_size(),
+        huge_page
+    );
+    let shape = MremapShape::new(movable, usize::MAX & !(PAGE - 1), PAGE, PAGE).unwrap();
+    assert_eq!(
+        shape.with_source_page_size(huge_page),
+        Err(MmError::Overflow)
+    );
+}
+
+#[test]
+fn mremap_fixed_zero_length_copy_probes_seals_before_checking_the_full_source() {
+    use MremapFixedStage::{Relocation, SealProbe};
+
+    let fixed = MremapOptions::new(true, true, false).unwrap();
+    let shape = MremapShape::new(fixed, 0, 2 * PAGE, PAGE).unwrap();
+
+    // A destination beginning at the old address is eligible for the
+    // earlier seal probe, but overlaps the later, nonempty copied extent.
+    assert_eq!(
+        shape.fixed_destination(0x4000, 0x4000, SealProbe),
+        Ok(Some(PageRange::new(0x4000, 2 * PAGE, PAGE).unwrap()))
+    );
+    assert_eq!(
+        shape.fixed_destination(0x4000, 0x4000, Relocation),
+        Err(MmError::InvalidRemap)
+    );
+    // The old zero-length overlap check still rejects an old address
+    // strictly inside the destination (neither equal endpoint rejects).
+    assert_eq!(
+        shape.fixed_destination(0x4000, 0x3000, SealProbe),
+        Err(MmError::InvalidRemap)
+    );
+    assert_eq!(
+        shape.fixed_destination(0x4000, 0x2000, Relocation),
+        Ok(Some(PageRange::new(0x2000, 2 * PAGE, PAGE).unwrap()))
+    );
+}
+
+#[test]
+fn mremap_fixed_destination_uses_discovered_page_geometry_and_checks_extent_overflow() {
+    use MremapFixedStage::SealProbe;
+
+    let fixed = MremapOptions::new(true, true, false).unwrap();
+    let huge_page = 2 * 1024 * 1024;
+    let shape = MremapShape::new(fixed, PAGE, PAGE, PAGE)
+        .unwrap()
+        .with_source_page_size(huge_page)
+        .unwrap();
+    assert_eq!(
+        shape.fixed_destination(0x200000, 0x401000, SealProbe),
+        Err(MmError::Unaligned)
+    );
+    assert_eq!(
+        shape.fixed_destination(0x200000, 0x400000, SealProbe),
+        Ok(Some(
+            PageRange::new(0x400000, huge_page, huge_page).unwrap()
+        ))
+    );
+
+    let shape = MremapShape::new(fixed, 2 * PAGE, 2 * PAGE, PAGE).unwrap();
+    let last_page = usize::MAX & !(PAGE - 1);
+    assert_eq!(
+        shape.fixed_destination(last_page, 0x4000, SealProbe),
+        Err(MmError::Overflow)
+    );
+    assert_eq!(
+        shape.fixed_destination(0x4000, last_page, SealProbe),
+        Err(MmError::Overflow)
+    );
+}
+
+#[test]
+fn mremap_address_space_charge_distinguishes_fixed_dontunmap_destructive_ordering() {
+    use MremapAddressSpaceCharge::{AfterFixedDestinationUnmap, Growth};
+
+    for (fixed, dont_unmap, old_size, new_size, expected) in [
+        (false, false, PAGE, 2 * PAGE, Growth(PAGE)),
+        (true, false, 2 * PAGE, PAGE, Growth(0)),
+        (true, false, 0, PAGE, Growth(PAGE)),
+        (false, true, PAGE, PAGE, Growth(PAGE)),
+        (true, true, PAGE, PAGE, AfterFixedDestinationUnmap(PAGE)),
+    ] {
+        let options = MremapOptions::new(true, fixed, dont_unmap).unwrap();
+        let shape = MremapShape::new(options, old_size, new_size, PAGE).unwrap();
+        assert_eq!(shape.address_space_charge(), expected);
+    }
+}
