@@ -844,9 +844,11 @@ mod tests {
     fn concurrent_tearing_test() {
         use alloc::sync::Arc;
         use alloc::vec::Vec;
+        use std::sync::Barrier;
 
         let slot = Arc::new(CpuTraceSlot::new());
         let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(5));
         let steps: [&'static str; 4] = [
             "x",
             "medium_step_42",
@@ -857,15 +859,20 @@ mod tests {
         for i in 0..4 {
             let slot_clone = Arc::clone(&slot);
             let done_clone = Arc::clone(&done);
+            let start_clone = Arc::clone(&start);
             let step = steps[i];
             handles.push(std::thread::spawn(move || {
                 let mut iter = 0u64;
+                start_clone.wait();
                 while !done_clone.load(Ordering::Relaxed) {
                     iter += 1;
                     slot_clone.enter(step, iter);
                     for _ in 0..10 {
                         core::hint::spin_loop();
                     }
+                    // Leave a live publication observable even on a
+                    // one-CPU host; spin_loop alone cannot schedule a reader.
+                    std::thread::yield_now();
                     slot_clone.exit(step);
                 }
             }));
@@ -875,7 +882,11 @@ mod tests {
         let reader_done = Arc::clone(&done);
         let reader_handle = std::thread::spawn(move || {
             let mut valid_reads = 0;
-            for _ in 0..100_000 {
+            start.wait();
+            for attempt in 0..100_000 {
+                if attempt % 256 == 0 {
+                    std::thread::yield_now();
+                }
                 if let Some((read_step, _ts)) = reader_slot.read() {
                     assert!(
                         steps.contains(&read_step),
