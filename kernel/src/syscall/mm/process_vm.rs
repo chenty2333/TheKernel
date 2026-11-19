@@ -610,7 +610,7 @@ pub fn sys_process_madvise(
                     iov.len,
                 ),
                 MADV_COLD | MADV_PAGEOUT => {
-                    crate::syscall::mm::mmap::ensure_4k_granularity_across_aliases(
+                    crate::mm::ensure_4k_granularity_across_aliases(
                         &target_aspace,
                         VirtAddr::from(iov.base),
                         iov.len,

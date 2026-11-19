@@ -173,7 +173,7 @@ use super::{
     resources::Rlimits,
     security::LandlockDomain,
     signal::PtraceSignalRecord,
-    thread::{
+    thread::parent::{
         TaskParentNode, TaskParentPublicationGuard, lock_task_parent_publication,
         resolve_retained_task_parent,
     },

@@ -21,11 +21,9 @@ use super::{
         check_writable_mount, initial_named_create_owner_mode_with_security_at,
     },
     posix_acl,
+    quota::{admit_inode_create, admit_unlink},
 };
-use crate::{
-    mounts::NamespaceOperationGuard,
-    syscall::{admit_inode_create, admit_unlink},
-};
+use crate::mounts::NamespaceOperationGuard;
 
 const GENERATION_SNAPSHOT_RETRIES: usize = 4;
 

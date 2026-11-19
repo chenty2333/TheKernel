@@ -272,7 +272,7 @@ impl AddrSpace {
     /// Returns every virtual alias of one byte range in a shared backing.
     /// The caller owns the global alias-mutation reservation, so the set
     /// remains stable until all participant mm locks are released.
-    pub(crate) fn shared_backing_alias_ranges(
+    pub(super) fn shared_backing_alias_ranges(
         &self,
         pages: &Arc<SharedPages>,
         backing_start: usize,
@@ -329,7 +329,7 @@ impl AddrSpace {
         self.detach_preflighted_shared_backing_ranges(&ranges)
     }
 
-    pub(crate) fn preflight_shared_backing_detach(&self, ranges: &[VirtAddrRange]) -> AxResult<()> {
+    pub(super) fn preflight_shared_backing_detach(&self, ranges: &[VirtAddrRange]) -> AxResult<()> {
         for range in ranges {
             let area = self.areas.find(range.start).ok_or(AxError::BadState)?;
             BackendOps::preflight_unmap(area.backend(), *range, &self.pt)?;
@@ -337,7 +337,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn detach_preflighted_shared_backing_ranges(
+    pub(super) fn detach_preflighted_shared_backing_ranges(
         &mut self,
         ranges: &[VirtAddrRange],
     ) -> AxResult<bool> {
@@ -357,7 +357,7 @@ impl AddrSpace {
     /// Validates an alias P1 run against the shared backing before its folio
     /// is promoted.  It performs every fallible VMA/UFFD/pin/PTE check while
     /// the old mapping remains live; publication below is then one PMD store.
-    pub(crate) fn preflight_shared_folio_collapse_2m(
+    pub(super) fn preflight_shared_folio_collapse_2m(
         &self,
         start: VirtAddr,
         pages: &Arc<SharedPages>,
@@ -419,7 +419,7 @@ impl AddrSpace {
     /// the requesting PMD.  Unlike the target, these aliases may begin/end
     /// mid-PMD or cross VMA fragments: they retain P1 geometry and are merely
     /// redirected to the corresponding subpage of the new folio.
-    pub(crate) fn preflight_shared_folio_redirects_2m(
+    pub(super) fn preflight_shared_folio_redirects_2m(
         &self,
         pages: &Arc<SharedPages>,
         start_index: usize,
@@ -496,7 +496,7 @@ impl AddrSpace {
         Ok(redirects)
     }
 
-    pub(crate) fn prepare_shared_folio_pmd_redirects_except(
+    pub(super) fn prepare_shared_folio_pmd_redirects_except(
         &self,
         pages: &Arc<SharedPages>,
         start_index: usize,
@@ -564,7 +564,7 @@ impl AddrSpace {
         Ok(plans)
     }
 
-    pub(crate) fn publish_shared_folio_pmd_redirect(
+    pub(super) fn publish_shared_folio_pmd_redirect(
         &mut self,
         plan: &mut PreparedSharedFolioPmdRedirect,
         folio: PhysAddr,
@@ -581,7 +581,7 @@ impl AddrSpace {
         )
     }
 
-    pub(crate) fn publish_shared_folio_pmd_demotion(
+    pub(super) fn publish_shared_folio_pmd_demotion(
         &mut self,
         plan: &mut PreparedSharedFolioPmdRedirect,
         frames: &[PhysAddr],
@@ -600,7 +600,7 @@ impl AddrSpace {
         )
     }
 
-    pub(crate) fn write_protect_shared_folio_redirects(
+    pub(super) fn write_protect_shared_folio_redirects(
         &mut self,
         redirects: &[SharedFolioPteRedirect],
     ) -> AxResult {
@@ -628,7 +628,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn publish_shared_folio_redirects(
+    pub(super) fn publish_shared_folio_redirects(
         &mut self,
         redirects: &[SharedFolioPteRedirect],
         folio: PhysAddr,
@@ -662,7 +662,7 @@ impl AddrSpace {
     /// Redirects resident P1 aliases from a promoted folio to its retained
     /// base pages.  The caller has copied the folio contents and revoked
     /// writable access from every alias before publishing these leaves.
-    pub(crate) fn publish_shared_folio_p1_demotion(
+    pub(super) fn publish_shared_folio_p1_demotion(
         &mut self,
         redirects: &[SharedFolioPteRedirect],
         start_index: usize,
@@ -702,7 +702,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn rollback_shared_folio_redirects(
+    pub(super) fn rollback_shared_folio_redirects(
         &mut self,
         redirects: &[SharedFolioPteRedirect],
     ) -> AxResult {
@@ -723,7 +723,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn restore_shared_folio_redirect_permissions(
+    pub(super) fn restore_shared_folio_redirect_permissions(
         &mut self,
         redirects: &[SharedFolioPteRedirect],
     ) -> AxResult {
@@ -743,7 +743,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn publish_shared_folio_collapse_2m(
+    pub(super) fn publish_shared_folio_collapse_2m(
         &mut self,
         start: VirtAddr,
         folio: PhysAddr,
@@ -772,7 +772,7 @@ impl AddrSpace {
     /// Revokes writable 4 KiB translations before a shared-folio snapshot.
     /// The address-space mutex alone does not evict translations that a CPU
     /// installed before this transaction started.
-    pub(crate) fn write_protect_shared_folio_collapse_2m(
+    pub(super) fn write_protect_shared_folio_collapse_2m(
         &mut self,
         start: VirtAddr,
         flags: MappingFlags,
@@ -803,7 +803,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn restore_shared_folio_permissions_2m(
+    pub(super) fn restore_shared_folio_permissions_2m(
         &mut self,
         start: VirtAddr,
         flags: MappingFlags,
@@ -823,7 +823,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn rollback_shared_folio_collapse_2m(
+    pub(super) fn rollback_shared_folio_collapse_2m(
         &mut self,
         replacement: SharedFolioPteReplacement,
     ) -> AxResult {
@@ -836,7 +836,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn commit_shared_folio_collapse_2m(
+    pub(super) fn commit_shared_folio_collapse_2m(
         &mut self,
         replacement: SharedFolioPteReplacement,
     ) {
@@ -1066,7 +1066,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn write_protect_shared_folio_demotion_2m(
+    pub(super) fn write_protect_shared_folio_demotion_2m(
         &mut self,
         start: VirtAddr,
         flags: MappingFlags,
@@ -1085,7 +1085,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn restore_shared_folio_demotion_pmd_permissions(
+    pub(super) fn restore_shared_folio_demotion_pmd_permissions(
         &mut self,
         start: VirtAddr,
         flags: MappingFlags,
@@ -1104,7 +1104,7 @@ impl AddrSpace {
         Ok(())
     }
 
-    pub(crate) fn publish_shared_folio_demotion_2m(
+    fn publish_shared_folio_demotion_2m(
         &mut self,
         start: VirtAddr,
         frames: &[PhysAddr],
@@ -1127,7 +1127,7 @@ impl AddrSpace {
         })
     }
 
-    pub(crate) fn rollback_shared_folio_demotion_2m(
+    pub(super) fn rollback_shared_folio_demotion_2m(
         &mut self,
         replacement: SharedFolioDemotionReplacement,
     ) -> AxResult {
@@ -1141,7 +1141,7 @@ impl AddrSpace {
     /// revoked.  Cross-mm shared-folio rollback uses this phase before it
     /// restores the base-page backing; permission restoration is a separate,
     /// final transaction edge after the backing copy and TLB grace.
-    pub(crate) fn rollback_shared_folio_demotion_2m_protected(
+    pub(super) fn rollback_shared_folio_demotion_2m_protected(
         &mut self,
         replacement: SharedFolioDemotionReplacement,
     ) -> AxResult {

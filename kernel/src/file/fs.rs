@@ -37,6 +37,7 @@ use super::{
         ContentWriteCredentialView, ContentWritePrivilegeGuard,
         begin_conservative_content_write_privilege_cleanup, begin_content_write_privilege_cleanup,
     },
+    quota::admit_resize,
     try_owned_path,
 };
 use crate::{
@@ -45,7 +46,6 @@ use crate::{
     mounts,
     pseudofs::Device,
     readiness::block_on_poll_io,
-    syscall::admit_resize,
     task::{AsThread, DacCredentialView, current_fs_context, send_signal_to_process},
 };
 
@@ -151,7 +151,7 @@ fn clone_range_ioctl(
             .checked_add(length)
             .ok_or(AxError::InvalidInput)?,
     );
-    let quota_charge = crate::syscall::admit_resize(destination_location, old_size, new_size)?;
+    let quota_charge = admit_resize(destination_location, old_size, new_size)?;
     // Route through File so the destination's stable fileattr gate and page
     // cache invalidation cover the reflink provider commit.
     destination.clone_range_from(
@@ -254,8 +254,7 @@ fn dedupe_range_ioctl(
                     .checked_add(length)
                     .ok_or(AxError::InvalidInput)?,
             );
-            let quota_charge =
-                crate::syscall::admit_resize(destination_location, old_size, new_size)?;
+            let quota_charge = admit_resize(destination_location, old_size, new_size)?;
             let same = destination.inner().dedupe_range_from(
                 &source_location,
                 source_offset,

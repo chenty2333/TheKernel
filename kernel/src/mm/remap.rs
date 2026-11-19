@@ -13,14 +13,11 @@ use crate::{
     mm::{
         AddrSpace, Backend, BackendOps, DeferredUffdWake, ExistingLineageMapError,
         LockExternalUffdOutcome, check_rlimit_as_growth, check_rlimit_as_replacement,
-        checked_align_up,
+        checked_align_up, ensure_4k_granularity_across_aliases,
     },
-    syscall::{
-        ensure_4k_granularity_across_aliases,
-        ipc::{
-            SysvMremapDuplicateAdmission, prepare_sysv_mremap_duplicate_admission,
-            shm_attachment_record_by_finalizer_identity_in_namespace,
-        },
+    syscall::ipc::{
+        SysvMremapDuplicateAdmission, prepare_sysv_mremap_duplicate_admission,
+        shm_attachment_record_by_finalizer_identity_in_namespace,
     },
     task::ProcessData,
 };

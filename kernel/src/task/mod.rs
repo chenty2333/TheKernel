@@ -85,9 +85,11 @@ pub(crate) use self::{
     },
     security::{LandlockDomain, PendingCredentialPublication, SignalTargetKind},
     thread::{
-        ForkSignalAltStack, NamespaceCredentialFsSnapshot, ProcStateHint, TaskParentChoice,
-        TaskParentCredentialPin, TaskParentNode, TaskParentPublicationGuard,
-        lock_task_parent_publication, real_parent_node_for_choice,
+        ForkSignalAltStack, NamespaceCredentialFsSnapshot, ProcStateHint,
+        parent::{
+            TaskParentChoice, TaskParentCredentialPin, TaskParentNode, TaskParentPublicationGuard,
+            lock_task_parent_publication, real_parent_node_for_choice,
+        },
     },
 };
 

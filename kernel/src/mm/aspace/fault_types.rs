@@ -32,7 +32,7 @@ pub(crate) struct PreparedMadviseSidecarRemap {
 /// A detached P1 run held until every alias has published its matching PMD.
 /// Dropping it commits the page-table half of the transaction; passing it to
 /// rollback restores the exact PTE bytes, including accessed/dirty state.
-pub(crate) struct SharedFolioPteReplacement {
+pub(super) struct SharedFolioPteReplacement {
     pub(super) start: VirtAddr,
     pub(super) run: SharedFolioPteRun,
 }
@@ -42,7 +42,7 @@ pub(crate) struct SharedFolioPteReplacement {
 /// a failed multi-mm publication can put the old backing back without ever
 /// exposing a PTE to a frame retained only by `SharedFolio::old_pages`.
 #[derive(Clone, Copy)]
-pub(crate) struct SharedFolioPteRedirect {
+pub(super) struct SharedFolioPteRedirect {
     pub(super) vaddr: VirtAddr,
     pub(super) old_paddr: PhysAddr,
     pub(super) flags: MappingFlags,
@@ -51,15 +51,15 @@ pub(crate) struct SharedFolioPteRedirect {
 
 /// One alias switched from a shared compound PMD back to protected 4 KiB
 /// leaves.  The old PMD can be restored until backing ownership commits.
-pub(crate) struct SharedFolioDemotionReplacement {
-    pub(crate) start: VirtAddr,
+pub(super) struct SharedFolioDemotionReplacement {
+    pub(super) start: VirtAddr,
     pub(super) folio: PhysAddr,
-    pub(crate) flags: MappingFlags,
+    pub(super) flags: MappingFlags,
 }
 
-pub(crate) struct PreparedSharedFolioPmdRedirect {
-    pub(crate) start: VirtAddr,
-    pub(crate) flags: MappingFlags,
+pub(super) struct PreparedSharedFolioPmdRedirect {
+    pub(super) start: VirtAddr,
+    pub(super) flags: MappingFlags,
     pub(super) frames: Vec<PhysAddr>,
     pub(super) tables: PreparedPageTableFrames,
 }

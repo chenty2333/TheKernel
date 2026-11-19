@@ -17,11 +17,10 @@ mod time;
 
 use core::time::Duration;
 
-use axerrno::{AxError, AxResult, LinuxError};
+use axerrno::{AxError, LinuxError};
 use axhal::uspace::UserContext;
 use axnet::options::{Configurable, GetSocketOption};
 use axtask::current;
-use linux_raw_sys::general::{CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID};
 use syscalls::Sysno;
 use tk_linux_futex::{FutexRestart, restart_class as futex_restart_class};
 pub(crate) use tk_linux_usercopy::RawSigevent;
@@ -33,7 +32,6 @@ pub use self::{
 };
 use crate::{
     file::{FileLike, Socket},
-    mm::with_user_memory,
     task::{AsThread, RestartClass, Thread, has_pending_syscall_signal},
 };
 
@@ -131,29 +129,9 @@ fn maybe_request_syscall_restart(thr: &Thread, result: &Result<isize, AxError>) 
     let _ = thr.request_syscall_restart();
 }
 
-/// Fast path for trivial getter syscalls that only read from the current
-/// thread and return a scalar: no user copy, no restart, no blocking, no
-/// timer accounting. Handling them here skips the per-syscall
-/// enter_syscall/set_timer_state/restart bookkeeping, reducing common getter
-/// latency. Signal delivery and preemption run in the
-/// user-mode loop after handle_syscall returns, so they remain correct.
-fn fast_path_getter(sysno: Sysno) -> Option<AxResult<isize>> {
-    Some(match sysno {
-        Sysno::getpid => sys_getpid(),
-        Sysno::getppid => sys_getppid(),
-        Sysno::gettid => sys_gettid(),
-        Sysno::getuid => sys_getuid(),
-        Sysno::geteuid => sys_geteuid(),
-        Sysno::getgid => sys_getgid(),
-        Sysno::getegid => sys_getegid(),
-        _ => return None,
-    })
-}
-
 pub fn handle_syscall(uctx: &mut UserContext) {
-    // Seccomp observes the raw syscall register before generic decoding and
-    // before every scalar/time fast path. This ordering is ABI-significant:
-    // filters may reject unknown numbers and otherwise-fast syscalls.
+    // Seccomp observes the raw syscall number before decoding, so filters can
+    // reject even numbers the kernel does not recognize.
     if !seccomp::enforce_syscall_seccomp(uctx) {
         return;
     }
@@ -171,50 +149,6 @@ pub fn handle_syscall(uctx: &mut UserContext) {
 
     trace!("Syscall {sysno:?}");
 
-    // Raw syscall tracepoints are emitted by dispatch_syscall. Keep these
-    // scalar shortcuts out of that bypass so every syscall has one enter and
-    // one exit producer invocation.
-    if false && let Some(result) = fast_path_getter(sysno) {
-        uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
-        return;
-    }
-
-    // Fast path for time-read syscalls: they don't block and aren't
-    // restartable, so skip the per-syscall set_timer_state/enter_syscall/restart
-    // bookkeeping on the nonblocking time-read fast path. The clock_gettime
-    // shortcut is gated to non-CPUTIME clocks; CPUTIME clocks fall through to
-    // the full path for accurate CPU-time accounting. Signal delivery and
-    // preemption still run in the user-mode loop after handle_syscall returns.
-    if false {
-        match sysno {
-            Sysno::time => {
-                let aspace = current().as_thread().proc_data.aspace();
-                let r = with_user_memory(aspace, |memory| sys_time(memory, uctx.arg0() as _));
-                uctx.set_retval(r.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
-                return;
-            }
-            Sysno::gettimeofday => {
-                let aspace = current().as_thread().proc_data.aspace();
-                let r = with_user_memory(aspace, |memory| {
-                    sys_gettimeofday(memory, uctx.arg0() as _, uctx.arg1() as _)
-                });
-                uctx.set_retval(r.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
-                return;
-            }
-            Sysno::clock_gettime => {
-                let clockid = uctx.arg0() as u32;
-                if !matches!(clockid, CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID) {
-                    let aspace = current().as_thread().proc_data.aspace();
-                    let r = with_user_memory(aspace, |memory| {
-                        sys_clock_gettime(memory, uctx.arg0() as _, uctx.arg1() as _)
-                    });
-                    uctx.set_retval(r.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
-                    return;
-                }
-            }
-            _ => {}
-        }
-    }
     let curr = current();
     let thr = curr.as_thread();
     let signal_handler_depth = thr.signal_handler_depth();

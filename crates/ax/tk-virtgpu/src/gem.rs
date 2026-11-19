@@ -77,8 +77,8 @@ unsafe impl Sync for SyncGemFuncs {}
 
 static VIRTGPU_GEM_FUNCS: SyncGemFuncs = SyncGemFuncs(DrmGemObjectFuncs {
     free: Some(virtgpu_gem_free),
-    open: Some(crate::ioctl::virtgpu_gem_open),
-    close: Some(crate::ioctl::virtgpu_gem_close),
+    open: Some(crate::file_context::virtgpu_gem_open),
+    close: Some(crate::file_context::virtgpu_gem_close),
     print_info: Some(drm_gem_shmem_object_print_info),
     export: Some(virtgpu_gem_export),
     pin: Some(drm_gem_shmem_object_pin),

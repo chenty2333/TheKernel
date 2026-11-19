@@ -24,6 +24,8 @@ use crate::{
     time::wall_time,
 };
 
+pub(crate) mod nfs;
+
 pub struct MountRecord {
     pub mount_id: u64,
     pub mount_id_old: u32,
@@ -504,7 +506,7 @@ impl PreparedMountTopologyClone {
                 ClonedProviderMount::Nfs {
                     source_id,
                     clone_id,
-                } => crate::syscall::fs::clone_nfs_mount_registration(source_id, clone_id),
+                } => nfs::clone_nfs_mount_registration(source_id, clone_id),
             };
             if let Err(error) = result {
                 for provider in active.into_iter().rev() {
@@ -513,7 +515,7 @@ impl PreparedMountTopologyClone {
                             crate::pseudofs::dev::fuse::unregister_mount_connection(clone_id);
                         }
                         ClonedProviderMount::Nfs { clone_id, .. } => {
-                            crate::syscall::fs::unregister_nfs_mount(clone_id);
+                            nfs::unregister_nfs_mount(clone_id);
                         }
                     }
                 }
@@ -535,7 +537,7 @@ impl PreparedMountTopologyClone {
                     crate::pseudofs::dev::fuse::unregister_mount_connection(clone_id);
                 }
                 ClonedProviderMount::Nfs { clone_id, .. } => {
-                    crate::syscall::fs::unregister_nfs_mount(clone_id);
+                    nfs::unregister_nfs_mount(clone_id);
                 }
             }
         }
@@ -568,7 +570,7 @@ pub(crate) fn unregister_cloned_provider_mounts(registrations: &mut Vec<ClonedPr
                 crate::pseudofs::dev::fuse::unregister_mount_connection(clone_id);
             }
             ClonedProviderMount::Nfs { clone_id, .. } => {
-                crate::syscall::fs::unregister_nfs_mount(clone_id);
+                nfs::unregister_nfs_mount(clone_id);
             }
         }
     }
@@ -2685,7 +2687,7 @@ fn propagate_attached_tree(root: &Arc<Mountpoint>, target: &Location) -> VfsResu
                 crate::pseudofs::dev::fuse::unregister_mount_connection(mount_id);
             }
             for mount_id in self.nfs.drain(..) {
-                crate::syscall::fs::unregister_nfs_mount(mount_id);
+                nfs::unregister_nfs_mount(mount_id);
             }
         }
     }
@@ -2720,7 +2722,7 @@ fn propagate_attached_tree(root: &Arc<Mountpoint>, target: &Location) -> VfsResu
                 crate::pseudofs::dev::fuse::unregister_mount_connection(mount_id);
             }
             for mount_id in nfs_mount_ids {
-                crate::syscall::fs::unregister_nfs_mount(mount_id);
+                nfs::unregister_nfs_mount(mount_id);
             }
             return Err(AxError::NoMemory);
         }
@@ -3108,9 +3110,9 @@ fn clone_tree_for_propagation(
         .try_reserve(nfs_sources.len())
         .map_err(|_| AxError::NoMemory)?;
     for (source_id, clone_id) in nfs_sources {
-        if let Err(error) = crate::syscall::fs::clone_nfs_mount_registration(source_id, clone_id) {
+        if let Err(error) = nfs::clone_nfs_mount_registration(source_id, clone_id) {
             for mount_id in registered_nfs {
-                crate::syscall::fs::unregister_nfs_mount(mount_id);
+                nfs::unregister_nfs_mount(mount_id);
             }
             for mount_id in registered {
                 crate::pseudofs::dev::fuse::unregister_mount_connection(mount_id);
@@ -4054,7 +4056,7 @@ struct PreparedUnmountPropagation {
     participants: Vec<PreparedUnmountParticipant>,
     publications: Vec<PreparedMountTopologyMutation>,
     fuse: crate::pseudofs::dev::fuse::PreparedFuseMountTeardown,
-    nfs: Option<crate::syscall::fs::PreparedNfsMountTeardown>,
+    nfs: Option<nfs::PreparedNfsMountTeardown>,
 }
 
 struct PreparedUnmountParticipant {
@@ -4243,7 +4245,7 @@ impl PreparedUnmountPropagation {
         // to identify the final replica and queue exactly one DESTROY.
         let fuse = crate::pseudofs::dev::fuse::prepare_mount_teardown(fuse_ids)?;
         let nfs = (!nfs_ids.is_empty())
-            .then(|| crate::syscall::fs::prepare_nfs_mount_teardown(nfs_ids))
+            .then(|| nfs::prepare_nfs_mount_teardown(nfs_ids))
             .transpose()?;
         publications.sort_by_key(PreparedMountTopologyMutation::namespace_id);
         Ok(Self {

@@ -116,9 +116,26 @@ pub(crate) mod test_support {
 }
 
 mod device;
+mod file_context;
 pub mod gem;
 pub mod ioctl;
 pub mod transport;
 pub mod uapi;
 
 pub use device::{VirtioGpuDevice, VirtioGpuInstallError};
+
+const WAIT_NS: u64 = 5_000_000_000;
+
+fn dev_errno(error: axdriver_display::DevError) -> i32 {
+    use axdriver_display::DevError;
+    use tk_linux_kapi::config::{EAGAIN, EBUSY, EINVAL, EIO, ENOMEM, EOPNOTSUPP};
+
+    match error {
+        DevError::NoMemory => -ENOMEM,
+        DevError::InvalidParam => -EINVAL,
+        DevError::Unsupported => -EOPNOTSUPP,
+        DevError::Again => -EAGAIN,
+        DevError::ResourceBusy => -EBUSY,
+        _ => -EIO,
+    }
+}

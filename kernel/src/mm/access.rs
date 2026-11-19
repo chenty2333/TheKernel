@@ -21,12 +21,11 @@ use tk_linux_usercopy::{UserCopyError, VmResult};
 
 use super::{
     AddrSpace, Backend, PhysicalFramePins, PreparedPhysicalFramePins, SharedFutexKey,
-    UserIoMappingExpectation, UserMemoryCapability, map_usercopy_error,
-    prepare_physical_pin_registry,
+    UserIoMappingExpectation, UserMemoryCapability, ensure_4k_granularity_across_aliases,
+    map_usercopy_error, prepare_physical_pin_registry,
 };
 use crate::{
     config::{USER_SPACE_BASE, USER_SPACE_SIZE},
-    syscall::ensure_4k_granularity_across_aliases,
     task::AsThread,
 };
 static ENABLE_USER_IO_PIN_COUNTERS: AtomicBool = AtomicBool::new(false);

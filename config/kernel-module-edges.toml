@@ -41,7 +41,6 @@ edges = [
     "file -> perf_security",
     "file -> pseudofs",
     "file -> readiness",
-    "file -> syscall",
     "file -> task",
     "file -> time",
     "keyring -> task",
@@ -52,6 +51,9 @@ edges = [
     "mm -> readiness",
     "mm -> syscall",
     "mm -> task",
+    # Mount namespace publication retains the typed NFS transport directly,
+    # rather than reaching back into the mount syscall implementation.
+    "mounts -> nfs_transport",
     "mounts -> pseudofs",
     "mounts -> task",
     "mounts -> time",

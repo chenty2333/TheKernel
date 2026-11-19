@@ -33,7 +33,6 @@ use tk_linux_signal::Signo;
 static FILE_RW_HINTS: spin::Lazy<Mutex<BTreeMap<(u64, u64), u64>>> =
     spin::Lazy::new(|| Mutex::new(BTreeMap::new()));
 
-use super::admit_resize;
 use crate::{
     file::{
         AfAlgSocket, AsyncIoOwner, AsyncIoOwnerType, DescriptionResource, Directory, File,
@@ -54,7 +53,9 @@ use crate::{
             initial_named_create_owner_mode_with_security_at,
         },
         pipe::{NamedPipe, PipeEndpoint},
-        prepare_file_description_with_open_lease, reserve_fd_in, resolve_at,
+        prepare_file_description_with_open_lease,
+        quota::admit_resize,
+        reserve_fd_in, resolve_at,
     },
     mm::{UserMemoryCapability, map_usercopy_error},
     pseudofs::{Device, dev::tty},

@@ -61,6 +61,10 @@ pub(crate) use self::{
     mapping::{
         FileLikeMappingLease, FileMappingLease, FileMappingSharing, MadviseReadahead, MadviseThp,
     },
+    shared_alias::{
+        collapse_shared_folios_across_aliases, ensure_4k_granularity_across_aliases,
+        remove_anonymous_shared_across_aliases,
+    },
 };
 
 mod addr_space;
@@ -78,6 +82,7 @@ mod query;
 mod observations;
 pub(crate) use self::observations::ProcVmaObservations;
 mod setup;
+mod shared_alias;
 mod thp;
 mod tlb;
 mod transaction;

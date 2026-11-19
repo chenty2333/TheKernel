@@ -2,7 +2,6 @@ use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
 use core::{
     ffi::{c_char, c_void},
     mem::{offset_of, size_of},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use axerrno::{AxError, AxResult, LinuxError};
@@ -40,7 +39,13 @@ use crate::{
         resolve_at_with_security, validate_pathname, with_path_fs,
     },
     mm::map_usercopy_error,
-    mounts,
+    mounts::{
+        self,
+        nfs::{
+            clone_nfs_mount_registration, nfs_mount_transport, register_nfs_mount,
+            unregister_nfs_mount,
+        },
+    },
     pseudofs::{
         MemoryFs, ProcNamespaceKind, ProcNamespaceObject, ProcNamespaceTarget, cgroup,
         dev::fuse::{FuseConnection, FuseDeviceFile},
@@ -1571,173 +1576,6 @@ fn decode_overlay_record_data(data: &[u8]) -> AxResult<Vec<u8>> {
         }
     }
     Ok(raw)
-}
-
-// Recovery replaces NfsMount's active transport.  Keep the original typed
-// transport alive as the mount-registration lifetime token so an fsopen FD
-// closing after recovery cannot prune the rpc_pipefs client through a stale
-// Weak reference.
-static NFS_MOUNT_TRANSPORTS: Mutex<
-    Vec<(
-        u64,
-        Arc<crate::nfs_transport::NfsSocketTransport>,
-        NfsMountOptions,
-        axfs_ng_vfs::FsNameBuf,
-    )>,
-> = Mutex::new(Vec::new());
-/// NFS registrations are namespace-mount-instance state.  Keep a removal
-/// reservation while a cross-namespace unmount is prepared so two receipts
-/// cannot both retire the same rpc_pipefs client.
-static NFS_PENDING_MOUNT_REMOVALS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-static NEXT_NFS_TEARDOWN_RECEIPT: AtomicU64 = AtomicU64::new(1);
-
-fn register_nfs_mount(
-    mount_id: u64,
-    transport: &Arc<crate::nfs_transport::NfsSocketTransport>,
-    options: &NfsMountOptions,
-    client: axfs_ng_vfs::FsNameBuf,
-) -> AxResult<()> {
-    let mut mounts = NFS_MOUNT_TRANSPORTS.lock();
-    mounts.try_reserve(1).map_err(|_| AxError::NoMemory)?;
-    mounts.push((mount_id, transport.clone(), options.clone(), client));
-    Ok(())
-}
-fn nfs_mount_transport(
-    mount_id: u64,
-) -> Option<(
-    Arc<crate::nfs_transport::NfsSocketTransport>,
-    NfsMountOptions,
-)> {
-    let mounts = NFS_MOUNT_TRANSPORTS.lock();
-    mounts
-        .iter()
-        .find(|entry| entry.0 == mount_id)
-        .map(|entry| (entry.1.clone(), entry.2.clone()))
-}
-pub(crate) fn clone_nfs_mount_registration(source_id: u64, clone_id: u64) -> AxResult<()> {
-    let (transport, options) = nfs_mount_transport(source_id).ok_or(LinuxError::ENODEV)?;
-    let client = crate::pseudofs::rpc_pipefs::register_nfs_client()?;
-    if let Err(error) = register_nfs_mount(clone_id, &transport, &options, client.clone()) {
-        crate::pseudofs::rpc_pipefs::unregister_nfs_client(client.as_name());
-        return Err(error);
-    }
-    Ok(())
-}
-pub(crate) fn unregister_nfs_mount(mount_id: u64) {
-    let mut mounts = NFS_MOUNT_TRANSPORTS.lock();
-    // A propagation receipt owns this exact mount registration until its VFS
-    // and namespace commits agree.  Do not let an unrelated rollback consume
-    // the client in the middle of that receipt.
-    if NFS_PENDING_MOUNT_REMOVALS
-        .lock()
-        .iter()
-        .any(|(_, pending_id)| *pending_id == mount_id)
-    {
-        return;
-    }
-    if let Some(index) = mounts.iter().position(|entry| entry.0 == mount_id) {
-        let (_, transport, _, client) = mounts.remove(index);
-        crate::pseudofs::rpc_pipefs::unregister_nfs_client(client.as_name());
-        if !mounts.iter().any(|entry| Arc::ptr_eq(&entry.1, &transport)) {
-            transport.shutdown();
-        }
-    }
-}
-
-/// A prepared NFS registration retirement.  It performs every allocation and
-/// duplicate-removal check before VFS detach; commit is only registry erasure
-/// and rpc_pipefs client release.
-pub(crate) struct PreparedNfsMountTeardown {
-    receipt_id: u64,
-    mount_ids: Vec<u64>,
-    clients: Vec<axfs_ng_vfs::FsNameBuf>,
-    // A registration is not a provider lifetime token.  Keep the transport
-    // alive across VFS detach and rpc_pipefs retirement.
-    _transports: Vec<Arc<crate::nfs_transport::NfsSocketTransport>>,
-    active: bool,
-}
-
-impl PreparedNfsMountTeardown {
-    pub(crate) fn commit(mut self) {
-        let mut mounts = NFS_MOUNT_TRANSPORTS.lock();
-        let mut retired = Vec::new();
-        let mut index = 0;
-        while index < mounts.len() {
-            if self.mount_ids.contains(&mounts[index].0) {
-                retired.push(mounts.remove(index).1);
-            } else {
-                index += 1;
-            }
-        }
-        let mut pending = NFS_PENDING_MOUNT_REMOVALS.lock();
-        pending.retain(|(receipt, _)| *receipt != self.receipt_id);
-        drop(pending);
-        for client in &self.clients {
-            crate::pseudofs::rpc_pipefs::unregister_nfs_client(client.as_name());
-        }
-        for transport in retired {
-            if !mounts.iter().any(|entry| Arc::ptr_eq(&entry.1, &transport)) {
-                transport.shutdown();
-            }
-        }
-        drop(mounts);
-        self.active = false;
-    }
-}
-
-impl Drop for PreparedNfsMountTeardown {
-    fn drop(&mut self) {
-        if self.active {
-            NFS_PENDING_MOUNT_REMOVALS
-                .lock()
-                .retain(|(receipt, _)| *receipt != self.receipt_id);
-        }
-    }
-}
-
-pub(crate) fn prepare_nfs_mount_teardown(
-    mount_ids: Vec<u64>,
-) -> AxResult<PreparedNfsMountTeardown> {
-    let receipt_id = NEXT_NFS_TEARDOWN_RECEIPT
-        .fetch_add(1, Ordering::Relaxed)
-        .max(1);
-    let mounts = NFS_MOUNT_TRANSPORTS.lock();
-    let mut pending = NFS_PENDING_MOUNT_REMOVALS.lock();
-    pending
-        .try_reserve(mount_ids.len())
-        .map_err(|_| AxError::NoMemory)?;
-    let mut clients = Vec::new();
-    clients
-        .try_reserve(mount_ids.len())
-        .map_err(|_| AxError::NoMemory)?;
-    let mut transports = Vec::new();
-    transports
-        .try_reserve(mount_ids.len())
-        .map_err(|_| AxError::NoMemory)?;
-    for mount_id in &mount_ids {
-        if pending.iter().any(|(_, pending_id)| pending_id == mount_id) {
-            return Err(AxError::ResourceBusy);
-        }
-        let entry = mounts
-            .iter()
-            .find(|entry| entry.0 == *mount_id)
-            .ok_or(AxError::NotFound)?;
-        clients.push(entry.3.clone());
-        transports.push(entry.1.clone());
-    }
-    pending.extend(
-        mount_ids
-            .iter()
-            .copied()
-            .map(|mount_id| (receipt_id, mount_id)),
-    );
-    Ok(PreparedNfsMountTeardown {
-        receipt_id,
-        mount_ids,
-        clients,
-        _transports: transports,
-        active: true,
-    })
 }
 
 pub(crate) struct FsOpenFd(Mutex<FsOpenState>);
@@ -3601,26 +3439,7 @@ pub fn sys_fsmount(fd: i32, flags: u32, mount_attrs: u32) -> AxResult<isize> {
     }
     if fs.name() == "nfs4" {
         build.nfs.try_reserve(1).map_err(|_| AxError::NoMemory)?;
-        let client = match crate::pseudofs::rpc_pipefs::register_nfs_client() {
-            Ok(client) => client,
-            Err(error) => return Err(error),
-        };
-        let transport = match nfs_transport.as_ref() {
-            Some(transport) => transport,
-            None => {
-                crate::pseudofs::rpc_pipefs::unregister_nfs_client(client.as_name());
-                return Err(AxError::Io);
-            }
-        };
-        if let Err(error) = register_nfs_mount(
-            mountpoint.mount_id(),
-            transport,
-            &nfs_options,
-            client.clone(),
-        ) {
-            crate::pseudofs::rpc_pipefs::unregister_nfs_client(client.as_name());
-            return Err(error);
-        }
+        register_nfs_mount(mountpoint.mount_id(), nfs_transport.as_ref(), &nfs_options)?;
         build.nfs.push(mountpoint.mount_id());
     }
     let tree = FsMountTreeState::try_new(

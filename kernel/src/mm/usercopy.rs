@@ -15,7 +15,7 @@ use tk_linux_usercopy::{
     vm_load_until_nul_bounded,
 };
 
-use super::AddrSpace;
+use super::{AddrSpace, populate::with_populated_range};
 use crate::task::AsThread;
 
 /// A user-memory provider bound to one explicitly selected address space.
@@ -259,52 +259,29 @@ pub(super) fn with_populated_user_range<T>(
     mut operation: impl FnMut(&mut AddrSpace, VirtAddr) -> AxResult<T>,
 ) -> VmResult<T> {
     let start = VirtAddr::from(start);
-    for _ in 0..64 {
-        let caches = {
-            let mut address_space = handle.lock();
+    with_populated_range(
+        handle,
+        access_flags,
+        |address_space| {
             if len == 0 {
-                return operation(&mut address_space, start).map_err(map_address_space_error);
+                return Ok(None);
             }
             if !address_space.contains_range(start, len) {
-                return Err(UserCopyError::BadAddress);
+                return Err(AxError::BadAddress);
             }
             if !address_space.can_access_range(start, len, access_flags) {
-                return Err(UserCopyError::AccessDenied);
+                return Err(AxError::PermissionDenied);
             }
-            let end = start.checked_add(len).ok_or(UserCopyError::BadAddress)?;
+            let end = start.checked_add(len).ok_or(AxError::BadAddress)?;
             let page_start = start.align_down_4k();
             let page_end = VirtAddr::from(
-                super::checked_align_up_4k(end.as_usize()).ok_or(UserCopyError::BadAddress)?,
+                super::checked_align_up_4k(end.as_usize()).ok_or(AxError::BadAddress)?,
             );
-            let size = page_end.sub_addr(page_start);
-            match address_space.populate_area(page_start, size, access_flags) {
-                Ok(()) => {
-                    return operation(&mut address_space, start).map_err(map_address_space_error);
-                }
-                Err(error) if error.canonicalize() == AxError::ResourceBusy => address_space
-                    .file_caches_for_population_retry(page_start, size)
-                    .map_err(map_address_space_error)?,
-                Err(error) => return Err(map_address_space_error(error)),
-            }
-        };
-        let mut reclaimed = false;
-        let mut contended = false;
-        for cache in caches {
-            match cache.reclaim_one() {
-                Ok(progress) => reclaimed |= progress,
-                Err(error) if error.canonicalize() == AxError::ResourceBusy => contended = true,
-                Err(error) => return Err(map_address_space_error(error)),
-            }
-        }
-        if contended {
-            axtask::yield_now();
-            continue;
-        }
-        if !reclaimed {
-            return Err(UserCopyError::NoMemory);
-        }
-    }
-    Err(UserCopyError::NoMemory)
+            Ok(Some((page_start, page_end.sub_addr(page_start))))
+        },
+        |address_space| operation(address_space, start),
+    )
+    .map_err(map_address_space_error)
 }
 
 // SAFETY: all accesses are range-checked against the explicitly selected

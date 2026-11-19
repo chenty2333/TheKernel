@@ -24,7 +24,6 @@ use linux_vfs::{Fadvise, FadvisePlan, LinuxVfsError};
 use spin::Lazy;
 use syscalls::Sysno;
 
-use super::admit_resize;
 use crate::{
     async_operation::AsyncOperation,
     file::{
@@ -55,6 +54,7 @@ use crate::{
             ContentWriteCredentialView, ContentWritePrivilegeGuard,
             begin_content_write_privilege_cleanup,
         },
+        quota::admit_resize,
         signalfd::Signalfd,
         timerfd::TimerFd,
         userfaultfd::UserfaultFile,

@@ -217,8 +217,8 @@ static DRIVER_DESC: &[u8] = b"VirtIO GPU\0";
 
 static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
     load: None,
-    open: Some(crate::ioctl::virtgpu_open),
-    postclose: Some(crate::ioctl::virtgpu_postclose),
+    open: Some(crate::file_context::virtgpu_open),
+    postclose: Some(crate::file_context::virtgpu_postclose),
     unload: None,
     release: Some(virtgpu_release),
     master_set: None,

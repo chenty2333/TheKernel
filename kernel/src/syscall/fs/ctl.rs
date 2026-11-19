@@ -25,7 +25,6 @@ use tk_linux_usercopy::{
     vm_load_until_nul_trunc, vm_write_slice,
 };
 
-use super::admit_chown;
 #[cfg(test)]
 use crate::file::permission::{
     chown_hook_mode_for_test, prepare_chmod_metadata_setattr_for_test,
@@ -45,6 +44,7 @@ use crate::{
         },
         posix_acl,
         privilege_metadata::probe_inode_setattr_privilege_cleanup,
+        quota::admit_chown,
         resolve_at_with_security, validate_symlink_target, with_path_fs,
     },
     mm::map_usercopy_error,

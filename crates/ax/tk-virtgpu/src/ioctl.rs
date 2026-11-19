@@ -14,8 +14,8 @@ use core::{
 };
 
 use axdriver_display::{
-    BlobMem, BlobResource, ContextInit, DevError, GpuBatch, GpuCompletionData, GpuFeatures,
-    GpuQueue, RenderResource3D, RenderTransfer3D,
+    BlobMem, BlobResource, ContextInit, GpuBatch, GpuCompletionData, GpuFeatures, GpuQueue,
+    RenderResource3D, RenderTransfer3D,
 };
 use tk_drm_upstream::{
     drm_file_types::DrmFile,
@@ -34,33 +34,25 @@ use tk_drm_upstream::{
     },
 };
 use tk_linux_kapi::{
-    config::{EFAULT, EINVAL, EIO, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL, PAGE_SIZE},
-    memory::{kfree, kmalloc},
+    config::{EFAULT, EINVAL, EIO, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, PAGE_SIZE},
     mm_native::{copy_from_user, copy_to_user},
     types::DmaFence,
 };
 
 use crate::{
+    WAIT_NS, dev_errno,
     device::{DriverPrivate, private_arc_from_device, with_device_engine, with_device_state},
+    file_context::FileContext,
     gem::{VirtioGpuObject, alloc_shmem_handle, create_classic_resource, physical_page_entries},
     transport::FenceStatus,
     uapi::*,
 };
 
-const WAIT_NS: u64 = 5_000_000_000;
 const MAX_COMMAND: usize = 16 * 1024 * 1024;
 const MAX_HANDLES: usize = 4096;
 const BLOB_USE_MASK: u32 = VIRTGPU_BLOB_FLAG_USE_MAPPABLE
     | VIRTGPU_BLOB_FLAG_USE_SHAREABLE
     | VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE;
-
-#[repr(C)]
-struct FilePrivate {
-    context_id: u32,
-    context_created: bool,
-    init: ContextInit,
-    initialized: bool,
-}
 
 pub(crate) static VIRTGPU_IOCTLS: [DrmIoctlDesc; 12] = [
     // Linux drm_ioctl indexes driver tables by `nr - DRM_COMMAND_BASE`; the
@@ -202,218 +194,6 @@ const fn ioctl_hole() -> DrmIoctlDesc {
     }
 }
 
-pub(crate) unsafe extern "C" fn virtgpu_open(
-    _dev: *mut tk_drm_upstream::drm_device_types::DrmDevice,
-    file: *mut DrmFile,
-) -> i32 {
-    if file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: Allocates kernel heap memory sized for `FilePrivate` with standard GFP_KERNEL flags.
-    // The pointer is checked for null before any dereference.
-    let private = unsafe { kmalloc(size_of::<FilePrivate>(), GFP_KERNEL) }.cast::<FilePrivate>();
-    if private.is_null() {
-        return -ENOMEM;
-    }
-    // SAFETY: `private` was allocated with `kmalloc` above, verified non-null, and points to uninitialized
-    // storage of `size_of::<FilePrivate>()`. `ptr::write` initializes it without reading or dropping old contents.
-    // `file` was validated non-null above, and DRM core open guarantees exclusive access to `file->driver_priv`.
-    unsafe {
-        ptr::write(
-            private,
-            FilePrivate {
-                context_id: 0,
-                context_created: false,
-                init: ContextInit::default(),
-                initialized: false,
-            },
-        );
-        (*file).driver_priv = private.cast();
-    }
-    0
-}
-
-pub(crate) unsafe extern "C" fn virtgpu_postclose(
-    dev: *mut tk_drm_upstream::drm_device_types::DrmDevice,
-    file: *mut DrmFile,
-) {
-    if file.is_null() {
-        return;
-    }
-    // SAFETY: `file` was checked non-null above; `driver_priv` was assigned during `virtgpu_open`
-    // and DRM postclose guarantees exclusive access to the closing file.
-    let private = unsafe { (*file).driver_priv.cast::<FilePrivate>() };
-    if private.is_null() {
-        return;
-    }
-    // SAFETY: `private` was verified non-null and points to the valid `FilePrivate` allocated during
-    // open. We safely read the context fields before freeing the allocation.
-    let (context_created, context_id) =
-        unsafe { ((*private).context_created, (*private).context_id) };
-    if context_created {
-        // SAFETY: `dev` is a valid DRM device pointer provided by DRM core during postclose.
-        // `with_device_engine` synchronizes engine access under its internal lock to submit context destruction.
-        let _ = unsafe {
-            with_device_engine(dev, |engine, display| {
-                if let Ok(fence) = engine.submit(
-                    display,
-                    GpuQueue::Control,
-                    GpuBatch::DestroyContext {
-                        context: context_id,
-                    },
-                ) {
-                    let _ = engine.wait(display, fence, WAIT_NS);
-                    let _ = engine.reap(fence);
-                }
-            })
-        };
-    }
-    // SAFETY: `private` was allocated with `kmalloc` in `virtgpu_open` and has not been freed yet;
-    // no concurrent access exists during postclose.
-    unsafe { kfree(private.cast::<c_void>()) };
-    // SAFETY: `file` was verified non-null; clear `driver_priv` to avoid dangling references.
-    unsafe { (*file).driver_priv = ptr::null_mut() };
-}
-
-fn file_private(file: *mut DrmFile) -> Result<*mut FilePrivate, i32> {
-    if file.is_null() {
-        return Err(-EINVAL);
-    }
-    // SAFETY: `file` was verified non-null. `driver_priv` was initialized in `virtgpu_open`
-    // and remains valid with stable lifetime until `virtgpu_postclose`.
-    let private = unsafe { (*file).driver_priv.cast::<FilePrivate>() };
-    if private.is_null() {
-        Err(-ENODEV)
-    } else {
-        Ok(private)
-    }
-}
-
-pub(crate) unsafe extern "C" fn virtgpu_gem_open(
-    object: *mut DrmGemObject,
-    file: *mut DrmFile,
-) -> i32 {
-    if object.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `object` was validated non-null above; DRM core ensures it remains valid
-    // with an active reference during the gem_open callback.
-    let dev = unsafe { (*object).dev };
-    let fpriv = match file_private(file) {
-        Ok(private) => private,
-        Err(error) => return error,
-    };
-    // SAFETY: `dev` is the valid `DrmDevice` pointer belonging to `object`.
-    // `with_device_engine` provides synchronized access to the engine.
-    let Some(features) = (unsafe { with_device_engine(dev, |engine, _| engine.modern_features()) })
-    else {
-        return -ENODEV;
-    };
-    // SAFETY: `fpriv` was verified non-null by `file_private` and points to valid file private state.
-    let context_created = unsafe { (*fpriv).context_created };
-    if features.contains(GpuFeatures::VIRGL_3D)
-        && !features.contains(GpuFeatures::CONTEXT_INIT)
-        && !context_created
-    {
-        let error = ensure_context(dev, fpriv);
-        if error != 0 {
-            return error;
-        }
-    }
-    context_resource_for_gem(dev, fpriv, object, true)
-}
-
-pub(crate) unsafe extern "C" fn virtgpu_gem_close(object: *mut DrmGemObject, file: *mut DrmFile) {
-    if object.is_null() || file.is_null() {
-        return;
-    }
-    // SAFETY: `object` was checked non-null and DRM core guarantees the GEM object pointer
-    // remains valid for the duration of the close callback.
-    let dev = unsafe { (*object).dev };
-    let fpriv = match file_private(file) {
-        Ok(private) => private,
-        Err(_) => return,
-    };
-    let _ = context_resource_for_gem(dev, fpriv, object, false);
-}
-
-fn context_resource_for_gem(
-    dev: *mut tk_drm_upstream::drm_device_types::DrmDevice,
-    fpriv: *mut FilePrivate,
-    object: *mut DrmGemObject,
-    attach: bool,
-) -> i32 {
-    // SAFETY: `dev` is a valid DRM device pointer whose driver state is protected by `with_device_state`.
-    // `fpriv` and `object` are valid non-null pointers whose lifetime exceeds this synchronous operation.
-    let Some(result) = (unsafe {
-        with_device_state(dev, |state| {
-            if !(*fpriv).context_created {
-                return Ok(());
-            }
-            let resource = (*(object.cast::<VirtioGpuObject>())).resource_id;
-            if resource == 0 {
-                return Ok(());
-            }
-            let batch = if attach {
-                GpuBatch::AttachResource {
-                    context: (*fpriv).context_id,
-                    resource,
-                }
-            } else {
-                GpuBatch::DetachResource {
-                    context: (*fpriv).context_id,
-                    resource,
-                }
-            };
-            let fence = state
-                .engine
-                .submit(&mut *state.display, GpuQueue::Control, batch)
-                .map_err(dev_errno)?;
-            state
-                .engine
-                .wait(&mut *state.display, fence, WAIT_NS)
-                .map_err(dev_errno)?;
-            let _ = state.engine.reap(fence);
-            Ok(())
-        })
-    }) else {
-        return -ENODEV;
-    };
-    result.err().unwrap_or(0)
-}
-
-fn context_resource_ioctl(
-    dev: *mut tk_drm_upstream::drm_device_types::DrmDevice,
-    context: u32,
-    resource: u32,
-    attach: bool,
-) -> i32 {
-    // SAFETY: `dev` is a valid DRM device pointer. `with_device_state` acquires the device lock
-    // to synchronize queue submission to the control engine.
-    let Some(result) = (unsafe {
-        with_device_state(dev, |state| {
-            let batch = if attach {
-                GpuBatch::AttachResource { context, resource }
-            } else {
-                GpuBatch::DetachResource { context, resource }
-            };
-            let fence = state
-                .engine
-                .submit(&mut *state.display, GpuQueue::Control, batch)
-                .map_err(dev_errno)?;
-            state
-                .engine
-                .wait(&mut *state.display, fence, WAIT_NS)
-                .map_err(dev_errno)?;
-            let _ = state.engine.reap(fence);
-            Ok(())
-        })
-    }) else {
-        return -ENODEV;
-    };
-    result.err().unwrap_or(0)
-}
-
 unsafe extern "C" fn ioctl_map(
     dev: *mut tk_drm_upstream::drm_device_types::DrmDevice,
     data: *mut c_void,
@@ -544,10 +324,12 @@ unsafe extern "C" fn ioctl_resource_create(
         }
         Some(minimum)
     };
-    let fpriv = if virgl {
-        match file_private(file) {
+    let file_context = if virgl {
+        // SAFETY: DRM holds the file live during the ioctl.
+        match unsafe { FileContext::from_file(file) } {
             Ok(p) => {
-                let ret = ensure_context(dev, p);
+                // SAFETY: The ioctl holds the device and file-private state live.
+                let ret = unsafe { p.ensure(dev) };
                 if ret != 0 {
                     return ret;
                 }
@@ -632,7 +414,7 @@ unsafe extern "C" fn ioctl_resource_create(
                     nr_samples: arg.nr_samples,
                     flags: arg.flags,
                 };
-                submit_create_3d(dev, fpriv.unwrap(), object, entries, resource)
+                submit_create_3d(dev, file_context.unwrap(), object, entries, resource)
             }
         }
     } else {
@@ -669,61 +451,15 @@ unsafe extern "C" fn ioctl_resource_create(
     0
 }
 
-fn ensure_context(
-    dev: *mut tk_drm_upstream::drm_device_types::DrmDevice,
-    fpriv: *mut FilePrivate,
-) -> i32 {
-    if fpriv.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `dev` is a valid DRM device pointer. `with_device_state` synchronizes access to the
-    // control queue under the device lock. `fpriv` is verified non-null and held valid by caller.
-    let Some(result) = (unsafe {
-        with_device_state(dev, |state| {
-            if (*fpriv).context_created {
-                return Ok(());
-            }
-            let name = b"thekernel".to_vec();
-            let id = state
-                .engine
-                .submit(
-                    &mut *state.display,
-                    GpuQueue::Control,
-                    GpuBatch::CreateContext {
-                        name,
-                        init: if (*fpriv).initialized {
-                            (*fpriv).init
-                        } else {
-                            ContextInit::default()
-                        },
-                    },
-                )
-                .map_err(dev_errno)?;
-            let snapshot = state
-                .engine
-                .wait(&mut *state.display, id, WAIT_NS)
-                .map_err(dev_errno)?;
-            let context = snapshot.context_id.ok_or(-EIO)?;
-            let _ = state.engine.reap(id);
-            (*fpriv).context_id = context;
-            (*fpriv).context_created = true;
-            Ok(())
-        })
-    }) else {
-        return -ENODEV;
-    };
-    result.err().unwrap_or(0)
-}
-
 fn submit_create_3d(
     dev: *mut tk_drm_upstream::drm_device_types::DrmDevice,
-    fpriv: *mut FilePrivate,
+    file_context: FileContext,
     object: *mut VirtioGpuObject,
     entries: Vec<(u64, u32)>,
     resource: RenderResource3D,
 ) -> i32 {
-    // SAFETY: `fpriv` is guaranteed non-null and valid by the caller.
-    let context = unsafe { (*fpriv).context_id };
+    // SAFETY: The caller holds the file live and already ensured its context.
+    let context = unsafe { file_context.id() };
     // SAFETY: `dev` is a valid DRM device pointer. `with_device_state` synchronizes device engine access.
     // `object` points to a live `VirtioGpuObject` whose reference is held across this submission.
     let Some(result) = (unsafe {
@@ -936,7 +672,8 @@ unsafe fn transfer_ioctl(
         }
         return -EINVAL;
     }
-    let fpriv = match file_private(file) {
+    // SAFETY: DRM holds the file live during the ioctl.
+    let file_context = match unsafe { FileContext::from_file(file) } {
         Ok(p) => p,
         Err(e) => {
             // SAFETY: Release lookup reference on file private lookup failure.
@@ -947,7 +684,8 @@ unsafe fn transfer_ioctl(
         }
     };
     if virgl {
-        let r = ensure_context(dev, fpriv);
+        // SAFETY: The ioctl holds the device and file-private state live.
+        let r = unsafe { file_context.ensure(dev) };
         if r != 0 {
             // SAFETY: Release lookup reference on context initialization failure.
             unsafe {
@@ -985,7 +723,7 @@ unsafe fn transfer_ioctl(
                         &mut *state.display,
                         GpuQueue::Control,
                         GpuBatch::Transfer3d {
-                            context: (*fpriv).context_id,
+                            context: file_context.id(),
                             resource,
                             transfer,
                             to_host,
@@ -1194,12 +932,14 @@ unsafe extern "C" fn ioctl_blob_create(
     {
         return -EINVAL;
     }
-    let fpriv = match file_private(file) {
+    // SAFETY: DRM holds the file live during the ioctl.
+    let file_context = match unsafe { FileContext::from_file(file) } {
         Ok(private) => private,
         Err(error) => return error,
     };
     if features.contains(GpuFeatures::VIRGL_3D) {
-        let ret = ensure_context(dev, fpriv);
+        // SAFETY: The ioctl holds the device and file-private state live.
+        let ret = unsafe { file_context.ensure(dev) };
         if ret != 0 {
             return ret;
         }
@@ -1279,15 +1019,15 @@ unsafe extern "C" fn ioctl_blob_create(
     let Some(result) = (unsafe {
         with_device_state(dev, |state| {
             if !command.is_empty() {
-                let fpriv = file_private(file).map_err(|e| e)?;
-                ensure_context_locked(state, fpriv)?;
+                let file_context = FileContext::from_file(file)?;
+                file_context.ensure_locked(state)?;
                 let submit = state
                     .engine
                     .submit(
                         &mut *state.display,
                         GpuQueue::Control,
                         GpuBatch::Submit3d {
-                            context: (*fpriv).context_id,
+                            context: file_context.id(),
                             ring_idx: None,
                             commands: command,
                             resources: Vec::new(),
@@ -1347,16 +1087,12 @@ unsafe extern "C" fn ioctl_blob_create(
     };
     match result {
         Ok((id, uuid)) => {
-            // SAFETY: `fpriv` was verified non-null by `file_private` and points to valid file private state.
-            let context_created = unsafe { (*fpriv).context_created };
-            if context_created {
-                // SAFETY: `fpriv` is valid and points to the caller's initialized `FilePrivate`.
-                let context_id = unsafe { (*fpriv).context_id };
-                let ret = context_resource_ioctl(dev, context_id, id, true);
-                if ret != 0 {
-                    drop_allocated_handle(file, object, handle);
-                    return ret;
-                }
+            // SAFETY: The ioctl holds the device and file-private state live.
+            // If host contexts are supported, the ioctl already ensured it.
+            let ret = unsafe { file_context.attach_blob(dev, id) };
+            if ret != 0 {
+                drop_allocated_handle(file, object, handle);
+                return ret;
             }
             // SAFETY: `object` is a valid newly allocated `VirtioGpuObject` and `arg` points to the ioctl argument buffer.
             // Populates created blob resource metadata and releases the initial allocation reference.
@@ -1388,48 +1124,6 @@ fn drop_allocated_handle(file: *mut DrmFile, object: *mut VirtioGpuObject, handl
         let _ = drm_gem_handle_delete(file, handle);
         drm_gem_object_put(&mut (*object).base.base);
     }
-}
-
-fn ensure_context_locked(
-    state: &mut crate::device::DriverState,
-    fpriv: *mut FilePrivate,
-) -> Result<(), i32> {
-    // SAFETY: `fpriv` is guaranteed non-null and valid by the caller under device state lock.
-    let context_created = unsafe { (*fpriv).context_created };
-    if context_created {
-        return Ok(());
-    }
-    // SAFETY: `fpriv` is valid; inspect whether custom context initialization parameters were configured.
-    let init = unsafe {
-        if (*fpriv).initialized {
-            (*fpriv).init
-        } else {
-            ContextInit::default()
-        }
-    };
-    let fence = state
-        .engine
-        .submit(
-            &mut *state.display,
-            GpuQueue::Control,
-            GpuBatch::CreateContext {
-                name: b"thekernel".to_vec(),
-                init,
-            },
-        )
-        .map_err(dev_errno)?;
-    let snapshot = state
-        .engine
-        .wait(&mut *state.display, fence, WAIT_NS)
-        .map_err(dev_errno)?;
-    let id = snapshot.context_id.ok_or(-EIO)?;
-    let _ = state.engine.reap(fence);
-    // SAFETY: `fpriv` is valid; record the created context ID and set `context_created` to true under lock.
-    unsafe {
-        (*fpriv).context_id = id;
-        (*fpriv).context_created = true;
-    }
-    Ok(())
 }
 
 unsafe extern "C" fn ioctl_context_init(
@@ -1467,7 +1161,8 @@ unsafe extern "C" fn ioctl_context_init(
     if !features.contains(GpuFeatures::CONTEXT_INIT) || !features.contains(GpuFeatures::VIRGL_3D) {
         return -EOPNOTSUPP;
     }
-    let Ok(privp) = file_private(file) else {
+    // SAFETY: DRM holds the file live during the ioctl.
+    let Ok(file_context) = (unsafe { FileContext::from_file(file) }) else {
         return -ENODEV;
     };
     let mut init = ContextInit::default();
@@ -1533,26 +1228,8 @@ unsafe extern "C" fn ioctl_context_init(
     if init.poll_rings_mask & !valid_mask != 0 {
         return -EINVAL;
     }
-    // SAFETY: `dev` is a valid DRM device pointer. `with_device_state` acquires the device lock,
-    // and `privp` is valid and uniquely accessed for this file.
-    let Some(result) = (unsafe {
-        with_device_state(dev, |state| {
-            if (*privp).context_created {
-                return Err(-tk_linux_kapi::config::EEXIST);
-            }
-            (*privp).init = init;
-            (*privp).initialized = true;
-            if let Err(error) = ensure_context_locked(state, privp) {
-                (*privp).init = ContextInit::default();
-                (*privp).initialized = false;
-                return Err(error);
-            }
-            Ok(())
-        })
-    }) else {
-        return -ENODEV;
-    };
-    result.err().unwrap_or(0)
+    // SAFETY: The ioctl holds the device and file-private state live.
+    unsafe { file_context.initialize(dev, init) }
 }
 
 struct ExecOutputSyncobj {
@@ -1899,7 +1576,8 @@ unsafe extern "C" fn ioctl_execbuffer(
     {
         return -EINVAL;
     }
-    let fpriv = match file_private(file) {
+    // SAFETY: DRM holds the file live during the ioctl.
+    let file_context = match unsafe { FileContext::from_file(file) } {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -1914,7 +1592,8 @@ unsafe extern "C" fn ioctl_execbuffer(
     if !virgl {
         return -EOPNOTSUPP;
     }
-    let ret = ensure_context(dev, fpriv);
+    // SAFETY: The ioctl holds the device and file-private state live.
+    let ret = unsafe { file_context.ensure(dev) };
     if ret != 0 {
         return ret;
     }
@@ -2089,11 +1768,7 @@ unsafe extern "C" fn ioctl_execbuffer(
     let Some(result) = (unsafe {
         with_device_state(dev, |state| {
             state.pending_refs.try_reserve(1).map_err(|_| -ENOMEM)?;
-            let rings = if (*fpriv).init.num_rings == 0 {
-                1
-            } else {
-                (*fpriv).init.num_rings
-            };
+            let rings = file_context.rings_locked();
             let ring = if args.flags & VIRTGPU_EXECBUF_RING_IDX != 0 {
                 if args.ring_idx >= rings {
                     return Err(-EINVAL);
@@ -2108,7 +1783,7 @@ unsafe extern "C" fn ioctl_execbuffer(
                     &mut *state.display,
                     GpuQueue::Control,
                     GpuBatch::Submit3d {
-                        context: (*fpriv).context_id,
+                        context: file_context.id(),
                         ring_idx: ring,
                         commands: command,
                         resources,
@@ -2163,15 +1838,4 @@ unsafe extern "C" fn ioctl_execbuffer(
         *data.cast::<DrmVirtgpuExecbuffer>() = args;
     }
     0
-}
-
-fn dev_errno(error: DevError) -> i32 {
-    match error {
-        DevError::NoMemory => -ENOMEM,
-        DevError::InvalidParam => -EINVAL,
-        DevError::Unsupported => -EOPNOTSUPP,
-        DevError::Again => -tk_linux_kapi::config::EAGAIN,
-        DevError::ResourceBusy => -tk_linux_kapi::config::EBUSY,
-        _ => -EIO,
-    }
 }

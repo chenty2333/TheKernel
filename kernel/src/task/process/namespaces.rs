@@ -284,7 +284,7 @@ impl Drop for MountNamespace {
             crate::pseudofs::dev::fuse::unregister_mount_connection(id);
         }
         for id in self.detached_nfs_mount_ids.lock().drain(..) {
-            crate::syscall::fs::unregister_nfs_mount(id);
+            crate::mounts::nfs::unregister_nfs_mount(id);
         }
     }
 }

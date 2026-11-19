@@ -3173,7 +3173,7 @@ pub fn sys_shmdt(shmaddr: usize) -> AxResult<isize> {
     // all-fragment removal.
     loop {
         for range in &ranges {
-            crate::syscall::ensure_4k_granularity_across_aliases(
+            crate::mm::ensure_4k_granularity_across_aliases(
                 &aspace_handle,
                 range.start,
                 range.size(),

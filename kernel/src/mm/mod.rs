@@ -11,6 +11,7 @@ mod loader;
 mod elf_bounds;
 mod elf_placement;
 mod mapping_finalizer;
+mod populate;
 mod pressure;
 mod reclaim;
 mod remap;
@@ -36,6 +37,7 @@ pub(crate) use self::{
         DeferredMappingFinalizer, MappingFinalizer, drain_deferred_mapping_finalizers,
         has_deferred_mapping_finalizer_work,
     },
+    populate::populate_explicit_with_reclaim,
     pressure::init_memory_pressure,
     reclaim::{reclaim_counters, set_swappiness, swappiness},
     remap::remap_user_mapping,

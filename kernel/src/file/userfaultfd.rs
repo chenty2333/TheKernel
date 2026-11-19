@@ -305,7 +305,7 @@ impl AttachedUffdHandler {
                 // Linux reports ENOMEM when mmget_not_zero() cannot retain the
                 // old mm for REGISTER/UNREGISTER.
                 let aspace = aspace.upgrade().ok_or(AxError::NoMemory)?;
-                crate::syscall::ensure_4k_granularity_across_aliases(
+                crate::mm::ensure_4k_granularity_across_aliases(
                     &aspace,
                     VirtAddr::from(range.start()),
                     range.len(),
