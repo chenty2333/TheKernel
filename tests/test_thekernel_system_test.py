@@ -428,8 +428,6 @@ class SystemTestGateTests(unittest.TestCase):
         at the compiler rather than at the image.
         """
 
-        product_state = load_script_module(
-            "thekernel_product_state_payload", "tools/product_state.py")
         with test_tmpdir() as directory:
             root = Path(directory)
             payload = product_state.guest_tools_dir(root, "nested")
@@ -840,6 +838,7 @@ class SystemTestGateTests(unittest.TestCase):
                 patch.dict(os.environ, {"THEKERNEL_ABI_PROGRAMS": "wait-abi"}), \
                 patch.object(product_state, "state_root", return_value=Path(directory)), \
                 patch.object(product_build, "artifacts_for", return_value=SimpleNamespace(
+                    root=Path(directory),
                     rootfs=Path(directory) / "rootfs.ext2",
                     kernel=Path(directory) / "kernel",
                     drive_esp=Path(directory) / "boot.esp")), \
