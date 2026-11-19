@@ -36,10 +36,21 @@ class GateTests(unittest.TestCase):
         ordinary = gate.numbers(inventory["ordinary_explicit"], "ordinary_explicit")
         if fallback: ordinary |= gate.numbers(inventory["native_fallback"], "native_fallback")
         ni = gate.numbers(inventory["explicit_enosys"], "explicit_enosys")
-        arms = [f"Sysno::{entries[number]} => {expression}," for number in sorted(ordinary)]
+        arms = [f"Sysno::{entries[number]} => {expression}," for number in sorted(ordinary - {470, 471})]
         arms.append(" | ".join(f"Sysno::{entries[number]}" for number in sorted(ni - {470, 471})) + " => sys_ni_syscall(),")
         arms.append("_ => Err(AxError::Unsupported),")
-        path.write_text("fn dispatch_new_syscall(number: usize) -> Option<AxResult<isize>> { match number { 470 | 471 => Some(sys_ni_syscall()), _ => None, } }\nfn dispatch_syscall(sysno: Sysno) { match sysno {\n" + "\n".join(arms) + "\n} }", encoding="utf-8")
+        raw = """fn decode_later_syscall(number: usize) -> Option<LaterSyscall> {
+    match number {
+        470 => Some(LaterSyscall::Listns), 471 => Some(LaterSyscall::RseqSliceYield), _ => None,
+    }
+}
+fn dispatch_later_syscall(syscall: LaterSyscall) {
+    match syscall {
+        LaterSyscall::Listns => super::task::sys_listns(0), LaterSyscall::RseqSliceYield => sys_ni_syscall(),
+    }
+}
+"""
+        path.write_text(raw + "fn dispatch_syscall(sysno: Sysno) { match sysno {\n" + "\n".join(arms) + "\n} }", encoding="utf-8")
 
     def contract_dispatch(self, path: Path, entries: dict[int, str]) -> None:
         self.dispatch(path, entries)
@@ -451,7 +462,7 @@ class GateTests(unittest.TestCase):
     def test_pin_and_terminal_are_fixed(self) -> None:
         manifest = gate.load_manifest(self.manifest())
         self.assertEqual(manifest["linux"]["tag"], "v7.2.3")
-        self.assertEqual(manifest["terminal"], {"ordinary_explicit": 366, "explicit_enosys": 19, "native_fallback": 0})
+        self.assertEqual(manifest["terminal"], {"ordinary_explicit": 367, "explicit_enosys": 18, "native_fallback": 0})
 
     def test_new_release_routes_cannot_fall_through(self) -> None:
         with test_tmpdir() as temp:
@@ -459,8 +470,19 @@ class GateTests(unittest.TestCase):
             _, entries = self.source(root / "linux")
             path = root / "dispatch.rs"
             self.dispatch(path, entries)
-            path.write_text(path.read_text().replace("470 | 471", "470 | 472"))
-            with self.assertRaisesRegex(gate.GateError, "raw-number ENOSYS"):
+            path.write_text(path.read_text().replace("471 => Some(", "472 => Some("))
+            with self.assertRaisesRegex(gate.GateError, "raw-number decode"):
+                gate.routes(path, set(entries.values()), gate.WITNESS)
+
+    def test_raw_decode_match_result_cannot_be_ignored(self) -> None:
+        with test_tmpdir() as temp:
+            root = Path(temp)
+            _, entries = self.source(root / "linux")
+            path = root / "dispatch.rs"
+            self.dispatch(path, entries)
+            path.write_text(path.read_text().replace(
+                "\n}\nfn dispatch_later_syscall", ";\n    None\n}\nfn dispatch_later_syscall", 1))
+            with self.assertRaisesRegex(gate.GateError, "return its raw-number decode match"):
                 gate.routes(path, set(entries.values()), gate.WITNESS)
 
     def test_inventory_accepts_canonical_decimal_strings_only(self) -> None:
@@ -502,7 +524,7 @@ class GateTests(unittest.TestCase):
     def test_pattern_comment_cannot_invent_route(self) -> None:
         with test_tmpdir() as temporary:
             path = Path(temporary) / "dispatch.rs"
-            path.write_text("fn dispatch_new_syscall(number: usize) -> Option<AxResult<isize>> { match number { 470 | 471 => Some(sys_ni_syscall()), _ => None, } }\nfn dispatch_syscall(sysno: Sysno) { match sysno { Sysno::real /* Sysno::fake */ => ok(), Sysno::ni => sys_ni_syscall(), _ => Err(AxError::Unsupported), } }", encoding="utf-8")
+            path.write_text("fn dispatch_syscall(sysno: Sysno) { match sysno { Sysno::real /* Sysno::fake */ => ok(), Sysno::ni => sys_ni_syscall(), _ => Err(AxError::Unsupported), } }", encoding="utf-8")
             found, _, _ = gate.routes(path, {"real", "fake", "ni"}, gate.WITNESS)
         self.assertEqual(found, {"real", "ni"})
 
@@ -757,8 +779,10 @@ class GateTests(unittest.TestCase):
     def test_contract_rejects_placeholder_unbound_handler_and_duplicate_cell(self) -> None:
         with test_tmpdir() as temporary:
             root = Path(temporary); _, entries = self.source(root / "linux")
+            original = self.contracts(root).read_text(encoding="utf-8")
+            first_errno = next(line for line in original.splitlines() if line.startswith("errno_order = "))
             for change, message in (
-                (('errno_order = ["errno:ENOSYS"]', 'errno_order = ["Linux syscall-specific order"]'), "placeholder"),
+                ((first_errno, 'errno_order = ["Linux syscall-specific order"]'), "placeholder"),
                 (("handler = \"kernel/src/syscall/dispatch.rs:sys_ni_syscall\"", "handler = \"kernel/src/syscall/dispatch.rs:not_a_function\""), "function definition"),
                 (("number = 156\nname = \"_sysctl\"", "number = 134\nname = \"uselib\""), "duplicate"),
             ):

@@ -309,7 +309,8 @@ fn ensure_authoritative_zombie(process: &Process) -> AxResult<()> {
 /// signal-queue accounting after the process has been reaped.
 pub(crate) fn retire_group_leader_signal_owner(owner: &GroupLeaderSignalOwner) -> bool {
     let leader = owner.lock().take();
-    if let Some(leader) = leader {
+    if let Some(mut leader) = leader {
+        drop(leader.zombie_user_ns.take());
         leader
             .manager
             .retire_registration(leader.registration_tid, false);

@@ -39,8 +39,8 @@ fallible epoch/revision transitions first:
 An event revision raised between the side effect and finalization therefore
 cannot strand a successful registration or abort behind a stale-plan error.
 Abort reservations consume only the events captured by that abort; events
-raised while the adapter is handling it remain pending. `ClearOnly` and
-`NoActive` never consume pending events.
+raised while the adapter is handling it remain pending. The same event
+snapshot rules apply to `ClearOnly` and `NoActive`.
 
 ## Linux lifecycle distinctions
 
@@ -67,11 +67,11 @@ must first check the event mask. With no pending preempt, signal, or migration
 event, the gate returns `NoActive`: the adapter publishes the CPU fields but
 must not copy the descriptor, read its signature, clear `rseq_cs`, or change
 the saved IP. With an event pending, the adapter passes a copied
-`RseqDescriptor` and the actual word read immediately before `abort_ip`,
-together with the registered signature. The gate checks that signature before
-the IP interval or flags. Once the signature is valid, an IP outside the
-interval is `ClearOnly`; only an in-range IP validates the zero flags and can
-return `Abort`.
+`RseqDescriptor` and classifies the saved IP using
+`RseqDescriptor::restart_signature_address`. An IP outside the interval is
+`ClearOnly` without touching the abort signature. For an in-range IP, the
+adapter reads the word immediately before `abort_ip`; only a matching
+registered signature and zero flags can produce `Abort`.
 
 Descriptor pointer/address/range/abort-location errors map to Linux restart
 `EINVAL`. The pure descriptor proof checks only that the descriptor pointer

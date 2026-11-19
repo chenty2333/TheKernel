@@ -1691,7 +1691,7 @@ fn wait_for_caught_signal(
                     // again until the rseq nofault operation has had its
                     // task-context recovery pass.
                     let aspace = thr.proc_data.aspace();
-                    if thr.prepare_rseq_retry(&aspace).is_err() {
+                    if thr.prepare_rseq_retry(uctx.ip() as u64, &aspace).is_err() {
                         if !force_rseq_fault_signal_current_thread() {
                             terminate_rseq_fault_current_thread();
                             return Ok(());
@@ -1891,7 +1891,7 @@ pub fn sys_rt_sigtimedwait<M: UserMemory + ?Sized>(
                     }
                     SignalWaitStep::Retry => {
                         let aspace = thr.proc_data.aspace();
-                        if thr.prepare_rseq_retry(&aspace).is_err() {
+                        if thr.prepare_rseq_retry(uctx.ip() as u64, &aspace).is_err() {
                             if !force_rseq_fault_signal_current_thread() {
                                 terminate_rseq_fault_current_thread();
                                 return Err(AxError::Interrupted);

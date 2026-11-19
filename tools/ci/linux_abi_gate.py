@@ -25,6 +25,9 @@ CONTRACTS = ROOT / "config/linux-contracts.toml"
 SOURCE = Path.home() / ".cache/thekernel-targets/linux-v7.2.3"
 DISPATCH = ROOT / "kernel/src/syscall/dispatch.rs"
 SYSNO = re.compile(r"\bSysno::([A-Za-z_][A-Za-z0-9_]*)\b")
+RUST_CHAR_LITERAL = re.compile(
+    r"""b?'(?:[^'\\\n\r\t]|\\(?:['"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))'"""
+)
 WITNESS = 'cfg(feature = "bpf")'
 
 
@@ -148,11 +151,13 @@ def mask_rust_noncode(source: str) -> str:
             while end < len(source) and source[end] != '"': end += 2 if source[end] == "\\" else 1
             if end >= len(source): raise GateError("unterminated string in dispatch")
             end += 1; result.append(blank(source[index:end])); index = end; continue
-        opening = index + 1 if source.startswith("b'", index) else index
         if source[index] == "'" or source.startswith("b'", index):
-            end = opening + 1; limit = min(len(source), opening + 32)
-            while end < limit and source[end] not in "\n'": end += 2 if source[end] == "\\" else 1
-            if end < limit and source[end] == "'": end += 1; result.append(blank(source[index:end])); index = end; continue
+            # The closing apostrophe must immediately follow one Rust
+            # character or escape. A lifetime followed by another lifetime
+            # must not hide the source (and paths) in between.
+            literal = RUST_CHAR_LITERAL.match(source, index)
+            if literal:
+                result.append(blank(literal[0])); index = literal.end(); continue
         result.append(source[index]); index += 1
     if block: raise GateError("unterminated block comment in dispatch")
     return "".join(result)
@@ -182,22 +187,27 @@ def top_level_match(masked: str, beginning: int, finish: int, pattern: re.Patter
     return candidates[0]
 
 
-def arms(path: Path) -> list[tuple[str, str]]:
+def arms(path: Path, function_name: str = "dispatch_syscall", subject: str = "sysno",
+         *, tail_match: bool = False) -> list[tuple[str, str]]:
     source = path.read_text(encoding="utf-8")
     masked = mask_rust_noncode(source)
     function = top_level_match(
         masked, 0, len(masked),
-        re.compile(r"(?m)^\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?fn\s+dispatch_syscall\s*\("),
-        "dispatch_syscall function",
+        re.compile(rf"(?m)^\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?fn\s+{function_name}\s*\("),
+        f"{function_name} function",
     )
     begin = masked.find("{", function.end())
-    finish = matching_end(masked, begin, "dispatch_syscall function")
+    finish = matching_end(masked, begin, f"{function_name} function")
+    function_begin, function_end = begin, finish
     match = top_level_match(
-        masked, begin + 1, finish, re.compile(r"\bmatch\s+sysno\s*\{"),
-        "dispatch_syscall match sysno",
+        masked, begin + 1, finish, re.compile(rf"\bmatch\s+{subject}\s*\{{"),
+        f"{function_name} match {subject}",
     )
     begin = masked.find("{", match.start(), match.end())
-    finish = matching_end(masked, begin, "dispatch_syscall match sysno")
+    finish = matching_end(masked, begin, f"{function_name} match {subject}")
+    if tail_match and (masked[function_begin + 1:match.start()].strip()
+                       or masked[finish + 1:function_end].strip()):
+        raise GateError(f"{function_name} must return its raw-number decode match directly")
     body, masked = source[begin + 1:finish], masked[begin + 1:finish]
     result: list[tuple[str, str]] = []; start = index = depth = 0
     while index < len(body):
@@ -224,18 +234,40 @@ def arms(path: Path) -> list[tuple[str, str]]:
     return result
 
 
+# Native Linux names absent from the pinned syscalls crate. Validate both
+# numeric decode and the actual typed dispatch arm, not a synthetic NI entry.
+LATER_SYSCALLS = {470: ("listns", "Listns"), 471: ("rseq_slice_yield", "RseqSliceYield")}
+
+
+def later_routes(path: Path, table: set[str]) -> list[tuple[str, str]]:
+    if not {name for name, _ in LATER_SYSCALLS.values()} <= table:
+        return []
+    decoded = [(mask_rust_noncode(p).strip(), mask_rust_noncode(e).strip())
+               for p, e in arms(path, "decode_later_syscall", "number", tail_match=True)]
+    required = {(str(number), f"Some(LaterSyscall::{variant})")
+                for number, (_, variant) in LATER_SYSCALLS.items()} | {("_", "None")}
+    if len(decoded) != len(required) or set(decoded) != required:
+        raise GateError("Linux 7.2 raw-number decode is missing, duplicated, or incorrect")
+    dispatched = [(mask_rust_noncode(p).strip(), e)
+                  for p, e in arms(path, "dispatch_later_syscall", "syscall")]
+    variants = {f"LaterSyscall::{variant}": name for name, variant in LATER_SYSCALLS.values()}
+    if len(dispatched) != len(variants) or {p for p, _ in dispatched} != set(variants):
+        raise GateError("Linux 7.2 later dispatch needs exactly one unconditional arm per variant")
+    return [(f"Sysno::{variants[p]}", e) for p, e in dispatched]
+
+
 def routes(path: Path, table: set[str], witness: str) -> tuple[set[str], set[str], list[tuple[str, str]]]:
     parsed = arms(path)
-    raw = mask_rust_noncode(path.read_text(encoding="utf-8"))
     if path.resolve() == DISPATCH.resolve():
         entry = mask_rust_noncode(path.with_name("mod.rs").read_text(encoding="utf-8"))
         seccomp = entry.find("seccomp::enforce_syscall_seccomp(uctx)")
-        explicit = entry.find("dispatch::dispatch_new_syscall(uctx.sysno())")
+        explicit = entry.find("dispatch::decode_later_syscall(uctx.sysno())")
         decode = entry.find("Sysno::new(uctx.sysno())")
         if not 0 <= seccomp < explicit < decode:
             raise GateError("raw Linux dispatch must run after seccomp and before enum decoding")
-    if {"listns", "rseq_slice_yield"} <= table and re.search(r"fn\s+dispatch_new_syscall\(number: usize\)\s*->\s*Option<AxResult<isize>>\s*\{\s*match number\s*\{\s*470\s*\|\s*471\s*=>\s*Some\(sys_ni_syscall\(\)\),\s*_\s*=>\s*None,?\s*\}\s*\}", raw) is None:
-        raise GateError("missing explicit Linux 7.2 raw-number ENOSYS routing")
+        if re.search(r"NativeSyscall::Extended\(sysno\)\s*=>\s*"
+                     r"dispatch::dispatch_later_syscall\(sysno,\s*uctx,\s*aspace\)", entry[decode:]) is None:
+            raise GateError("decoded later syscall must reach its dispatch arm")
     for pattern, _ in parsed:
         masked_pattern = mask_rust_noncode(pattern)
         names = set(SYSNO.findall(masked_pattern)) & table
@@ -248,10 +280,12 @@ def routes(path: Path, table: set[str], witness: str) -> tuple[set[str], set[str
             raise GateError(f"native syscall route(s) {sorted(names)} have unsupported conditional attribute(s) {attrs}")
     ni_patterns = [pattern for pattern, expression in parsed if re.fullmatch(r"\s*sys_ni_syscall\s*\(\s*\)\s*", mask_rust_noncode(expression))]
     if len(ni_patterns) != 1: raise GateError("dispatch has no explicit sys_ni_syscall arm")
-    raw_names = " | Sysno::listns | Sysno::rseq_slice_yield" if {"listns", "rseq_slice_yield"} <= table else ""
-    parsed = [(pattern + raw_names if pattern == ni_patterns[0] else pattern, expression) for pattern, expression in parsed]
-    ni_patterns[0] += raw_names
-    ni = set(SYSNO.findall(mask_rust_noncode(ni_patterns[0]))); all_routes = [name for pattern, _ in parsed for name in SYSNO.findall(mask_rust_noncode(pattern))]
+    late = later_routes(path, table)
+    parsed.extend(late)
+    ni_patterns.extend(pattern for pattern, expression in late
+                       if re.fullmatch(r"\s*sys_ni_syscall\s*\(\s*\)\s*", mask_rust_noncode(expression)))
+    ni = {name for pattern in ni_patterns for name in SYSNO.findall(mask_rust_noncode(pattern))}
+    all_routes = [name for pattern, _ in parsed for name in SYSNO.findall(mask_rust_noncode(pattern))]
     repeats = sorted(name for name, count in Counter(all_routes).items() if count > 1)
     if repeats: raise GateError(f"dispatch repeats syscall route(s): {repeats}")
     found = set(all_routes)

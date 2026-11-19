@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[derive(Clone)]
 pub(crate) struct GroupLeaderSignalIdentity {
 pub(crate)     registration_tid: Pid,
 pub(crate)     manager: Arc<ThreadSignalManager>,
@@ -24,6 +23,7 @@ pub(crate)     rlimits: Arc<RwLock<Rlimits>>,
     /// Value-only wait ownership survives runtime teardown, not the address space.
     pub(crate) ptrace_exit: PtraceExitState,
     pub(crate) exit_autoreap: bool,
+    pub(super) zombie_user_ns: Option<RetainedZombieUserNamespace>,
 }
 
 impl GroupLeaderSignalIdentity {
@@ -38,6 +38,7 @@ pub(crate) fn new(registration_tid: Pid, manager: Arc<ThreadSignalManager>) -> S
             rlimits: Arc::new(RwLock::default()),
             ptrace_exit: PtraceExitState::default(),
             exit_autoreap: false,
+            zombie_user_ns: None,
         }
     }
 
@@ -59,6 +60,7 @@ pub(crate) fn new(registration_tid: Pid, manager: Arc<ThreadSignalManager>) -> S
             rlimits,
             ptrace_exit: PtraceExitState::default(),
             exit_autoreap: false,
+            zombie_user_ns: None,
         }
     }
 

@@ -763,6 +763,16 @@ pub(crate) fn group_leader_signal_identity_matches(
         self.group_leader_identity.signal_matches(expected)
     }
 
+    /// Transfers listns visibility from the final task's installed credential
+    /// to the existing reap owner before retiring the task's namespace proxy.
+    pub(crate) fn retain_zombie_user_namespace(&self) {
+        let credential = self.group_leader_cred();
+        let mut group = self.group_leader_identity.signal.lock();
+        let leader = group.as_mut().expect("final process has a bound leader");
+        debug_assert!(leader.zombie_user_ns.is_none());
+        leader.zombie_user_ns = Some(RetainedZombieUserNamespace::new(credential.user_ns().clone()));
+    }
+
     /// Returns the preallocated shared owner published into this process's
     /// eventual zombie snapshot.
 pub(crate) fn group_leader_signal_owner(&self) -> GroupLeaderSignalOwner {

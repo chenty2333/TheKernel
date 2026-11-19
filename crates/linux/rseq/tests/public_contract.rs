@@ -124,23 +124,13 @@ fn descriptor_pointer_check_does_not_preclassify_crossing_usercopy_as_einval() {
 }
 
 #[test]
-fn restart_checks_signature_before_interval_then_flags() {
-    let mut area = area_with_descriptor(1);
-    let invalid_descriptor_flags = descriptor(1);
-    assert_eq!(
-        decide_restart(
-            area,
-            Some(invalid_descriptor_flags),
-            0x0fff,
-            RseqEventMask::PREEMPT,
-            9,
-            9,
-        ),
-        Ok(RestartDecision::ClearOnly)
-    );
-
-    area.flags = 0;
+fn in_window_restart_requires_matching_signature() {
+    let area = area_with_descriptor(0);
     let valid_descriptor = descriptor(0);
+    assert_eq!(
+        valid_descriptor.restart_signature_address(0x1000),
+        Ok(Some(0x2ffc))
+    );
     assert_eq!(
         decide_restart(
             area,
@@ -167,6 +157,19 @@ fn restart_checks_signature_before_interval_then_flags() {
         ),
         Ok(RestartDecision::Abort)
     );
+}
+
+#[test]
+fn restart_outside_window_ignores_abort_signature() {
+    let area = area_with_descriptor(1);
+    let descriptor = descriptor(1);
+    for ip in [0x0fff, 0x1020] {
+        assert_eq!(descriptor.restart_signature_address(ip), Ok(None));
+        assert_eq!(
+            decide_restart(area, Some(descriptor), ip, RseqEventMask::SIGNAL, 9, 10),
+            Ok(RestartDecision::ClearOnly)
+        );
+    }
 }
 
 #[test]

@@ -69,7 +69,7 @@ use crate::{
     syscall::{
         aio_max_nr, aio_nr, current_can_administer_uts, current_domainname_bytes,
         current_hostname_bytes, current_machine_string, current_release_string,
-        current_sysname_string, current_version_string, disable_kexec_load, ipc::IpcNamespace,
+        current_sysname_string, current_version_string, disable_kexec_load,
         kexec_load_disabled, mq_msg_max, mq_msgsize_max, mq_queues_max, msg_next_id, msgmni_limit,
         parse_sem_limits, proc_version_string, sched_rr_timeslice_ms, sem_limits_string,
         sem_next_id, set_aio_max_nr, set_domainname_bytes, set_hostname_bytes, set_mq_msg_max,
@@ -80,10 +80,10 @@ use crate::{
         sysvipc_shm_snapshot,
     },
     task::{
-        AsThread, CgroupNamespace, Cred, ID_MAP_MAX_EXTENTS, IdMapInputExtent, Kgid, Kuid,
-        Mempolicy, MempolicySnapshot, MountNamespace, NetworkNamespace, PidNamespace, Process,
-        ProcessData, ProcessImageAccessSnapshot, PtraceAccessMode, TimeNamespace, UserNamespace,
-        UtsNamespace, check_current_ptrace_image_snapshot,
+        AsThread, Cred, ID_MAP_MAX_EXTENTS, IdMapInputExtent, Kgid, Kuid,
+        Mempolicy, MempolicySnapshot, NetworkNamespace, PidNamespace, Process,
+        ProcessData, ProcessImageAccessSnapshot, PtraceAccessMode, UserNamespace,
+        check_current_ptrace_image_snapshot,
         check_current_thread_ptrace_image_access, get_process_data, get_process_including_zombie,
         get_task, get_visible_task, get_visible_task_including_exiting, may_begin_gid_map_write,
         may_begin_uid_map_write, may_update_setgroups_policy, may_write_gid_map, may_write_uid_map,
@@ -2249,35 +2249,7 @@ pub(crate) enum ProcNamespaceKind {
     PidForChildren,
 }
 
-pub(crate) enum ProcNamespaceObject {
-    Cgroup(Arc<CgroupNamespace>),
-    Ipc(Arc<IpcNamespace>),
-    Mount(Arc<MountNamespace>),
-    Net(Arc<NetworkNamespace>),
-    Pid(Arc<PidNamespace>),
-    Time(Arc<TimeNamespace>),
-    User(Arc<UserNamespace>),
-    Uts(Arc<UtsNamespace>),
-}
-
-impl ProcNamespaceObject {
-    /// Returns the user namespace which owns this namespace object.
-    ///
-    /// A non-initial user namespace is itself owned by its parent. The initial
-    /// user namespace has no owning namespace and no `NS_GET_USERNS` result.
-    pub(crate) fn owner_user_ns(&self) -> Option<Arc<UserNamespace>> {
-        match self {
-            Self::Cgroup(ns) => Some(ns.owner_user_ns().clone()),
-            Self::Ipc(ns) => Some(ns.owner_user_ns().clone()),
-            Self::Mount(ns) => Some(ns.owner_user_ns().clone()),
-            Self::Net(ns) => Some(ns.owner_user_ns().clone()),
-            Self::Pid(ns) => Some(ns.owner_user_ns().clone()),
-            Self::Time(ns) => Some(ns.owner_user_ns().clone()),
-            Self::User(ns) => ns.parent(),
-            Self::Uts(ns) => Some(ns.owner_user_ns().clone()),
-        }
-    }
-}
+pub(crate) use crate::task::NamespaceObject as ProcNamespaceObject;
 
 pub(super) struct ProcNamespaceFile {
     node: SimpleFsNode,
@@ -2316,24 +2288,20 @@ impl ProcNamespaceFile {
         kind: ProcNamespaceKind,
         object: ProcNamespaceObject,
     ) -> VfsResult<Arc<Self>> {
-        Arc::try_new(Self {
-            node: SimpleFsNode::try_new(
-                fs.clone(),
-                NodeType::RegularFile,
-                NodePermission::from_bits_truncate(0o444),
-            )?,
-            fs,
-            kind,
-            object,
-        }).map_err(|_| VfsError::NoMemory)
+        let node = SimpleFsNode::try_new(
+            fs.clone(),
+            NodeType::RegularFile,
+            NodePermission::from_bits_truncate(0o444),
+        )?;
+        object.retain_active();
+        Arc::try_new(Self { node, fs, kind, object }).map_err(|_| VfsError::NoMemory)
     }
 
     pub(super) fn namespace_inode(&self) -> Option<u64> {
         match &self.object {
             ProcNamespaceObject::Cgroup(ns) => Some(ns.proc_inode()),
-            // IPC owns an independent allocator; reserve the low bits for
-            // its typed procfs identity rather than aliasing global process
-            // namespace IDs.
+            // Use the same nsfs inode separation as the other namespaces;
+            // inode numbers are not the IDs returned by listns/NS_GET_ID.
             ProcNamespaceObject::Ipc(ns) => Some(0x9_0000_0000 + ns.id().saturating_mul(8) + 1),
             ProcNamespaceObject::Mount(ns) => Some(ns.proc_inode()),
             ProcNamespaceObject::Net(ns) => Some(ns.proc_inode()),
@@ -2342,6 +2310,12 @@ impl ProcNamespaceFile {
             ProcNamespaceObject::Time(ns) => Some(ns.proc_inode()),
             ProcNamespaceObject::Uts(ns) => Some(ns.proc_inode()),
         }
+    }
+}
+
+impl Drop for ProcNamespaceFile {
+    fn drop(&mut self) {
+        self.object.release_active();
     }
 }
 
@@ -2599,17 +2573,7 @@ pub(crate) fn namespace_target_from_proc_file(loc: &axfs_ng_vfs::Location) -> Pr
     let Ok(file) = loc.entry().downcast::<ProcNamespaceFile>() else {
         return ProcNamespaceTarget::NotNamespace;
     };
-    let object = match &file.object {
-        ProcNamespaceObject::Cgroup(ns) => ProcNamespaceObject::Cgroup(ns.clone()),
-        ProcNamespaceObject::Ipc(ns) => ProcNamespaceObject::Ipc(ns.clone()),
-        ProcNamespaceObject::Mount(ns) => ProcNamespaceObject::Mount(ns.clone()),
-        ProcNamespaceObject::Net(ns) => ProcNamespaceObject::Net(ns.clone()),
-        ProcNamespaceObject::Pid(ns) => ProcNamespaceObject::Pid(ns.clone()),
-        ProcNamespaceObject::Time(ns) => ProcNamespaceObject::Time(ns.clone()),
-        ProcNamespaceObject::User(ns) => ProcNamespaceObject::User(ns.clone()),
-        ProcNamespaceObject::Uts(ns) => ProcNamespaceObject::Uts(ns.clone()),
-    };
-    ProcNamespaceTarget::Live(file.kind, object)
+    ProcNamespaceTarget::Live(file.kind, file.object.clone())
 }
 
 /// Returns the namespace object retained by an opened `/proc/*/ns/net` file.
@@ -4637,6 +4601,7 @@ mod tests {
     use alloc::{format, string::String, vec};
 
     use super::*;
+    use crate::task::{TimeNamespace, UtsNamespace};
 
     fn kuid(raw: u32) -> Kuid {
         Kuid::from_raw(raw).unwrap()

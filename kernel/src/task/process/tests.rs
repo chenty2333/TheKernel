@@ -1,7 +1,7 @@
 extern crate std;
 
 use alloc::{boxed::Box, sync::Arc, vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::{sync::Barrier, thread, vec::Vec};
 
 use axerrno::AxError;
@@ -29,7 +29,7 @@ use super::{
     release_exec_control_owner, release_vfork_control_parent,
     replace_process_image_with_group_handoff, retire_group_leader_signal_owner,
     scheduler_publication_matches, scheduler_tlb_state_snapshot, snapshot_credential_image,
-    snapshot_group_credential_image, try_allocate_namespace_id, try_increment_bounded,
+    snapshot_group_credential_image, try_increment_bounded,
 };
 
 #[test]
@@ -2278,7 +2278,7 @@ fn pid_namespace_shutdown_drains_admitted_clones_and_closes_descendants() {
 fn exact_pid_slots_reject_invalid_and_colliding_values() {
     let mut pids = PidNamespacePids::try_new(None).unwrap();
     assert_eq!(pids.try_reserve_exact(10, 42), Ok(true));
-    assert_eq!(pids.by_global.get(&10), Some(&42));
+    assert_eq!(pids.by_global.get(&10).map(|binding| binding.local), Some(42));
     assert_eq!(pids.by_local.get(&42), Some(&10));
     // The preinstalled PID 1 of a new namespace is retried by the common
     // transaction and must remain part of that transaction without a
@@ -2374,21 +2374,6 @@ fn clone3_set_tid_rejects_dead_ancestor_and_rolls_back_inner_slot() {
         assert_eq!(child.visible_pid_checked(102), None);
         assert_eq!(root.visible_pid_checked(102), None);
     }
-}
-
-#[test]
-fn namespace_identity_allocator_never_wraps_or_reuses() {
-    let counter = AtomicU64::new(u64::MAX - 1);
-    assert_eq!(try_allocate_namespace_id(&counter), Ok(u64::MAX - 1));
-    assert_eq!(
-        try_allocate_namespace_id(&counter),
-        Err(axerrno::LinuxError::ENOSPC.into())
-    );
-    assert_eq!(
-        try_allocate_namespace_id(&counter),
-        Err(axerrno::LinuxError::ENOSPC.into())
-    );
-    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
 }
 
 #[test]

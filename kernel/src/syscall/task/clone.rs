@@ -1641,6 +1641,7 @@ impl CloneArgs {
             .commit()
             .expect("private child signal registration was cancelled before publication");
         let thread_completion = task_table_admission.commit_with_publication(|| {
+            task.as_thread().publish_namespace_activity();
             let completion = thread_publication.commit();
             pending_key_fork.commit();
             completion

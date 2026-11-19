@@ -161,7 +161,7 @@ pub fn try_new_user_task(name: String, mut uctx: UserContext) -> AxResult<TaskIn
                             // leaf. The hook has already restored IRQ state;
                             // resolve the complete area/descriptor span in
                             // task context before attempting the gate again.
-                            if thr.prepare_rseq_retry(&aspace).is_err() {
+                            if thr.prepare_rseq_retry(uctx.ip() as u64, &aspace).is_err() {
                                 if !force_rseq_fault_signal_current_thread() {
                                     terminate_rseq_fault_current_thread();
                                 }

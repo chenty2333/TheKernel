@@ -12,6 +12,7 @@
 extern crate alloc;
 
 mod linux_abi;
+mod namespace;
 mod process;
 mod process_group;
 mod session;
@@ -25,6 +26,11 @@ pub use linux_abi::{
     Clone3Plan, ClonePlan, PidfdPlan, ProcessAbiError, Rusage, RusageSelector, SAVED_AUXV_BYTES,
     SetTidPlan, TASK_COMM_LEN, TaskComm, TimeVal, UsageSnapshot, clone_flag_admission,
     prctl_set_name_read_bound, proc_stat_comm_field, ptrace_options, saved_auxv_image,
+};
+pub use namespace::{
+    NamespaceBinding, NamespaceCursor, NamespaceEntry, NamespaceId, NamespaceIdAllocator,
+    NamespaceIdsExhausted, NamespaceIndex, NamespaceIndexError, NamespaceKind, NamespaceRecord,
+    NamespaceSeekError, NamespaceSelection, NamespaceTypes,
 };
 pub use process::{
     CommittedProcessExit, CreatedSession, ExitOutcome, InitialProcessAdmission,

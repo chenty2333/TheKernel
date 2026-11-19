@@ -214,7 +214,11 @@ pub fn sys_fstat<M: UserMemory + ?Sized>(
     fd: i32,
     statbuf: *mut stat,
 ) -> AxResult<isize> {
-    sys_fstatat(memory, fd, core::ptr::null(), statbuf, AT_EMPTY_PATH)
+    // Linux vfs_fstat performs a raw FD lookup. Unlike newfstatat, there is
+    // no AT_EMPTY_PATH route where AT_FDCWD names the current directory.
+    let stat = get_file_like(fd)?.stat_with_open_mount()?;
+    write_stat(memory, statbuf, stat.into())?;
+    Ok(0)
 }
 
 /// Get the metadata of the symbolic link and write into `buf`.
@@ -491,7 +495,12 @@ fn statfs(loc: &Location) -> AxResult<statfs> {
         val: [device as _, (device >> 32) as _],
     };
     result.f_namelen = stat.name_length as _;
-    result.f_frsize = stat.fragment_size as _;
+    // Linux statfs_by_dentry defaults an unreported fragment size to f_bsize.
+    result.f_frsize = if stat.fragment_size == 0 {
+        result.f_bsize
+    } else {
+        stat.fragment_size as _
+    };
     result.f_flags = crate::mounts::statfs_mount_flags(loc, stat.mount_flags)? as _;
     Ok(result)
 }

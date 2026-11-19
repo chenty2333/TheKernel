@@ -23,6 +23,12 @@ COMPLETE_MARKER = "THEKERNEL_ABI_EXIT_ZERO"
 # Explicit expectations prevent an accidentally deleted guest assertion from
 # reducing acceptance coverage. Keep these aligned with tests/guest/portable.
 CONTRACTS = {
+    "stat": ("raw-differential", "pass", "FOLLOW_SYMLINK_METADATA PATH_BEFORE_COPYOUT"),
+    "lstat": ("raw-differential", "pass", "NOFOLLOW_SYMLINK_METADATA PATH_BEFORE_COPYOUT"),
+    "fstat": ("raw-differential", "pass", "FD_BEFORE_COPYOUT RETAINED_INODE_METADATA FILE_STATE_PRESERVED"),
+    "statfs": ("raw-differential", "pass", "EXT4_PATH_GEOMETRY PATH_BEFORE_COPYOUT"),
+    "fstatfs": ("raw-differential", "pass", "EXT4_RETAINED_FD_GEOMETRY FD_BEFORE_COPYOUT TEARDOWN"),
+    "listns": ("raw-differential", "pass", "current-eight-ordered nsfs-id-matches-list current-owner-filter type-and-cursor max-cursor-wrap end-cursor-before-output unknown-owner flags-before-count count-before-output bad-range-before-request size-min size-max spare1 spare2 unknown-mask zero-tail nonzero-tail partial-output-fault partial-output-prefix nonzero-tail-before-fault zero-tail-then-fault nsfd-retains-dead-task-namespace closed-nsfd-releases-namespace"),
     "tty-job-control": ("portable-differential", "pass", "AUTO_CTTY_NOCTTY SIGTTIN_SIGTTOU PTPEER_PACKET_HANGUP"),
     "tty-termios": ("portable-differential", "pass", "PYREPL_PREPARE_RESTORE CBREAK_SIGINT_FLUSH NOFLSH_PRESERVES_INPUT RAW_ESCAPE_CR_BYTES WINSIZE_SIGWINCH_NOOP"),
     "unix-write-credentials": ("raw-differential", "pass", "UNIX_SOCKET_IDENTITY PEER_PID_EFFECTIVE_IDS WRITE_SENDER_PID_REAL_IDS WRITEV_SENDER_PID_REAL_IDS SENDMSG_SENDER_PID_REAL_IDS CHILD_EXIT_CLEAN REAL_EFFECTIVE_IDS RIGHTS_RECEIVER_LIFETIME"),
@@ -89,7 +95,7 @@ CONTRACTS.update({
     "inotify_rm_watch": ("raw-differential", "pass", "FD_BEFORE_WD UNKNOWN_WD_EINVAL INSTANCE_LOCAL_WD REMOVE_QUEUES_IGNORED"),
     "signalfd": ("raw-differential", "pass", "SIZEMASK_EINVAL COPY_BEFORE_FD FD_ADMISSION CREATE_STATUS_AND_RECORD_SIZE UPDATE_RETURNS_FD MASK_SELECTS_SIGNAL PENDING_RECORD_DELIVERED"),
     "io_pgetevents": ("raw-differential", "pass", "TIMEOUT_COPY_BEFORE_SIGSET SIGSET_COPY_ORDER NULL_SIGMASK_ANY_SIZE NR_AND_CONTEXT_EINVAL MASK_RESTORED EVENT_DELIVERED_WITH_SIGSET"),
-    "rseq": ("raw-differential", "pass", "FLAG_ADMISSION LENGTH_AND_ALIGNMENT REGISTRATION_INITIALIZES_AREA REREGISTER_VERDICTS UNREGISTER_MATCHES_REGISTRATION UNREGISTER_RESETS_FIELDS UNREGISTER_NOT_REGISTERED FORK_INHERITS_REGISTRATION CLONE_VM_CLEARS_REGISTRATION"),
+    "rseq": ("raw-differential", "pass", "FLAG_ADMISSION LENGTH_AND_ALIGNMENT REGISTRATION_INITIALIZES_AREA REREGISTER_VERDICTS UNREGISTER_MATCHES_REGISTRATION UNREGISTER_RESETS_FIELDS UNREGISTER_NOT_REGISTERED FORK_INHERITS_REGISTRATION CLONE_VM_CLEARS_REGISTRATION OUTSIDE_WINDOW_CLEARS_WITHOUT_ABORT_SIGNATURE SLICE_DISABLED_PROFILE"),
 })
 
 CONTRACTS.update({
@@ -112,7 +118,7 @@ CONTRACTS.update({
     "mlockall": ("raw-differential", "pass", "POPULATE_FAILURE_IGNORED"),
 })
 CONTRACTS.update({
-    "sched_getaffinity": ("raw-differential", "pass", "get-affinity get-negative-pid get-unaligned-length get-low32-zero get-low32-length"),
+    "sched_getaffinity": ("raw-differential", "pass", "get-affinity get-negative-pid get-unaligned-length get-low32-zero get-low32-length get-wrap-zero-before-pid get-pid-before-copy get-bad-pointer get-wrap-nonzero-length get-wrap-leaves-tail"),
     "sched_setaffinity": ("raw-differential", "pass", "set-negative-pid set-low32-length set-low32-zero set-short-mask"),
     "getcpu": ("raw-differential", "pass", "getcpu-first-copy-fault getcpu-node-written-after-cpu-fault"),
     "sched_setparam": ("raw-differential", "pass", "setparam-negative-pid-before-copy setparam-null setparam-bad-pointer"),
@@ -354,6 +360,8 @@ CONTRACTS.update({"ptrace-exit": ("raw-differential", "pass", "TRACER_FIRST_EXIT
 CONTRACTS.update({"ptrace-threads": ("raw-differential", "pass", "TASK_EXACT_STOP_REGISTERS_RESUME_AND_EXIT")})
 
 PROGRAM_CASES = {
+    "stat-family": ("stat", "lstat", "fstat", "statfs", "fstatfs"),
+    "listns": ("listns",),
     "ptrace-threads": ("ptrace-threads",),
     "ptrace-exit": ("ptrace-exit",),
     "ptrace-breakpoint": ("ptrace-breakpoint",),
@@ -457,6 +465,8 @@ def selected_programs() -> tuple[str, ...]:
         )
     return selected
 PROGRAM_SUCCESS = {
+    "stat-family": "THEKERNEL_STAT_FAMILY_OK",
+    "listns": "THEKERNEL_LISTNS_DIFFERENTIAL_OK",
     "ptrace-threads": "THEKERNEL_PTRACE_THREADS_OK",
     "ptrace-exit": "THEKERNEL_PTRACE_EXIT_HANDOFF_OK",
     "ptrace-listen": "THEKERNEL_PTRACE_LISTEN_OK",
@@ -509,6 +519,11 @@ PROGRAM_COMPLETIONS = tuple(PROGRAM_SUCCESS.values())
 # A test file existing is insufficient: a claimed syscall must name a case
 # that this runner actually requires from the registered guest program.
 SYSCALL_CASES = {
+    4: ("stat-family", "stat"), 5: ("stat-family", "fstat"), 6: ("stat-family", "lstat"),
+    137: ("stat-family", "statfs"), 138: ("stat-family", "fstatfs"),
+    470: ("listns", "listns"),
+    # Only the disabled-config ENOSYS of 471 is asserted by this program.
+    471: ("rseq", "rseq"),
     204: ("scheduler-basic", "sched_getaffinity"),
     203: ("scheduler-basic", "sched_setaffinity"),
     309: ("scheduler-basic", "getcpu"),

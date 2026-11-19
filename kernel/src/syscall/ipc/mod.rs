@@ -1,5 +1,5 @@
 use alloc::{collections::BTreeMap, sync::Arc};
-use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axsync::Mutex;
@@ -18,11 +18,13 @@ use linux_raw_sys::{
     general::{CAP_IPC_OWNER, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, *},
 };
 use tk_linux_ipc::{IpcId, IpcIdTable};
+use tk_linux_process::NamespaceKind;
 
 pub use self::{mqueue::*, msg::*, sem::*, shm::*};
-use crate::task::{AsThread, Cred, Kgid, Kuid, UserNamespace, ns_capable};
-
-static IPC_NAMESPACE_ID: AtomicU64 = AtomicU64::new(1);
+use crate::task::{
+    AsThread, Cred, Kgid, Kuid, NamespaceObject, NamespaceState, UserNamespace, ns_capable,
+    publish_namespace,
+};
 
 /// Linux `pid_vnr()` for a task-group identity retained by a SysV record.
 ///
@@ -56,7 +58,7 @@ pub(crate) fn render_task_pid(pid: Pid) -> __kernel_pid_t {
 /// `CLONE_NEWIPC` constructs a fresh instance.  The independent cursors make
 /// ID reuse local to the namespace as Linux requires.
 pub(crate) struct IpcNamespace {
-    id: u64,
+    namespace: NamespaceState,
     owner_user_ns: Arc<UserNamespace>,
     msg: Mutex<MsgManager>,
     sem: Mutex<SemManager>,
@@ -97,12 +99,17 @@ pub(crate) struct IpcNamespace {
 }
 
 impl IpcNamespace {
+    pub(crate) fn try_new_initial(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
+        Self::try_new_with_id(owner_user_ns, true)
+    }
+
     pub(crate) fn try_new(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
-        let id = IPC_NAMESPACE_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| AxError::from(LinuxError::ENOSPC))?;
-        Arc::try_new(Self {
-            id,
+        Self::try_new_with_id(owner_user_ns, false)
+    }
+
+    fn try_new_with_id(owner_user_ns: Arc<UserNamespace>, initial: bool) -> AxResult<Arc<Self>> {
+        let namespace = Arc::try_new(Self {
+            namespace: NamespaceState::try_new(NamespaceKind::Ipc, initial)?,
             owner_user_ns,
             msg: Mutex::new(MsgManager::new()),
             sem: Mutex::new(SemManager::new()),
@@ -127,7 +134,13 @@ impl IpcNamespace {
             mq_msg_max: AtomicUsize::new(tk_linux_ipc::MQ_MSG_MAX_DEFAULT),
             mq_msgsize_max: AtomicUsize::new(tk_linux_ipc::MQ_MSGSIZE_MAX_DEFAULT),
         })
-        .map_err(|_| AxError::NoMemory)
+        .map_err(|_| AxError::NoMemory)?;
+        publish_namespace(NamespaceObject::Ipc(namespace.clone()))?;
+        Ok(namespace)
+    }
+
+    pub(crate) fn namespace_state(&self) -> &NamespaceState {
+        &self.namespace
     }
 
     pub(crate) fn owner_user_ns(&self) -> &Arc<UserNamespace> {
@@ -135,7 +148,7 @@ impl IpcNamespace {
     }
 
     pub(crate) const fn id(&self) -> u64 {
-        self.id
+        self.namespace.id().get()
     }
 
     pub(crate) fn msg_manager(&self) -> &Mutex<MsgManager> {

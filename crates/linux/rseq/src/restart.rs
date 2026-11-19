@@ -15,8 +15,9 @@ pub enum RestartDecision {
 }
 
 /// Classifies one restart observation after the adapter has copied the
-/// descriptor and, when an event is pending, read the signature word
-/// immediately before `abort_ip`.
+/// descriptor and, for an in-window restart, read the signature word
+/// immediately before `abort_ip`. Use
+/// [`RseqDescriptor::restart_signature_address`] to decide whether to read it.
 ///
 /// `descriptor == None` is the explicit `rseq_cs == 0` path when the area is
 /// inactive.  When the area contains a non-zero descriptor address, `None`
@@ -53,20 +54,13 @@ pub fn decide_restart(
         return Err(RseqError::ActiveDescriptorMismatch);
     }
 
-    // With a pending event, Linux validates the signature word before looking
-    // at the saved IP or descriptor flags.  Deriving the address can itself
-    // take the adapter's EFAULT path (for example when abort_ip is smaller
-    // than sizeof(u32)).  The no-event path returned above deliberately does
-    // not perform this user-memory access.
-    let _signature_address = descriptor.signature_address()?;
+    // Linux 7.2.3 include/linux/rseq_entry.h (rseq_update_user_cs):
+    // clear a stale pointer outside the window without touching the signature.
+    if descriptor.restart_signature_address(instruction_pointer)?.is_none() {
+        return Ok(RestartDecision::ClearOnly);
+    }
     if abort_signature != registration_signature {
         return Err(RseqError::RestartSignatureMismatch);
-    }
-
-    // Structural descriptor/range validation happened when the proof-bearing
-    // object was created.  This interval check intentionally precedes flags.
-    if !descriptor.contains(instruction_pointer)? {
-        return Ok(RestartDecision::ClearOnly);
     }
 
     descriptor.validate_restart_flags(area.flags)?;

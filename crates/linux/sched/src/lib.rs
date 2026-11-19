@@ -340,21 +340,17 @@ pub enum AffinityLengthReject {
     TooSmallForEveryCpu,
     /// `len & (sizeof(unsigned long) - 1)`
     NotWholeWords,
-    /// The `unsigned int len` multiply wrapped, so the kernel's `len * 8`
-    /// comparison is evaluated on the wrapped product and fails.
-    WordCountOverflow,
 }
 
-/// Admits the `len` of `sched_getaffinity(2)` and reports how many bytes the
-/// syscall then copies out.
+/// Admits the `len` of `sched_getaffinity(2)` and returns the validated length.
 ///
 /// `SYSCALL_DEFINE3(sched_getaffinity, pid_t, pid, unsigned int, len, unsigned
-/// long __user *, user_mask_ptr)` (`kernel/sched/syscalls.c:1309-1341`) runs
+/// long __user *, user_mask_ptr)` (Linux 7.2.3 `kernel/sched/syscalls.c:1307-1332`) runs
 /// exactly these tests, in this order, before it resolves `pid`:
 ///
 /// ```text
-/// reject unless len * 8 reaches every present CPU id   -> -EINVAL
-/// reject unless len is a whole number of words         -> -EINVAL
+/// reject if the unsigned 32-bit product len * 8 is below nr_cpu_ids  -> -EINVAL
+/// reject unless len is a whole number of words                       -> -EINVAL
 /// ```
 ///
 /// Those are the two tests at `kernel/sched/syscalls.c:1313-1316`, restated
@@ -366,9 +362,7 @@ pub enum AffinityLengthReject {
 /// than the number of online CPUs, and `cpumask_size()` covers that same
 /// ceiling; the caller supplies both.
 pub fn affinity_length(cpusetsize: u32, max_cpu_num: usize) -> Result<usize, AffinityLengthReject> {
-    let bits = cpusetsize
-        .checked_mul(u8::BITS)
-        .ok_or(AffinityLengthReject::WordCountOverflow)?;
+    let bits = cpusetsize.wrapping_mul(u8::BITS);
     if (bits as usize) < max_cpu_num {
         return Err(AffinityLengthReject::TooSmallForEveryCpu);
     }
@@ -387,6 +381,20 @@ pub fn cpumask_size(max_cpu_num: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn getaffinity_checks_wrapped_unsigned_bit_count() {
+        let wrap = 1 << 29;
+        assert_eq!(
+            affinity_length(wrap, 4),
+            Err(AffinityLengthReject::TooSmallForEveryCpu)
+        );
+        assert_eq!(affinity_length(wrap + 8, 4), Ok((wrap + 8) as usize));
+        assert_eq!(
+            affinity_length(wrap + 9, 4),
+            Err(AffinityLengthReject::NotWholeWords)
+        );
+    }
 
     fn dl_input(flags: u64) -> SchedInput {
         SchedInput {

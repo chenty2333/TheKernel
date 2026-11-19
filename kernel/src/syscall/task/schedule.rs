@@ -1364,11 +1364,10 @@ pub fn sys_sched_getaffinity<M: UserMemory + ?Sized>(
 ) -> AxResult<isize> {
     let cpusetsize = cpusetsize as u32 as usize;
     let cpu_count = axhal::cpu_num().max(1);
-    // SYSCALL_DEFINE3(sched_getaffinity) (kernel/sched/syscalls.c:1309-1341)
-    // admits any length that can hold every possible CPU and is a whole
-    // number of `unsigned long`s, then copies out `min(len, cpumask_size())`
-    // bytes and returns that count.  `nr_cpu_ids` is the configured CPU
-    // ceiling, which is what the per-CPU-slot build fixes at `max_cpu_num`.
+    // Linux 7.2.3 (kernel/sched/syscalls.c:1307-1332) checks the wrapped
+    // unsigned bit count and native word alignment before the PID lookup,
+    // then copies at most cpumask_size() bytes. Use the configured CPU ceiling
+    // for the per-CPU slots.
     let kernel_mask_bytes = linux_sched::cpumask_size(axconfig::plat::MAX_CPU_NUM);
     let admitted = linux_sched::affinity_length(cpusetsize as u32, axconfig::plat::MAX_CPU_NUM)
         .map_err(|_| AxError::InvalidInput)?;
@@ -3042,7 +3041,7 @@ mod tests {
         );
         assert_eq!(
             linux_sched::affinity_length(u32::MAX, 4),
-            Err(linux_sched::AffinityLengthReject::WordCountOverflow)
+            Err(linux_sched::AffinityLengthReject::NotWholeWords)
         );
     }
 

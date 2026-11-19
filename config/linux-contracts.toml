@@ -8,11 +8,11 @@ linux_manifest = "linux-abi.toml"
 
 [progress]
 reviewed = 385
-resolved = 318
-implemented = 299
-explicit_enosys = 19
+resolved = 316
+implemented = 298
+explicit_enosys = 18
 fallback = 0
-partial = 67
+partial = 69
 unknown = 0
 
 [[contract]]
@@ -21,23 +21,35 @@ flags = ["explicit-none"]
 structs = ["explicit-none"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:ENOSYS"]
+errno_order = ["errno:ENOSYS for obsolete x86_64 slots with no native entry or with sys_ni_syscall in the native table (Linux arch/x86/entry/syscalls/syscall_64.tbl:146-248)"]
 usercopy = ["explicit-none"]
 state = ["explicit-none"]
 concurrency = ["explicit-none"]
 teardown = ["explicit-none"]
 
 [[contract]]
-id = "v723-unimplemented"
+id = "linux-rseq-slice-disabled"
 flags = ["explicit-none"]
 structs = ["explicit-none"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:ENOSYS"]
+errno_order = ["errno:ENOSYS without inspecting arguments when CONFIG_RSEQ_SLICE_EXTENSION is disabled (Linux arch/x86/entry/syscalls/syscall_64.tbl:398, Linux kernel/sys_ni.c:393, Linux kernel/rseq.c:564-568)"]
 usercopy = ["explicit-none"]
-state = ["explicit-none"]
+state = ["state:Default 7.2.3 ABI oracle has the feature disabled; this does not describe Linux with the slice extension enabled"]
 concurrency = ["explicit-none"]
 teardown = ["explicit-none"]
+
+[[contract]]
+id = "linux-listns"
+flags = ["flag:flags argument must be zero; ns_type is the Linux namespace-type bit mask; user_ns_id can name the current owner with all bits set"]
+structs = ["struct:ns_id_req v0 is 32 bytes; returns u64 namespace IDs (Linux include/uapi/linux/nsfs.h:96-127)"]
+multiplexer_commands = ["explicit-none"]
+provider_ioctls = ["explicit-none"]
+errno_order = ["errno:flags EINVAL before count EOVERFLOW before output address range EFAULT; read request size EFAULT before upper E2BIG and lower EINVAL; zero-tail and prefix reads precede spare EINVAL and unsupported type EOPNOTSUPP; invalid owner precedes a failed cursor seek; output can fail after copying a prefix (Linux kernel/nstree.c:419-453, Linux kernel/nstree.c:546-606, Linux kernel/nstree.c:694-792)"]
+usercopy = ["usercopy:size field, zero extension then fixed prefix; copy one visible namespace ID per output slot"]
+state = ["state:select the unified or type/owner index and enumerate active, visible namespace IDs after the cursor"]
+concurrency = ["concurrency:take a live active namespace reference while selecting under the index; never hold the index lock through usercopy"]
+teardown = ["teardown:release enumeration and object references on return, including after partial copyout"]
 
 [[contract]]
 id = "linux-bpf"
@@ -460,25 +472,24 @@ limitations = ["explicit-none"]
 [[cell]]
 number = 470
 name = "listns"
-status = "explicit-enosys"
-contract = "v723-unimplemented"
-handler = "kernel/src/syscall/dispatch.rs:sys_ni_syscall"
+status = "partial"
+contract = "linux-listns"
+handler = "kernel/src/syscall/task/listns.rs:sys_listns"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Linux 7.2.3 listns rejection has dispatch validation but no guest rejection test"]
-limitations = ["explicit-none"]
+tests = ["tests/guest/portable/listns-differential.c:main"]
+validation_gaps = ["Paired Linux 7.2.3 execution of the live namespace, cursor, output fault, and nsfs lifetime assertions is still required; nested-PID and unprivileged visibility are not covered by that program"]
+limitations = ["TheKernel uses bounded live-object admission and its own task/nsfs retirement; concurrent lifetime and allocation behavior have not been shown equivalent"]
 
 [[cell]]
 number = 471
 name = "rseq_slice_yield"
 status = "explicit-enosys"
-contract = "v723-unimplemented"
+contract = "linux-rseq-slice-disabled"
 handler = "kernel/src/syscall/dispatch.rs:sys_ni_syscall"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Linux 7.2.3 rseq_slice_yield rejection has dispatch validation but no guest rejection test"]
-limitations = ["explicit-none"]
-
+tests = ["tests/guest/portable/rseq-differential.c:main"]
+validation_gaps = ["The disabled-profile rejection is registered but not verified by a current paired guest run"]
+limitations = ["Linux 7.2.3 implements this syscall with CONFIG_RSEQ_SLICE_EXTENSION=y; TheKernel does not implement the grant, expiry, revocation or yield protocol"]
 
 [[contract]]
 id = "linux-time"
@@ -1569,7 +1580,7 @@ flags = ["flag:pathname or retained fd target; at variants use empty-path and sy
 structs = ["struct:native x86_64 stat/statx/statfs or legacy ustat output"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:validate flags and request shape; resolve pathname or fd; provider read then output copy"]
+errno_order = ["errno:import the path and resolve the target following the final symlink, then retrieve inode attributes; only successful lookup/getattr reaches native copyout (Linux fs/stat.c:284-294, Linux fs/stat.c:341-375, Linux fs/stat.c:462-529)"]
 usercopy = ["usercopy:bounded pathname import and initialized output record copy"]
 state = ["state:read retained inode and mount metadata without mutating target", "state:live proc task directories retain inode identity and report mode0555 with target effective kernel ownership", "state:stat-family wire UID/GID fields are projected into the caller user namespace with overflow IDs for unmapped owners; retained inode/DAC ownership stays kernel-global"]
 concurrency = ["concurrency:retain resolved location or OFD during provider access", "concurrency:pathname provider callbacks use a retained fs root/cwd snapshot without holding the live fs_struct mutex; fs_struct mutations retain their writer lock"]
@@ -1582,8 +1593,8 @@ status = "implemented"
 contract = "linux-stat"
 handler = "kernel/src/syscall/fs/stat.rs:sys_stat"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/fs/stat.rs:empty_path_fd_detection_requires_the_flag_and_an_empty_path", "kernel/src/syscall/fs/stat_ids.rs:wire_records_project_only_owner_fields", "tests/guest/portable/stat-access-differential.c:mapped_inode_dac"]
-validation_gaps = ["Direct Linux 7.2.3 guest entry and provider/error matrix is not yet bound and executed"]
+tests = ["kernel/src/syscall/fs/stat.rs:empty_path_fd_detection_requires_the_flag_and_an_empty_path", "kernel/src/syscall/fs/stat_ids.rs:wire_records_project_only_owner_fields", "tests/guest/portable/stat-access-differential.c:mapped_inode_dac", "tests/guest/portable/stat-family-differential.c:main"]
+validation_gaps = ["Raw stat-family assertions are registered; paired Linux 7.2.3 guest execution and wider provider coverage remain pending"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -1592,7 +1603,7 @@ flags = ["flag:pathname or retained fd target; at variants use empty-path and sy
 structs = ["struct:native x86_64 stat/statx/statfs or legacy ustat output"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:validate flags and request shape; resolve pathname or fd; provider read then output copy"]
+errno_order = ["errno:look up the supplied raw fd, including EBADF for AT_FDCWD, then retrieve attributes; only success reaches conversion and copyout (Linux fs/stat.c:276-282, Linux fs/stat.c:462-503, Linux fs/stat.c:546-556)"]
 usercopy = ["usercopy:bounded pathname import and initialized output record copy"]
 state = ["state:read retained inode and mount metadata without mutating target; namespace targets now belong to a real private nsfs mount with its own allocated filesystem identity, distinct from proc source symlinks", "state:stat-family wire UID/GID fields are projected into the caller user namespace with overflow IDs for unmapped owners; retained inode/DAC ownership stays kernel-global"]
 concurrency = ["concurrency:retain resolved location or OFD during provider access"]
@@ -1605,8 +1616,8 @@ status = "implemented"
 contract = "linux-fstat"
 handler = "kernel/src/syscall/fs/stat.rs:sys_fstat"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/fs/stat.rs:empty_path_fd_detection_requires_the_flag_and_an_empty_path", "kernel/src/pseudofs/proc_ownership.rs:retained_directory_tracks_effective_not_real_or_filesystem_ids", "tests/guest/tools/container-rootless-run.c:main", "kernel/src/syscall/fs/stat_ids.rs:wire_records_project_only_owner_fields", "tests/guest/portable/stat-access-differential.c:mapped_inode_dac"]
-validation_gaps = ["Direct Linux 7.2.3 guest entry and provider/error matrix is not yet bound and executed"]
+tests = ["kernel/src/syscall/fs/stat.rs:empty_path_fd_detection_requires_the_flag_and_an_empty_path", "kernel/src/pseudofs/proc_ownership.rs:retained_directory_tracks_effective_not_real_or_filesystem_ids", "tests/guest/tools/container-rootless-run.c:main", "kernel/src/syscall/fs/stat_ids.rs:wire_records_project_only_owner_fields", "tests/guest/portable/stat-access-differential.c:mapped_inode_dac", "tests/guest/portable/stat-family-differential.c:main"]
+validation_gaps = ["Raw stat-family assertions are registered; paired Linux 7.2.3 guest execution and wider provider coverage remain pending"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -1615,7 +1626,7 @@ flags = ["flag:pathname or retained fd target; at variants use empty-path and sy
 structs = ["struct:native x86_64 stat/statx/statfs or legacy ustat output"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:validate flags and request shape; resolve pathname or fd; provider read then output copy"]
+errno_order = ["errno:resolve the parent and final symlink itself rather than following its target; error from lookup/getattr precedes conversion and copyout (Linux fs/stat.c:284-294, Linux fs/stat.c:341-375, Linux fs/stat.c:462-545)"]
 usercopy = ["usercopy:bounded pathname import and initialized output record copy"]
 state = ["state:read retained inode and mount metadata without mutating target", "state:live proc task directories retain inode identity and report mode0555 with target effective kernel ownership", "state:stat-family wire UID/GID fields are projected into the caller user namespace with overflow IDs for unmapped owners; retained inode/DAC ownership stays kernel-global"]
 concurrency = ["concurrency:retain resolved location or OFD during provider access", "concurrency:pathname provider callbacks use a retained fs root/cwd snapshot without holding the live fs_struct mutex; fs_struct mutations retain their writer lock"]
@@ -1628,8 +1639,8 @@ status = "implemented"
 contract = "linux-lstat"
 handler = "kernel/src/syscall/fs/stat.rs:sys_lstat"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/fs/stat.rs:empty_path_fd_detection_requires_the_flag_and_an_empty_path", "kernel/src/syscall/fs/stat_ids.rs:wire_records_project_only_owner_fields", "tests/guest/portable/stat-access-differential.c:mapped_inode_dac"]
-validation_gaps = ["Direct Linux 7.2.3 guest entry and provider/error matrix is not yet bound and executed"]
+tests = ["kernel/src/syscall/fs/stat.rs:empty_path_fd_detection_requires_the_flag_and_an_empty_path", "kernel/src/syscall/fs/stat_ids.rs:wire_records_project_only_owner_fields", "tests/guest/portable/stat-access-differential.c:mapped_inode_dac", "tests/guest/portable/stat-family-differential.c:main"]
+validation_gaps = ["Raw stat-family assertions are registered; paired Linux 7.2.3 guest execution and wider provider coverage remain pending"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -1753,7 +1764,7 @@ flags = ["flag:pathname or retained fd target; at variants use empty-path and sy
 structs = ["struct:native x86_64 stat/statx/statfs or legacy ustat output"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:validate flags and request shape; resolve pathname or fd; provider read then output copy"]
+errno_order = ["errno:resolve the path including symlink following, then LSM and provider statfs; normalize mount flags and zero fragment size before conversion/copyout (Linux fs/statfs.c:49-69, Linux fs/statfs.c:86-114, Linux fs/statfs.c:125-165, Linux fs/statfs.c:191-198)"]
 usercopy = ["usercopy:bounded pathname import and initialized output record copy"]
 state = ["state:read retained inode and mount metadata without mutating target; namespace targets now report the actual private nsfs filesystem type and identity"]
 concurrency = ["concurrency:retain resolved location or OFD during provider access", "concurrency:pathname provider callbacks use a retained fs root/cwd snapshot without holding the live fs_struct mutex; fs_struct mutations retain their writer lock"]
@@ -1766,8 +1777,8 @@ status = "implemented"
 contract = "linux-statfs"
 handler = "kernel/src/syscall/fs/stat.rs:sys_statfs"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest entry and provider/error matrix is not yet bound and executed"]
+tests = ["tests/guest/portable/stat-family-differential.c:main"]
+validation_gaps = ["Raw stat-family assertions are registered; paired Linux 7.2.3 guest execution and wider provider coverage remain pending"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -1776,7 +1787,7 @@ flags = ["flag:pathname or retained fd target; at variants use empty-path and sy
 structs = ["struct:native x86_64 stat/statx/statfs or legacy ustat output"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:validate flags and request shape; resolve pathname or fd; provider read then output copy"]
+errno_order = ["errno:raw fd lookup can return EBADF before LSM/provider and before conversion or copyout (Linux fs/statfs.c:49-69, Linux fs/statfs.c:86-101, Linux fs/statfs.c:116-165, Linux fs/statfs.c:212-219)"]
 usercopy = ["usercopy:bounded pathname import and initialized output record copy"]
 state = ["state:read retained inode and mount metadata without mutating target; namespace targets now report the actual private nsfs filesystem type and identity"]
 concurrency = ["concurrency:retain resolved location or OFD during provider access"]
@@ -1789,8 +1800,8 @@ status = "implemented"
 contract = "linux-fstatfs"
 handler = "kernel/src/syscall/fs/stat.rs:sys_fstatfs"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest entry and provider/error matrix is not yet bound and executed"]
+tests = ["tests/guest/portable/stat-family-differential.c:main"]
+validation_gaps = ["Raw stat-family assertions are registered; paired Linux 7.2.3 guest execution and wider provider coverage remain pending"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -7136,7 +7147,7 @@ flags = ["flag:entry-specific scheduler policy, priority, clock, affinity or I/O
 structs = ["struct:native x86_64 sched_getaffinity argument/result layout"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:unreviewed - no per-syscall Linux ordering comparison recorded against the pinned release"]
+errno_order = ["errno:wrapped unsigned bit count and word alignment return EINVAL before allocation; then PID lookup ESRCH, scheduler security query, active mask intersection and final copyout EFAULT (Linux kernel/sched/syscalls.c:1278-1332)"]
 usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
 state = ["state:resolve task identity and credentials, validate native scheduling or I/O privilege arguments, and apply/query task-owned state"]
 concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
@@ -7150,8 +7161,8 @@ contract = "linux-sched_getaffinity"
 handler = "kernel/src/syscall/task/schedule.rs:sys_sched_getaffinity"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/scheduler-basic-differential.c:main"]
-validation_gaps = ["Existing source/helper coverage does not establish the full sched_getaffinity raw syscall contract in current paired Linux7.2.3 and TheKernel guest execution"]
-limitations = ["an exited-but-not-yet-reaped target is resolved by Linux and its cpumask is returned, because the helper reaches the task through find_process_by_pid() with no exit-state filter at all (Linux kernel/sched/syscalls.c:1278-1296, whose find_process_by_pid() is Linux kernel/sched/syscalls.c:215-218), while this kernel resolves the pid through get_visible_task(), which rejects every thread reporting pending_exit() and therefore answers ESRCH where Linux succeeds (kernel/src/syscall/task/schedule.rs:live_sched_target calling kernel/src/task/ops.rs:get_visible_task)"]
+validation_gaps = ["Wrapped unsigned length and copyout/lookup order are registered, but not rerun on the paired guests"]
+limitations = ["an exited-but-not-yet-reaped target is resolved by Linux and its cpumask is returned, because the helper reaches the task through find_process_by_pid() with no exit-state filter at all (Linux kernel/sched/syscalls.c:1278-1296, whose find_process_by_pid() is Linux kernel/sched/syscalls.c:215-218), while this kernel resolves the pid through get_visible_task(), which rejects every thread reporting pending_exit() and therefore answers ESRCH where Linux succeeds (kernel/src/syscall/task/schedule.rs:live_sched_target calling kernel/src/task/ops.rs:get_visible_task)", "TheKernel does not run the scheduler-query LSM hook on this path"]
 
 [[contract]]
 id = "linux-getcpu"
@@ -8608,7 +8619,7 @@ flags = ["flag:register 0/2, unregister 1, signature and 32-byte legacy or >=33-
 structs = ["struct:native x86_64 rseq argument/result layout"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:unreviewed - no per-syscall Linux ordering comparison recorded against the pinned release"]
+errno_order = ["errno:unregister branch first with flag/address/length EINVAL before signature EPERM then failed reset EFAULT; registration flag EINVAL before re-register address/length then signature then EBUSY; first registration checks length and alignment before user area initialization (Linux kernel/rseq.c:490-562)"]
 usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
 state = ["state:register a per-thread restartable sequence area, update CPU identifiers and abort critical sections on scheduling/signal transitions"]
 concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
@@ -8617,13 +8628,13 @@ teardown = ["teardown:release temporary references; persistent file and context 
 [[cell]]
 number = 334
 name = "rseq"
-status = "implemented"
+status = "partial"
 contract = "linux-rseq"
 handler = "kernel/src/syscall/sync/rseq.rs:sys_rseq"
 conditional = "explicit-none"
 tests = ["tests/guest/tools/rseq-smoke.c:test_registration", "tests/guest/portable/rseq-differential.c:main"]
-validation_gaps = ["explicit-none"]
-limitations = ["explicit-none"]
+validation_gaps = ["New restart and disabled-profile assertions have not completed paired guest execution"]
+limitations = ["Descriptor version, flags and abort-address validation in the normal kernel path is stricter than the selected Linux release"]
 
 [[contract]]
 id = "linux-clone3"
@@ -8738,7 +8749,6 @@ uncited_contracts = [
     "linux-execveat",
     "linux-exit",
     "linux-exit_group",
-    "linux-explicit-enosys",
     "linux-faccessat",
     "linux-faccessat2",
     "linux-fadvise64",
@@ -8766,8 +8776,6 @@ uncited_contracts = [
     "linux-fsmount",
     "linux-fsopen",
     "linux-fspick",
-    "linux-fstat",
-    "linux-fstatfs",
     "linux-fsync",
     "linux-ftruncate",
     "linux-futex",
@@ -8845,7 +8853,6 @@ uncited_contracts = [
     "linux-lsm_get_self_attr",
     "linux-lsm_list_modules",
     "linux-lsm_set_self_attr",
-    "linux-lstat",
     "linux-madvise",
     "linux-map_shadow_stack",
     "linux-mbind",
@@ -8941,7 +8948,6 @@ uncited_contracts = [
     "linux-request_key",
     "linux-restart_syscall",
     "linux-rmdir",
-    "linux-rseq",
     "linux-rt_sigaction",
     "linux-rt_sigpending",
     "linux-rt_sigprocmask",
@@ -8952,7 +8958,6 @@ uncited_contracts = [
     "linux-rt_tgsigqueueinfo",
     "linux-sched_get_priority_max",
     "linux-sched_get_priority_min",
-    "linux-sched_getaffinity",
     "linux-sched_getattr",
     "linux-sched_getparam",
     "linux-sched_getscheduler",
@@ -9008,8 +9013,6 @@ uncited_contracts = [
     "linux-socket",
     "linux-socketpair",
     "linux-splice",
-    "linux-stat",
-    "linux-statfs",
     "linux-statmount",
     "linux-statx",
     "linux-swapoff",
@@ -9056,7 +9059,6 @@ uncited_contracts = [
     "linux-waitid",
     "linux-write",
     "linux-writev",
-    "v723-unimplemented",
 ]
 unreviewed_errno_order = [
     "linux-acct",
@@ -9182,10 +9184,8 @@ unreviewed_errno_order = [
     "linux-renameat2",
     "linux-request_key",
     "linux-rmdir",
-    "linux-rseq",
     "linux-sched_get_priority_max",
     "linux-sched_get_priority_min",
-    "linux-sched_getaffinity",
     "linux-sched_getattr",
     "linux-sched_getparam",
     "linux-sched_getscheduler",
@@ -9406,8 +9406,6 @@ final_static_allowlist = [
     "45:recvfrom",
     "460:lsm_set_self_attr",
     "461:lsm_list_modules",
-    "470:listns",
-    "471:rseq_slice_yield",
     "47:recvmsg",
     "4:stat",
     "52:getpeername",

@@ -8,8 +8,8 @@ tag = "v7.2.3"
 table = "arch/x86/entry/syscalls/syscall_64.tbl"
 
 [routing_inventory]
-ordinary_explicit = ["0-133", "135-155", "157-173", "175-176", "179", "186-204", "206-210", "213", "216-235", "237-336", "424-469"]
-explicit_enosys = [134, 156, 174, 177, 178, 180, 181, 182, 183, 184, 185, 205, 211, 212, 214, 215, 236, 470, 471]
+ordinary_explicit = ["0-133", "135-155", "157-173", "175-176", "179", "186-204", "206-210", "213", "216-235", "237-336", "424-470"]
+explicit_enosys = [134, 156, 174, 177, 178, 180, 181, 182, 183, 184, 185, 205, 211, 212, 214, 215, 236, 471]
 native_fallback = []
 
 [routing_witness]
@@ -17,6 +17,6 @@ native_fallback = []
 bpf = "cfg(feature = \"bpf\")"
 
 [terminal]
-ordinary_explicit = 366
-explicit_enosys = 19
+ordinary_explicit = 367
+explicit_enosys = 18
 native_fallback = 0

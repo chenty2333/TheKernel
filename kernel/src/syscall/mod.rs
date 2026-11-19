@@ -129,6 +129,12 @@ fn maybe_request_syscall_restart(thr: &Thread, result: &Result<isize, AxError>) 
     let _ = thr.request_syscall_restart();
 }
 
+#[derive(Clone, Copy, Debug)]
+enum NativeSyscall {
+    Standard(Sysno),
+    Extended(dispatch::LaterSyscall),
+}
+
 pub fn handle_syscall(uctx: &mut UserContext) {
     // Seccomp observes the raw syscall number before decoding, so filters can
     // reject even numbers the kernel does not recognize.
@@ -136,33 +142,39 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         return;
     }
 
-    if let Some(result) = dispatch::dispatch_new_syscall(uctx.sysno()) {
-        uctx.set_retval(result.unwrap_or_else(|error| -LinuxError::from(error).code() as isize) as _);
-        return;
-    }
-
-    let Some(sysno) = Sysno::new(uctx.sysno()) else {
+    let syscall = dispatch::decode_later_syscall(uctx.sysno())
+        .map(NativeSyscall::Extended)
+        .or_else(|| Sysno::new(uctx.sysno()).map(NativeSyscall::Standard));
+    let Some(syscall) = syscall else {
         warn!("Invalid syscall number: {}", uctx.sysno());
         uctx.set_retval(-LinuxError::ENOSYS.code() as _);
         return;
     };
 
-    trace!("Syscall {sysno:?}");
+    trace!("Syscall {syscall:?}");
 
     let curr = current();
     let thr = curr.as_thread();
     let signal_handler_depth = thr.signal_handler_depth();
-    let restart_class = restart_class_for_syscall(sysno, uctx);
-    let preserve_restart_state = matches!(sysno, Sysno::rt_sigreturn) || thr.in_signal_handler();
+    let restart_class = match syscall {
+        NativeSyscall::Standard(sysno) => restart_class_for_syscall(sysno, uctx),
+        NativeSyscall::Extended(_) => None,
+    };
+    let preserve_restart_state =
+        matches!(syscall, NativeSyscall::Standard(Sysno::rt_sigreturn)) || thr.in_signal_handler();
     thr.enter_syscall(uctx, preserve_restart_state, restart_class);
 
-    let result = dispatch::dispatch_syscall(sysno, uctx, || thr.proc_data.aspace());
+    let aspace = || thr.proc_data.aspace();
+    let result = match syscall {
+        NativeSyscall::Standard(sysno) => dispatch::dispatch_syscall(sysno, uctx, aspace),
+        NativeSyscall::Extended(sysno) => dispatch::dispatch_later_syscall(sysno, uctx, aspace),
+    };
     // Syscalls such as close, munmap, execve, and umount may release the final
     // filesystem identity. All syscall-local handles have been dropped by this
     // point, and policy work is safe in the current task context.
     axtask::run_deferred_work();
     maybe_request_syscall_restart(thr, &result);
-    debug!("Syscall {sysno} return {result:?}");
+    debug!("Syscall {syscall:?} return {result:?}");
 
     if thr.take_resume_restored_context() {
         thr.clear_saved_syscall();

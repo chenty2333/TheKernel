@@ -1684,7 +1684,6 @@ const MS_RDONLY: u32 = 0x1;
 const MS_NOSUID: u32 = 0x2;
 const MS_NODEV: u32 = 0x4;
 const MS_NOEXEC: u32 = 0x8;
-const MS_REMOUNT: u32 = 0x20;
 const MS_MANDLOCK: u32 = 0x40;
 const MS_NOSYMFOLLOW: u32 = 0x100;
 const MS_NOATIME: u32 = 0x400;
@@ -1694,6 +1693,7 @@ const MS_UNBINDABLE: u32 = 1 << 17;
 const MS_PRIVATE: u32 = 1 << 18;
 const MS_SLAVE: u32 = 1 << 19;
 const MS_SHARED: u32 = 1 << 20;
+const ST_VALID: u32 = 0x20;
 const ST_RELATIME: u32 = 0x1000;
 const ST_NOSYMFOLLOW: u32 = 0x2000;
 const RELATIME_MAX_AGE_SECS: u64 = 24 * 60 * 60;
@@ -4569,13 +4569,14 @@ pub fn mount_options(flags: u32) -> String {
 
 pub fn statfs_mount_flags(loc: &Location, base_flags: u32) -> AxResult<u32> {
     let mount_flags = flags_for_location(loc)?;
-    let mut result = base_flags;
+    // Linux calculate_f_flags marks the report valid independently of any
+    // mount option; MS_REMOUNT shares the bit but is not a reported flag.
+    let mut result = base_flags | ST_VALID;
     result |= mount_flags
         & (MS_RDONLY
             | MS_NOSUID
             | MS_NODEV
             | MS_NOEXEC
-            | MS_REMOUNT
             | MS_MANDLOCK
             | MS_NOATIME
             | MS_NODIRATIME);

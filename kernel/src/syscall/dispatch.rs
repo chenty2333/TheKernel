@@ -71,22 +71,45 @@ fn sys_ni_syscall() -> AxResult<isize> {
     Err(AxError::Unsupported)
 }
 
-/// Linux 7.2 additions absent from the syscalls crate's enum.
-/// Keep their unsupported policy explicit until semantic handlers exist.
-pub(super) fn dispatch_new_syscall(number: usize) -> Option<AxResult<isize>> {
+/// Native syscalls newer than the pinned `syscalls` number enum.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LaterSyscall {
+    Listns,
+    RseqSliceYield,
+}
+
+pub(super) fn decode_later_syscall(number: usize) -> Option<LaterSyscall> {
     match number {
-        470 | 471 => Some(sys_ni_syscall()),
+        470 => Some(LaterSyscall::Listns),
+        471 => Some(LaterSyscall::RseqSliceYield),
         _ => None,
     }
 }
 
-pub(super) fn dispatch_syscall(
-    sysno: Sysno,
-    uctx: &mut UserContext,
+pub(super) fn dispatch_later_syscall(
+    syscall: LaterSyscall,
+    uctx: &UserContext,
     aspace: impl FnOnce() -> Arc<Mutex<AddrSpace>>,
 ) -> AxResult<isize> {
+    let number = uctx.sysno() as u64;
+    emit_enter(number, uctx);
+    let result = match syscall {
+        LaterSyscall::Listns => super::task::sys_listns(
+            UserMemoryCapability::new(aspace()),
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2(),
+            uctx.arg3() as u32,
+        ),
+        LaterSyscall::RseqSliceYield => sys_ni_syscall(),
+    };
+    emit_exit(number, uctx, &result);
+    result
+}
+
+fn emit_enter(number: u64, uctx: &UserContext) {
     crate::perf_sources::emit_raw_syscall_enter(
-        sysno as u64,
+        number,
         [
             uctx.arg0() as u64,
             uctx.arg1() as u64,
@@ -95,8 +118,16 @@ pub(super) fn dispatch_syscall(
             uctx.arg4() as u64,
             uctx.arg5() as u64,
         ],
-        &uctx.linux_pt_regs(sysno as u64),
+        &uctx.linux_pt_regs(number),
     );
+}
+
+pub(super) fn dispatch_syscall(
+    sysno: Sysno,
+    uctx: &mut UserContext,
+    aspace: impl FnOnce() -> Arc<Mutex<AddrSpace>>,
+) -> AxResult<isize> {
+    emit_enter(sysno as u64, uctx);
     let result = match sysno {
         Sysno::restart_syscall => sys_restart_syscall(uctx),
         // fs ctl
@@ -1907,14 +1938,18 @@ pub(super) fn dispatch_syscall(
             Err(AxError::Unsupported)
         }
     };
+    emit_exit(sysno as u64, uctx, &result);
+    result
+}
+
+fn emit_exit(number: u64, uctx: &UserContext, result: &AxResult<isize>) {
     let raw_exit_result = result.as_ref().map_or_else(
         |error| -i64::from(LinuxError::from(*error).code()),
         |value| *value as i64,
     );
-    let mut raw_exit_regs = uctx.linux_pt_regs(sysno as u64);
+    let mut raw_exit_regs = uctx.linux_pt_regs(number);
     raw_exit_regs.ax = raw_exit_result as u64;
-    crate::perf_sources::emit_raw_syscall_exit(sysno as u64, raw_exit_result, &raw_exit_regs);
-    result
+    crate::perf_sources::emit_raw_syscall_exit(number, raw_exit_result, &raw_exit_regs);
 }
 
 #[cfg(test)]
@@ -1924,11 +1959,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linux_72_additions_are_explicitly_unsupported() {
-        assert_eq!(dispatch_new_syscall(470), Some(Err(AxError::Unsupported)));
-        assert_eq!(dispatch_new_syscall(471), Some(Err(AxError::Unsupported)));
-        assert_eq!(dispatch_new_syscall(469), None);
-        assert_eq!(dispatch_new_syscall(472), None);
+    fn linux_72_additions_are_explicitly_decoded() {
+        assert_eq!(decode_later_syscall(470), Some(LaterSyscall::Listns));
+        assert_eq!(decode_later_syscall(471), Some(LaterSyscall::RseqSliceYield));
+        assert_eq!(decode_later_syscall(469), None);
+        assert_eq!(decode_later_syscall(472), None);
+    }
+
+    #[test]
+    fn rseq_slice_disabled_does_not_acquire_an_address_space() {
+        let context = UserContext::new(0x1234_5678, axhal::mem::VirtAddr::from_usize(0x8000), 0);
+        let result = dispatch_later_syscall(LaterSyscall::RseqSliceYield, &context, || {
+            panic!("disabled syscall must not acquire an address space");
+        });
+        assert_eq!(result, Err(AxError::Unsupported));
     }
 
     #[test]

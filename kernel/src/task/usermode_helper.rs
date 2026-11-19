@@ -276,8 +276,10 @@ pub(crate) fn spawn_usermode_helper(spec: UsermodeHelperSpec) -> AxResult<Usermo
     signal_registration
         .commit()
         .expect("private request-key helper signal registration was cancelled");
-    let (_process, thread_completion) =
-        task_table_admission.commit_with_publication(|| thread_admission.commit());
+    let (_process, thread_completion) = task_table_admission.commit_with_publication(|| {
+        task.as_thread().publish_namespace_activity();
+        thread_admission.commit()
+    });
     pid_reservation.commit();
     drop(task_parent_publication);
     cgroup_admission.commit();

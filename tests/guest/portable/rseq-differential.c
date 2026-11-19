@@ -5,11 +5,9 @@
 #endif
 
 /*
- * Differential coverage for the rseq(2) registration contract.
+ * Differential coverage for rseq(2) registration and signal-driven clearing.
  *
- * Every assertion below is a rule the Linux v7.2.3 sources state
- * unconditionally, so it must hold on both TheKernel and the reference
- * kernel:
+ * The normal rseq assertions follow the Linux v7.2.3 rules:
  *
  *   kernel/rseq.c:547-562  SYSCALL_DEFINE4(rseq, ...)
  *                 - RSEQ_FLAG_UNREGISTER takes the unregister path first
@@ -38,14 +36,13 @@
  *                 - a non-CLONE_VM child inherits the registration, a
  *                   CLONE_VM child starts unregistered
  *
- * What is deliberately NOT asserted here: actually entering and restarting
- * an rseq critical section.  That needs a vDSO/ABI negotiation and an
- * abort-on-preemption observation that a busybox guest cannot make
- * deterministic, so this program stops at the registration contract.
+ * This profile does not build CONFIG_RSEQ_SLICE_EXTENSION. Its negative
+ * checks characterize that configuration, not an implementation of grants.
  */
 
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,6 +77,14 @@ static void disable_glibc_rseq(const char *program) {
 #ifndef SYS_rseq
 #define SYS_rseq 334
 #endif
+#ifndef SYS_rseq_slice_yield
+#define SYS_rseq_slice_yield 471
+#endif
+#define PR_RSEQ_SLICE_EXTENSION 79UL
+#define PR_RSEQ_SLICE_EXTENSION_GET 1UL
+#define PR_RSEQ_SLICE_EXTENSION_SET 2UL
+#define PR_RSEQ_SLICE_EXT_ENABLE 1UL
+#define LINUX_ENOTSUPP 524
 
 /* Original `struct rseq` size and alignment (include/uapi/linux/rseq.h:102-207,
  * ORIG_RSEQ_SIZE in kernel/rseq.c:414). */
@@ -104,11 +109,22 @@ struct rseq_area {
     uint32_t flags;
     uint32_t node_id;
     uint32_t mm_cid;
-    uint32_t pad;
+    uint32_t slice_ctrl;
 };
 
 _Static_assert(sizeof(struct rseq_area) == RSEQ_AREA_SIZE,
                "rseq area must keep the original 32-byte size");
+
+struct rseq_cs {
+    uint32_t version;
+    uint32_t flags;
+    uint64_t start_ip;
+    uint64_t post_commit_offset;
+    uint64_t abort_ip;
+} __attribute__((aligned(RSEQ_AREA_ALIGN)));
+
+_Static_assert(sizeof(struct rseq_cs) == RSEQ_AREA_SIZE,
+               "rseq_cs descriptor must keep its 32-byte size");
 
 static const char *active;
 
@@ -152,6 +168,72 @@ static void *clone_vm_probe(void *unused) {
     long rc = rseq_call(aligned32, RSEQ_AREA_SIZE, RSEQ_FLAG_UNREGISTER,
                         RSEQ_SIG);
     return rc == -1 && errno == EINVAL ? (void *)1 : (void *)0;
+}
+
+static volatile sig_atomic_t signal_seen;
+
+static void note_signal(int signo) {
+    signal_seen = signo;
+}
+
+static void check_signal_outside_window(void *no_access_page) {
+    struct sigaction action = { .sa_handler = note_signal };
+    struct sigaction old_action;
+    sigset_t only_usr1, old_mask;
+    sigemptyset(&action.sa_mask);
+    sigemptyset(&only_usr1);
+    sigaddset(&only_usr1, SIGUSR1);
+    check(sigaction(SIGUSR1, &action, &old_action) == 0, "rseq-clear-handler");
+    check(sigprocmask(SIG_UNBLOCK, &only_usr1, &old_mask) == 0,
+          "rseq-clear-signal-unblock");
+
+    /* The signal interrupts code outside this interval. A signature read
+     * would fault, but rseq_update_user_cs() in include/linux/rseq_entry.h
+     * only needs those bytes for an in-window fixup. */
+    struct rseq_cs cs = {
+        .start_ip = (uintptr_t)no_access_page,
+        .post_commit_offset = 1,
+        .abort_ip = (uintptr_t)no_access_page + 64,
+    };
+    volatile struct rseq_area *area = (volatile struct rseq_area *)aligned32;
+    check(rseq_call(aligned32, RSEQ_AREA_SIZE, 0, RSEQ_SIG) == 0,
+          "rseq-clear-register");
+    pid_t pid = getpid();
+    area->rseq_cs = (uintptr_t)&cs;
+    check(kill(pid, SIGUSR1) == 0 && signal_seen == SIGUSR1,
+          "rseq-clear-signal-delivered");
+    check(area->rseq_cs == 0, "rseq-clear-stale-descriptor");
+    check(rseq_call(aligned32, RSEQ_AREA_SIZE, RSEQ_FLAG_UNREGISTER,
+                    RSEQ_SIG) == 0,
+          "rseq-clear-unregister");
+    check(sigprocmask(SIG_SETMASK, &old_mask, NULL) == 0 &&
+              sigaction(SIGUSR1, &old_action, NULL) == 0,
+          "rseq-clear-restore-handler");
+}
+
+static void check_disabled_slice_extension(void) {
+    volatile struct rseq_area *area = (volatile struct rseq_area *)aligned64;
+    area->slice_ctrl = RSEQ_POISON;
+    check(rseq_call(aligned64, RSEQ_EXTENDED_MIN, RSEQ_FLAG_SLICE_EXT_DEFAULT_ON,
+                    RSEQ_SIG) == 0,
+          "rseq-slice-disabled-register");
+    check(area->flags == 0 && area->slice_ctrl == RSEQ_POISON,
+          "rseq-slice-disabled-no-advertisement-or-initialization");
+    /* kernel/sys_ni.c supplies the missing syscall; include/linux/rseq.h's
+     * prctl stub returns the kernel-specific errno 524, not EOPNOTSUPP. */
+    ERROR(syscall(SYS_rseq_slice_yield), ENOSYS, "rseq-slice-disabled-yield");
+    ERROR(syscall(SYS_prctl, PR_RSEQ_SLICE_EXTENSION,
+                  PR_RSEQ_SLICE_EXTENSION_GET, 0UL, 0UL, 0UL),
+          LINUX_ENOTSUPP, "rseq-slice-disabled-get");
+    ERROR(syscall(SYS_prctl, PR_RSEQ_SLICE_EXTENSION,
+                  PR_RSEQ_SLICE_EXTENSION_SET, PR_RSEQ_SLICE_EXT_ENABLE, 0UL, 0UL),
+          LINUX_ENOTSUPP, "rseq-slice-disabled-set");
+    ERROR(syscall(SYS_prctl, PR_RSEQ_SLICE_EXTENSION,
+                  PR_RSEQ_SLICE_EXTENSION_GET, 0UL, 1UL, 0UL),
+          EINVAL, "rseq-slice-disabled-prctl-tail");
+    check(rseq_call(aligned64, RSEQ_EXTENDED_MIN, RSEQ_FLAG_UNREGISTER,
+                    RSEQ_SIG) == 0,
+          "rseq-slice-disabled-unregister");
 }
 
 int main(int argc, char **argv) {
@@ -323,6 +405,14 @@ int main(int argc, char **argv) {
               0,
           "rseq-clone-parent-unregister");
     mark("CLONE_VM_CLEARS_REGISTRATION");
+
+    unsigned char *no_access_page = (unsigned char *)mapping + 4096;
+    check(mprotect(no_access_page, 4096, PROT_NONE) == 0, "rseq-clear-protect");
+    check_signal_outside_window(no_access_page);
+    mark("OUTSIDE_WINDOW_CLEARS_WITHOUT_ABORT_SIGNATURE");
+
+    check_disabled_slice_extension();
+    mark("SLICE_DISABLED_PROFILE");
 
     check(munmap(mapping, 2 * 4096) == 0, "rseq-munmap");
     done();

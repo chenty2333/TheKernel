@@ -345,7 +345,7 @@ pub struct Thread {
     /// keeps a creation snapshot for lifecycle bookkeeping, but all current
     /// lookup and setns/unshare publication uses this independently locked
     /// aggregate.  A clone snapshots its calling task before it is published.
-    pub(in crate::task) namespaces: SpinNoIrq<NamespaceProxy>,
+    pub(in crate::task) namespaces: SpinNoIrq<super::process::InstalledNamespaces>,
 
     /// SEM_UNDO follows the task's IPC namespace attachment.  It is not a
     /// ProcessData field: setns/unshare may retarget one task while siblings
@@ -1098,7 +1098,7 @@ impl Thread {
             ptrace_xsave: SpinNoIrq::new(None),
             signal,
             proc_data,
-            namespaces: SpinNoIrq::new(namespaces),
+            namespaces: SpinNoIrq::new(super::process::InstalledNamespaces::new(namespaces)),
             sem_undo: SpinNoIrq::new(sem_undo),
             credential,
             fs_context: SpinNoIrq::new(Some(fs_context)),
@@ -1172,6 +1172,14 @@ impl Thread {
                 | ThreadRegistrationError::Cancelled => AxError::BadState,
             })?;
         Ok((thread, registration))
+    }
+
+    pub(crate) fn publish_namespace_activity(&self) {
+        self.namespaces.lock().activate();
+    }
+
+    pub(crate) fn retire_namespace_activity(&self) {
+        self.namespaces.lock().deactivate();
     }
 
     pub(crate) fn namespace_proxy(&self) -> NamespaceProxy {
@@ -1250,7 +1258,7 @@ impl Thread {
     /// must not retarget the other task.
     pub(crate) fn inherit_namespace_proxy_from(&self, source: &Self) {
         let replacement = source.namespace_proxy();
-        let old = core::mem::replace(&mut *self.namespaces.lock(), replacement);
+        let old = self.namespaces.lock().replace(replacement);
         drop(old);
     }
 

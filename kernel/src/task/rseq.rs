@@ -99,11 +99,13 @@ impl Thread {
     ///
     /// The area is populated writable (which also completes a post-fork COW
     /// fault), then the copied area is used to discover and populate the
-    /// descriptor and its signature word. A failure after this recovery pass
-    /// is terminal for the current return; converting an unexpected second
-    /// nofault Retry to `BadAddress` prevents an unbounded reschedule loop.
+    /// descriptor and, if the saved IP is in its window, the abort signature.
+    /// A failure after this recovery pass is terminal for the current return;
+    /// converting an unexpected second nofault Retry to `BadAddress` prevents
+    /// an unbounded reschedule loop.
     pub(crate) fn prepare_rseq_retry(
         &self,
+        instruction_pointer: u64,
         aspace: &Arc<Mutex<crate::mm::AddrSpace>>,
     ) -> Result<(), UserNofaultError> {
         let Some(registration) = self.with_rseq_state(|state| state.registration()) else {
@@ -161,9 +163,12 @@ impl Thread {
         let critical_section = decode_rseq_critical_section(&descriptor_bytes);
         let descriptor = RseqDescriptor::from_user(area.rseq_cs, critical_section, user_limit)
             .map_err(|_| UserNofaultError::BadAddress)?;
-        let signature_address = descriptor
-            .signature_address()
-            .map_err(|_| UserNofaultError::BadAddress)?;
+        let Some(signature_address) = descriptor
+            .restart_signature_address(instruction_pointer)
+            .map_err(|_| UserNofaultError::BadAddress)?
+        else {
+            return Ok(());
+        };
         let signature_address =
             usize::try_from(signature_address).map_err(|_| UserNofaultError::BadAddress)?;
         fault_user_range_task(aspace, signature_address, 4, MappingFlags::READ)
@@ -200,9 +205,8 @@ impl Thread {
             // published outside a critical window.
             let has_pending_event =
                 self.with_rseq_state(|state| !state.pending_events().is_empty());
-            let (descriptor, abort_signature, abort_ip) = if !has_pending_event || area.rseq_cs == 0
-            {
-                (None, 0, None)
+            let (descriptor, abort_signature) = if !has_pending_event || area.rseq_cs == 0 {
+                (None, 0)
             } else {
                 let user_limit = user_address_limit();
                 // Linux validates the descriptor pointer before attempting
@@ -223,25 +227,23 @@ impl Thread {
                         Ok(descriptor) => descriptor,
                         Err(error) => return Ok(map_rseq_gate_action(error)),
                     };
-                let signature_address = match descriptor.signature_address() {
-                    Ok(address) => match usize::try_from(address) {
-                        Ok(address) => address,
-                        Err(_) => return Ok(UserReturnHookAction::Fault),
-                    },
+                let abort_signature = match descriptor.restart_signature_address(uctx.ip() as u64) {
+                    Ok(Some(address)) => {
+                        let Ok(address) = usize::try_from(address) else {
+                            return Ok(UserReturnHookAction::Fault);
+                        };
+                        let mut bytes = [0u8; 4];
+                        transaction.read(address, &mut bytes)?;
+                        u32::from_ne_bytes(bytes)
+                    }
+                    Ok(None) => 0,
                     Err(error) => return Ok(map_rseq_gate_action(error)),
                 };
-                let mut signature_bytes = [0u8; 4];
-                transaction.read(signature_address, &mut signature_bytes)?;
-                (
-                    Some(descriptor),
-                    u32::from_ne_bytes(signature_bytes),
-                    Some(critical_section.abort_ip),
-                )
+                (Some(descriptor), abort_signature)
             };
 
-            // `begin_resume` performs the policy-defined signature -> saved-IP
-            // / flags -> pending-events ordering. It also reserves pending
-            // events before any user memory or saved-IP side effect.
+            // Reserve the classified event before any user memory or saved-IP
+            // side effect.
             let plan = match self.with_rseq_state(|state| {
                 state.begin_resume(
                     area,
@@ -293,8 +295,8 @@ impl Thread {
             let mm_cid_bytes = 0u32.to_ne_bytes();
             let clear = [0u8; 8];
             let abort_ip = if resume.decision() == RestartDecision::Abort {
-                match abort_ip {
-                    Some(abort_ip) => Some(abort_ip),
+                match descriptor {
+                    Some(descriptor) => Some(descriptor.critical_section().abort_ip),
                     None => return Ok(UserReturnHookAction::Fault),
                 }
             } else {

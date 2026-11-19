@@ -20,7 +20,7 @@ use crate::{
         dev::tty::{N_TTY, VT_MANAGER},
     },
     task::{
-        CgroupNamespace, Cred, CredentialSlot, Dumpability, FsContextSlot, MountNamespace,
+        AsThread, CgroupNamespace, Cred, CredentialSlot, Dumpability, FsContextSlot, MountNamespace,
         NamespaceProxy, NetworkNamespace, PidNamespace, ProcessAccessState, ProcessData,
         ProcessIdentity, SchedulerSeed, Thread, TimeNamespace, UserNamespace, UtsNamespace,
         init_process_domain,
@@ -186,19 +186,19 @@ pub fn init(args: &[String], envs: &[String]) {
             ));
         }
     };
-    let user_ns = UserNamespace::try_new_root().expect("Failed to allocate init user namespace");
+    let user_ns = UserNamespace::try_new_initial().expect("Failed to allocate init user namespace");
     let root_cred = Cred::try_root_with_registry(security_registry, user_ns.clone())
         .expect("Failed to allocate init credential");
     let credential =
         CredentialSlot::try_new(root_cred).expect("Failed to allocate init credential slot");
     let process_domain = init_process_domain().expect("Failed to allocate process domain");
-    let init_pid_ns = PidNamespace::try_new_root_with_reaper_scope(
+    let init_pid_ns = PidNamespace::try_new_initial(
         user_ns.clone(),
         process_domain.root_reaper_scope(),
     )
     .expect("Failed to allocate init pid namespace");
     let init_net_stack = axnet::default_stack().clone();
-    let init_net_ns = NetworkNamespace::try_new(init_net_stack.clone(), user_ns.clone())
+    let init_net_ns = NetworkNamespace::try_new_initial(init_net_stack.clone(), user_ns.clone())
         .expect("Failed to allocate init network namespace");
 
     axruntime::boot_progress::trace_enter("entry:init_netlink");
@@ -311,15 +311,15 @@ pub fn init(args: &[String], envs: &[String]) {
         Arc::try_new(FdTable::new().expect("Failed to allocate init exit fd-table identity"))
             .expect("Failed to allocate init exit fd table");
     let init_uts_ns =
-        UtsNamespace::try_new_root(user_ns.clone()).expect("Failed to allocate init UTS namespace");
-    let init_mount_ns = MountNamespace::try_new_root(user_ns.clone())
+        UtsNamespace::try_new_initial(user_ns.clone()).expect("Failed to allocate init UTS namespace");
+    let init_mount_ns = MountNamespace::try_new_initial(user_ns.clone())
         .expect("Failed to allocate init mount namespace");
-    let init_ipc_ns = crate::syscall::ipc::IpcNamespace::try_new(user_ns.clone())
+    let init_ipc_ns = crate::syscall::ipc::IpcNamespace::try_new_initial(user_ns.clone())
         .expect("Failed to allocate init IPC namespace");
-    let init_cgroup_ns = CgroupNamespace::try_new_root(user_ns.clone())
+    let init_cgroup_ns = CgroupNamespace::try_new_initial(user_ns.clone())
         .expect("Failed to allocate init cgroup namespace");
     crate::pseudofs::cgroup::install_memory_accounting();
-    let init_time_ns = TimeNamespace::try_new_root(user_ns.clone())
+    let init_time_ns = TimeNamespace::try_new_initial(user_ns.clone())
         .expect("Failed to allocate init time namespace");
     let init_namespaces = NamespaceProxy::try_new(
         user_ns,
@@ -392,8 +392,10 @@ pub fn init(args: &[String], envs: &[String]) {
     signal_registration
         .commit()
         .expect("private init signal registration was cancelled before publication");
-    let thread_completion =
-        task_table_admission.commit_with_publication(|| thread_admission.commit());
+    let thread_completion = task_table_admission.commit_with_publication(|| {
+        task.as_thread().publish_namespace_activity();
+        thread_admission.commit()
+    });
     let published_task = publish_prepared_task(task_publication);
     debug_assert!(Arc::ptr_eq(&published_task, &task));
     drop(published_task);

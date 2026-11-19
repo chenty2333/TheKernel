@@ -505,7 +505,7 @@ pub fn check_signals(
                 // area in task context before scanning it again; treating
                 // this as "no signal" lets blocking callers sleep forever.
                 let aspace = thr.proc_data.aspace();
-                if thr.prepare_rseq_retry(&aspace).is_err() {
+                if thr.prepare_rseq_retry(uctx.ip() as u64, &aspace).is_err() {
                     if !force_rseq_fault_signal_current_thread() {
                         terminate_rseq_fault_current_thread();
                         return false;

@@ -2460,6 +2460,10 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> AxResult<()> {
         .retire_registration(tid, visible_tid == process.pid());
     thr.apply_sem_undo_on_exit();
     if final_exit.is_some() {
+        thr.proc_data.retain_zombie_user_namespace();
+    }
+    thr.retire_namespace_activity();
+    if final_exit.is_some() {
         // The final core admission plus this ProcessData lifecycle guard now
         // exclude every new fork/thread publication. The exact node and its
         // Weak<ProcessData> endpoint remain discoverable from its parent's

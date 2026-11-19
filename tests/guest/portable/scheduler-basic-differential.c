@@ -42,6 +42,14 @@ int main(void)
     EXPECT_ERR("get-low32-zero", syscall(SYS_sched_getaffinity, 0, 1UL << 32, copy), EINVAL);
     long high_bytes = syscall(SYS_sched_getaffinity, 0, (1UL << 32) | sizeof(mask), copy);
     check("get-low32-length", high_bytes == bytes && memcmp(mask, copy, (size_t)bytes) == 0);
+    /* Linux's unsigned len * 8 wraps before the possible-CPU comparison. */
+    EXPECT_ERR("get-wrap-zero-before-pid", syscall(SYS_sched_getaffinity, -1, 1UL << 29, (void *)1), EINVAL);
+    EXPECT_ERR("get-pid-before-copy", syscall(SYS_sched_getaffinity, -1, sizeof(mask), (void *)1), ESRCH);
+    EXPECT_ERR("get-bad-pointer", syscall(SYS_sched_getaffinity, 0, sizeof(mask), (void *)1), EFAULT);
+    memset(copy, 0xa5, sizeof(copy));
+    long wrapped_bytes = syscall(SYS_sched_getaffinity, 0, (1UL << 29) + sizeof(mask), copy);
+    check("get-wrap-nonzero-length", wrapped_bytes == bytes && memcmp(mask, copy, (size_t)bytes) == 0);
+    check("get-wrap-leaves-tail", bytes < (long)sizeof(copy) && ((unsigned char *)copy)[bytes] == 0xa5);
     done();
     begin("sched_setaffinity.raw-differential");
     EXPECT_ERR("set-negative-pid", syscall(SYS_sched_setaffinity, -1, sizeof(mask), mask), ESRCH);

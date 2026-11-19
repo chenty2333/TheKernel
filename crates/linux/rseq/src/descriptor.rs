@@ -70,6 +70,15 @@ impl RseqDescriptor {
         self.critical_section.signature_address()
     }
 
+    /// Signature word needed for an actual abort, not for an out-of-window clear.
+    pub fn restart_signature_address(self, instruction_pointer: u64) -> Result<Option<u64>, RseqError> {
+        if self.contains(instruction_pointer)? {
+            self.signature_address().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Revalidates a caller-provided signature-word address.
     pub fn validate_signature_address(self, signature_address: u64) -> Result<(), RseqError> {
         self.critical_section

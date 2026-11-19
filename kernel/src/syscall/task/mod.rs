@@ -8,6 +8,7 @@ mod ioport;
 mod job;
 mod kexec;
 mod keys;
+mod listns;
 mod module;
 mod perf;
 mod ptrace;
@@ -16,6 +17,7 @@ mod thread;
 mod uprobe;
 pub(crate) mod wait;
 
+pub(crate) use self::listns::sys_listns;
 pub(crate) use self::perf::*;
 pub(crate) use self::uprobe::*;
 pub use self::{

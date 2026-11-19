@@ -1,23 +1,17 @@
 //! `task::process` subsections; see the parent `mod.rs` for the module map.
 
 use super::*;
+use tk_linux_process::NamespaceKind;
+
+mod index;
+pub(crate) use index::{
+    NamespaceEnumeration, NamespaceObject, NamespaceState, lookup_active_user_namespace,
+    publish_namespace,
+};
+use index::{live_mount_namespaces, lookup_mount_namespace};
 
 pub(crate) const UTS_FIELD_LEN: usize = 64;
 const PROC_NS_INO_BASE: u64 = 0x9_0000_0000;
-static PROC_NS_ID: AtomicU64 = AtomicU64::new(1);
-
-pub(crate) fn try_allocate_namespace_id(counter: &AtomicU64) -> AxResult<u64> {
-    counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current.checked_add(1)
-        })
-        .map_err(|_| axerrno::LinuxError::ENOSPC.into())
-}
-
-fn try_allocate_proc_namespace_id() -> AxResult<u64> {
-    try_allocate_namespace_id(&PROC_NS_ID)
-}
-
 /// Implementation ceiling for queued RT nodes charged to one (user_ns, ruid).
 /// RLIMIT_SIGPENDING may lower this value but cannot raise it.
 pub(crate) const SIGNAL_QUEUE_PER_USER_HARD_LIMIT: usize = 4_096;
@@ -75,9 +69,8 @@ impl Drop for UserNamespaceAdmission {
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct CgroupNamespace {
-    id: u64,
+    namespace: NamespaceState,
     owner_user_ns: Arc<UserNamespace>,
     /// The cgroup roots which were visible when this namespace was created.
     ///
@@ -97,7 +90,7 @@ pub(crate) struct CgroupNamespace {
 /// mechanisms lets clone/unshare/setns prepare an attach without publishing a
 /// partially changed task namespace set.
 pub(crate) struct MountNamespace {
-    id: u64,
+    namespace: NamespaceState,
     owner_user_ns: Arc<UserNamespace>,
     topology: Arc<crate::mounts::MountTopology>,
     // FUSE/NFS mount-ID registrations are external provider state.  Keep the
@@ -108,18 +101,17 @@ pub(crate) struct MountNamespace {
     detached_nfs_mount_ids: Mutex<Vec<u64>>,
 }
 
-/// Namespace IDs in statmount/listmount are references to live namespace
-/// objects, not an alias for the caller's current mount graph.  Keep only
-/// weak entries: `/proc/*/ns/mnt` and tasks remain the lifetime authority.
-static MOUNT_NAMESPACE_REGISTRY: Lazy<Mutex<HashMap<u64, Weak<MountNamespace>>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-
 impl MountNamespace {
-pub(crate) fn try_new_root(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
-        let id = try_allocate_proc_namespace_id()?;
+    fn namespace_state(&self) -> &NamespaceState {
+        &self.namespace
+    }
+
+pub(crate) fn try_new_initial(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
+        let namespace = NamespaceState::try_new(NamespaceKind::Mount, true)?;
+        let id = namespace.id().get();
         let topology = crate::mounts::MountTopology::try_bootstrap(id)?;
         let namespace = Arc::try_new(Self {
-            id,
+            namespace,
             owner_user_ns,
             topology,
             provider_registrations: Mutex::new(Vec::new()),
@@ -127,7 +119,7 @@ pub(crate) fn try_new_root(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Se
             detached_nfs_mount_ids: Mutex::new(Vec::new()),
         })
         .map_err(|_| AxError::NoMemory)?;
-        Self::register(&namespace)?;
+        publish_namespace(NamespaceObject::Mount(namespace.clone()))?;
         Ok(namespace)
     }
 
@@ -142,7 +134,8 @@ pub(crate) fn try_fork(
         owner_user_ns: Arc<UserNamespace>,
         empty: bool,
     ) -> AxResult<Arc<Self>> {
-        let id = try_allocate_proc_namespace_id()?;
+        let namespace = NamespaceState::try_new(NamespaceKind::Mount, false)?;
+        let id = namespace.id().get();
         // A CLONE_NEWNS/UNSHARE_NEWNS paired with a new user namespace must
         // retain the copied mounts but lock their placement-sensitive state.
         // This is Linux's `lock_mnt_tree()` restriction, not a move_mount
@@ -153,7 +146,7 @@ pub(crate) fn try_fork(
             .topology
             .try_prepare_clone_namespace(id, lock_mounts, empty)?;
         let namespace = Arc::try_new(Self {
-            id,
+            namespace,
             owner_user_ns,
             topology: topology.topology(),
             provider_registrations: Mutex::new(Vec::new()),
@@ -162,18 +155,12 @@ pub(crate) fn try_fork(
         })
         .map_err(|_| AxError::NoMemory)?;
         // Provider registrations are external state.  Do not activate them
-        // until the clone has an owned namespace object; if either this
-        // activation or nsfs registry admission fails, the prepared clone's
-        // Drop receipt removes every FUSE/NFS registration before the private
-        // topology is released.
+        // until the clone has an owned namespace object. The prepared receipt
+        // unwinds activation errors; once transferred, the namespace itself
+        // unwinds registration failure.
         topology.activate_provider_mounts()?;
-        if let Err(error) = Self::register(&namespace) {
-            return Err(error);
-        }
-        // No fallible work remains after registry admission. Transfer the
-        // active registrations into the namespace lifetime before the
-        // prepared receipt is dropped.
         *namespace.provider_registrations.lock() = topology.take_active_provider_mounts();
+        publish_namespace(NamespaceObject::Mount(namespace.clone()))?;
         Ok(namespace)
     }
 
@@ -186,14 +173,15 @@ pub(crate) fn try_fork(
         idmaps: &hashbrown::HashMap<u64, Arc<crate::mounts::MountIdmap>>,
         propagation: &[crate::mounts::DetachedMountPropagation],
     ) -> AxResult<Arc<Self>> {
-        let id = try_allocate_proc_namespace_id()?;
+        let namespace = NamespaceState::try_new(NamespaceKind::Mount, false)?;
+        let id = namespace.id().get();
         let mut prepared = self.topology.try_prepare_detached_namespace(
             id, root, idmaps, propagation,
             !Arc::ptr_eq(&self.owner_user_ns, &owner_user_ns),
         )?;
         let result = (|| {
             let namespace = Arc::try_new(Self {
-                id,
+                namespace,
                 owner_user_ns,
                 topology: prepared.topology(),
                 provider_registrations: Mutex::new(Vec::new()),
@@ -201,9 +189,9 @@ pub(crate) fn try_fork(
                 detached_nfs_mount_ids: Mutex::new(Vec::new()),
             }).map_err(|_| AxError::NoMemory)?;
             prepared.activate_provider_mounts()?;
-            Self::register(&namespace)?;
             *namespace.provider_registrations.lock() = prepared.take_active_provider_mounts();
             namespace.topology.finalize_namespace_placement_locks();
+            publish_namespace(NamespaceObject::Mount(namespace.clone()))?;
             Ok(namespace)
         })();
         if result.is_err() {
@@ -218,10 +206,10 @@ pub(crate) fn try_fork(
     }
 
 pub(crate) const fn id(&self) -> u64 {
-        self.id
+        self.namespace.id().get()
     }
 pub(crate) fn proc_inode(&self) -> u64 {
-        PROC_NS_INO_BASE + self.id.saturating_mul(8)
+        PROC_NS_INO_BASE + self.namespace.id().get().saturating_mul(8)
     }
 pub(crate) fn owner_user_ns(&self) -> &Arc<UserNamespace> {
         &self.owner_user_ns
@@ -238,23 +226,11 @@ pub(crate) fn root_location(&self) -> AxResult<axfs_ng_vfs::Location> {
         self.topology.visible_root_location()
     }
 
-    fn register(namespace: &Arc<Self>) -> AxResult<()> {
-        let mut namespaces = MOUNT_NAMESPACE_REGISTRY.lock();
-        namespaces.retain(|_, entry| entry.strong_count() != 0);
-        namespaces.try_reserve(1).map_err(|_| AxError::NoMemory)?;
-        namespaces.insert(namespace.id(), Arc::downgrade(namespace));
-        Ok(())
-    }
-
     /// Resolves the stable namespace ID exposed by statmount/listmount and
     /// NS_GET_ID.  This is deliberately distinct from the nsfs inode number
     /// used by `/proc/*/ns/mnt`.
 pub(crate) fn lookup(id: u64) -> AxResult<Arc<Self>> {
-        MOUNT_NAMESPACE_REGISTRY
-            .lock()
-            .get(&id)
-            .and_then(Weak::upgrade)
-            .ok_or(AxError::NotFound)
+        lookup_mount_namespace(id)
     }
 
     /// Snapshot every live mount namespace while the caller owns the mount
@@ -263,17 +239,7 @@ pub(crate) fn lookup(id: u64) -> AxResult<Arc<Self>> {
     /// keeping this lookup here prevents the mount layer from manufacturing a
     /// second namespace registry.
 pub(crate) fn live() -> AxResult<Vec<Arc<Self>>> {
-        let mut namespaces = MOUNT_NAMESPACE_REGISTRY.lock();
-        namespaces.retain(|_, entry| entry.strong_count() != 0);
-        let mut live = Vec::new();
-        live.try_reserve_exact(namespaces.len())
-            .map_err(|_| AxError::NoMemory)?;
-        for entry in namespaces.values() {
-            if let Some(namespace) = entry.upgrade() {
-                live.push(namespace);
-            }
-        }
-        Ok(live)
+        live_mount_namespaces()
     }
 }
 
@@ -290,24 +256,40 @@ impl Drop for MountNamespace {
 }
 
 impl CgroupNamespace {
-pub(crate) fn try_new_root(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
+    fn namespace_state(&self) -> &NamespaceState {
+        &self.namespace
+    }
+
+pub(crate) fn try_new_initial(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
+        Self::try_new_root_with_id(owner_user_ns, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_new_root(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
+        Self::try_new_root_with_id(owner_user_ns, false)
+    }
+
+    fn try_new_root_with_id(owner_user_ns: Arc<UserNamespace>, initial: bool) -> AxResult<Arc<Self>> {
         Self::try_new(
             owner_user_ns,
             crate::pseudofs::cgroup::root_namespace_roots()?,
+            initial,
         )
     }
 
     fn try_new(
         owner_user_ns: Arc<UserNamespace>,
         roots: crate::pseudofs::cgroup::CgroupNamespaceRoots,
+        initial: bool,
     ) -> AxResult<Arc<Self>> {
-        let id = try_allocate_proc_namespace_id()?;
-        Arc::try_new(Self {
-            id,
+        let namespace = Arc::try_new(Self {
+            namespace: NamespaceState::try_new(NamespaceKind::Cgroup, initial)?,
             owner_user_ns,
             roots,
         })
-        .map_err(|_| AxError::NoMemory)
+        .map_err(|_| AxError::NoMemory)?;
+        publish_namespace(NamespaceObject::Cgroup(namespace.clone()))?;
+        Ok(namespace)
     }
 
 pub(crate) fn try_fork(
@@ -319,15 +301,15 @@ pub(crate) fn try_fork(
         // membership, not inherited from `self`.  A task may have migrated
         // after it entered this cgroup namespace, so copying `self.roots`
         // would incorrectly expose the old subtree to CLONE_NEWCGROUP.
-        Self::try_new(owner_user_ns, roots)
+        Self::try_new(owner_user_ns, roots, false)
     }
 
 pub(crate) fn id(&self) -> u64 {
-        self.id
+        self.namespace.id().get()
     }
 
 pub(crate) fn proc_inode(&self) -> u64 {
-        PROC_NS_INO_BASE + self.id.saturating_mul(8)
+        PROC_NS_INO_BASE + self.namespace.id().get().saturating_mul(8)
     }
 
 pub(crate) fn owner_user_ns(&self) -> &Arc<UserNamespace> {
@@ -340,7 +322,7 @@ pub(crate) fn roots(&self) -> &crate::pseudofs::cgroup::CgroupNamespaceRoots {
 }
 
 pub(crate) struct PidNamespace {
-    id: u64,
+    namespace: NamespaceState,
     parent: Option<Arc<PidNamespace>>,
     /// Namespace-local PID bindings. A process owns one binding in its own
     /// namespace and every ancestor. The bindings are retained through zombie
@@ -380,8 +362,15 @@ fn initial_pid_max() -> Pid {
         .min(PID_MAX_LIMIT)
 }
 
+pub(crate) struct PidBinding {
+    pub(crate) local: Pid,
+    // Only the namespace in which this PID was created owns the active
+    // reference. Ancestor PID numbers are translations, not active users.
+    active: bool,
+}
+
 pub(crate) struct PidNamespacePids {
-    pub(crate) by_global: HashMap<Pid, Pid>,
+    pub(crate) by_global: HashMap<Pid, PidBinding>,
     pub(crate) by_local: HashMap<Pid, Pid>,
     /// Exclusive local-PID ceiling for this particular namespace.
     pid_max: Pid,
@@ -427,7 +416,7 @@ impl PidNamespacePids {
         if self.by_global.contains_key(&global_pid) || self.by_local.contains_key(&local_pid) {
             return Err(AxError::AlreadyExists);
         }
-        self.by_global.insert(global_pid, local_pid);
+        self.by_global.insert(global_pid, PidBinding { local: local_pid, active: false });
         self.by_local.insert(local_pid, global_pid);
         Ok(())
     }
@@ -473,7 +462,7 @@ impl PidNamespacePids {
             return Err(AxError::InvalidInput);
         }
         if let Some(existing) = self.by_global.get(&global_pid) {
-            return (*existing == local_pid)
+            return (existing.local == local_pid)
                 .then_some(false)
                 .ok_or(AxError::AlreadyExists);
         }
@@ -505,12 +494,13 @@ impl PidNamespacePids {
         Ok(())
     }
 
-    fn release(&mut self, global_pid: Pid) {
-        let Some(local_pid) = self.by_global.remove(&global_pid) else {
-            return;
+    fn release(&mut self, global_pid: Pid) -> bool {
+        let Some(binding) = self.by_global.remove(&global_pid) else {
+            return false;
         };
-        let removed = self.by_local.remove(&local_pid);
+        let removed = self.by_local.remove(&binding.local);
         debug_assert_eq!(removed, Some(global_pid));
+        binding.active
     }
 }
 
@@ -526,6 +516,15 @@ pub(crate) struct PidNamespaceReservation {
 
 impl PidNamespaceReservation {
 pub(crate) fn commit(mut self) {
+        // Avoid turning rollback-only reservations into listns-visible
+        // namespaces. The binding remains active through zombie/PID reap.
+        let mut pids = self.namespace.pids.lock();
+        let binding = pids.by_global.get_mut(&self.global_pid).expect("reserved PID");
+        if !binding.active {
+            self.namespace.namespace.acquire(Some(&self.namespace.owner_user_ns));
+            binding.active = true;
+        }
+        drop(pids);
         self.commit_recursive();
     }
 
@@ -548,15 +547,27 @@ impl Drop for PidNamespaceReservation {
 }
 
 impl PidNamespace {
-pub(crate) fn try_new_root(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
-        Self::try_new(None, None, None, owner_user_ns)
+    fn namespace_state(&self) -> &NamespaceState {
+        &self.namespace
     }
 
-pub(crate) fn try_new_root_with_reaper_scope(
+pub(crate) fn try_new_root(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
+        Self::try_new(None, None, None, owner_user_ns, false)
+    }
+
+pub(crate) fn try_new_initial(
         owner_user_ns: Arc<UserNamespace>,
         reaper_scope: Arc<ProcessReaperScope>,
     ) -> AxResult<Arc<Self>> {
-        Self::try_new(None, None, Some(reaper_scope), owner_user_ns)
+        Self::try_new(None, None, Some(reaper_scope), owner_user_ns, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_new_root_with_reaper_scope(
+        owner_user_ns: Arc<UserNamespace>,
+        reaper_scope: Arc<ProcessReaperScope>,
+    ) -> AxResult<Arc<Self>> {
+        Self::try_new(None, None, Some(reaper_scope), owner_user_ns, false)
     }
 
     fn try_new(
@@ -564,11 +575,11 @@ pub(crate) fn try_new_root_with_reaper_scope(
         init_pid: Option<Pid>,
         reaper_scope: Option<Arc<ProcessReaperScope>>,
         owner_user_ns: Arc<UserNamespace>,
+        initial: bool,
     ) -> AxResult<Arc<Self>> {
-        let id = try_allocate_proc_namespace_id()?;
         let nested = parent.is_some();
-        Arc::try_new(Self {
-            id,
+        let namespace = Arc::try_new(Self {
+            namespace: NamespaceState::try_new(NamespaceKind::Pid, initial)?,
             parent,
             pids: SpinNoIrq::new(PidNamespacePids::try_new_with_pid_max(
                 init_pid,
@@ -581,7 +592,9 @@ pub(crate) fn try_new_root_with_reaper_scope(
             reaper_scope,
             owner_user_ns,
         })
-        .map_err(|_| AxError::NoMemory)
+        .map_err(|_| AxError::NoMemory)?;
+        publish_namespace(NamespaceObject::Pid(namespace.clone()))?;
+        Ok(namespace)
     }
 
 pub(crate) fn try_fork(
@@ -589,7 +602,7 @@ pub(crate) fn try_fork(
         init_pid: Pid,
         owner_user_ns: Arc<UserNamespace>,
     ) -> AxResult<Arc<Self>> {
-        Self::try_new(Some(self.clone()), Some(init_pid), None, owner_user_ns)
+        Self::try_new(Some(self.clone()), Some(init_pid), None, owner_user_ns, false)
     }
 
     /// `unshare(CLONE_NEWPID)` changes only the PID namespace inherited by
@@ -600,7 +613,7 @@ pub(crate) fn try_fork_for_children(
         owner_user_ns: Arc<UserNamespace>,
         reaper_scope: Arc<ProcessReaperScope>,
     ) -> AxResult<Arc<Self>> {
-        Self::try_new(Some(self.clone()), None, Some(reaper_scope), owner_user_ns)
+        Self::try_new(Some(self.clone()), None, Some(reaper_scope), owner_user_ns, false)
     }
 
 pub(crate) fn try_fork_with_reaper_scope(
@@ -614,6 +627,7 @@ pub(crate) fn try_fork_with_reaper_scope(
             Some(init_pid),
             Some(reaper_scope),
             owner_user_ns,
+            false,
         )
     }
 
@@ -790,7 +804,9 @@ pub(crate) fn reserve_process_with_ids(
     /// session. Exit intentionally does not call this: zombies retain numeric
     /// identity until wait/autoreap consumes them.
 pub(crate) fn release_reaped_process(&self, global_pid: Pid) {
-        self.pids.lock().release(global_pid);
+        if self.pids.lock().release(global_pid) {
+            self.namespace.release(Some(&self.owner_user_ns));
+        }
         if let Some(parent) = self.parent() {
             parent.release_reaped_process(global_pid);
         }
@@ -800,7 +816,9 @@ pub(crate) fn release_reaped_process(&self, global_pid: Pid) {
     /// unlinked. Process IDs deliberately use `release_reaped_process` so a
     /// zombie remains numerically addressable until wait/autoreap.
 pub(crate) fn release_exited_thread(&self, global_tid: Pid) {
-        self.pids.lock().release(global_tid);
+        if self.pids.lock().release(global_tid) {
+            self.namespace.release(Some(&self.owner_user_ns));
+        }
         if let Some(parent) = self.parent() {
             parent.release_exited_thread(global_tid);
         }
@@ -844,14 +862,14 @@ pub(crate) fn visible_pid(&self, global_pid: Pid) -> Pid {
             .lock()
             .by_global
             .get(&global_pid)
-            .copied()
+            .map(|binding| binding.local)
             .unwrap_or(global_pid)
     }
 
     /// Strict syscall-visible rendering: absence of a namespace binding is
     /// not a global PID and must be rendered as zero by pid_vnr-style users.
 pub(crate) fn visible_pid_checked(&self, global_pid: Pid) -> Option<Pid> {
-        self.pids.lock().by_global.get(&global_pid).copied()
+        self.pids.lock().by_global.get(&global_pid).map(|binding| binding.local)
     }
 
     /// Resolves a positive PID visible in this namespace to its kernel-wide
@@ -865,13 +883,13 @@ pub(crate) fn resolve_visible_pid(&self, visible_pid: Pid) -> Option<Pid> {
     }
 
 pub(crate) fn proc_inode(&self) -> u64 {
-        PROC_NS_INO_BASE + self.id.saturating_mul(8)
+        PROC_NS_INO_BASE + self.namespace.id().get().saturating_mul(8)
     }
 }
 
 pub(crate) struct UserNamespace {
     _admission: UserNamespaceAdmission,
-    id: u64,
+    namespace: NamespaceState,
     domain: UserNamespaceDomain<UserNamespace>,
     pub(crate) map_state: SpinNoIrq<UserNamespaceMapState>,
     signal_accounts: SignalAccountRegistryMutex<HashMap<Kuid, Weak<SignalQueueAccount>>>,
@@ -879,21 +897,35 @@ pub(crate) struct UserNamespace {
 }
 
 impl UserNamespace {
-pub(crate) fn try_new_root() -> AxResult<Arc<Self>> {
+    fn namespace_state(&self) -> &NamespaceState {
+        &self.namespace
+    }
+
+pub(crate) fn try_new_initial() -> AxResult<Arc<Self>> {
+        Self::try_new_root_with_id(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_new_root() -> AxResult<Arc<Self>> {
+        Self::try_new_root_with_id(false)
+    }
+
+    fn try_new_root_with_id(initial: bool) -> AxResult<Arc<Self>> {
         let map_state = UserNamespaceMapState::try_initial().map_err(cred_error)?;
         let global_signal_account = SignalQueueAccount::try_new(SIGNAL_QUEUE_GLOBAL_HARD_LIMIT)
             .map_err(|_| AxError::NoMemory)?;
         let admission = UserNamespaceAdmission::try_new()?;
-        let id = try_allocate_proc_namespace_id()?;
-        Arc::try_new(Self {
+        let namespace = Arc::try_new(Self {
             _admission: admission,
-            id,
+            namespace: NamespaceState::try_new(NamespaceKind::User, initial)?,
             domain: UserNamespaceDomain::initial(),
             map_state: SpinNoIrq::new(map_state),
             signal_accounts: SignalAccountRegistryMutex::new(HashMap::new()),
             global_signal_account,
         })
-        .map_err(|_| AxError::NoMemory)
+        .map_err(|_| AxError::NoMemory)?;
+        publish_namespace(NamespaceObject::User(namespace.clone()))?;
+        Ok(namespace)
     }
 
 pub(crate) fn try_fork(
@@ -917,16 +949,17 @@ pub(crate) fn try_fork(
         .map_err(cred_error)?;
         let map_state = UserNamespaceMapState::try_child(setgroups_allowed).map_err(cred_error)?;
         let admission = UserNamespaceAdmission::try_new()?;
-        let id = try_allocate_proc_namespace_id()?;
-        Arc::try_new(Self {
+        let namespace = Arc::try_new(Self {
             _admission: admission,
-            id,
+            namespace: NamespaceState::try_new(NamespaceKind::User, false)?,
             domain,
             map_state: SpinNoIrq::new(map_state),
             signal_accounts: SignalAccountRegistryMutex::new(HashMap::new()),
             global_signal_account: self.global_signal_account.clone(),
         })
-        .map_err(|_| AxError::NoMemory)
+        .map_err(|_| AxError::NoMemory)?;
+        publish_namespace(NamespaceObject::User(namespace.clone()))?;
+        Ok(namespace)
     }
 
 pub(crate) fn parent(&self) -> Option<Arc<Self>> {
@@ -935,7 +968,7 @@ pub(crate) fn parent(&self) -> Option<Arc<Self>> {
 
     /// Returns the stable, non-owning identity of this namespace.
 pub(crate) const fn identity(&self) -> UserNamespaceId {
-        UserNamespaceId(self.id)
+        UserNamespaceId(self.namespace.id().get())
     }
 
 pub(crate) fn is_initial(&self) -> bool {
@@ -1159,7 +1192,7 @@ pub(crate) fn try_signal_queue_accounts(
     }
 
 pub(crate) fn proc_inode(&self) -> u64 {
-        PROC_NS_INO_BASE + self.id.saturating_mul(8)
+        PROC_NS_INO_BASE + self.namespace.id().get().saturating_mul(8)
     }
 }
 
@@ -1239,29 +1272,46 @@ impl UtsState {
 }
 
 pub(crate) struct UtsNamespace {
-    id: u64,
+    namespace: NamespaceState,
     state: SpinNoIrq<UtsState>,
     owner_user_ns: Arc<UserNamespace>,
 }
 
 impl UtsNamespace {
-pub(crate) fn try_new_root(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
-        Arc::try_new(Self {
-            id: try_allocate_proc_namespace_id()?,
+    fn namespace_state(&self) -> &NamespaceState {
+        &self.namespace
+    }
+
+pub(crate) fn try_new_initial(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
+        Self::try_new_root_with_id(owner_user_ns, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_new_root(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
+        Self::try_new_root_with_id(owner_user_ns, false)
+    }
+
+    fn try_new_root_with_id(owner_user_ns: Arc<UserNamespace>, initial: bool) -> AxResult<Arc<Self>> {
+        let namespace = Arc::try_new(Self {
+            namespace: NamespaceState::try_new(NamespaceKind::Uts, initial)?,
             state: SpinNoIrq::new(init_uts_state()),
             owner_user_ns,
         })
-        .map_err(|_| AxError::NoMemory)
+        .map_err(|_| AxError::NoMemory)?;
+        publish_namespace(NamespaceObject::Uts(namespace.clone()))?;
+        Ok(namespace)
     }
 
 pub(crate) fn try_fork(&self, owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
         let state = *self.state.lock();
-        Arc::try_new(Self {
-            id: try_allocate_proc_namespace_id()?,
+        let namespace = Arc::try_new(Self {
+            namespace: NamespaceState::try_new(NamespaceKind::Uts, false)?,
             state: SpinNoIrq::new(state),
             owner_user_ns,
         })
-        .map_err(|_| AxError::NoMemory)
+        .map_err(|_| AxError::NoMemory)?;
+        publish_namespace(NamespaceObject::Uts(namespace.clone()))?;
+        Ok(namespace)
     }
 
 pub(crate) fn owner_user_ns(&self) -> &Arc<UserNamespace> {
@@ -1269,10 +1319,10 @@ pub(crate) fn owner_user_ns(&self) -> &Arc<UserNamespace> {
     }
 
 pub(crate) const fn id(&self) -> u64 {
-        self.id
+        self.namespace.id().get()
     }
 pub(crate) fn proc_inode(&self) -> u64 {
-        PROC_NS_INO_BASE + self.id.saturating_mul(8)
+        PROC_NS_INO_BASE + self.namespace.id().get().saturating_mul(8)
     }
 
 pub(crate) fn nodename(&self) -> AxResult<Vec<u8>> {
@@ -1312,29 +1362,46 @@ struct TimeNamespaceState {
 }
 
 pub(crate) struct TimeNamespace {
-    id: u64,
+    namespace: NamespaceState,
     state: SpinNoIrq<TimeNamespaceState>,
     owner_user_ns: Arc<UserNamespace>,
 }
 
 impl TimeNamespace {
-pub(crate) fn try_new_root(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
-        Arc::try_new(Self {
-            id: try_allocate_proc_namespace_id()?,
+    fn namespace_state(&self) -> &NamespaceState {
+        &self.namespace
+    }
+
+pub(crate) fn try_new_initial(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
+        Self::try_new_root_with_id(owner_user_ns, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_new_root(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
+        Self::try_new_root_with_id(owner_user_ns, false)
+    }
+
+    fn try_new_root_with_id(owner_user_ns: Arc<UserNamespace>, initial: bool) -> AxResult<Arc<Self>> {
+        let namespace = Arc::try_new(Self {
+            namespace: NamespaceState::try_new(NamespaceKind::Time, initial)?,
             state: SpinNoIrq::new(TimeNamespaceState::default()),
             owner_user_ns,
         })
-        .map_err(|_| AxError::NoMemory)
+        .map_err(|_| AxError::NoMemory)?;
+        publish_namespace(NamespaceObject::Time(namespace.clone()))?;
+        Ok(namespace)
     }
 
 pub(crate) fn try_fork(&self, owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
         let state = *self.state.lock();
-        Arc::try_new(Self {
-            id: try_allocate_proc_namespace_id()?,
+        let namespace = Arc::try_new(Self {
+            namespace: NamespaceState::try_new(NamespaceKind::Time, false)?,
             state: SpinNoIrq::new(state),
             owner_user_ns,
         })
-        .map_err(|_| AxError::NoMemory)
+        .map_err(|_| AxError::NoMemory)?;
+        publish_namespace(NamespaceObject::Time(namespace.clone()))?;
+        Ok(namespace)
     }
 
 pub(crate) fn owner_user_ns(&self) -> &Arc<UserNamespace> {
@@ -1342,10 +1409,10 @@ pub(crate) fn owner_user_ns(&self) -> &Arc<UserNamespace> {
     }
 
 pub(crate) const fn id(&self) -> u64 {
-        self.id
+        self.namespace.id().get()
     }
 pub(crate) fn proc_inode(&self) -> u64 {
-        PROC_NS_INO_BASE + self.id.saturating_mul(8)
+        PROC_NS_INO_BASE + self.namespace.id().get().saturating_mul(8)
     }
 
     fn offset_ns(&self, boottime: bool) -> i64 {
@@ -1402,19 +1469,31 @@ pub(crate) fn render_offsets(&self) -> Vec<u8> {
 /// belongs to this Linux-ABI object so authority remains bound to the object
 /// even after the creating process exits or a socket crosses processes.
 pub(crate) struct NetworkNamespace {
-    id: u64,
+    namespace: NamespaceState,
     stack: Arc<NetStack>,
     owner_user_ns: Arc<UserNamespace>,
     ping_group_range: Mutex<[u32; 2]>,
 }
 
 impl NetworkNamespace {
-pub(crate) fn try_new(
+    fn namespace_state(&self) -> &NamespaceState {
+        &self.namespace
+    }
+
+pub(crate) fn try_new_initial(
         stack: Arc<NetStack>,
         owner_user_ns: Arc<UserNamespace>,
     ) -> AxResult<Arc<Self>> {
+        Self::try_new(stack, owner_user_ns, true)
+    }
+
+    fn try_new(
+        stack: Arc<NetStack>,
+        owner_user_ns: Arc<UserNamespace>,
+        initial: bool,
+    ) -> AxResult<Arc<Self>> {
         let namespace = Arc::try_new(Self {
-            id: try_allocate_proc_namespace_id()?,
+            namespace: NamespaceState::try_new(NamespaceKind::Net, initial)?,
             stack,
             owner_user_ns,
             ping_group_range: Mutex::new([1, 0]),
@@ -1519,17 +1598,18 @@ pub(crate) fn try_new(
                     crate::bpf::network_packet_defrag_required(&namespace, hook, packet)
                 })));
         }
+        publish_namespace(NamespaceObject::Net(namespace.clone()))?;
         Ok(namespace)
     }
 
 pub(crate) fn try_new_loopback_only(owner_user_ns: Arc<UserNamespace>) -> AxResult<Arc<Self>> {
-        Self::try_new(NetStack::try_new_loopback_only()?, owner_user_ns)
+        Self::try_new(NetStack::try_new_loopback_only()?, owner_user_ns, false)
     }
 
 pub(crate) fn try_new_network_namespace(
         owner_user_ns: Arc<UserNamespace>,
     ) -> AxResult<Arc<Self>> {
-        Self::try_new(NetStack::try_new_network_namespace()?, owner_user_ns)
+        Self::try_new(NetStack::try_new_network_namespace()?, owner_user_ns, false)
     }
 
 pub(crate) fn ping_group_range(&self) -> [u32; 2] {
@@ -1549,10 +1629,27 @@ pub(crate) fn owner_user_ns(&self) -> &Arc<UserNamespace> {
     }
 
 pub(crate) const fn id(&self) -> u64 {
-        self.id
+        self.namespace.id().get()
     }
 pub(crate) fn proc_inode(&self) -> u64 {
-        PROC_NS_INO_BASE + self.id.saturating_mul(8)
+        PROC_NS_INO_BASE + self.namespace.id().get().saturating_mul(8)
+    }
+}
+
+/// The final task's real credential keeps its user namespace active until
+/// successful reap, rather than just until its nsproxy retires at exit.
+pub(crate) struct RetainedZombieUserNamespace(Arc<UserNamespace>);
+
+impl RetainedZombieUserNamespace {
+    pub(crate) fn new(namespace: Arc<UserNamespace>) -> Self {
+        namespace.namespace.acquire(namespace.parent().as_deref());
+        Self(namespace)
+    }
+}
+
+impl Drop for RetainedZombieUserNamespace {
+    fn drop(&mut self) {
+        self.0.namespace.release(self.0.parent().as_deref());
     }
 }
 
@@ -1669,6 +1766,84 @@ pub(crate) fn replace_cgroup(&mut self, value: Arc<CgroupNamespace>) {
     }
 }
 
+impl NamespaceProxy {
+    pub(crate) fn listns_current_ids(&self, user: &UserNamespace) -> [tk_linux_process::NamespaceId; 8] {
+        [
+            user.namespace.id(), self.pid.namespace.id(), self.mount.namespace.id(),
+            self.ipc.namespace_state().id(), self.net.namespace.id(), self.cgroup.namespace.id(),
+            self.uts.namespace.id(), self.time.namespace.id(),
+        ]
+    }
+
+    pub(crate) fn listns_may_see_all(&self, actor: &Cred) -> bool {
+        self.pid.namespace.id() == NamespaceKind::Pid.initial_id()
+            && crate::task::ns_capable(actor, self.pid.owner_user_ns(), linux_raw_sys::general::CAP_SYS_ADMIN)
+    }
+
+    fn change_activity(&self, activate: bool) {
+        // The credential's user namespace changes with the installed proxy.
+        // Prepared proxies, proc process-leader snapshots and ordinary cloned
+        // Arc handles are all passive.
+        let change = if activate { NamespaceState::acquire } else { NamespaceState::release };
+        change(&self.user.namespace, self.user.parent().as_deref());
+        change(&self.pid_for_children.namespace, Some(self.pid_for_children.owner_user_ns()));
+        change(&self.mount.namespace, Some(self.mount.owner_user_ns()));
+        change(self.ipc.namespace_state(), Some(self.ipc.owner_user_ns()));
+        change(&self.net.namespace, Some(self.net.owner_user_ns()));
+        change(&self.cgroup.namespace, Some(self.cgroup.owner_user_ns()));
+        change(&self.uts.namespace, Some(self.uts.owner_user_ns()));
+        change(&self.time.namespace, Some(self.time.owner_user_ns()));
+        change(&self.time_for_children.namespace, Some(self.time_for_children.owner_user_ns()));
+    }
+}
+
+/// Exact installed task ownership. Reading or preparing a proxy does not
+/// extend listns visibility beyond real task and namespace-file ownership.
+pub(crate) struct InstalledNamespaces {
+    proxy: NamespaceProxy,
+    active: bool,
+}
+
+impl InstalledNamespaces {
+    pub(crate) fn new(proxy: NamespaceProxy) -> Self {
+        Self { proxy, active: false }
+    }
+
+    pub(crate) fn activate(&mut self) {
+        debug_assert!(!self.active);
+        self.proxy.change_activity(true);
+        self.active = true;
+    }
+
+    pub(crate) fn deactivate(&mut self) {
+        if core::mem::replace(&mut self.active, false) {
+            self.proxy.change_activity(false);
+        }
+    }
+
+    pub(crate) fn replace(&mut self, replacement: NamespaceProxy) -> NamespaceProxy {
+        if self.active {
+            replacement.change_activity(true);
+            self.proxy.change_activity(false);
+        }
+        core::mem::replace(&mut self.proxy, replacement)
+    }
+}
+
+impl core::ops::Deref for InstalledNamespaces {
+    type Target = NamespaceProxy;
+
+    fn deref(&self) -> &Self::Target {
+        &self.proxy
+    }
+}
+
+impl Drop for InstalledNamespaces {
+    fn drop(&mut self) {
+        self.deactivate();
+    }
+}
+
 /// Prepared namespace aggregate exchange. Every allocation and authority
 /// check happens before this token is created; it is committed into the
 /// calling task's namespace slot.
@@ -1724,7 +1899,7 @@ pub(crate) fn commit_under_publication(
         self,
         thread: &crate::task::thread::Thread,
     ) -> NamespaceProxy {
-        core::mem::replace(&mut *thread.namespaces.lock(), self.replacement)
+        thread.namespaces.lock().replace(self.replacement)
     }
 }
 
