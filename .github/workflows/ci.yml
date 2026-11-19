@@ -32,39 +32,31 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
-  schedule-changes:
-    name: Check for new commits since the previous schedule
+  schedule-plan:
+    name: Find unfinished nightly verification lanes
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
     outputs:
-      run: ${{ steps.commit.outputs.run }}
+      full: ${{ steps.lanes.outputs.full }}
+      hardware: ${{ steps.lanes.outputs.hardware }}
     steps:
-      - name: Compare with the previous scheduled run
-        id: commit
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Check the last actual attempt of each lane on this commit
+        id: lanes
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          previous=$(gh api \
-            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=schedule&per_page=10" \
-            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID)] | max_by(.run_number) | .head_sha // \"\"") || {
-              echo 'schedule: cannot read history; run verification rather than skip it'
-              previous=
-            }
-          if [[ -n "$previous" && "$previous" == "$GITHUB_SHA" ]]; then
-            echo 'run=false' >> "$GITHUB_OUTPUT"
-            echo 'schedule: no new commit; skipping the full and hardware tiers'
-          else
-            echo 'run=true' >> "$GITHUB_OUTPUT"
-            echo 'schedule: new commit or no history; running the full and hardware tiers'
-          fi
+        run: python3 tools/ci/plan_nightly.py
 
   verify:
     name: Repository verification
-    needs: schedule-changes
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.tier != 'hardware') && (github.event_name != 'schedule' || needs.schedule-changes.outputs.run == 'true') }}
+    needs: schedule-plan
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.tier != 'hardware') && (github.event_name != 'schedule' || needs.schedule-plan.outputs.full != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.tier == 'full') && 360 || 150 }}
     env:
@@ -147,12 +139,10 @@ jobs:
 
   hardware-availability:
     name: Hardware runner availability
-    # When main advances, the nightly schedule puts the Linux ABI differential
-    # (`test --suite abi`, KVM-only) in front of anyone without a laptop open:
-    # the `verify` job's `full` tier has no guest-ABI stage, so without this
-    # second trigger the ABI guests only ever ran when somebody dispatched them.
-    needs: schedule-changes
-    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.schedule-changes.outputs.run == 'true') || (github.event_name == 'workflow_dispatch' && inputs.tier == 'hardware')) }}
+    # The full tier has no KVM guest-ABI stage. Keep checking for a runner
+    # until that lane succeeds, even on nights when full already passed.
+    needs: schedule-plan
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.schedule-plan.outputs.hardware != 'false') || (github.event_name == 'workflow_dispatch' && inputs.tier == 'hardware')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

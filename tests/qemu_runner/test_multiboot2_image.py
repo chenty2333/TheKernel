@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import struct
+import subprocess
 import unittest
 
 from tests.support import (
@@ -20,6 +21,8 @@ from tests.support import (
     multiboot2_tags,
     test_tmpdir,
 )
+from tools import verification
+from tools.product_state import Artifacts, Variant
 from tools.qemu_runner.boot_artifacts import validate_thekernel_esp_kernel
 from tools.qemu_runner.multiboot2 import MULTIBOOT2_HEADER_MAGIC, validate_multiboot2_header
 from tools.qemu_runner.runner import RunnerError
@@ -110,29 +113,40 @@ class Multiboot2ImageTests(unittest.TestCase):
                 validate_thekernel_esp_kernel(kernel, Path(directory) / "absent.esp")
 
 
-class RealKernelHeaderTests(unittest.TestCase):
-    """Read the header of a built kernel when one happens to be available.
+class BuiltKernelHeaderGateTests(unittest.TestCase):
+    def test_daily_and_full_check_the_current_kernel_immediately_after_build(self) -> None:
+        for tier in ("daily", "full"):
+            with self.subTest(tier=tier):
+                stages = verification.plan(tier, Path("/home/custom-state"))
+                build = next(i for i, stage in enumerate(stages) if stage.name == "build")
+                self.assertEqual(stages[build + 1].name, "multiboot2-image")
 
-    Skipped rather than failing when there is no build, because the daily tier
-    runs the host suite before the build stage; the point is that a developer
-    who has built a kernel gets the check for free.
-    """
+    def test_gate_rejects_missing_or_invalid_current_kernel_despite_another_build(self) -> None:
+        with test_tmpdir() as directory:
+            state = Path(directory)
+            kernel = Artifacts(state, Variant(memory="512M")).kernel
+            other_kernel = Artifacts(state, Variant(memory="1G")).kernel
+            kernel.parent.mkdir(parents=True)
+            other_kernel.parent.mkdir(parents=True)
+            good = multiboot2_elf(multiboot2_header())
+            other_kernel.write_bytes(good)
+            stage = next(stage for stage in verification.plan("daily", state)
+                         if stage.name == "multiboot2-image")
 
-    def test_the_most_recently_built_kernel_carries_a_header_grub_can_walk(self) -> None:
-        # Deliberately the newest build rather than every build: the target
-        # cache legitimately holds kernels built from older revisions of this
-        # header, and failing on those would turn a regression check into a
-        # complaint about build history.
-        candidates = sorted(
-            Path("/home/ava/.cache/thekernel-targets").glob(
-                "*/out/x86_64/*/*/mem*/kernel-x86_64"
-            ),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-        if not candidates:
-            self.skipTest("no built kernel to inspect")
-        validate_multiboot2_header(candidates[0])
+            def check_gate():
+                return subprocess.run(stage.command, cwd=verification.REPO_ROOT,
+                                      check=False, capture_output=True, text=True)
+
+            missing = check_gate()
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn(str(kernel), missing.stderr)
+            kernel.write_bytes(multiboot2_elf(b"\x00" * LOAD_SIZE))
+            invalid = check_gate()
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("is not a Multiboot2 header", invalid.stderr)
+            kernel.write_bytes(good)
+            valid = check_gate()
+            self.assertEqual(valid.returncode, 0, valid.stderr)
 
 
 if __name__ == "__main__":

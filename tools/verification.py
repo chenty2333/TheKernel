@@ -44,6 +44,7 @@ def plan(tier: str, state: Path) -> list[Stage]:
             Stage("cpu-kvm", "test", (*cli, "test", "--suite", "cpu", "--smp", "4", "--accel", "kvm"), 1800),
             Stage("abi-kvm", "test", (*cli, "test", "--suite", "abi", "--smp", "4", "--accel", "kvm"), 3600),
         ]
+    artifacts = Artifacts(state, Variant(memory="512M"))
     stages = [
         Stage("dependency-layers", "static", (sys.executable, "tools/ci/check_cargo_dependency_layers.py"), 120),
         # The layer gate can only see edges between cargo packages, so inside
@@ -89,6 +90,10 @@ def plan(tier: str, state: Path) -> list[Stage]:
         Stage("graphics-config-desktop", "static", ("tools/build/build-graphics-rootfs.sh", "--flavor", "q35-software-desktop", "--check"), 120),
         Stage("host", "test", (*cli, "test", "--suite", "host"), 1800),
         Stage("build", "build", (*cli, "build", "--smp", "4", "--memory", "512M"), 1800),
+        # Validate the ELF actually staged for boot, not a previous build
+        # discovered by the host suite before this build completed.
+        Stage("multiboot2-image", "static",
+              (sys.executable, "-m", "tools.ci.check_multiboot2_image", str(artifacts.kernel)), 30),
         # A frame that does not fit a task stack is invisible to every other
         # stage: task stacks have no guard page, so the compiler's stack probe
         # writes below the stack instead of faulting (see
@@ -96,8 +101,7 @@ def plan(tier: str, state: Path) -> list[Stage]:
         # build stage just produced -- the artifact layout says where it is,
         # and it is the unstripped one, so a finding names the function.
         Stage("stack-frames", "static",
-              (sys.executable, "tools/stack_frames.py",
-               str(Artifacts(state, Variant(memory="512M")).cargo_elf)), 600),
+              (sys.executable, "tools/stack_frames.py", str(artifacts.cargo_elf)), 600),
         Stage("lint", "lint", (*cli, "lint", "--smp", "4", "--memory", "512M"), 1800),
         Stage("guest-tcg", "test", (*cli, "test", "--suite", "guest", "--smp", "4", "--memory", "512M", "--accel", "tcg", "--no-build", "--timeout", "300"), 360),
         # The serial-less acceptance path: the artifacts the build stage just

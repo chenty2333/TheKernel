@@ -102,9 +102,9 @@ building the rootfs outside the container needs a static C library (Fedora:
 
 | Tier | Contents | Runs on |
 |---|---|---|
-| `daily` | Static gates (dependency layers, module edges, ABI declarations and contracts, log surface), host tests, build, Clippy, the guest suite under TCG, framebuffer console | Pull requests and pushes to `main` |
-| `full` | `daily` plus the pinned Buildroot graphics image and a Pixman rendering check | Nightly, when `main` has new commits |
-| `hardware` | CPU correctness suite and the complete Linux ABI differential under KVM | Nightly and on demand, on a self-hosted KVM runner |
+| `daily` | Static gates (dependency layers, module edges, ABI declarations and contracts, log surface), host tests, build, Multiboot image and stack-frame checks, Clippy, the guest suite under TCG, framebuffer console | Pull requests and pushes to `main` or `dev` |
+| `full` | `daily` plus the pinned Buildroot graphics image and a Pixman rendering check | Nightly until this lane passes on the current commit |
+| `hardware` | CPU correctness suite and the complete Linux ABI differential under KVM | Nightly when a KVM runner is available, or on demand; an unavailable runner does not count as a pass |
 
 The guest suite must produce complete KTAP output with no failures or skips
 and shut down cleanly. The ABI suite runs every registered contract on both
