@@ -1978,6 +1978,10 @@ fn cet_initial_restore_token_uses_the_exact_slot_without_granting_write_access()
     assert_eq!(slot, frame + 8);
     assert!(leaf.contains(MappingFlags::SHADOW_STACK));
     assert!(!leaf.contains(MappingFlags::WRITE));
+    assert_eq!(
+        mm.handle_page_fault_result(stack, PageFaultFlags::USER | PageFaultFlags::WRITE, None),
+        PageFaultResult::Failed(PageFaultFailure::AccessDenied)
+    );
 
     // PROT_READ retains the VMA type but not shadow-write authority.
     mm.prepare_protect(

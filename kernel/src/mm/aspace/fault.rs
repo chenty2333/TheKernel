@@ -1112,6 +1112,15 @@ impl AddrSpace {
             {
                 return PageFaultResult::Failed(PageFaultFailure::AccessDenied);
             }
+            // A SHSTK VMA's WRITE bit authorizes only shadow-stack stores.
+            // An ordinary store must not enter COW and re-fault forever on
+            // the resulting non-writable leaf (x86 access_error()).
+            if flags.contains(MappingFlags::SHADOW_STACK)
+                && access_flags.contains(MappingFlags::WRITE)
+                && !access_flags.contains(MappingFlags::SHADOW_STACK)
+            {
+                return PageFaultResult::Failed(PageFaultFailure::AccessDenied);
+            }
             if flags.contains(access_flags) {
                 // A CET access is permissioned by SHADOW_STACK, but still
                 // has write semantics for private-COW allocation/copy.
