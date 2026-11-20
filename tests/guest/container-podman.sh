@@ -9,6 +9,11 @@ mkdir -p "$base" "$home" "$runtime" /sys/fs/cgroup
 if ! grep -q ' /sys/fs/cgroup cgroup2 ' /proc/mounts; then
     /opt/thekernel-tools/bin/mount -t cgroup2 none /sys/fs/cgroup
 fi
+# The minimal shell boot has no service manager to set up POSIX shared memory.
+mkdir -p /dev/shm
+if ! mountpoint -q /dev/shm; then
+    /opt/thekernel-tools/bin/mount -t tmpfs -o nodev,nosuid,noexec,mode=1777 tmpfs /dev/shm
+fi
 if ! grep -q '^tkcontainer:' /etc/passwd; then
     echo 'tkcontainer:x:1000:1000:container guest:/home/tkcontainer:/bin/sh' >> /etc/passwd
     echo 'tkcontainer:x:1000:' >> /etc/group
@@ -28,6 +33,11 @@ base=$1
 export HOME=/home/tkcontainer USER=tkcontainer LOGNAME=tkcontainer
 export XDG_RUNTIME_DIR=/run/user/1000
 export PATH=/opt/thekernel-tools/bin:/usr/bin:/bin:/sbin
+# Podman re-enters its cwd after switching namespaces and extracts images
+# using TMPDIR. Neither may point into the workload runner's root-only scratch.
+cd "$HOME"
+export TMPDIR="$XDG_RUNTIME_DIR/tmp"
+mkdir -p -m 700 "$TMPDIR"
 "$podman" --log-level=debug --storage-driver=overlay --root "$HOME/storage" --runroot "$XDG_RUNTIME_DIR/storage" \
     load --input /opt/thekernel-containers/images/alpine-3.24.1.tar
 "$podman" --log-level=debug --storage-driver=overlay --root "$HOME/storage" --runroot "$XDG_RUNTIME_DIR/storage" \
