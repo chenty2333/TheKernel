@@ -304,29 +304,12 @@ static NEXT_PERIODIC_DEADLINE: u64 = 0;
 #[percpu::def_percpu]
 static EARLY_DEADLINE: u64 = u64::MAX;
 
-/// The CPU-local hard preemption deadline shares the existing hardware
-/// one-shot with periodic ticks and the ordinary alarm deadline. Keeping
-/// separate ownership prevents one alarm rearm from extending a preemption.
+#[cfg(feature = "irq")]
+mod timer_deadline;
 #[cfg(feature = "preempt-deadline")]
-#[derive(Clone, Copy)]
-struct PreemptDeadline {
-    at: u64,
-    owner: u64,
-}
-
-#[cfg(feature = "preempt-deadline")]
-impl PreemptDeadline {
-    const EMPTY: Self = Self { at: u64::MAX, owner: 0 };
-
-    fn consume_due(&mut self, now: u64, task: u64) -> bool {
-        if self.owner == 0 || now < self.at {
-            return false;
-        }
-        let matches = self.owner == task;
-        *self = Self::EMPTY;
-        matches
-    }
-}
+use timer_deadline::PreemptDeadline;
+#[cfg(feature = "irq")]
+use timer_deadline::{periodic_after_tick, periodic_for_rearm};
 
 #[cfg(feature = "preempt-deadline")]
 #[percpu::def_percpu]
@@ -342,38 +325,23 @@ static TIMER_INTERRUPTED_USER: u8 = 0;
 
 #[cfg(feature = "irq")]
 fn periodic_deadline(now_ns: u64) -> u64 {
-    // Safety: callers either run in the timer IRQ path or hold the IRQ-save guard.
+    // SAFETY: callers either run in the timer IRQ path or hold the IRQ-save guard.
     let deadline = unsafe { NEXT_PERIODIC_DEADLINE.read_current_raw() };
-    if deadline == 0 || deadline <= now_ns {
-        let next = now_ns.saturating_add(PERIODIC_INTERVAL_NANOS);
-        // Task-context rearming can observe a stale periodic deadline after a delayed
-        // IRQ delivery. Never reprogram the hardware with an already-expired deadline.
+    let next = periodic_for_rearm(now_ns, deadline, PERIODIC_INTERVAL_NANOS);
+    // Only initialize here. The timer IRQ alone retires an elapsed tick.
+    if deadline == 0 {
         unsafe { NEXT_PERIODIC_DEADLINE.write_current_raw(next) };
-        next
-    } else {
-        deadline
     }
+    next
 }
 
 #[cfg(feature = "irq")]
 fn advance_periodic_deadline(now_ns: u64) -> bool {
-    // Safety: callers either run in the timer IRQ path or hold the IRQ-save guard.
+    // SAFETY: the local timer handler is the only tick consumer.
     let deadline = unsafe { NEXT_PERIODIC_DEADLINE.read_current_raw() };
-    if deadline == 0 {
-        unsafe {
-            NEXT_PERIODIC_DEADLINE.write_current_raw(now_ns.saturating_add(PERIODIC_INTERVAL_NANOS))
-        };
-        return true;
-    }
-    if now_ns < deadline {
+    let Some(next) = periodic_after_tick(now_ns, deadline, PERIODIC_INTERVAL_NANOS) else {
         return false;
-    }
-
-    let mut next = deadline.saturating_add(PERIODIC_INTERVAL_NANOS);
-    if now_ns >= next {
-        next = now_ns + PERIODIC_INTERVAL_NANOS;
-    }
-    // Safety: callers either run in the timer IRQ path or hold the IRQ-save guard.
+    };
     unsafe { NEXT_PERIODIC_DEADLINE.write_current_raw(next) };
     true
 }
@@ -397,7 +365,10 @@ fn rearm_timer(now_ns: u64) {
     let deadline = core::cmp::min(periodic, early);
     #[cfg(feature = "preempt-deadline")]
     let deadline = deadline.min(unsafe { PREEMPT_DEADLINE.current_ref_raw() }.at);
-    axhal::time::set_oneshot_timer(deadline);
+    // An overdue periodic tick is still pending. Program the earliest
+    // possible hardware firing (x86 clamps to a minimum of one timer tick)
+    // without advancing its logical deadline or bypassing the IRQ consumer.
+    axhal::time::set_oneshot_timer(deadline.max(now_ns));
 }
 
 /// Requests a reschedule of the currently running task at an absolute,
@@ -970,21 +941,6 @@ fn timer_irq_handler() {
     }
 
     rearm_timer(axhal::time::monotonic_time_nanos());
-}
-
-#[cfg(all(test, feature = "preempt-deadline"))]
-mod hard_preempt_deadline_tests {
-    #[test]
-    fn deadline_is_absolute_owner_specific_and_single_shot() {
-        let mut timer = super::PreemptDeadline { at: 5_000, owner: 7 };
-        assert!(!timer.consume_due(4_999, 7));
-        assert!(timer.consume_due(5_000, 7));
-        assert!(!timer.consume_due(8_000, 7));
-
-        let mut timer = super::PreemptDeadline { at: 5_000, owner: 7 };
-        assert!(!timer.consume_due(5_000, 8));
-        assert!(!timer.consume_due(5_000, 7));
-    }
 }
 
 #[cfg(all(feature = "tls", not(feature = "multitask")))]
