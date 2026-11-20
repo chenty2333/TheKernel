@@ -15,6 +15,7 @@ extern crate std;
 
 mod deferred_close;
 mod eventfd;
+mod io_access;
 mod ofd;
 mod pidfd;
 mod setfl;
@@ -33,6 +34,7 @@ pub use eventfd::{
     EVENTFD_COUNTER_MAX, EventFdError, EventFdPlan, EventFdSnapshot, LeaseError, LeaseId,
     LeasePlan, LeaseSnapshot, LeaseType,
 };
+pub use io_access::{FileIoAdmissionError, FileIoCapabilities};
 pub use ofd::{ExternalOffset, OfdOffsetError, OpenFileDescriptionState};
 pub use pidfd::{
     PIDFD_SELF_THREAD, PIDFD_SELF_THREAD_GROUP, PIDFD_SEND_SIGNAL_FLAGS, PIDFD_SIGNAL_PROCESS_GROUP,

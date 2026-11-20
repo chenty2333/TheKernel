@@ -160,6 +160,12 @@ impl AfAlgSocket {
 }
 
 impl FileLike for AfAlgSocket {
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        Some(tk_linux_fd::FileIoCapabilities::from_open_flags(
+            2, true, true, false, false,
+        ))
+    }
+
     fn read(&self, dst: &mut super::IoDst) -> AxResult<usize> {
         self.read_with_nowait(dst)
     }

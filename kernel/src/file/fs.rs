@@ -1478,6 +1478,19 @@ fn path_for(loc: &Location) -> AxResult<Cow<'static, FsPath>> {
 }
 
 impl FileLike for File {
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        let flags = self.inner().flags();
+        let node = self.inner().location().flags();
+        Some(tk_linux_fd::FileIoCapabilities {
+            read: flags.contains(axfs::FileFlags::READ),
+            write: flags.contains(axfs::FileFlags::WRITE),
+            can_read: true,
+            can_write: true,
+            pread: !node.contains(axfs_ng_vfs::NodeFlags::NO_POSITIONED_READ),
+            pwrite: !node.contains(axfs_ng_vfs::NodeFlags::NO_POSITIONED_WRITE),
+        })
+    }
+
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         let result = self.read_with_status(
             OfdIoStatus::new(if self.nonblocking() { O_NONBLOCK } else { 0 }),
@@ -1735,6 +1748,16 @@ impl FileHandle<Directory> {
 }
 
 impl FileLike for Directory {
+    fn io_capabilities(&self, status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        Some(tk_linux_fd::FileIoCapabilities::from_open_flags(
+            status_flags,
+            true,
+            false,
+            true,
+            true,
+        ))
+    }
+
     fn read(&self, _dst: &mut IoDst) -> AxResult<usize> {
         Err(AxError::IsADirectory)
     }

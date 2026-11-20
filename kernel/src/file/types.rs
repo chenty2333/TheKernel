@@ -1032,6 +1032,14 @@ pub trait FileLike: Pollable + DowncastSync {
     /// an interrupt path.
     fn final_close(&self) {}
 
+    /// Audited Linux access modes and installed data operations for this OFD.
+    /// None leaves an unaudited provider's existing admission in place; a
+    /// zero status word must never be guessed to mean every anon inode is
+    /// read-only. Fixed-mode providers ignore the display flags here.
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        None
+    }
+
     fn read(&self, _dst: &mut IoDst) -> AxResult<usize> {
         Err(AxError::InvalidInput)
     }

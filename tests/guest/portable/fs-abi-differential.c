@@ -2324,6 +2324,70 @@ int main(void) {
         check(syscall(SYS_readv, fd, ranges, 2) == 0, "iovec-eof-no-prefault");
         mark("IOVEC_RANGE_ADMISSION");
 
+        /* Native vlen is unsigned long, but import_iovec takes unsigned.
+         * Conversion is part of the syscall ABI, not a larger allocation. */
+        const unsigned long wrapped_count = 1UL << 32;
+        check(syscall(SYS_readv, fd, BADPTR, wrapped_count) == 0, "readv-low32-zero");
+        check(syscall(SYS_writev, fd, BADPTR, wrapped_count) == 0, "writev-low32-zero");
+        check(syscall(SYS_preadv, fd, BADPTR, wrapped_count, 0UL, 0UL) == 0, "preadv-low32-zero");
+        check(syscall(SYS_pwritev, fd, BADPTR, wrapped_count, 0UL, 0UL) == 0, "pwritev-low32-zero");
+        check(syscall(NR_PREADV2, fd, BADPTR, wrapped_count, 0UL, 0UL, 0x80000000U) == 0,
+              "preadv2-low32-zero-before-flags");
+        check(syscall(NR_PWRITEV2, fd, BADPTR, wrapped_count, 0UL, 0UL, 0x80000000U) == 0,
+              "pwritev2-low32-zero-before-flags");
+        ERROR(syscall(SYS_readv, fd, BADPTR, wrapped_count | 1), EFAULT, "readv-low32-one-copy");
+        check(syscall(SYS_vmsplice, fd, BADPTR, wrapped_count, 0) == 0, "vmsplice-low32-zero-before-type");
+        ERROR(syscall(SYS_vmsplice, fd, BADPTR, 1, 0), EFAULT, "vmsplice-import-before-type");
+        mark("NATIVE_VECTOR_COUNT_LOW32");
+
+        int pipes[2], sockets[2];
+        const void *range_bad = (const void *)(uintptr_t)UINTPTR_MAX;
+        check(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0, "provider-pipe");
+        ERROR(syscall(SYS_read, pipes[1], range_bad, 0), EBADF, "pipe-read-mode-before-range");
+        ERROR(syscall(SYS_write, pipes[0], range_bad, 0), EBADF, "pipe-write-mode-before-range");
+        ERROR(syscall(SYS_readv, pipes[1], BADPTR, 1), EBADF, "pipe-read-mode-before-iovec");
+        ERROR(syscall(SYS_writev, pipes[0], BADPTR, 1), EBADF, "pipe-write-mode-before-iovec");
+        ERROR(syscall(SYS_read, pipes[0], range_bad, 0), EFAULT, "pipe-read-range-before-zero");
+        ERROR(syscall(SYS_write, pipes[1], range_bad, 0), EFAULT, "pipe-write-range-before-zero");
+        ERROR(syscall(SYS_pread64, pipes[1], range_bad, 0, 0), ESPIPE, "pipe-pread-before-mode-range");
+        ERROR(syscall(SYS_pwrite64, pipes[0], range_bad, 0, 0), ESPIPE, "pipe-pwrite-before-mode-range");
+        check(close(pipes[0]) == 0 && close(pipes[1]) == 0, "provider-pipe-close");
+        check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0, "provider-sockets");
+        ERROR(syscall(SYS_read, sockets[0], range_bad, 0), EFAULT, "socket-read-range-before-zero");
+        ERROR(syscall(SYS_write, sockets[0], range_bad, 0), EFAULT, "socket-write-range-before-zero");
+        check(close(sockets[0]) == 0 && close(sockets[1]) == 0, "provider-socket-close");
+        int null_read = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        int null_write = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        check(null_read >= 0 && null_write >= 0, "provider-null-open");
+        ERROR(syscall(SYS_read, null_read, range_bad, 0), EFAULT, "device-read-range-before-zero");
+        ERROR(syscall(SYS_write, null_write, range_bad, 0), EFAULT, "device-write-range-before-zero");
+        ERROR(syscall(SYS_write, null_read, range_bad, 0), EBADF, "device-write-mode-before-range");
+        check(close(null_read) == 0 && close(null_write) == 0, "provider-null-close");
+        ERROR(syscall(SYS_read, dirfd, range_bad, 0), EFAULT, "directory-read-range-before-provider");
+        ERROR(syscall(SYS_pread64, dirfd, range_bad, 0, 0), EFAULT, "directory-pread-range-before-provider");
+        check(syscall(SYS_preadv, dirfd, BADPTR, 0, 0UL, 0UL) == 0, "directory-preadv-zero-before-provider");
+        mark("PROVIDER_MODE_AND_RANGE_PRECEDENCE");
+
+        int event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        int timer = (int)syscall(SYS_timerfd_create, CLOCK_MONOTONIC, O_NONBLOCK | O_CLOEXEC);
+        uint64_t signal_mask = 0;
+        int signal = (int)syscall(SYS_signalfd4, -1, &signal_mask, sizeof(signal_mask), O_NONBLOCK | O_CLOEXEC);
+        check(event >= 0 && timer >= 0 && signal >= 0, "provider-anon-open");
+        ERROR(syscall(SYS_read, event, range_bad, 1), EFAULT, "eventfd-range-before-size");
+        ERROR(syscall(SYS_write, event, range_bad, 1), EFAULT, "eventfd-write-range-before-size");
+        ERROR(syscall(SYS_write, timer, range_bad, 0), EINVAL, "timerfd-no-write-method-before-range");
+        ERROR(syscall(SYS_write, signal, range_bad, 0), EINVAL, "signalfd-no-write-method-before-range");
+        ERROR(syscall(SYS_writev, timer, BADPTR, 1), EINVAL, "timerfd-no-write-method-before-iovec");
+        ERROR(syscall(SYS_writev, signal, BADPTR, 1), EINVAL, "signalfd-no-write-method-before-iovec");
+        check(syscall(SYS_readv, event, BADPTR, 0) == 0 && syscall(SYS_writev, event, BADPTR, 0) == 0,
+              "eventfd-zero-vector-before-provider");
+        check(syscall(SYS_readv, timer, BADPTR, 0) == 0 && syscall(SYS_readv, signal, BADPTR, 0) == 0,
+              "read-only-method-zero-vector-before-provider");
+        ERROR(syscall(SYS_pread64, event, range_bad, 0, 0), ESPIPE, "eventfd-no-positioned-mode");
+        check(close(event) == 0 && close(timer) == 0 && close(signal) == 0, "provider-anon-close");
+        mark("ANON_MODE_AND_METHOD_PRECEDENCE");
+
+
         /* fs/file.c: dup() takes the lowest free descriptor, dup2() onto
          * itself is a no-op, dup3() rejects equal descriptors. */
         int aliased = dup(fd);

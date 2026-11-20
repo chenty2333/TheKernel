@@ -363,6 +363,12 @@ impl TimerFd {
 }
 
 impl FileLike for TimerFd {
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        Some(tk_linux_fd::FileIoCapabilities::from_open_flags(
+            2, true, false, false, false,
+        ))
+    }
+
     fn stat(&self) -> axio::Result<Kstat> {
         Ok(anon_inode_stat())
     }

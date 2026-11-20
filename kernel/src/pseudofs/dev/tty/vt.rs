@@ -1072,6 +1072,16 @@ impl VtDevice {
 }
 
 impl FileLike for VtFile {
+    fn io_capabilities(&self, status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        Some(tk_linux_fd::FileIoCapabilities::from_open_flags(
+            status_flags,
+            true,
+            true,
+            false,
+            false,
+        ))
+    }
+
     fn final_close(&self) {
         self.tty_file.final_close();
     }

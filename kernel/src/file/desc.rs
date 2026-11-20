@@ -1981,6 +1981,10 @@ impl Drop for FileDescription {
 }
 
 impl FileLike for FileDescription {
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        self.inner.io_capabilities(self.status_flags())
+    }
+
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         self.check_io_access()?;
         self.inner.read(dst)

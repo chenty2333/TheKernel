@@ -469,21 +469,59 @@ fn scalar_user_io_len(address: usize, requested: usize) -> AxResult<usize> {
     Ok(requested.min(crate::mm::MAX_RW_COUNT))
 }
 
+/// Admit only provider modes that have been explicitly audited. Missing
+/// capability metadata is not permission to infer O_RDONLY from a default
+/// status word used by an anonymous-inode constructor.
+fn check_data_io_access(
+    file: &FileHandle<dyn FileLike>,
+    status: OfdIoStatus,
+    access: FileFlags,
+    positioned: bool,
+) -> AxResult<bool> {
+    file.check_io_status(status)?;
+    let Some(modes) = file.io_capabilities(status.raw()) else {
+        return Ok(false);
+    };
+    modes.admit(access.contains(FileFlags::WRITE), positioned).map_err(|error| match error {
+        tk_linux_fd::FileIoAdmissionError::AccessMode => AxError::BadFileDescriptor,
+        tk_linux_fd::FileIoAdmissionError::Operation => AxError::InvalidInput,
+        tk_linux_fd::FileIoAdmissionError::Positioned => LinuxError::ESPIPE.into(),
+    })?;
+    Ok(true)
+}
+
+fn file_like_scalar_io_len(
+    file: &FileHandle<dyn FileLike>,
+    status: OfdIoStatus,
+    access: FileFlags,
+    address: usize,
+    requested: usize,
+) -> AxResult<usize> {
+    if check_data_io_access(file, status, access, false)? {
+        scalar_user_io_len(address, requested)
+    } else {
+        // Unaudited providers keep their existing provider admission; they
+        // remain explicitly outside the common f_mode correctness claim.
+        Ok(requested)
+    }
+}
+
+/// import_iovec takes unsigned nr_segs, even though native syscall vlen is
+/// unsigned long. Keep the narrowing at these entry points, not in the shared
+/// importer used by interfaces with different count-width contracts.
+const fn native_iov_count(count: usize) -> usize {
+    count as u32 as usize
+}
+
 fn regular_scalar_io_len(
     file: &File,
     access: FileFlags,
     address: usize,
     requested: usize,
 ) -> AxResult<usize> {
-    // FMODE_READ/WRITE admission precedes access_ok, including count zero.
+    // The VFS access_ok gate also precedes character/device provider work.
     file.inner().access(access)?;
-    if file.inner().location().node_type() == NodeType::RegularFile {
-        scalar_user_io_len(address, requested)
-    } else {
-        // Device/stream provider ordering is a separate contract; do not
-        // impose the regular-file path's admission here without its audit.
-        Ok(requested)
-    }
+    scalar_user_io_len(address, requested)
 }
 
 fn check_file_write_admission(file: &File, len: usize) -> AxResult<()> {
@@ -2096,11 +2134,7 @@ pub fn sys_read(
     debug!("sys_read <= fd: {fd}, buf: {buf:p}, len: {len}");
     let f = get_file_like(fd)?;
     let status = f.io_status_snapshot();
-    f.check_io_status(status)?;
-    let len = match f.downcast_ref::<File>() {
-        Some(file) => regular_scalar_io_len(file, FileFlags::READ, buf as usize, len)?,
-        None => len,
-    };
+    let len = file_like_scalar_io_len(&f, status, FileFlags::READ, buf as usize, len)?;
     let socket = PinnedSocketDescription::from_file_handle(&f, status)?;
     if socket.is_some() && len == 0 {
         return Ok(0);
@@ -2183,17 +2217,18 @@ pub fn sys_readv(
     iov: *const IoVec,
     iovcnt: usize,
 ) -> AxResult<isize> {
+    let iovcnt = native_iov_count(iovcnt);
     debug!("sys_readv <= fd: {fd}, iovcnt: {iovcnt}");
     let f = get_file_like(fd)?;
     let status = f.io_status_snapshot();
-    f.check_io_status(status)?;
-    if let Some(file) = f.downcast_ref::<File>() {
-        file.inner().access(FileFlags::READ)?;
-    }
+    let audited = check_data_io_access(&f, status, FileFlags::READ, false)?;
     let socket = PinnedSocketDescription::from_file_handle(&f, status)?;
     let iov = IoVectorBuf::new(capability.clone(), iov, iovcnt)?;
     let len = iov.len();
     let imported_iov_count = iov.iovcnt();
+    if audited && len == 0 {
+        return Ok(0);
+    }
     if socket.is_some() && len == 0 {
         return Ok(0);
     }
@@ -2252,11 +2287,7 @@ pub fn sys_write(
     let actor = FanotifyEventActor::current();
     let f = get_file_like(fd)?;
     let status = f.io_status_snapshot();
-    f.check_io_status(status)?;
-    let len = match f.downcast_ref::<File>() {
-        Some(file) => regular_scalar_io_len(file, FileFlags::WRITE, buf as usize, len)?,
-        None => len,
-    };
+    let len = file_like_scalar_io_len(&f, status, FileFlags::WRITE, buf as usize, len)?;
     let socket = PinnedSocketDescription::from_file_handle(&f, status)?;
     let (written, status) = generic_write_after_socket_policy(
         socket.as_ref(),
@@ -2352,18 +2383,19 @@ pub fn sys_writev(
     iov: *const IoVec,
     iovcnt: usize,
 ) -> AxResult<isize> {
+    let iovcnt = native_iov_count(iovcnt);
     debug!("sys_writev <= fd: {fd}, iovcnt: {iovcnt}");
     let security = current_vfs_security();
     let actor = FanotifyEventActor::current();
     let f = get_file_like(fd)?;
     let status = f.io_status_snapshot();
-    f.check_io_status(status)?;
-    if let Some(file) = f.downcast_ref::<File>() {
-        file.inner().access(FileFlags::WRITE)?;
-    }
+    let audited = check_data_io_access(&f, status, FileFlags::WRITE, false)?;
     let iov = IoVectorBuf::new(capability.clone(), iov, iovcnt)?;
     let len = iov.len();
     let imported_iov_count = iov.iovcnt();
+    if audited && len == 0 {
+        return Ok(0);
+    }
     let socket = PinnedSocketDescription::from_file_handle(&f, status)?;
     let written = generic_write_after_socket_policy(
         socket.as_ref(),
@@ -2499,6 +2531,11 @@ fn positioned_file_handle(
     file_like: FileHandle<dyn FileLike>,
     access: FileFlags,
 ) -> AxResult<FileHandle<File>> {
+    if access.is_empty() {
+        file_like.check_io_access()?;
+    } else {
+        check_data_io_access(&file_like, file_like.io_status_snapshot(), access, false)?;
+    }
     match FileLikeKind::from_file_like(file_like.as_ref()) {
         FileLikeKind::Directory => return Err(AxError::IsADirectory),
         FileLikeKind::Fifo | FileLikeKind::Socket => return Err(AxError::from(LinuxError::ESPIPE)),
@@ -2540,27 +2577,22 @@ fn check_positioned_read_flags(flags: NodeFlags) -> AxResult<()> {
 }
 
 fn positioned_read_file(fd: c_int) -> AxResult<FileHandle<File>> {
-    let file = positioned_file(fd, FileFlags::READ)?;
-    check_positioned_read_flags(file.inner().location().flags())?;
-    Ok(file)
+    positioned_read_file_handle(get_file_like(fd)?)
 }
 
 fn positioned_read_file_handle(file_like: FileHandle<dyn FileLike>) -> AxResult<FileHandle<File>> {
+    check_data_io_access(&file_like, file_like.io_status_snapshot(), FileFlags::READ, true)?;
     let file = positioned_file_handle(file_like, FileFlags::READ)?;
     check_positioned_read_flags(file.inner().location().flags())?;
     Ok(file)
 }
 
 fn positioned_write_file(fd: c_int) -> AxResult<FileHandle<File>> {
-    let file = write_file(fd)?;
-    crate::mm::check_not_active(file.inner().location())?;
-    if !file.inner().supports_positioned_write() {
-        return Err(LinuxError::ESPIPE.into());
-    }
-    Ok(file)
+    positioned_write_file_handle(get_file_like(fd)?)
 }
 
 fn positioned_write_file_handle(file_like: FileHandle<dyn FileLike>) -> AxResult<FileHandle<File>> {
+    check_data_io_access(&file_like, file_like.io_status_snapshot(), FileFlags::WRITE, true)?;
     let file = positioned_file_handle(file_like, FileFlags::WRITE)?;
     check_writable_mount(file.inner().location())?;
     crate::mm::check_not_active(file.inner().location())?;
@@ -3004,13 +3036,13 @@ fn do_preadv(
         return Err(AxError::InvalidInput);
     }
 
+    let raw = get_file_like(fd)?;
+    let base_status = raw.io_status_snapshot();
+    check_data_io_access(&raw, base_status, FileFlags::READ, offset != -1)?;
     // The -1 extension is readv's current-position form, including streams;
     // it must not first demand a seekable File adapter.
-    if offset == -1 {
-        let raw = get_file_like(fd)?;
+    if offset == -1 || raw.downcast_ref::<Directory>().is_some() {
         if raw.downcast_ref::<File>().is_none() {
-            let base_status = raw.io_status_snapshot();
-            raw.check_io_status(base_status)?;
             let iov = IoVectorBuf::new(capability.clone(), iov, iovcnt)?;
             // vfs_{read,write}v completes an empty iterator before it asks a
             // provider for `read_iter`/`write_iter`.  In particular, a
@@ -3018,6 +3050,10 @@ fn do_preadv(
             // into EOPNOTSUPP merely because it has no FMODE_NOWAIT method.
             if iov.len() == 0 {
                 return Ok(0);
+            }
+            // generic_read_dir is a legacy ->read callback, not read_iter.
+            if raw.downcast_ref::<Directory>().is_some() && flags & !RWF_HIPRI != 0 {
+                return Err(AxError::OperationNotSupported);
             }
             let status = rwf_status(base_status, flags, false)?;
             if flags & RWF_DONTCACHE != 0 {
@@ -3040,7 +3076,7 @@ fn do_preadv(
         }
     }
 
-    let file = positioned_file(fd, FileFlags::READ)?;
+    let file = positioned_file_handle(raw, FileFlags::READ)?;
     if offset != -1 {
         check_positioned_read_flags(file.inner().location().flags())?;
     }
@@ -3134,14 +3170,14 @@ fn do_pwritev(
     let security = current_vfs_security();
     let actor = FanotifyEventActor::current();
 
+    let raw = get_file_like(fd)?;
+    let base_status = raw.io_status_snapshot();
+    check_data_io_access(&raw, base_status, FileFlags::WRITE, offset != -1)?;
     // Linux reserves offset -1 in pwritev2 for the ordinary writev cursor
     // path.  Do this before requiring a positioned regular-file adapter so
     // pipes, sockets and other non-seekable descriptors retain writev's ABI.
     if offset == -1 {
-        let raw = get_file_like(fd)?;
         if raw.downcast_ref::<File>().is_none() {
-            let base_status = raw.io_status_snapshot();
-            raw.check_io_status(base_status)?;
             let io = IoVectorBuf::new(capability.clone(), iov, iovcnt)?;
             if io.len() == 0 {
                 return Ok(0);
@@ -3176,9 +3212,12 @@ fn do_pwritev(
     // pwritev2(offset = -1) is an ordinary current-position write. Only an
     // explicit offset requires positioned-write support.
     let file = if offset == -1 {
-        write_file(fd)?
+        let file = positioned_file_handle(raw, FileFlags::WRITE)?;
+        check_writable_mount(file.inner().location())?;
+        executable::check_not_active(file.inner().location())?;
+        file
     } else {
-        positioned_write_file(fd)?
+        positioned_write_file_handle(raw)?
     };
     let io = IoVectorBuf::new(capability.clone(), iov, iovcnt)?;
     if io.len() == 0 {
@@ -4880,7 +4919,14 @@ pub fn sys_pread64(
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
-    let f = positioned_read_file(fd)?;
+    let raw = get_file_like(fd)?;
+    let status = raw.io_status_snapshot();
+    check_data_io_access(&raw, status, FileFlags::READ, true)?;
+    if raw.downcast_ref::<Directory>().is_some() {
+        scalar_user_io_len(buf as usize, len)?;
+        return Err(AxError::IsADirectory);
+    }
+    let f = positioned_read_file_handle(raw)?;
     let len = regular_scalar_io_len(&f, FileFlags::READ, buf as usize, len)?;
     let context = current_io_operation_context(&f);
     validate_direct_io(&f, buf as usize, len, offset as u64)?;
@@ -5618,6 +5664,7 @@ pub fn sys_preadv(
     iovcnt: usize,
     offset: __kernel_off_t,
 ) -> AxResult<isize> {
+    let iovcnt = native_iov_count(iovcnt);
     do_preadv(&capability, fd, iov, iovcnt, offset, 0, false)
 }
 
@@ -5628,6 +5675,7 @@ pub fn sys_pwritev(
     iovcnt: usize,
     offset: __kernel_off_t,
 ) -> AxResult<isize> {
+    let iovcnt = native_iov_count(iovcnt);
     do_pwritev(&capability, fd, iov, iovcnt, offset, 0, false)
 }
 
@@ -5645,6 +5693,7 @@ pub fn sys_preadv2(
     _pos_high: u32,
     flags: u32,
 ) -> AxResult<isize> {
+    let iovcnt = native_iov_count(iovcnt);
     debug!("sys_preadv2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {flags}");
     do_preadv(&capability, fd, iov, iovcnt, offset, flags, true)
 }
@@ -5658,6 +5707,7 @@ pub fn sys_pwritev2(
     _pos_high: u32,
     flags: u32,
 ) -> AxResult<isize> {
+    let iovcnt = native_iov_count(iovcnt);
     debug!("sys_pwritev2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {flags}");
     do_pwritev(&capability, fd, iov, iovcnt, offset, flags, true)
 }
@@ -7565,9 +7615,25 @@ pub fn sys_vmsplice(
 
     validate_splice_flags(flags)?;
 
+    let nr_segs = native_iov_count(nr_segs);
     let pipe_file = get_file_like(fd)?;
+    let status = pipe_file.io_status_snapshot();
+    pipe_file.check_io_status(status)?;
+    let modes = pipe_file.io_capabilities(status.raw());
+    if modes.is_some_and(|modes| !modes.read && !modes.write) {
+        return Err(AxError::BadFileDescriptor);
+    }
+    // Unknown providers retain their old typed admission until their actual
+    // immutable modes have been audited, rather than guessing from f_flags.
+    if modes.is_none() && PipeEndpoint::from_file(&*pipe_file).is_none() {
+        return Err(AxError::BadFileDescriptor);
+    }
+    let imported = IoVectorBuf::new(capability, iov, nr_segs)?;
+    if imported.len() == 0 {
+        return Ok(0);
+    }
     let pipe = PipeEndpoint::from_file(&*pipe_file).ok_or(AxError::BadFileDescriptor)?;
-    let mut io = IoVectorBuf::new(capability, iov, nr_segs)?.into_io();
+    let mut io = imported.into_io();
     let nonblocking =
         flags & SPLICE_F_NONBLOCK != 0 || pipe_file.io_status_snapshot().nonblocking();
 

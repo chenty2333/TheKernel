@@ -383,6 +383,12 @@ impl Socket {
 }
 
 impl FileLike for Socket {
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        Some(tk_linux_fd::FileIoCapabilities::from_open_flags(
+            2, true, true, false, false,
+        ))
+    }
+
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         self.read_with_nonblocking(dst, self.nonblocking())
     }

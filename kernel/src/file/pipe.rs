@@ -2025,6 +2025,17 @@ impl Pipe {
 }
 
 impl FileLike for Pipe {
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        Some(tk_linux_fd::FileIoCapabilities {
+            read: self.is_read(),
+            write: self.is_write(),
+            can_read: true,
+            can_write: true,
+            pread: false,
+            pwrite: false,
+        })
+    }
+
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         let nonblocking = self.nonblocking();
         self.read_with_nonblocking(dst, nonblocking)
@@ -2108,6 +2119,17 @@ impl Pollable for Pipe {
 }
 
 impl FileLike for NamedPipe {
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        Some(tk_linux_fd::FileIoCapabilities {
+            read: self.is_read(),
+            write: self.is_write(),
+            can_read: true,
+            can_write: true,
+            pread: false,
+            pwrite: false,
+        })
+    }
+
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         let nonblocking = self.nonblocking();
         self.read_with_nonblocking(dst, nonblocking)

@@ -267,6 +267,12 @@ impl PidFd {
     }
 }
 impl FileLike for PidFd {
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        Some(tk_linux_fd::FileIoCapabilities::from_open_flags(
+            2, false, false, false, false,
+        ))
+    }
+
     fn final_close(&self) {
         if self.autokill.swap(false, Ordering::AcqRel)
             && let Some(target) = self.proc_data.upgrade()

@@ -3676,6 +3676,12 @@ fn append_uevent_assignment(payload: &mut Vec<u8>, key: &str, value: &str) -> Ax
 }
 
 impl FileLike for NetlinkSocket {
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        Some(tk_linux_fd::FileIoCapabilities::from_open_flags(
+            2, true, true, false, false,
+        ))
+    }
+
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         self.recv(dst, RecvFlags::empty())
     }

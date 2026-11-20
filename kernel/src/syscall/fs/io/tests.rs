@@ -1278,3 +1278,44 @@ fn regular_scalar_access_error_precedes_bad_user_range_even_for_zero_count() {
     );
     assert_eq!(regular_scalar_io_len(&file, FileFlags::READ, 1, 1), Ok(1));
 }
+
+#[test]
+fn native_vector_counts_narrow_before_import_without_changing_shared_importer() {
+    assert_eq!(native_iov_count(1usize << 32), 0);
+    assert_eq!(native_iov_count((1usize << 32) | 1), 1);
+    assert_eq!(native_iov_count(usize::MAX), u32::MAX as usize);
+}
+
+#[test]
+fn pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction() {
+    let _context = crate::test_support::scheduler_test_context();
+    let (reader, writer) = Pipe::try_new().unwrap();
+    let reader = FileHandle::<dyn FileLike>::from_description_for_test(
+        FileDescription::new(Arc::new(reader)).unwrap());
+    // Default constructor flags are intentionally zero: the concrete pipe
+    // endpoint, not a guessed O_RDONLY mode, supplies its immutable direction.
+    let writer = FileHandle::<dyn FileLike>::from_description_for_test(
+        FileDescription::new(Arc::new(writer)).unwrap());
+    let status = writer.io_status_snapshot();
+    assert_eq!(file_like_scalar_io_len(&writer, status, FileFlags::READ, usize::MAX, 0),
+        Err(AxError::BadFileDescriptor));
+    assert_eq!(file_like_scalar_io_len(&writer, status, FileFlags::WRITE, usize::MAX, 0),
+        Err(AxError::BadAddress));
+    assert_eq!(check_data_io_access(&writer, status, FileFlags::READ, true),
+        Err(LinuxError::ESPIPE.into()));
+    assert_eq!(file_like_scalar_io_len(&reader, reader.io_status_snapshot(), FileFlags::WRITE, 1, 1),
+        Err(AxError::BadFileDescriptor));
+}
+
+#[test]
+fn eventfd_uses_its_real_read_write_mode_not_default_status_flags() {
+    let _context = crate::test_support::scheduler_test_context();
+    let handle = FileHandle::<dyn FileLike>::from_description_for_test(
+        FileDescription::new(EventFd::new(0, false)).unwrap());
+    let status = handle.io_status_snapshot();
+    assert_eq!(check_data_io_access(&handle, status, FileFlags::WRITE, false), Ok(true));
+    assert_eq!(file_like_scalar_io_len(&handle, status, FileFlags::WRITE, usize::MAX, 0),
+        Err(AxError::BadAddress));
+    assert_eq!(check_data_io_access(&handle, status, FileFlags::READ, true),
+        Err(LinuxError::ESPIPE.into()));
+}

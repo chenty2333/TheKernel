@@ -186,6 +186,12 @@ pub unsafe extern "C" fn thekernel_eventfd_ctx_put(ctx: *mut c_void) {
 }
 
 impl FileLike for EventFd {
+    fn io_capabilities(&self, _status_flags: u32) -> Option<tk_linux_fd::FileIoCapabilities> {
+        Some(tk_linux_fd::FileIoCapabilities::from_open_flags(
+            2, true, true, false, false,
+        ))
+    }
+
     fn stat(&self) -> AxResult<Kstat> {
         Ok(anon_inode_stat())
     }
