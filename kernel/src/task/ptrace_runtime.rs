@@ -185,7 +185,7 @@ pub(crate) fn handle_traced_syscall(thr: &Thread, uctx: &mut UserContext) {
     if !thr.pending_exit() && !skip_syscall(entry_mode, sysno) {
         // Generic dispatch uses RAX, while debugger admission uses orig_rax.
         uctx.rax = sysno;
-        crate::syscall::handle_syscall(uctx);
+        crate::syscall::handle_syscall(thr, uctx);
     }
     if exit_step && !thr.pending_exit() {
         wait_if_stopped(thr, uctx);

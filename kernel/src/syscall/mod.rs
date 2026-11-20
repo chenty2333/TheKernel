@@ -20,7 +20,6 @@ use core::{fmt, time::Duration};
 use axerrno::{AxError, LinuxError};
 use axhal::uspace::UserContext;
 use axnet::options::{Configurable, GetSocketOption};
-use axtask::current;
 use syscalls::Sysno;
 use tk_linux_futex::{FutexRestart, restart_class as futex_restart_class};
 pub(crate) use tk_linux_usercopy::RawSigevent;
@@ -32,7 +31,7 @@ pub use self::{
 };
 use crate::{
     file::{FileLike, Socket},
-    task::{AsThread, RestartClass, Thread, has_pending_syscall_signal},
+    task::{RestartClass, Thread, has_pending_syscall_signal},
 };
 
 #[derive(Clone, Copy)]
@@ -154,10 +153,11 @@ impl fmt::Display for NativeSyscall {
     }
 }
 
-pub fn handle_syscall(uctx: &mut UserContext) {
+/// Dispatch an admitted native syscall for the thread that owns this frame.
+pub(crate) fn handle_syscall(thr: &Thread, uctx: &mut UserContext) {
     // Seccomp observes the raw syscall number before decoding, so filters can
     // reject even numbers the kernel does not recognize.
-    if !seccomp::enforce_syscall_seccomp(uctx) {
+    if !seccomp::enforce_syscall_seccomp(thr, uctx) {
         return;
     }
 
@@ -172,8 +172,6 @@ pub fn handle_syscall(uctx: &mut UserContext) {
 
     trace!("Syscall {syscall:?}");
 
-    let curr = current();
-    let thr = curr.as_thread();
     let restart_class = match syscall {
         NativeSyscall::Standard(sysno) => restart_class_for_syscall(sysno, uctx),
         NativeSyscall::Extended(_) => None,

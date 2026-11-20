@@ -25,7 +25,7 @@ use crate::{
     },
     mm::map_usercopy_error,
     task::{
-        AsThread, SeccompPublicationError, SeccompTsyncFailure, SeccompTsyncTarget, do_exit,
+        AsThread, SeccompPublicationError, SeccompTsyncFailure, SeccompTsyncTarget, Thread, do_exit,
         fail_closed_exit, force_signal_current_thread, get_task, ns_capable, seccomp_filter_budget,
     },
 };
@@ -425,16 +425,14 @@ fn rollback_seccomp_syscall_frame(uctx: &mut UserContext, data: &SeccompData, _r
 /// Applies the calling task's exact immutable seccomp snapshot before syscall
 /// decoding or any getter/time fast path. Returns `true` only when normal
 /// dispatch may continue.
-pub(super) fn enforce_syscall_seccomp(uctx: &mut UserContext) -> bool {
-    let curr = current();
-    let thread = curr.as_thread();
-    // Permanently disabled tasks do not enter the RCU domain at all. The
-    // pointer load is only a fast-bit hint; the optional RCU read below is
-    // authoritative and closes publication-versus-evaluation races.
-    if !thread.seccomp_active() {
-        return true;
-    }
+#[inline]
+pub(super) fn enforce_syscall_seccomp(thread: &Thread, uctx: &mut UserContext) -> bool {
+    // Unfiltered tasks need only the epoch-validated presence check. The
+    // active path separately takes an authoritative RCU snapshot.
+    !thread.seccomp_active() || enforce_active_syscall_seccomp(thread, uctx)
+}
 
+fn enforce_active_syscall_seccomp(thread: &Thread, uctx: &mut UserContext) -> bool {
     // kernel/seccomp.c `__secure_computing()` suspends a policy before it even
     // reads the mode, so a tracer's `PTRACE_O_SUSPEND_SECCOMP` outranks strict
     // mode and every filter:
@@ -455,8 +453,8 @@ pub(super) fn enforce_syscall_seccomp(uctx: &mut UserContext) -> bool {
 
     let raw_syscall = uctx.sysno();
     let data = seccomp_data(uctx);
-    // The active path pins the immutable state only for this evaluation. It
-    // neither clones the `SeccompState`/`FilterChain` Arc nor takes a spinlock.
+    // The owned immutable snapshot keeps the state alive during evaluation
+    // after the RCU read-side pin is released.
     let Some((mode, decision)) = thread.with_seccomp_current(|state| {
         let mode = state.mode();
         let decision = (mode == SeccompMode::Filter).then(|| state.evaluate(&data));
