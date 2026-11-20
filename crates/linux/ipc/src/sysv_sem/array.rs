@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    SemArrayId, SemBlock, SemOpError, SemOpOutcome, SemSnapshot, SemUndo, SemUndoEntry,
+    SemArrayId, SemBlock, SemOpError, SemOpOutcome, SemSnapshot, SemUndo, SemUndoBatch,
     SemWaitKind, try_semops,
 };
 use crate::{IpcId, IpcPermission, SEMVMX, SemBuf};
@@ -266,23 +266,32 @@ impl SemaphoreSet {
         }
         Ok(outcome)
     }
-    /// Apply one drained adjustment, ignoring removed/reused sets and reset
-    /// epochs. Some(false) still updates pid/otime: a live adjustment was
-    /// clamped to the current value. The bool tells the runtime whether to wake.
-    pub fn apply_undo(&mut self, adjustment: SemUndoEntry, pid: i32, now: i64) -> Option<bool> {
-        if self.removed {
+    /// Apply a final owner's complete adjustment batch under this set's lock.
+    /// Ignore removed/reused sets and reset cells. A live adjustment that was
+    /// clamped still updates pid/otime. The bool says whether any value changed.
+    pub fn apply_undo(&mut self, batch: SemUndoBatch<'_>, pid: i32, now: i64) -> Option<bool> {
+        if self.removed || batch.semid() != self.id.raw() {
             return None;
         }
         let identity = self.identity();
-        let sem = self
-            .semaphores
-            .get_mut(usize::from(adjustment.semaphore()))?;
-        let value = adjustment.apply(identity, sem.snapshot())?;
-        let changed = sem.value != value;
-        sem.value = value;
-        sem.pid = pid;
-        self.operation_time = now;
-        Some(changed)
+        let mut applied = false;
+        let mut changed = false;
+        for adjustment in batch.0 {
+            let Some(sem) = self.semaphores.get_mut(usize::from(adjustment.semaphore)) else {
+                continue;
+            };
+            let Some(value) = adjustment.apply(identity, sem.snapshot()) else {
+                continue;
+            };
+            applied = true;
+            changed |= sem.value != value;
+            sem.value = value;
+            sem.pid = pid;
+        }
+        if applied {
+            self.operation_time = now;
+        }
+        applied.then_some(changed)
     }
     pub fn wait_ready(&self, blocked: SemBlock) -> Result<bool, SemSetError> {
         self.require_live()?;

@@ -39,8 +39,8 @@ struct SemSnapshot {
     pub generation: u64,
 }
 
-/// A deferred adjustment drained from a process or shared undo list.
-pub struct SemUndoEntry {
+/// A deferred adjustment in a process or shared undo list.
+struct SemUndoEntry {
     array: SemArrayId,
     semaphore: u16,
     generation: u64,
@@ -48,14 +48,8 @@ pub struct SemUndoEntry {
 }
 
 impl SemUndoEntry {
-    /// Linux identifier of the array to look up.
-    pub const fn semid(&self) -> i32 {
+    const fn semid(&self) -> i32 {
         self.array.id
-    }
-
-    /// Semaphore within that array.
-    pub const fn semaphore(&self) -> u16 {
-        self.semaphore
     }
 
     /// Return the clamped undo value if the adjustment is nonzero and still
@@ -64,6 +58,29 @@ impl SemUndoEntry {
     fn apply(&self, array: SemArrayId, semaphore: SemSnapshot) -> Option<u16> {
         (self.adjustment != 0 && self.array == array && self.generation == semaphore.generation)
             .then(|| (i32::from(semaphore.value) + self.adjustment).clamp(0, SEMVMX) as u16)
+    }
+}
+
+/// Owned exit adjustments, already ordered by semaphore set.
+pub struct SemUndoBatches(Vec<SemUndoEntry>);
+
+impl SemUndoBatches {
+    /// Iterates one complete adjustment batch per semaphore identifier.
+    pub fn iter(&self) -> impl Iterator<Item = SemUndoBatch<'_>> {
+        self.0
+            .chunk_by(|left, right| left.semid() == right.semid())
+            .map(SemUndoBatch)
+    }
+}
+
+/// All recorded exit adjustments for one semaphore identifier.
+#[derive(Clone, Copy)]
+pub struct SemUndoBatch<'a>(&'a [SemUndoEntry]);
+
+impl SemUndoBatch<'_> {
+    /// Published Linux identifier of the set to look up.
+    pub fn semid(self) -> i32 {
+        self.0[0].semid()
     }
 }
 
@@ -85,8 +102,8 @@ impl SemUndo {
     }
 
     /// Drain the list for application by its final owner, without allocating.
-    pub fn take_entries(&mut self) -> alloc::vec::IntoIter<SemUndoEntry> {
-        core::mem::take(&mut self.entries).into_iter()
+    pub fn take_batches(&mut self) -> SemUndoBatches {
+        SemUndoBatches(core::mem::take(&mut self.entries))
     }
 
     fn locate(&self, array: SemArrayId, semaphore: u16) -> Result<usize, usize> {

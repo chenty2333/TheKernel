@@ -53,12 +53,12 @@ fn repeated_operations_read_staged_values_and_publish_one_final_undo() {
         Ok(SemOpOutcome::Committed)
     );
     assert_eq!(sems.values().unwrap(), [3, 0]);
-    let mut entries = undo.take_entries();
-    let entry = entries.next().unwrap();
-    assert_eq!(entry.semaphore(), 0);
-    assert_eq!(sems.apply_undo(entry, 8, 3), Some(true));
-    assert_eq!(sems.cell(0).unwrap().value, 4);
-    assert!(entries.next().is_none());
+    let drained = undo.take_batches();
+    let mut batches = drained.iter();
+    assert_eq!(sems.apply_undo(batches.next().unwrap(), 8, 3), Some(true));
+    assert_eq!(sems.values().unwrap(), [4, 0]);
+    assert_eq!(sems.cell(1).unwrap().pid, 7);
+    assert!(batches.next().is_none());
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn blocked_duplicate_does_not_mutate_and_waits_on_the_original_value() {
     assert!(blocked.may_retry(2));
     assert_eq!(sems.values().unwrap(), [1, 0, SEMVMX as u16]);
     assert_eq!(sems.snapshot().operation_time, 0);
-    assert!(undo.take_entries().next().is_none());
+    assert!(undo.take_batches().iter().next().is_none());
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn stale_setval_generation_does_not_reject_new_undo_at_the_old_limit() {
     );
     assert_eq!(sems.cell(0).unwrap().value, 2);
     assert_eq!(
-        sems.apply_undo(undo.take_entries().next().unwrap(), 8, 4),
+        sems.apply_undo(undo.take_batches().iter().next().unwrap(), 8, 4),
         Some(true)
     );
     assert_eq!(sems.cell(0).unwrap().value, 1);
@@ -149,13 +149,13 @@ fn stale_setval_generation_does_not_reject_new_undo_at_the_old_limit() {
     transact(&mut sems, &[op(0, 1, SEM_UNDO)], Some(&mut undo)).unwrap();
     let mut replacement = cells([2]);
     assert_eq!(
-        replacement.apply_undo(undo.take_entries().next().unwrap(), 8, 4),
+        replacement.apply_undo(undo.take_batches().iter().next().unwrap(), 8, 4),
         None
     );
     transact(&mut sems, &[op(0, 1, SEM_UNDO)], Some(&mut undo)).unwrap();
     sems.set_value(0, 3, 8, 4).unwrap();
     assert_eq!(
-        sems.apply_undo(undo.take_entries().next().unwrap(), 8, 5),
+        sems.apply_undo(undo.take_batches().iter().next().unwrap(), 8, 5),
         None
     );
 }
@@ -173,7 +173,7 @@ fn a_live_undo_adjustment_still_applies_when_clamped_to_the_current_value() {
         Ok(SemOpOutcome::Committed)
     );
     assert_eq!(
-        sems.apply_undo(undo.take_entries().next().unwrap(), 8, 3),
+        sems.apply_undo(undo.take_batches().iter().next().unwrap(), 8, 3),
         Some(false)
     );
     assert_eq!(sems.cell(0).unwrap().value, 0);
@@ -194,7 +194,7 @@ fn value_overflow_and_invalid_index_leave_earlier_effects_unpublished() {
         Err(SemOpError::OutOfRange)
     );
     assert_eq!(sems.values().unwrap(), [0, SEMVMX as u16]);
-    assert!(undo.take_entries().next().is_none());
+    assert!(undo.take_batches().iter().next().is_none());
     assert_eq!(
         transact(&mut sems, &[op(0, -1, 0), op(2, 1, 0)], None),
         Err(SemOpError::InvalidIndex)

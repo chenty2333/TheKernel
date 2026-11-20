@@ -1250,18 +1250,21 @@ impl CloneArgs {
         if flags.contains(CloneFlags::THREAD) {
             thr.inherit_namespace_proxy_from(calling_thread);
         }
-        if !flags.contains(CloneFlags::NEWIPC) {
-            let child_sem_undo = if flags.contains(CloneFlags::SYSVSEM) {
-                calling_thread.sem_undo()
+        let child_sem_undo = if !flags.contains(CloneFlags::NEWIPC) {
+            Some(if flags.contains(CloneFlags::SYSVSEM) {
+                calling_thread
+                    .sem_undo()
+                    .expect("forking task owns its SEM_UNDO list")
             } else {
                 // fork/clone starts with no SEM_UNDO adjustments.  Only
                 // CLONE_SYSVSEM shares an existing adjustment list; unshare
                 // applies the caller's list and detaches from it, so the
                 // unsharing caller also starts empty (`exit_sem()`).
                 SemUndoState::try_new(calling_thread.ipc_ns())?
-            };
-            thr.replace_sem_undo(child_sem_undo);
-        }
+            })
+        } else {
+            None
+        };
         // Apply this while the child endpoint is still unpublished, so failed
         // clone admissions cannot expose partially initialized signal state.
         thr.apply_fork_signal_execution_state(signal_execution_state, signal_altstack);
@@ -1608,8 +1611,11 @@ impl CloneArgs {
             new_proc_data.begin_vfork(calling_tid);
         }
 
-        // All remaining clone publication is allocation-free and infallible;
-        // only now may the child retain its registered CET owner.
+        // Only after the last fallible clone admission can the child own its
+        // SEM_UNDO attachment and registered CET state. The calling task
+        // still owns the shared list, if any.
+        let retired_child_sem_undo =
+            child_sem_undo.map(|state| task.as_thread().replace_sem_undo_deferred(state));
         #[cfg(target_arch = "x86_64")]
         if let Some(stack) = pending_cet_stack.as_mut() {
             stack.commit();
@@ -1650,6 +1656,9 @@ impl CloneArgs {
         // can include it. Do not hold the publication gate across later user
         // copies, scheduler handoff, or vfork waiting.
         drop(_fs_context_publication);
+        if let Some(owner) = retired_child_sem_undo {
+            owner.retire(new_proc_data.proc.pid());
+        }
         if let Some(pid_reservation) = pid_reservation {
             pid_reservation.commit();
         }

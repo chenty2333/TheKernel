@@ -356,7 +356,7 @@ pub struct Thread {
     /// SEM_UNDO follows the task's IPC namespace attachment.  It is not a
     /// ProcessData field: setns/unshare may retarget one task while siblings
     /// continue to operate on their original IPC manager.
-    sem_undo: SpinNoIrq<Arc<super::process::SemUndoState>>,
+    sem_undo: SpinNoIrq<Option<super::process::SemUndoTaskOwner>>,
 
     /// The task's single atomically published immutable security identity.
     ///
@@ -1109,7 +1109,7 @@ impl Thread {
             signal,
             proc_data,
             namespaces: SpinNoIrq::new(super::process::InstalledNamespaces::new(namespaces)),
-            sem_undo: SpinNoIrq::new(sem_undo),
+            sem_undo: SpinNoIrq::new(Some(sem_undo.attach_task())),
             credential,
             fs_context: SpinNoIrq::new(Some(fs_context)),
             fd_table: SpinNoIrq::new(Some(fd_table)),
@@ -1276,13 +1276,16 @@ impl Thread {
         drop(old);
     }
 
-    pub(crate) fn sem_undo(&self) -> Arc<super::process::SemUndoState> {
-        self.sem_undo.lock().clone()
+    pub(crate) fn sem_undo(&self) -> Option<Arc<super::process::SemUndoState>> {
+        self.sem_undo
+            .lock()
+            .as_ref()
+            .map(|owner| owner.state().clone())
     }
 
     pub(crate) fn replace_sem_undo(&self, replacement: Arc<super::process::SemUndoState>) {
         let old = self.replace_sem_undo_deferred(replacement);
-        Self::retire_sem_undo(old, self.proc_data.proc.pid());
+        old.retire(self.proc_data.proc.pid());
     }
 
     /// Exchanges the attachment while an external publication gate is held.
@@ -1290,21 +1293,12 @@ impl Thread {
     pub(crate) fn replace_sem_undo_deferred(
         &self,
         replacement: Arc<super::process::SemUndoState>,
-    ) -> Arc<super::process::SemUndoState> {
-        core::mem::replace(&mut *self.sem_undo.lock(), replacement)
-    }
-
-    /// `pid` is `task_tgid(current)` of the owner that is detaching, which
-    /// Linux publishes as the semaphore's new `sempid` for every adjustment it
-    /// applies (`ipc/sem.c:2430-2438`).
-    pub(crate) fn retire_sem_undo(old: Arc<super::process::SemUndoState>, pid: Pid) {
-        // Leaving an IPC namespace must not silently lose a private SEM_UNDO
-        // adjustment. Shared CLONE_SYSVSEM state remains live until its last
-        // thread owner exits or changes namespace.
-        if Arc::strong_count(&old) == 1 {
-            old.apply_on_final_exit(pid);
-        }
-        drop(old);
+    ) -> super::process::SemUndoTaskOwner {
+        let owner = replacement.attach_task();
+        self.sem_undo
+            .lock()
+            .replace(owner)
+            .expect("live task must own an undo list")
     }
 
     /// Atomically replace a task's IPC proxy attachment and its matching
@@ -1318,11 +1312,11 @@ impl Thread {
         let (old_proxy, old) = {
             let _publication = super::fs_context_publication();
             let old_proxy = prepared.commit_under_publication(self);
-            let old_sem_undo = core::mem::replace(&mut *self.sem_undo.lock(), replacement);
+            let old_sem_undo = self.replace_sem_undo_deferred(replacement);
             (old_proxy, old_sem_undo)
         };
         drop(old_proxy);
-        Self::retire_sem_undo(old, self.proc_data.proc.pid());
+        old.retire(self.proc_data.proc.pid());
     }
 
     /// Publishes a prepared pidfd-setns namespace aggregate and every
@@ -1340,20 +1334,20 @@ impl Thread {
             let old_proxy = prepared.commit_under_publication(self);
             let old_fs = replacement_fs.map(|replacement| self.replace_fs_context(replacement));
             let old_sem_undo = replacement_sem_undo
-                .map(|replacement| core::mem::replace(&mut *self.sem_undo.lock(), replacement));
+                .map(|replacement| self.replace_sem_undo_deferred(replacement));
             (old_proxy, old_fs, old_sem_undo)
         };
         drop(old_proxy);
         drop(old_fs);
         if let Some(old_sem_undo) = old_sem_undo {
-            Self::retire_sem_undo(old_sem_undo, self.proc_data.proc.pid());
+            old_sem_undo.retire(self.proc_data.proc.pid());
         }
     }
 
     pub(crate) fn apply_sem_undo_on_exit(&self) {
-        let state = self.sem_undo();
-        if Arc::strong_count(&state) == 2 {
-            state.apply_on_final_exit(self.proc_data.proc.pid());
+        let owner = self.sem_undo.lock().take();
+        if let Some(owner) = owner {
+            owner.retire(self.proc_data.proc.pid());
         }
     }
 

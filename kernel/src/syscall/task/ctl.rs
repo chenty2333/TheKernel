@@ -688,7 +688,7 @@ pub fn sys_kcmp<M: UserMemory + ?Sized>(
             validate_kcmp_fd_image(&image2, proc2.exec_in_progress(), |image| {
                 proc2.image_matches(image)
             })?;
-            kcmp_ptr(KCMP_SYSVSEM, &undo1, &undo2)
+            kcmp_optional_ptr(KCMP_SYSVSEM, &undo1, &undo2)
         }
         KCMP_EPOLL_TFD => {
             let slot = (idx2 as *const KcmpEpollSlot)
@@ -968,8 +968,8 @@ pub fn sys_unshare(flags: usize) -> AxResult<isize> {
                 // (`ipc/sem.c:2333-2345`), and leaves the caller with no list
                 // at all, so the next `semop()` starts an empty one.  Cloning
                 // the adjustments here would apply them twice: once when
-                // `retire_sem_undo()` sees the retired state drop to its last
-                // reference, and again when the clone reaches final exit.
+                // the last task attachment retires, and again when a task
+                // using the new list exits.
                 Some(crate::task::SemUndoState::try_new(thread.ipc_ns())?)
             } else {
                 None

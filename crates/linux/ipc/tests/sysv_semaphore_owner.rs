@@ -47,7 +47,7 @@ fn owner_commits_values_pids_undo_and_time_together() {
     assert_eq!(set.snapshot(), before);
     assert_eq!(set.cell(0).unwrap().value, 4);
     assert_eq!(set.cell(0).unwrap().pid, 2);
-    assert!(undo.take_entries().next().is_none());
+    assert!(undo.take_batches().iter().next().is_none());
     assert_eq!(
         set.try_ops(
             &[op(0, -2, SEM_UNDO), op(1, -2, 0)],
@@ -62,11 +62,42 @@ fn owner_commits_values_pids_undo_and_time_together() {
     assert_eq!(set.cell(0).unwrap().pid, 7);
     assert_eq!(set.snapshot().operation_time, 200);
     assert_eq!(set.snapshot().change_time, 101);
-    let entry = undo.take_entries().next().unwrap();
-    assert_eq!(set.apply_undo(entry, 9, 300), Some(true));
+    let drained = undo.take_batches();
+    assert_eq!(set.apply_undo(drained.iter().next().unwrap(), 9, 300), Some(true));
     assert_eq!(set.cell(0).unwrap().value, 4);
     assert_eq!(set.cell(0).unwrap().pid, 9);
     assert_eq!(set.snapshot().operation_time, 300);
+}
+
+#[test]
+fn exit_undo_commits_one_batch_per_identifier() {
+    let mut one = set(IpcId::from_parts(2, 3), &[8, 9]);
+    let mut two = set(IpcId::from_parts(8, 3), &[10]);
+    let mut undo = SemUndo::new();
+    one.try_ops(
+        &[op(1, -2, SEM_UNDO), op(0, -1, SEM_UNDO)],
+        7,
+        200,
+        Some(&mut undo),
+    )
+    .unwrap();
+    two.try_ops(&[op(0, -4, SEM_UNDO)], 7, 201, Some(&mut undo))
+        .unwrap();
+    let drained = undo.take_batches();
+    let mut batches = drained.iter();
+    let first = batches.next().unwrap();
+    assert_eq!(first.semid(), one.snapshot().id.raw());
+    assert_eq!(two.apply_undo(first, 9, 300), None);
+    assert_eq!(one.apply_undo(first, 9, 300), Some(true));
+    assert_eq!(one.values().unwrap(), [8, 9]);
+    assert_eq!(one.cell(0).unwrap().pid, 9);
+    assert_eq!(one.cell(1).unwrap().pid, 9);
+    assert_eq!(one.snapshot().operation_time, 300);
+    assert_eq!(one.snapshot().change_time, 101);
+    assert_eq!(two.values().unwrap(), [6]);
+    assert_eq!(two.apply_undo(batches.next().unwrap(), 9, 301), Some(true));
+    assert_eq!(two.values().unwrap(), [10]);
+    assert!(batches.next().is_none());
 }
 
 #[test]
@@ -111,10 +142,10 @@ fn setval_setall_and_reused_identifier_retire_prior_undo_authority() {
     )
     .unwrap();
     old.set_value(0, 20, 8, 201).unwrap();
-    let mut entries = undo.take_entries();
-    assert_eq!(old.apply_undo(entries.next().unwrap(), 5, 300), None);
-    assert_eq!(old.apply_undo(entries.next().unwrap(), 5, 300), Some(true));
+    let drained = undo.take_batches();
+    assert_eq!(old.apply_undo(drained.iter().next().unwrap(), 5, 300), Some(true));
     assert_eq!(old.cell(0).unwrap().value, 20);
+    assert_eq!(old.cell(0).unwrap().pid, 8);
     assert_eq!(old.cell(1).unwrap().value, 10);
     old.try_ops(
         &[op(0, -1, SEM_UNDO), op(1, -1, SEM_UNDO)],
@@ -124,16 +155,14 @@ fn setval_setall_and_reused_identifier_retire_prior_undo_authority() {
     )
     .unwrap();
     old.set_values(&[6, 7], 8, 302).unwrap();
-    assert!(
-        undo.take_entries()
-            .all(|entry| old.apply_undo(entry, 5, 303).is_none())
-    );
+    let drained = undo.take_batches();
+    assert_eq!(old.apply_undo(drained.iter().next().unwrap(), 5, 303), None);
     old.try_ops(&[op(0, -1, SEM_UNDO)], 4, 304, Some(&mut undo))
         .unwrap();
     let mut replacement = set(id, &[9, 9]);
     assert_ne!(old.identity(), replacement.identity());
     assert_eq!(
-        replacement.apply_undo(undo.take_entries().next().unwrap(), 5, 305),
+        replacement.apply_undo(undo.take_batches().iter().next().unwrap(), 5, 305),
         None
     );
     assert_eq!(replacement.cell(0).unwrap().value, 9);

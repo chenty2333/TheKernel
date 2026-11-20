@@ -384,9 +384,8 @@ impl SemManager {
     }
 }
 
-/// Applies a final `sem_undo` list without sleeping. Removed arrays and stale
-/// semaphore indexes are ignored exactly as Linux ignores undo entries whose
-/// target disappeared before the owner exited.
+/// Applies a final `sem_undo` list with a separate commit per semaphore set.
+/// A removed or reused set and stale semaphore epochs cannot receive undo.
 ///
 /// `pid` is the detaching task's `task_tgid()`.  Linux `exit_sem()` writes it
 /// into `sempid` for every semaphore it adjusts (`ipc/sem.c:2430-2433`), caps
@@ -395,24 +394,21 @@ impl SemManager {
 /// `sem_ctime` - because an undo is an operation, not a `semctl()` change
 /// (`ipc/sem.c:997-1011`, `:2436-2438`).
 pub(crate) fn apply_sem_undo(manager: &Mutex<SemManager>, undo: &mut SemUndo, pid: Pid) {
-    let mut wake = Vec::new();
-    let state = manager.lock();
-    for adjustment in undo.take_entries() {
-        let Some(array) = state.get_array_by_index(ipcid_to_idx(adjustment.semid())) else {
+    for batch in undo.take_batches().iter() {
+        let array = manager.lock().get_array_by_semid(batch.semid());
+        let Some(array) = array else {
             continue;
         };
-        let mut array = array.lock();
-        if array
-            .state
-            .apply_undo(adjustment, pid as __kernel_pid_t, ipc_time_secs())
-            == Some(true)
-        {
-            wake.push(array.waiters.clone());
+        let wake = {
+            let mut array = array.lock();
+            let changed = array
+                .state
+                .apply_undo(batch, pid as __kernel_pid_t, ipc_time_secs());
+            (changed == Some(true)).then(|| array.waiters.clone())
+        };
+        if let Some(waiters) = wake {
+            notify_sem_waiters(waiters);
         }
-    }
-    drop(state);
-    for waiters in wake {
-        notify_sem_waiters(waiters);
     }
 }
 
@@ -1157,7 +1153,7 @@ pub fn sys_semtimedop<M: UserMemory + ?Sized>(
     let context = IpcAccessContext::for_ipc_namespace(current.as_thread().current_cred(), &ipc_ns);
     let current_pid = proc_data.proc.pid() as __kernel_pid_t;
     let needs_write = ops.iter().any(|op| op.sem_op != 0);
-    let sem_undo = current.as_thread().sem_undo();
+    let sem_undo = current.as_thread().sem_undo().ok_or(AxError::BadState)?;
 
     let array = {
         let manager = ipc_ns.sem_manager().lock();
@@ -1311,6 +1307,44 @@ mod setall_snapshot_tests {
             attempt_semops(array, ops, 7, Some(undo)),
             Ok(SemOpOutcome::Committed)
         );
+    }
+
+    #[test]
+    fn final_task_owner_applies_undo_despite_retained_inspection_refs() {
+        use crate::task::SemUndoState;
+
+        let _context = crate::test_support::scheduler_test_context();
+        let ns = super::super::IpcNamespace::try_new(UserNamespace::try_new_root().unwrap()).unwrap();
+        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 2, 0o600, 0, 0).unwrap()));
+        insert_test_array(&mut ns.sem_manager().lock(), 1, 1, array.clone());
+        array.lock().reset_values(&[8, 9], 0).unwrap();
+        let parent = SemUndoState::try_new(ns.clone()).unwrap().attach_task();
+        let inspection = parent.state().clone();
+        commit_ops(
+            &mut array.lock(),
+            &[op(1, -2, SEM_UNDO), op(0, -1, SEM_UNDO)],
+            inspection.undo().lock().as_mut().unwrap(),
+        );
+
+        // Ordinary fork does not copy the adjustments.
+        let ordinary_child = SemUndoState::try_new(ns.clone()).unwrap().attach_task();
+        ordinary_child.retire(10);
+        assert_eq!(array.lock().state.values().unwrap(), [7, 7]);
+
+        // CLONE_SYSVSEM aliases the same owner. Unsharing the parent leaves
+        // the adjustments pending for the shared child, not the new list.
+        let shared_child = inspection.attach_task();
+        let unshared_parent = SemUndoState::try_new(ns).unwrap().attach_task();
+        parent.retire(20);
+        unshared_parent.retire(21);
+        assert_eq!(array.lock().state.values().unwrap(), [7, 7]);
+
+        shared_child.retire(30);
+        let state = array.lock();
+        assert_eq!(state.state.values().unwrap(), [8, 9]);
+        assert_eq!(state.state.cell(0).unwrap().pid, 30);
+        assert_eq!(state.state.cell(1).unwrap().pid, 30);
+        assert!(inspection.undo().lock().is_none());
     }
 
     #[test]
