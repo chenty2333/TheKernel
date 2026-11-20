@@ -434,7 +434,11 @@ sleep() { echo wait; }
 
     def test_desktop_seeds_standard_user_directories_without_replacing_user_choices(self) -> None:
         session = self.read("overlay/common/usr/local/bin/graphics-session")
-        setup = session[session.index("    config_dir="):session.index("    pulseaudio --start")]
+        start = session.index("    config_dir=")
+        # End at the user-directory guard, rather than including unrelated
+        # audio setup whose own conditional does not belong in this fixture.
+        end = session.index("\n    fi\n", start) + len("\n    fi\n")
+        setup = session[start:end]
         template = GRAPHICS / "overlay/q35-software-desktop/etc/xdg/user-dirs.dirs"
         setup = setup.replace("/etc/xdg/user-dirs.dirs", shlex.quote(str(template)))
         with test_tmpdir() as directory:

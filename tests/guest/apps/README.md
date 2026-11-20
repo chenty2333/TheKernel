@@ -94,7 +94,40 @@ configuration from the ABI oracle's version alone. Supply a compatible
 fallback, rootful override, alternative storage driver or skipped check earns
 a pass.
 
-## Separate Weston + MiniBrowser smoke
+## Separate paired Weston + MiniBrowser smoke
+
+Prepare a private copy of a `q35-software-desktop` image containing real
+Weston and WebKitGTK 4.1 MiniBrowser, not the shell rootfs above:
+
+```sh
+state=${THEKERNEL_STATE_DIR:-"$HOME/.cache/thekernel-targets"}
+export THEKERNEL_STATE_DIR="$state"
+desktop="$state/desktop-browser"
+tools/build/prepare-desktop-browser-rootfs.py \
+    --source "$desktop_source_image" --output "$desktop/rootfs.ext4"
+./tools/thekernel.py test --suite graphics --flavor q35-software-desktop \
+    --graphics-profile headless --accel kvm --smp 4 --memory 4G --timeout 600 \
+    --rootfs "$desktop/rootfs.ext4" --linux-kernel "$linux_bzimage" \
+    --screenshot "$desktop/browser.ppm" --workdir "$desktop/runs"
+```
+
+Preparation requires reflink-capable storage and a new output path. The source
+image is not written. The two runs use separate writable copies of the same
+prepared image, real Q35 VirtIO scanout, Weston DRM with seatd and Pixman, and
+the desktop's sandbox-enabled Wayland launcher. The private rootfs supplies
+the browser's disposable home; no persistent home disk or audio device is
+required. The Linux kernel must support DRM/VirtIO, namespaces and the browser
+sandbox facilities.
+
+Each guest must execute the loopback page's layout and JavaScript proof, then
+show the resulting page color in an 800×600 QMP screendump from the live
+browser. `browser.ppm` and `browser-linux.ppm` are the two independently
+checked scanouts. The host intentionally stops each disposable guest after the
+pixel check, so this does not establish clean guest shutdown. When permitted,
+`--accel tcg --run-cpus 1` is a correctness diagnostic, not KVM acceptance or
+a performance measurement.
+
+### Manual single-desktop smoke
 
 Use a prepared `q35-software-desktop` rootfs, not the shell rootfs above. New desktop images install the script as
 `/usr/local/bin/thekernel-minibrowser-smoke.py`. For an older rootfs, copy it to a dedicated image under the normal cache
@@ -114,8 +147,17 @@ In its Weston terminal, as the unprivileged desktop user:
 /usr/bin/python3 -IB /usr/local/bin/thekernel-minibrowser-smoke.py
 ```
 
-Success is `THEKERNEL_MINIBROWSER_SMOKE_OK`: the production Wayland launcher
-kept the WebKit sandbox enabled, fetched the guest-local HTTP page and
-returned a JavaScript proof after layout and animation callbacks. This is
-not a screenshot/pixel oracle or a two-kernel result. Shut down from the
+Success is `THEKERNEL_MINIBROWSER_SMOKE_OK`: the sandbox-enabled production
+Wayland launcher fetched the guest-local HTTP page and returned a JavaScript
+proof after layout and animation callbacks. The manual mode is not a
+screenshot/pixel oracle or a two-kernel result. Shut down from the
 Weston panel and remove the disposable home image after the VM has exited.
+
+## Optional performance lanes
+
+`bench --suite apps` and the `app-sqlite`, `app-postgresql`, `app-nginx`,
+`app-c-build` selectors use these same real tools through the separately
+staged `benchmark.py`. They do not run acceptance `workload.sh` as a timer and
+do not extend legacy benchmark `all`. See `docs/benchmarks.md` for timed
+regions, input scaling and validation. Prepare a new image or disposable
+copy; never update an image while acceptance or benchmarks are using it.

@@ -959,6 +959,7 @@ class SystemTestGateTests(unittest.TestCase):
             "headless-abi-smoke",
             "n305-iris-smoke",
             "q35-graphics-seatd",
+            "q35-software-desktop",
             "q35-graphics-logind",
         ))
         args = thekernel.build_parser().parse_args([

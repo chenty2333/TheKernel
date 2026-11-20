@@ -14,6 +14,8 @@ import time
 
 LAUNCHER = "/usr/local/bin/thekernel-desktop-app"
 BROWSER = "/usr/bin/MiniBrowser"
+FRAME = "THEKERNEL_MINIBROWSER_FRAME_READY wayland=weston http=localhost javascript=140"
+PHASES = ("script", "animation", "layout", "layout-mismatch")
 PAGE = b"""<!doctype html>
 <meta charset="utf-8">
 <title>TheKernel MiniBrowser smoke</title>
@@ -21,14 +23,24 @@ PAGE = b"""<!doctype html>
 <div id="box"></div>
 <p id="result">Waiting for JavaScript</p>
 <script>
+const report = phase => { fetch("/phase/" + phase, {cache: "no-store"}).catch(() => {}); };
+report("script");
 requestAnimationFrame(() => requestAnimationFrame(async () => {
+    report("animation");
     const box = document.getElementById("box");
     if (box.offsetWidth !== 120 || box.offsetHeight !== 80 ||
-        getComputedStyle(box).backgroundColor !== "rgb(35, 135, 85)") return;
+        getComputedStyle(box).backgroundColor !== "rgb(35, 135, 85)") {
+        report("layout-mismatch");
+        return;
+    }
+    report("layout");
     let sum = 0;
     for (let i = 1; i <= 7; ++i) sum += i * i;
     const response = await fetch("/proof/" + sum, {cache: "no-store"});
-    if (response.status === 204) document.getElementById("result").textContent = "Verified: " + sum;
+    if (response.status === 204) {
+        document.documentElement.style.backgroundColor = "rgb(20, 173, 105)";
+        document.getElementById("result").textContent = "Verified: " + sum;
+    }
 }));
 </script>
 """
@@ -47,6 +59,10 @@ class Request(BaseHTTPRequestHandler):
         elif self.path == "/proof/140" and self.server.page_requested:
             self.server.proved = True
             self.send_response(204)
+        elif (self.server.page_requested and self.path.startswith("/phase/")
+              and self.path.removeprefix("/phase/") in PHASES):
+            self.server.phases.add(self.path.removeprefix("/phase/"))
+            self.send_response(204)
         else:
             self.send_response(404)
         self.send_header("Cache-Control", "no-store")
@@ -64,7 +80,11 @@ class Fixture(HTTPServer):
         super().__init__(("127.0.0.1", 0), Request)
         self.page_requested = False
         self.proved = False
+        self.phases = set()
         self.timeout = 0.25
+
+    def diagnosis(self):
+        return f"page={self.page_requested} phases={','.join(sorted(self.phases)) or 'none'}"
 
 
 def stop_browser(browser):
@@ -81,11 +101,14 @@ def stop_browser(browser):
     browser.wait(timeout=5)
 
 
-def launcher_exited(browser):
-    return os.waitid(os.P_PID, browser.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+def launcher_exit(browser):
+    status = os.waitid(os.P_PID, browser.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if status is None:
+        return None
+    return f"code={status.si_code} status={status.si_status}"
 
 
-def smoke():
+def smoke(hold_frame=False):
     uid = pwd.getpwnam("weston").pw_uid
     if not uid or os.getuid() != uid or os.geteuid() != uid:
         raise RuntimeError("run from the unprivileged weston user's desktop")
@@ -100,16 +123,32 @@ def smoke():
     environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
     with Fixture() as fixture:
         address = f"http://127.0.0.1:{fixture.server_port}/smoke"
-        browser = subprocess.Popen([LAUNCHER, "browser", address], env=environment,
+        geometry = ["--geometry=800x600"] if hold_frame else []
+        browser = subprocess.Popen([LAUNCHER, "browser", *geometry, address], env=environment,
                                    stdin=subprocess.DEVNULL, start_new_session=True)
         try:
             deadline = time.monotonic() + 60
             while not fixture.proved and time.monotonic() < deadline:
-                if launcher_exited(browser):
-                    raise RuntimeError("desktop launcher exited before proof")
+                if (exit_status := launcher_exit(browser)) is not None:
+                    raise RuntimeError(
+                        f"desktop launcher exited before proof ({exit_status} {fixture.diagnosis()})"
+                    )
                 fixture.handle_request()
-            if not fixture.proved or launcher_exited(browser):
-                raise RuntimeError(f"no live MiniBrowser JavaScript proof (page={fixture.page_requested})")
+            exit_status = launcher_exit(browser)
+            if not fixture.proved or exit_status is not None:
+                raise RuntimeError(
+                    f"no live MiniBrowser JavaScript proof ({fixture.diagnosis()} exit={exit_status})"
+                )
+            if hold_frame:
+                # Wayland presentation can lag the proof request. The host
+                # checks scanout before it stops either disposable guest.
+                print(FRAME, flush=True)
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline:
+                    if (exit_status := launcher_exit(browser)) is not None:
+                        raise RuntimeError(f"browser exited before frame capture ({exit_status})")
+                    fixture.handle_request()
+                raise RuntimeError("live browser frame capture deadline expired")
         finally:
             stop_browser(browser)
 
@@ -118,7 +157,9 @@ def smoke():
 
 if __name__ == "__main__":
     try:
-        smoke()
+        if sys.argv[1:] not in ([], ["--hold-frame"]):
+            raise RuntimeError("usage: minibrowser-smoke.py [--hold-frame]")
+        smoke(hold_frame=bool(sys.argv[1:]))
     except (KeyError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"THEKERNEL_MINIBROWSER_SMOKE_FAIL {error}", file=sys.stderr)
         sys.exit(1)

@@ -108,7 +108,9 @@ building the rootfs outside the container needs a static C library (Fedora:
 
 The guest suite must produce complete KTAP output with no failures or skips
 and shut down cleanly. The ABI suite runs every registered contract on both
-TheKernel and Linux 7.2.3 and compares the results; setting
+TheKernel and Linux 7.2.3 and compares the results. The full x86-64 ABI lane
+needs a KVM host that exposes CET user shadow stacks to the guests; a generic
+KVM runner without that feature cannot produce a full pass. Setting
 `THEKERNEL_ABI_PROGRAMS` narrows a direct run, which is then reported as
 `PARTIAL`. See [application workloads](tests/guest/apps/README.md) for the
 paired `apps` suite, which needs a prepared image with real application

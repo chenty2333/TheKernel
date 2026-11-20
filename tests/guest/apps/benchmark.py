@@ -8,6 +8,7 @@ remain in their timed work. No service-wide CPU accounting is inferred.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import ctypes
 import http.client
 import json
@@ -21,6 +22,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 SELECTIONS = {
@@ -34,10 +36,33 @@ PGBIN = Path("/opt/thekernel-app-assets/postgresql/bin")
 HTTP_BODY = bytes((index * 37 + 11) % 251 for index in range(4096))
 
 
-def run_command(command, directory: Path, log: str, *, env=None, timeout=600):
+def signal_owned_group(process, sig):
+    # Only Popen(start_new_session=True) handles belong here. Signal the group
+    # even if its leader exited: make/nginx descendants may still be running.
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+@contextmanager
+def owned_process(command, directory: Path, log: str, *, env=None):
     with (directory / log).open("wb") as output:
-        return subprocess.run(command, cwd=directory, env=env, stdout=output,
-                              stderr=subprocess.STDOUT, timeout=timeout, check=True)
+        process = subprocess.Popen(command, cwd=directory, env=env, stdout=output,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            yield process
+        finally:
+            signal_owned_group(process, signal.SIGKILL)
+            process.wait()
+
+
+def run_command(command, directory: Path, log: str, *, env=None, timeout=600):
+    with owned_process(command, directory, log, env=env) as process:
+        status = process.wait(timeout=timeout)
+        if status:
+            raise subprocess.CalledProcessError(status, command)
+        return subprocess.CompletedProcess(command, status)
 
 
 def output(command, directory: Path, *, env=None) -> str:
@@ -76,7 +101,7 @@ def require_ext4(directory: Path):
 def require_tools(names):
     needed = {
         "sqlite_speedtest1": ["/usr/bin/speedtest1", "/usr/bin/sqlite3"],
-        "postgresql_pgbench": [str(PGBIN / name) for name in ("initdb", "postgres", "pg_ctl", "pgbench", "psql")],
+        "postgresql_pgbench": [str(PGBIN / name) for name in ("initdb", "postgres", "pgbench", "psql")],
         "nginx_http": ["/usr/sbin/nginx"],
         "c_multifile_build": ["/usr/bin/gcc", "/usr/bin/make"],
     }
@@ -155,36 +180,57 @@ def postgres_work(directory: Path, iterations: int, workers: int):
         return ["/bin/busybox", "setuidgid", "tkpostgres", str(PGBIN / name), *map(str, args)]
     run_command(pg("initdb", "-D", directory / "data", "--locale=C", "--encoding=UTF8",
                    "--username=tkpostgres", "--auth-local=peer", "--auth-host=reject"), directory, "initdb.log", env=env)
-    try:
-        options = f"-k {socket} -p 55432 -c listen_addresses='' -c fsync=on -c synchronous_commit=on"
-        run_command(pg("pg_ctl", "-D", directory / "data", "-l", directory / "postgres.log", "-p", PGBIN / "postgres",
-                       "-o", options, "-t", "60", "-w", "start"), directory, "startup.log", env=env)
-        run_command(pg("pgbench", "-i", "-s", "1", "postgres"), directory, "initialize.log", env=env)
-        # Only pgbench transaction execution is timed: neither initdb, server
-        # startup nor the scale-1 fixture generation can dominate this sample.
-        elapsed, _ = measured(lambda: run_command(
-            pg("pgbench", "-n", "-c", "2", "-j", "2", "-t", iterations, "--random-seed=42", "postgres"),
-            directory, "pgbench.log", env=env))
-        transactions = iterations * 2
-        tps = parse_pgbench_output((directory / "pgbench.log").read_text(), transactions)
-        query = """SELECT (SELECT count(*) FROM pgbench_accounts),
-            (SELECT count(*) FROM pgbench_history),
-            (SELECT coalesce(sum(abalance),0) FROM pgbench_accounts) = (SELECT coalesce(sum(delta),0) FROM pgbench_history),
-            (SELECT coalesce(sum(tbalance),0) FROM pgbench_tellers) = (SELECT coalesce(sum(delta),0) FROM pgbench_history),
-            (SELECT coalesce(sum(bbalance),0) FROM pgbench_branches) = (SELECT coalesce(sum(delta),0) FROM pgbench_history);"""
-        verified = output(pg("psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", query), directory, env=env)
-        if verified != f"100000|{transactions}|t|t|t":
-            raise ValueError("PostgreSQL transaction counts or committed balances disagree")
-        row = observation("postgresql_pgbench", iterations, elapsed, "transaction", transactions,
-                          "pgbench_transactions_with_connect",
-                          {"clients": 2, "jobs": 2, "transactions_per_client": iterations, "seed": 42,
-                           "scale": 1, "fsync": True, "synchronous_commit": True},
-                          {"transactions": transactions, "failed": 0, "accounts": 100000, "balanced": True},
-                          pgbench_tps_excluding_connect=tps)
-    finally:
-        if (directory / "data/postmaster.pid").exists():
-            run_command(pg("pg_ctl", "-D", directory / "data", "-m", "fast", "-t", "30", "-w", "stop"),
-                        directory, "shutdown.log", env=env, timeout=40)
+    command = pg("postgres", "-D", directory / "data", "-k", socket, "-p", "55432",
+                 "-c", "listen_addresses=", "-c", "fsync=on", "-c", "synchronous_commit=on")
+    with owned_process(command, directory, "postgres.log", env=env) as server:
+        try:
+            deadline = time.monotonic() + 60
+            while True:
+                if server.poll() is not None:
+                    raise ValueError("PostgreSQL exited before becoming ready")
+                try:
+                    ready = subprocess.run(pg("psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", "SELECT 1;"),
+                                           cwd=directory, env=env, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, timeout=2, check=True)
+                    if ready.stdout.strip() == b"1":
+                        break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    pass
+                if time.monotonic() >= deadline:
+                    raise ValueError("PostgreSQL did not become ready")
+                time.sleep(0.1)
+            run_command(pg("pgbench", "-i", "-s", "1", "postgres"), directory, "initialize.log", env=env)
+            # Only pgbench transaction execution is timed: neither initdb, server
+            # startup nor the scale-1 fixture generation can dominate this sample.
+            elapsed, _ = measured(lambda: run_command(
+                pg("pgbench", "-n", "-c", "2", "-j", "2", "-t", iterations, "--random-seed=42", "postgres"),
+                directory, "pgbench.log", env=env))
+            transactions = iterations * 2
+            tps = parse_pgbench_output((directory / "pgbench.log").read_text(), transactions)
+            query = """SELECT (SELECT count(*) FROM pgbench_accounts),
+                (SELECT count(*) FROM pgbench_history),
+                (SELECT coalesce(sum(abalance),0) FROM pgbench_accounts) = (SELECT coalesce(sum(delta),0) FROM pgbench_history),
+                (SELECT coalesce(sum(tbalance),0) FROM pgbench_tellers) = (SELECT coalesce(sum(delta),0) FROM pgbench_history),
+                (SELECT coalesce(sum(bbalance),0) FROM pgbench_branches) = (SELECT coalesce(sum(delta),0) FROM pgbench_history);"""
+            verified = output(pg("psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", query), directory, env=env)
+            if verified != f"100000|{transactions}|t|t|t":
+                raise ValueError("PostgreSQL transaction counts or committed balances disagree")
+            row = observation("postgresql_pgbench", iterations, elapsed, "transaction", transactions,
+                              "pgbench_transactions_with_connect",
+                              {"clients": 2, "jobs": 2, "transactions_per_client": iterations, "seed": 42,
+                               "scale": 1, "fsync": True, "synchronous_commit": True},
+                              {"transactions": transactions, "failed": 0, "accounts": 100000, "balanced": True},
+                              pgbench_tps_excluding_connect=tps)
+        finally:
+            # Fast shutdown via the owned foreground postmaster works before its
+            # pidfile exists, too. Its own shutdown reaps PostgreSQL worker sessions.
+            signal_owned_group(server, signal.SIGINT)
+            try:
+                status = server.wait(timeout=40)
+                if status and sys.exc_info()[0] is None:
+                    raise ValueError("PostgreSQL failed during fast shutdown")
+            except subprocess.TimeoutExpired as error:
+                raise ValueError("PostgreSQL fast shutdown timed out") from error
     return row
 
 
@@ -194,11 +240,16 @@ def http_connection(port=18080):
 
 def http_requests(connection, count: int):
     samples = []
+    retained_socket = connection.sock
     for _ in range(count):
         start = time.monotonic_ns()
         connection.request("GET", "/payload.bin")
+        if retained_socket is None:
+            retained_socket = connection.sock
         response = connection.getresponse()
         body = response.read()
+        if response.will_close or connection.sock is not retained_socket or connection.sock is None:
+            raise ValueError("nginx did not retain the persistent HTTP connection")
         if response.status != 200 or body != HTTP_BODY:
             raise ValueError("nginx response status or body mismatch")
         elapsed = time.monotonic_ns() - start
@@ -230,14 +281,14 @@ http {
     access_log off;
     sendfile on;
     keepalive_timeout 60;
+    keepalive_requests 8192;
     server { listen 127.0.0.1:18080; location / { root www; } }
 }
 """
     (directory / "nginx.conf").write_text(config)
     connections = []
-    with (directory / "nginx.log").open("wb") as log:
-        server = subprocess.Popen(["/usr/sbin/nginx", "-e", "stderr", "-p", str(directory) + "/",
-                                   "-c", str(directory / "nginx.conf")], stdout=log, stderr=subprocess.STDOUT)
+    with owned_process(["/usr/sbin/nginx", "-e", "stderr", "-p", str(directory) + "/",
+                        "-c", str(directory / "nginx.conf")], directory, "nginx.log") as server:
         try:
             for _ in range(100):
                 connection = http_connection()
@@ -250,18 +301,27 @@ http {
                     if server.poll() is not None:
                         raise ValueError("nginx exited before becoming ready")
                     time.sleep(0.1)
+                except BaseException:
+                    connection.close()
+                    raise
             if not connections:
                 raise ValueError("nginx did not become ready")
             second = http_connection()
-            http_requests(second, 1)
             connections.append(second)
-            # Warm connections and verified payload exist before timing.
-            def requests():
-                with ThreadPoolExecutor(max_workers=2) as pool:
+            http_requests(second, 1)
+            # Start both client threads outside timing, as well as warming
+            # connections. The barrier prevents one thread warming both slots.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ready = threading.Barrier(3)
+                warm = [pool.submit(ready.wait) for _ in connections]
+                ready.wait()
+                for future in warm:
+                    future.result()
+                def requests():
                     futures = [pool.submit(http_requests, connection, iterations // 2 + (index < iterations % 2))
                                for index, connection in enumerate(connections)]
                     return [sample for future in futures for sample in future.result()]
-            elapsed, samples = measured(requests)
+                elapsed, samples = measured(requests)
             if len(samples) != iterations or server.poll() is not None:
                 raise ValueError("HTTP workload did not finish on its live nginx server")
             samples.sort()
@@ -276,11 +336,11 @@ http {
             for connection in connections:
                 connection.close()
             if server.poll() is None:
-                server.send_signal(signal.SIGQUIT)
+                signal_owned_group(server, signal.SIGQUIT)
                 try:
                     status = server.wait(timeout=20)
                 except subprocess.TimeoutExpired:
-                    server.kill()
+                    signal_owned_group(server, signal.SIGKILL)
                     server.wait()
                     raise ValueError("nginx graceful shutdown timed out")
                 if status != 0:

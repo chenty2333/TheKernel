@@ -22,7 +22,7 @@ from tools.qemu_runner.abi_differential import (
     selected_programs as abi_selected_programs,
 )
 from tools.qemu_runner.kernel_benchmark import (
-    BenchmarkConfig, BenchmarkTarget, run_benchmark_experiment,
+    APPLICATION_SUITES, BenchmarkConfig, BenchmarkTarget, run_benchmark_experiment,
 )
 
 
@@ -289,20 +289,21 @@ def abi_summary(programs: tuple[str, ...], cases: tuple[str, ...], directory: Pa
 
 
 @contextmanager
-def paired_guest(args: argparse.Namespace, lane: str, requested_rootfs: str | None):
+def paired_guest(args: argparse.Namespace, lane: str, requested_rootfs: str | None,
+                 *, profile: str = "shell"):
     """Prepare the same drive-rootfs/q35 boot inputs for a comparison lane.
 
     Keep each lane's Linux ESP separate: an externally supplied oracle for
     applications must not replace the kernel used by ABI or benchmarks.
     The caller consumes the paths while the shared build lock is held.
     """
-    artifacts = product_build.artifacts_for(args, "shell")
+    artifacts = product_build.artifacts_for(args, profile)
     rootfs = Path(requested_rootfs).expanduser().resolve() if requested_rootfs else artifacts.rootfs
     if not args.no_build:
         if not requested_rootfs:
             product_build.build_rootfs(artifacts)
         product_build.build_kernel(artifacts, rootfs=rootfs, rootfs_transport="drive")
-    label = {"abi": "ABI differential", "apps": "application comparison",
+    label = {"abi": "ABI differential", "apps": "application comparison", "desktop-browser": "desktop browser comparison",
              "apps-tcg": "application TCG diagnostic", "benchmark": "comparison"}[lane]
     linux_kernel = Path(args.linux_kernel).expanduser().resolve() if args.linux_kernel else None
     if linux_kernel is None:
@@ -331,7 +332,8 @@ def paired_guest(args: argparse.Namespace, lane: str, requested_rootfs: str | No
             product_build.run_checked([
                 "bash", str(REPO_ROOT / "tools/build/build-x86-uefi-esp.sh"), "--mode", "linux",
                 "--kernel", str(linux_kernel), "--output", str(linux_esp),
-                "--grub-config", str(REPO_ROOT / "config/x86_64/grub-linux-shell.cfg"),
+                "--grub-config", str(REPO_ROOT / "config/x86_64" /
+                                     ("grub-linux.cfg" if profile == "system" else "grub-linux-shell.cfg")),
             ])
     with product_state.state_lock("build", shared=True, root=artifacts.root):
         product_state.validate_artifact_config(artifacts, rootfs, "drive")
@@ -393,6 +395,11 @@ def kernel_benchmark_cmd(args: argparse.Namespace) -> int:
         raise ProductError("benchmark comparisons require --accel kvm")
     if not 32 <= args.iterations <= 1_000_000 or args.trials < 1:
         raise ProductError("benchmark requires 32..1000000 iterations and positive trials")
+    if args.suite in APPLICATION_SUITES:
+        if not args.rootfs:
+            raise ProductError("application benchmarks require an explicitly prepared apps-dev --rootfs")
+        if args.iterations > 4096:
+            raise ProductError("application benchmarks require 32..4096 iterations")
     if bool(args.candidate_kernel) != bool(args.candidate_esp):
         raise ProductError("candidate comparison requires both --candidate-kernel and --candidate-esp")
     try:

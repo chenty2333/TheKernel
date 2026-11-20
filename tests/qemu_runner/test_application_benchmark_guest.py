@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import shutil
@@ -110,6 +112,35 @@ class ApplicationBenchmarkGuestTests(unittest.TestCase):
                     if child is not None:
                         try: os.kill(child, signal.SIGKILL)
                         except ProcessLookupError: pass
+
+    def test_postgres_failed_readiness_stops_owned_server_without_pidfile(self):
+        driver = self.driver
+        with test_tmpdir() as temporary:
+            root = Path(temporary)
+            process = None
+            original = driver.owned_process
+            @contextmanager
+            def owned_server(command, directory, log, **kwargs):
+                nonlocal process
+                # Replace only the unavailable guest executable. The process
+                # ownership, readiness loop and cleanup are the real driver.
+                with original([sys.executable, "-c", "import time; time.sleep(60)"],
+                              directory, log) as process:
+                    yield process
+            def guest_command(command, **kwargs):
+                if "mountpoint" in command:
+                    return subprocess.CompletedProcess(command, 0)
+                raise subprocess.CalledProcessError(1, command)
+            with patch.object(driver, "require_identity"), patch.object(driver.os, "chown"), \
+                 patch.object(driver, "run_command"), patch.object(driver, "owned_process", owned_server), \
+                 patch.object(driver.subprocess, "run", guest_command), \
+                 patch.object(driver.time, "monotonic", side_effect=[0, 61]):
+                with self.assertRaisesRegex(ValueError, "did not become ready"):
+                    driver.postgres_work(root, 32, 1)
+            self.assertFalse((root / "data/postmaster.pid").exists())
+            self.assertIsNotNone(process.returncode)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(process.pid, 0)
 
     @unittest.skipUnless(shutil.which("gcc") and shutil.which("make"), "requires real GCC and make")
     def test_medium_generated_build_links_and_executes_all_translation_units(self):

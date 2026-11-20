@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import shlex
+import socket
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from tests.support import test_tmpdir
 
 from tools.qemu_runner.graphics_benchmark import (
     BENCHMARK_INPUT_HOTPLUG_READY_MARKER,
@@ -20,6 +23,24 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class GraphicsBenchmarkProtocolTests(unittest.TestCase):
+    def test_benchmark_clients_receive_the_live_weston_session_environment(self) -> None:
+        script = (REPO_ROOT / "config/graphics/overlay/q35-graphics-benchmark/etc/init.d/S90q35-graphics-benchmark").read_text()
+        start = script.index("benchmark_session() {")
+        end = script.index("\n}\n", start) + len("\n}\n")
+        with test_tmpdir() as directory, socket.socket(socket.AF_UNIX) as weston:
+            runtime = Path(directory)
+            setup = script[start:end].replace('"/run/user/$weston_uid"', shlex.quote(str(runtime)))
+            body = (
+                "id() { [ \"$1\" = -u ] && [ \"$2\" = weston ] && printf '102\\n'; }\n"
+                + setup + 'benchmark_session && printf "%s\\n" "$HOME" "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY"\n'
+            )
+            check = lambda: subprocess.run(["sh", "-eu"], input=body, text=True, capture_output=True)
+            self.assertNotEqual(check().returncode, 0)
+            weston.bind(str(runtime / "wayland-0"))
+            result = check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["/var/lib/weston", str(runtime), "wayland-0"])
+
     def test_hotplug_hook_emits_exact_runner_markers(self) -> None:
         script = (REPO_ROOT / "config/graphics/overlay/q35-graphics-benchmark/etc/init.d/S90q35-graphics-benchmark").read_text()
         # Execute the hook's success emissions, including diagnostic lines,

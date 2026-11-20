@@ -220,7 +220,7 @@ class AppAcceptanceTests(unittest.TestCase):
         smoke = load_script_module("app_browser_smoke", "tests/guest/apps/minibrowser-smoke.py")
         with smoke.Fixture() as server:
             server.timeout = 2
-            thread = threading.Thread(target=lambda: [server.handle_request() for _ in range(4)])
+            thread = threading.Thread(target=lambda: [server.handle_request() for _ in range(6)])
             thread.start()
             connection = HTTPConnection(*server.server_address, timeout=2)
 
@@ -231,9 +231,12 @@ class AppAcceptanceTests(unittest.TestCase):
 
             try:
                 self.assertEqual(request("/proof/140")[0], 404)
+                self.assertEqual(request("/phase/script")[0], 404)
                 status, body = request("/smoke")
                 self.assertEqual(status, 200)
                 self.assertIn(b"<title>TheKernel MiniBrowser smoke</title>", body)
+                self.assertEqual(request("/phase/script")[0], 204)
+                self.assertEqual(server.phases, {"script"})
                 self.assertEqual(request("/proof/139")[0], 404)
                 self.assertFalse(server.proved)
                 self.assertEqual(request("/proof/140")[0], 204)

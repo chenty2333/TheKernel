@@ -180,7 +180,7 @@ def add_graphics_smoke_arguments(parser: argparse.ArgumentParser) -> None:
 
 def add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
     add_variant_arguments(parser, profiles=False)
-    parser.add_argument("--rootfs", help="prepared shell rootfs image (or q35-graphics-benchmark image for graphics)")
+    parser.add_argument("--rootfs", help="prepared shell rootfs image; apps needs apps-dev assets (graphics needs q35-graphics-benchmark)")
     parser.add_argument("--accel", choices=("kvm",), default="kvm")
     parser.add_argument("--timeout", type=positive_timeout, default=1800.0)
     parser.add_argument("--fault", choices=tuple(sorted(BENCHMARK_FAULTS)))
@@ -338,7 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--candidate-esp")
     bench.add_argument("--host-cpus", help="common QEMU CPU affinity mask, e.g. 0,1,2,3")
     bench.add_argument("--suite", choices=(*BENCHMARK_SUITES, "graphics"), required=True,
-                       help="native runs syscall/process/ipc/memory/fs/net; all also runs scheduler and io")
+                       help="native runs microbench groups; all adds scheduler/io, not apps; apps requires a prepared apps-dev rootfs")
     bench.set_defaults(func=bench_cmd)
     return parser
 
