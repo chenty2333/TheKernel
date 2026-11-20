@@ -40,6 +40,7 @@ def parse_variant(args: argparse.Namespace) -> Variant:
     if not MEMORY_RE.fullmatch(memory):
         raise ProductError(f"--memory must be a positive K/M/G size: {args.memory}")
     variant = Variant(memory=memory, asid_fast_switch=args.asid_fast_switch,
+                      rseq_slice_extension=getattr(args, "rseq_slice_extension", False),
                       m5_candidate=getattr(args, "m5_candidate", False),
                       io_submit_batch=getattr(args, "io_submit_batch", False),
                       io_notify_fastpath=getattr(args, "io_notify_fastpath", False),
@@ -271,6 +272,8 @@ def kernel_features(artifacts: Artifacts) -> str:
         features.append("boot-shell")
     if variant.asid_fast_switch:
         features.append("asid-fast-switch")
+    if variant.rseq_slice_extension:
+        features.append("rseq-slice-extension")
     if variant.m5_candidate:
         features.append("sched-wake-locality")
     if variant.m5_candidate or variant.io_submit_batch:

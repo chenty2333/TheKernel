@@ -37,6 +37,8 @@ def add_variant_arguments(parser: argparse.ArgumentParser, *, profiles: bool = T
     parser.add_argument("--smp", type=int, default=4)
     parser.add_argument("--memory", default="1G")
     parser.add_argument("--asid-fast-switch", action="store_true")
+    parser.add_argument("--rseq-slice-extension", action="store_true",
+                        help="build or boot the native rseq slice-extension variant in separate artifact paths")
     parser.add_argument("--m5-candidate", action="store_true",
                         help="build or validate the experimental scheduler/I/O candidate in separate artifact paths")
     parser.add_argument("--io-submit-batch", action="store_true",

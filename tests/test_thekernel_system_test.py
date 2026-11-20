@@ -62,6 +62,19 @@ class SystemTestGateTests(unittest.TestCase):
         self.assertEqual(product_build.kernel_features(artifacts[2]), product_build.kernel_features(artifacts[3]))
         self.assertEqual(product_build.kernel_features(artifacts[3]).split().count("io-submit-batch"), 1)
 
+    def test_rseq_slice_extension_is_explicit_and_isolates_product_outputs(self) -> None:
+        parser = thekernel.build_parser()
+        plain = product_build.artifacts_for(parser.parse_args(["build", "--profile", "shell"]))
+        enabled = product_build.artifacts_for(parser.parse_args(
+            ["build", "--profile", "shell", "--rseq-slice-extension"]))
+        run = product_build.artifacts_for(parser.parse_args(
+            ["run", "--profile", "shell", "--rseq-slice-extension", "--no-build"]))
+        self.assertNotIn("rseq-slice-extension", product_build.kernel_features(plain).split())
+        self.assertIn("rseq-slice-extension", product_build.kernel_features(enabled).split())
+        self.assertNotEqual(plain.output_dir, enabled.output_dir)
+        self.assertNotEqual(plain.cargo_target_dir, enabled.cargo_target_dir)
+        self.assertEqual(enabled.kernel, run.kernel)
+
     def test_io_notify_fastpath_is_independent_and_uses_separate_artifacts(self) -> None:
         artifacts = []
         for flags in ([], ["--io-notify-fastpath"], ["--io-submit-batch"],

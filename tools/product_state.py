@@ -95,6 +95,7 @@ def isolated_run(function):
 class Variant:
     memory: str
     asid_fast_switch: bool = False
+    rseq_slice_extension: bool = False
     m5_candidate: bool = False
     io_submit_batch: bool = False
     io_notify_fastpath: bool = False
@@ -119,6 +120,8 @@ class Variant:
     @property
     def name(self) -> str:
         suffix = "-asid-fast-switch" if self.asid_fast_switch else ""
+        if self.rseq_slice_extension:
+            suffix += "-rseq-slice-extension"
         if self.m5_candidate:
             suffix += "-m5-candidate"
         if self.io_submit_batch:
