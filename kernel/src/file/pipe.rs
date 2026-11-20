@@ -1559,18 +1559,20 @@ impl Drop for Pipe {
 }
 
 impl Pipe {
-    pub fn new() -> (Pipe, Pipe) {
-        let shared = Arc::new(Shared {
+    pub fn try_new() -> AxResult<(Pipe, Pipe)> {
+        let buffer = PipeRing::try_new(default_pipe_capacity()).map_err(|_| LinuxError::ENFILE)?;
+        let shared = Arc::try_new(Shared {
             inode: PseudoInode::pipe(),
             read_transaction: Mutex::new(()),
-            buffer: Mutex::new(PipeRing::new(default_pipe_capacity())),
+            buffer: Mutex::new(buffer),
             poll_rx: PollSet::new(),
             poll_tx: PollSet::new(),
             poll_close: PollSet::new(),
             async_io: Mutex::new(PipeAsyncIo::default()),
             readers: AtomicUsize::new(1),
             writers: AtomicUsize::new(1),
-        });
+        })
+        .map_err(|_| LinuxError::ENFILE)?;
         let read_end = Pipe {
             read_side: true,
             shared: shared.clone(),
@@ -1581,7 +1583,7 @@ impl Pipe {
             shared,
             non_blocking: AtomicBool::new(false),
         };
-        (read_end, write_end)
+        Ok((read_end, write_end))
     }
 
     pub const fn is_read(&self) -> bool {
@@ -2288,7 +2290,7 @@ mod tests {
             position: 0,
         };
         assert_eq!(endpoint.vmsplice_write(&mut source, true), Ok(4));
-        let (reader, writer) = Pipe::new();
+        let (reader, writer) = Pipe::try_new().unwrap();
         assert_eq!(
             endpoint.tee_to(&PipeEndpoint::Anonymous(&writer), 4, true),
             Ok(4)
@@ -2322,7 +2324,7 @@ mod tests {
 
     #[test]
     fn anonymous_hangup_is_visible_before_drain_without_read_hangup() {
-        let (reader, writer) = Pipe::new();
+        let (reader, writer) = Pipe::try_new().unwrap();
         writer.shared.buffer.lock().bytes.push_slice(b"pending");
         drop(writer);
         assert!(
@@ -2362,7 +2364,7 @@ mod tests {
                 Ok(count)
             }
         }
-        let (reader, writer) = Pipe::new();
+        let (reader, writer) = Pipe::try_new().unwrap();
         let capacity = writer.capacity();
         let mut source = ClosingSource {
             reader: Some(reader),
@@ -2377,7 +2379,7 @@ mod tests {
 
     #[test]
     fn blocking_vmsplice_returns_an_available_prefix() {
-        let (reader, writer) = Pipe::new();
+        let (reader, writer) = Pipe::try_new().unwrap();
         let capacity = writer.capacity();
         let mut source = SliceSource {
             bytes: &[1; RING_BUFFER_INIT_SIZE * 2],

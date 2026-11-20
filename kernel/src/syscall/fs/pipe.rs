@@ -7,7 +7,7 @@ use linux_raw_sys::general::{O_CLOEXEC, O_DIRECT, O_EXCL, O_NONBLOCK, O_RDONLY, 
 use tk_linux_usercopy::{UserMemory, UserMemoryContext, VmMutPtr};
 
 use crate::{
-    file::{FileLike, Pipe, add_file_like_with_flags, close_file_like},
+    file::{FileDescription, FileLike, Pipe, PreparedFdPublication, reserve_fd},
     mm::map_usercopy_error,
 };
 
@@ -47,12 +47,12 @@ pub fn sys_pipe2<M: UserMemory + ?Sized>(
     //             return -ENOPKG;
     //     }
     // so -ENOPKG is the exact verdict for the selected build.
+    let (read_end, write_end) = Pipe::try_new()?;
     if flags.contains(PipeFlags::NOTIFICATION) {
         return Err(LinuxError::ENOPKG.into());
     }
 
     let cloexec = flags.contains(PipeFlags::CLOEXEC);
-    let (read_end, write_end) = Pipe::new();
     if flags.contains(PipeFlags::NONBLOCK) {
         read_end.set_nonblocking(true)?;
         write_end.set_nonblocking(true)?;
@@ -71,22 +71,72 @@ pub fn sys_pipe2<M: UserMemory + ?Sized>(
     if flags.contains(PipeFlags::DIRECT) {
         write_status |= O_DIRECT;
     }
-    let read_fd = add_file_like_with_flags(Arc::new(read_end), cloexec, read_status)?;
-    let write_fd = add_file_like_with_flags(Arc::new(write_end), cloexec, write_status)
-        .inspect_err(|_| {
-            let _ = close_file_like(read_fd);
-        })?;
-
-    if let Err(err) = VmMutPtr::vm_write(fds, memory, [read_fd, write_fd]) {
-        let _ = close_file_like(read_fd);
-        let _ = close_file_like(write_fd);
-        return Err(map_usercopy_error(err));
-    }
-
-    debug!(
-        "sys_pipe2 <= fds: {:?}, flags: {:?}",
-        [read_fd, write_fd],
-        flags
-    );
+    let read = FileDescription::new_with_flags(
+        Arc::try_new(read_end).map_err(|_| AxError::NoMemory)?,
+        read_status,
+    )?;
+    let write = FileDescription::new_with_flags(
+        Arc::try_new(write_end).map_err(|_| AxError::NoMemory)?,
+        write_status,
+    )?;
+    let read_slot = reserve_fd(cloexec)?;
+    let write_slot = reserve_fd(cloexec)?;
+    copy_then_install(
+        read_slot.prepare_publication(read)?,
+        write_slot.prepare_publication(write)?,
+        |numbers| VmMutPtr::vm_write(fds, memory, numbers).map_err(map_usercopy_error),
+    )?;
     Ok(0)
+}
+
+/// Both preparations own invisible slots. A copy fault drops them without an
+/// observable close; successful copy is followed only by infallible installs.
+fn copy_then_install(
+    read: PreparedFdPublication,
+    write: PreparedFdPublication,
+    copy: impl FnOnce([c_int; 2]) -> AxResult<()>,
+) -> AxResult<()> {
+    copy([read.fd(), write.fd()])?;
+    read.commit();
+    write.commit();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::FdTable;
+
+    #[test]
+    fn descriptors_remain_private_during_copyout_and_on_fault() {
+        let table = Arc::new(FdTable::new().unwrap());
+        for fail in [true, false] {
+            let (reader, writer) = Pipe::try_new().unwrap();
+            let prepare = |file: Arc<dyn FileLike>, flags| {
+                let ofd = FileDescription::new_with_flags(file, flags).unwrap();
+                table
+                    .reserve(0, 2, true)
+                    .unwrap()
+                    .prepare_publication(ofd)
+                    .unwrap()
+            };
+            let read = prepare(Arc::new(reader), O_RDONLY);
+            let write = prepare(Arc::new(writer), O_WRONLY);
+            let result = copy_then_install(read, write, |numbers| {
+                assert_eq!(numbers, [0, 1]);
+                assert!(table.try_fd_numbers().unwrap().is_empty());
+                assert!(numbers.iter().all(|&fd| table.get_description(fd).is_err()));
+                if fail {
+                    Err(AxError::BadAddress)
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(
+                table.try_fd_numbers().unwrap().len(),
+                if fail { 0 } else { 2 }
+            );
+        }
+    }
 }
