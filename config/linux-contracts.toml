@@ -4236,15 +4236,15 @@ limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-getrlimit"
-flags = ["flag:native syscall integer widths; operation-specific identity resource or query selector"]
-structs = ["struct:native uid/gid arrays and UTS/sysinfo/rlimit/rusage records where required"]
+flags = ["flag:resource is an unsigned int selector; values at or above RLIM_NLIMITS are rejected before output access"]
+structs = ["struct:native x86_64 rlimit contains unsigned-long rlim_cur and rlim_max (Linux include/uapi/linux/resource.h:43-46)"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:operation-specific admission and usercopy order; preserve visible prefix on ordered multi-output faults"]
-usercopy = ["usercopy:request-owned input and initialized native output; scalar-only calls do not touch user memory"]
-state = ["state:read or replace process resource limits under ownership and capability checks; usage reads accounting ledger", "state:Source scope: native x86_64 getrlimit entry (Linux kernel/sys.c:1563-1573); do_prlimit handler (Linux kernel/sys.c:1500-1561). Entry/handler provenance only; not a complete errno-order, provider, or concurrency audit."]
-concurrency = ["concurrency:retain credential namespace or process snapshot; mutations serialize through their owning subsystem"]
-teardown = ["teardown:release imported buffers and retained snapshots on completion"]
+errno_order = ["errno:resource EINVAL precedes the caller limit snapshot and output EFAULT; getrlimit passes no new limit, so the capability/setrlimit-security/update branches of do_prlimit are not entered (Linux kernel/sys.c:1500-1538, Linux kernel/sys.c:1563-1573)"]
+usercopy = ["usercopy:copy one complete native limit snapshot after successful resource selection; NULL output is a copy fault, not an omitted query (Linux kernel/sys.c:1568-1570)"]
+state = ["state:read only the calling process limit pair; no target lookup, permission hook, limit mutation or CPU-timer update is performed (Linux kernel/sys.c:1518-1557, Linux kernel/sys.c:1568)"]
+concurrency = ["concurrency:copy both limit values under the group-leader task lock, then release the lock before copying to userspace (Linux kernel/sys.c:1520-1538, Linux kernel/sys.c:1568-1570)"]
+teardown = ["teardown:the limit snapshot is stack-local and creates no retained resource (Linux kernel/sys.c:1563-1573)"]
 
 [contract.errno_model]
 scope = "all_reported"
@@ -4267,15 +4267,15 @@ limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-getrusage"
-flags = ["flag:native syscall integer widths; operation-specific identity resource or query selector"]
-structs = ["struct:native uid/gid arrays and UTS/sysinfo/rlimit/rusage records where required"]
+flags = ["flag:signed who accepts only SELF=0, CHILDREN=-1 and THREAD=1; internal RUSAGE_BOTH=-2 is not accepted by this syscall (Linux include/uapi/linux/resource.h:19-22, Linux kernel/sys.c:1938-1940)"]
+structs = ["struct:native x86_64 rusage with old-timeval CPU times and native-long counters; ru_maxrss is converted from pages to KiB (Linux kernel/sys.c:1928-1931)"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:operation-specific admission and usercopy order; preserve visible prefix on ordered multi-output faults"]
-usercopy = ["usercopy:request-owned input and initialized native output; scalar-only calls do not touch user memory"]
-state = ["state:read or replace process resource limits under ownership and capability checks; usage reads accounting ledger", "state:Source scope: native x86_64 getrusage entry (Linux kernel/sys.c:1934-1944); getrusage handler (Linux kernel/sys.c:1846-1932). Entry/handler provenance only; not a complete errno-order, provider, or concurrency audit."]
-concurrency = ["concurrency:retain credential namespace or process snapshot; mutations serialize through their owning subsystem"]
-teardown = ["teardown:release imported buffers and retained snapshots on completion"]
+errno_order = ["errno:unsupported who returns EINVAL before any output access; accepted selectors collect a zero-initialized usage snapshot without an errno-returning provider, then copyout may return EFAULT, including for NULL output (Linux kernel/sys.c:1846-1932, Linux kernel/sys.c:1934-1944)"]
+usercopy = ["usercopy:one final native rusage copyout; no input record is copied and a failed output may expose a prefix of the snapshot (Linux kernel/sys.c:1942-1943)"]
+state = ["state:SELF aggregates process/thread accounting, CHILDREN reads collected child accounting, and THREAD reads the caller; missing mm simply skips its high-water-RSS contribution and is not an error (Linux kernel/sys.c:1861-1906, Linux kernel/sys.c:1914-1931)"]
+concurrency = ["concurrency:process/children accounting retries the signal stats sequence; SELF also walks live threads under RCU. CPU-time and mm high-water values are sampled separately, not one globally atomic snapshot (Linux kernel/sys.c:1868-1926)"]
+teardown = ["teardown:release the temporary mm reference before final output; no persistent accounting object is allocated by the query (Linux kernel/sys.c:1921-1926)"]
 
 [contract.errno_model]
 scope = "all_reported"
@@ -11932,12 +11932,12 @@ limitations = ["SCHED_FLAG_RECLAIM and SCHED_FLAG_DL_OVERRUN are stored and repo
 
 [[contract]]
 id = "linux-sched_getattr"
-flags = ["flag:entry-specific scheduler policy, priority, clock, affinity or I/O permission arguments"]
+flags = ["flag:zero flags query any policy; nonzero flags require a deadline target and exactly SCHED_GETATTR_FLAG_DL_DYNAMIC=0x1, not that bit plus extras (Linux include/uapi/linux/sched.h:160, Linux kernel/sched/syscalls.c:1076-1079)"]
 structs = ["struct:native x86_64 sched_getattr argument/result layout"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:Null output, negative pid or size outside 48..PAGE_SIZE EINVAL before target ESRCH; nonzero flags require a deadline target and exactly DL_DYNAMIC or EINVAL; security precedes snapshot and extended-output copyout EFAULT (Linux kernel/sched/syscalls.c:1060-1105)."]
-usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
+errno_order = ["errno:NULL output, negative pid or size outside 48..PAGE_SIZE EINVAL before target ESRCH; nonzero flags require a deadline target and exactly DL_DYNAMIC or EINVAL; scheduler security precedes the snapshot. For oversized output, tail-clear EFAULT precedes common-prefix EFAULT (Linux kernel/sched/syscalls.c:1060-1105, Linux include/linux/uaccess.h:500-510)"]
+usercopy = ["usercopy:copy_struct_to_user first zeroes any userspace tail beyond sizeof(sched_attr), then copies min(usize,sizeof(sched_attr)); tail-clear failure leaves the common prefix untouched, while prefix failure can leave an already-zeroed tail. A smaller accepted output truncates without E2BIG/EMSGSIZE because the source object size is exact and ignored_trailing is NULL (Linux kernel/sched/syscalls.c:1103-1104, Linux include/linux/uaccess.h:493-510)"]
 state = ["state:resolve task identity and credentials, validate native scheduling or I/O privilege arguments, and apply/query task-owned state", "state:Errno source comparison: schedule.rs follows this entry/flag/security/output order. Existing dynamic-deadline reporting and exiting-nonleader limitations remain, and the review does not replace paired runtime evidence."]
 concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
 teardown = ["teardown:release temporary references; persistent file and context resources follow final-owner teardown"]
@@ -11948,8 +11948,10 @@ source = "kernel/sched/syscalls.c:1060-1105"
 checks = [
     { id = "arguments", errno = "EINVAL", arg = "uattr", when = "uattr NULL, pid negative, or usize outside SCHED_ATTR_SIZE_VER0..PAGE_SIZE", source = "kernel/sched/syscalls.c:1067-1069" },
     { id = "target", errno = "ESRCH", arg = "pid", when = "pid does not resolve to task", source = "kernel/sched/syscalls.c:1072-1074" },
-    { id = "flags", errno = "EINVAL", arg = "flags", when = "nonzero flags unless task has deadline policy and flags equal SCHED_GETATTR_FLAG_DL_DYNAMIC", source = "kernel/sched/syscalls.c:1076-1079" },
-    { id = "output", errno = "EFAULT", arg = "uattr", when = "security_task_getscheduler succeeded but clearing oversized user tail or copying common prefix fails", source = "include/linux/uaccess.h:500-510", report_at = "kernel/sched/syscalls.c:1104" },
+    { id = "flags_policy", errno = "EINVAL", arg = "flags", when = "nonzero flags with a target that does not have deadline policy", source = "kernel/sched/syscalls.c:1076-1079" },
+    { id = "flags_bits", errno = "EINVAL", arg = "flags", when = "deadline target with flags containing bits outside SCHED_GETATTR_FLAG_DL_DYNAMIC=0x1; flags zero and exactly 0x1 are accepted", source = "kernel/sched/syscalls.c:1076-1079", mask = 1, mask_test = "outside" },
+    { id = "output_tail", errno = "EFAULT", arg = "uattr", when = "security_task_getscheduler succeeded and usize exceeds sizeof(sched_attr), but clearing the extra userspace tail fails before any common-prefix copy", source = "include/linux/uaccess.h:500-503", report_at = "kernel/sched/syscalls.c:1104" },
+    { id = "output_prefix", errno = "EFAULT", arg = "uattr", when = "security_task_getscheduler succeeded and any required tail clear completed, but copying min(usize,sizeof(sched_attr)) common bytes fails; configurable LSM errors remain outside this subset", source = "include/linux/uaccess.h:508-510", report_at = "kernel/sched/syscalls.c:1104" },
 ]
 
 [[cell]]
