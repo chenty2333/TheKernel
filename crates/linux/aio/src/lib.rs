@@ -2,7 +2,8 @@
 //!
 //! Mechanism adapters own opaque request handles, user-memory copying, VFS
 //! execution, completion delivery, waiting, and owner lifetime.  This crate
-//! only admits copied requests and returns explicit state transitions.
+//! admits copied requests, owns the system-wide event budget, and returns
+//! explicit state transitions.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -445,3 +446,5 @@ mod tests {
         assert_eq!(cancelled_completion(false), -125);
     }
 }
+
+pub mod event_budget;

@@ -22,6 +22,8 @@ impl axfs::TaskIoAccounting for TaskIoAccountingIf {
 }
 
 pub(crate) mod af_alg;
+mod aio_budget;
+pub(crate) use aio_budget::CLASSIC_AIO_BUDGET;
 pub(crate) mod af_xdp;
 pub(crate) mod bluetooth;
 #[cfg(feature = "bpf")]

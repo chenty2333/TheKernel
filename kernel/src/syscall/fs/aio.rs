@@ -7,7 +7,7 @@ use alloc::{
 };
 use core::{
     mem::{align_of, offset_of, size_of},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
     task::Context,
     time::Duration,
 };
@@ -45,13 +45,12 @@ use super::io::{
 };
 use crate::{
     async_operation::{AsyncOperation, TerminalClaim},
-    file::{FileHandle, FileLike, event::EventFd, get_file_like, get_typed_file},
+    file::{CLASSIC_AIO_BUDGET, FileHandle, FileLike, event::EventFd, get_file_like, get_typed_file},
     mm::{UserMemoryCapability, map_usercopy_error},
     readiness::{block_on_poll_set_uninterruptible, block_on_poll_set_until},
     task::{AsThread, with_blocked_signals},
 };
 
-const AIO_MAX_NR_DEFAULT: usize = 0x10000;
 const IOCB_CMD_POLL: u16 = 5;
 const IOCB_FLAG_RESFD: u32 = 1 << 0;
 const IOCB_FLAG_IOPRIO: u32 = 1 << 1;
@@ -59,8 +58,6 @@ const KIOCB_KEY: u32 = 0;
 const AIO_HARD_MAX_EVENTS: usize = 0x10000000 / size_of::<IoEvent>();
 
 static NEXT_AIO_CTX: AtomicU64 = AtomicU64::new(1);
-static AIO_NR: AtomicUsize = AtomicUsize::new(0);
-static AIO_MAX_NR: AtomicUsize = AtomicUsize::new(AIO_MAX_NR_DEFAULT);
 static AIO_CONTEXTS: Mutex<AioManager> = Mutex::new(AioManager::new());
 static CLASSIC_AIO_ENGINE: Mutex<ClassicAioEngine> = Mutex::new(ClassicAioEngine::new());
 static CLASSIC_AIO_ENGINE_WAKE: PollSet = PollSet::new();
@@ -389,43 +386,6 @@ impl AioManager {
     }
 }
 
-pub fn aio_nr() -> usize {
-    AIO_NR.load(Ordering::Acquire)
-}
-
-pub fn aio_max_nr() -> usize {
-    AIO_MAX_NR.load(Ordering::Acquire)
-}
-
-pub fn set_aio_max_nr(value: usize) {
-    AIO_MAX_NR.store(value, Ordering::Release);
-}
-
-fn try_reserve_aio_events(count: usize) -> AxResult {
-    let max = aio_max_nr();
-    if count > max {
-        return Err(LinuxError::EAGAIN.into());
-    }
-
-    let mut current = AIO_NR.load(Ordering::Acquire);
-    loop {
-        let Some(next) = current.checked_add(count) else {
-            return Err(LinuxError::EAGAIN.into());
-        };
-        if next > max {
-            return Err(LinuxError::EAGAIN.into());
-        }
-        match AIO_NR.compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Ok(()),
-            Err(actual) => current = actual,
-        }
-    }
-}
-
-fn release_aio_events(count: usize) {
-    AIO_NR.fetch_sub(count, Ordering::AcqRel);
-}
-
 fn current_aio_owner() -> Pid {
     current().as_thread().proc_data.proc.pid()
 }
@@ -456,7 +416,7 @@ fn release_context_events(context: &AioContext) {
         }
     };
     if should_release {
-        release_aio_events(context.max_events);
+        CLASSIC_AIO_BUDGET.release(context.max_events);
     }
 }
 
@@ -1198,7 +1158,9 @@ pub fn sys_io_setup<M: UserMemory + ?Sized>(
     // usercopy rollback remain in the kernel transaction below.
     AioContextSnapshot::new(current_aio_owner() as u64, nr_events as u32)
         .map_err(|_| AxError::InvalidInput)?;
-    try_reserve_aio_events(nr_events)?;
+    CLASSIC_AIO_BUDGET
+        .try_reserve(nr_events)
+        .map_err(|_| LinuxError::EAGAIN)?;
 
     let context = Arc::new(AioContext {
         owner: current_aio_owner(),
@@ -1217,7 +1179,7 @@ pub fn sys_io_setup<M: UserMemory + ?Sized>(
         let id = match manager.allocate_context_id() {
             Ok(id) => id,
             Err(error) => {
-                release_aio_events(nr_events);
+                CLASSIC_AIO_BUDGET.release(nr_events);
                 return Err(error);
             }
         };
@@ -1227,7 +1189,7 @@ pub fn sys_io_setup<M: UserMemory + ?Sized>(
     };
     if let Err(err) = VmMutPtr::vm_write(ctxp, memory, id) {
         AIO_CONTEXTS.lock().contexts.remove(&id);
-        release_aio_events(nr_events);
+        CLASSIC_AIO_BUDGET.release(nr_events);
         return Err(map_usercopy_error(err));
     }
     Ok(0)

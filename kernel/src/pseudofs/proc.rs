@@ -35,7 +35,8 @@ use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use crate::bpf_security::{set_unprivileged_bpf_disabled, unprivileged_bpf_disabled};
 use crate::{
     file::{
-        Directory, File, FileDescription, PidFd, current_file_operation_security_credential,
+        CLASSIC_AIO_BUDGET, Directory, File, FileDescription, PidFd,
+        current_file_operation_security_credential,
         fanotify::FanotifyFile, inotify::InotifyFile, lease, pipe, try_path_into_owned,
     },
     keyring::{
@@ -68,9 +69,9 @@ use crate::{
         try_boxed_names,
     },
     syscall::{
-        aio_max_nr, aio_nr, mq_msg_max, mq_msgsize_max,
+        mq_msg_max, mq_msgsize_max,
         mq_queues_max, msg_next_id, msgmni_limit, parse_sem_limits, sem_limits_string, sem_next_id,
-        set_aio_max_nr, set_mq_msg_max, set_mq_msgsize_max, set_mq_queues_max, set_msg_next_id,
+        set_mq_msg_max, set_mq_msgsize_max, set_mq_queues_max, set_msg_next_id,
         set_msgmni_limit, set_sem_limits, set_sem_next_id, set_shm_next_id, set_shmall_limit,
         set_shmmax_limit, set_shmmni_limit, shm_next_id, shmall_limit, shmmax_limit, shmmni_limit,
         sysvipc_msg_snapshot, sysvipc_sem_snapshot, sysvipc_shm_snapshot,
@@ -3574,7 +3575,9 @@ fn is_proc_truncate_write(data: &[u8]) -> bool {
             );
             fs_dir.add(
                 "aio-nr",
-                SimpleFile::new_regular(fs.clone(), || Ok(alloc::format!("{}\n", aio_nr()))),
+                SimpleFile::new_regular(fs.clone(), || {
+                    Ok(alloc::format!("{}\n", CLASSIC_AIO_BUDGET.occupied()))
+                }),
             );
             fs_dir.add(
                 "aio-max-nr",
@@ -3582,14 +3585,14 @@ fn is_proc_truncate_write(data: &[u8]) -> bool {
                     fs.clone(),
                     RwFile::new(move |req| match req {
                         SimpleFileOperation::Read => {
-                            Ok(Some(alloc::format!("{}\n", aio_max_nr()).into_bytes()))
+                            Ok(Some(alloc::format!("{}\n", CLASSIC_AIO_BUDGET.maximum()).into_bytes()))
                         }
                         SimpleFileOperation::Write(data) => {
                             if is_proc_truncate_write(data) {
                                 return Ok(None);
                             }
                             let value = write_proc_usize(data)?;
-                            set_aio_max_nr(value);
+                            CLASSIC_AIO_BUDGET.set_maximum(value);
                             Ok(None)
                         }
                     }),
