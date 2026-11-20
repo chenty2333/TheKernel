@@ -12,16 +12,17 @@ use core::{
 use axdriver::prelude::BlockPhysicalCompletionRoute;
 use axerrno::LinuxError;
 use axfs_ng_vfs::{
-    CreateDisposition, CreateOutcome, DeviceId, DirectIoAlignment, DirEntry, DirEntrySink, DirNode, DirNodeOps,
-    FILE_EXTENT_SCAN_CHUNK_BYTES, FileAttr as VfsFileAttr, FileAttrProvider, FileExtent,
-    FileExtentMap, FileExtentState, FileIoCancelOutcome, FileIoPublishError, FileIoPublishPayload,
-    FileIoRequest, FileIoRequestAccess, FileNode, FileNodeOps,
-    FileRangeOperation, FileRangeRequest, FilesystemOps, FsName, FsNameBuf, FsPath,
-    ImmediateFileIoResult, Metadata, MetadataCapabilities, MetadataUpdate, NamedCreateOptions, NodeFlags, NodeOps,
-    NodePermission, NodeType, NodeUserData, ObjectKey, PhysicalIoAttempt,
+    AnonymousOptions, CreateDisposition, CreateOutcome, DeviceId, DirEntry, DirEntrySink, DirNode,
+    DirNodeOps, DirectIoAlignment, FILE_EXTENT_SCAN_CHUNK_BYTES, FileAttr as VfsFileAttr,
+    FileAttrProvider, FileExtent, FileExtentMap, FileExtentState, FileIoCancelOutcome,
+    FileIoPublishError, FileIoPublishPayload, FileIoRequest, FileIoRequestAccess, FileNode,
+    FileNodeOps, FileRangeOperation, FileRangeRequest, FilesystemOps, FsName, FsNameBuf, FsPath,
+    ImmediateFileIoResult, Metadata, MetadataCapabilities, MetadataUpdate, NamedCreateOptions,
+    NodeFlags, NodeOps, NodePermission, NodeType, NodeUserData, ObjectKey, PhysicalIoAttempt,
     PhysicalIoNotSubmittedReason, PhysicalIoSegment, PreparedFileIo, PreparedFileIoSubmission,
-    RangeMutation, Reference, RenameRequest, SubmittedFileIo, SubmittedFileIoControl, UnlinkRequest,
-    VfsError, VfsResult, WeakDirEntry, WritebackErrorState, XattrProvider, XattrSetMode,
+    RangeMutation, Reference, RenameRequest, SubmittedFileIo, SubmittedFileIoControl,
+    UnlinkRequest, VfsError, VfsResult, WeakDirEntry, WritebackErrorState, XattrProvider,
+    XattrSetMode,
 };
 use axhal::time::wall_time;
 use axpoll::{IoEvents, PollRegistration, PollRegistrationError, Pollable};
@@ -1734,6 +1735,49 @@ impl Pollable for Inode {
 }
 
 impl DirNodeOps for Inode {
+    fn create_anonymous(&self, options: &AnonymousOptions) -> VfsResult<DirEntry> {
+        if options.node_type != NodeType::RegularFile {
+            return Err(VfsError::OperationNotSupported);
+        }
+        if options.initial_attributes.project_inherit
+            || options.initial_attributes.default_acl.is_some()
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        // All VFS/runtime/writeback state is reserved before the native inode
+        // allocation. No name is inserted, even transiently, and binding the
+        // returned live token cannot fail after native creation succeeds.
+        let prepared = Self::try_prepare_entry(
+            self.fs.clone(),
+            InodeType::RegularFile,
+            Reference::anonymous(),
+        )?;
+        let mut fs = self.fs.lock();
+        let project_id = fs
+            .with_inode_ref(self.ino(), |inode| {
+                admit_inode_mutation(inode).map_err(|_| {
+                    lwext4_rust::Ext4Error::new(
+                        lwext4_rust::ffi::EPERM as _,
+                        "immutable ext4 directory",
+                    )
+                })?;
+                Ok((inode.flags() & 0x2000_0000 != 0).then_some(inode.project_id()))
+            })
+            .map_err(into_vfs_err)?;
+        let (token, namespace_epoch) = fs
+            .create_anonymous(
+                self.ino(),
+                options.permission.bits() as _,
+                options.initial_attributes.project_id.or(project_id),
+                options.user,
+                Some(wall_time()),
+                options.linkable,
+                options.initial_attributes.access_acl.as_deref(),
+            )
+            .map_err(into_vfs_err)?;
+        Ok(prepared.bind(token, namespace_epoch))
+    }
+
     fn supports_named_create(&self, node_type: NodeType) -> bool {
         ext4_named_create_inode_type(node_type).is_some()
     }
@@ -2059,13 +2103,9 @@ impl DirNodeOps for Inode {
             Ok(())
         })
         .map_err(into_vfs_err)?;
-        let (retained_token, namespace_epoch) = fs
-            .retain_inode_handle(target_token.ino())
+        let namespace_epoch = fs
+            .retain_live_inode_handle(target_token)
             .map_err(into_vfs_err)?;
-        if retained_token != target_token {
-            fs.release_inode_handle(retained_token);
-            return Err(VfsError::NotFound);
-        }
         self.bump_namespace_epoch();
         if let Err(err) = fs.link(
             self.ino(),
@@ -2073,10 +2113,10 @@ impl DirNodeOps for Inode {
             target_token.ino(),
             Some(wall_time()),
         ) {
-            fs.release_inode_handle(retained_token);
+            fs.release_inode_handle(target_token);
             return Err(into_vfs_err(err));
         }
-        Ok(prepared.bind(retained_token, namespace_epoch))
+        Ok(prepared.bind(target_token, namespace_epoch))
     }
 
     fn unlink(&self, request: UnlinkRequest<'_>) -> VfsResult<()> {
@@ -2398,6 +2438,120 @@ mod tests {
     fn physical_sg_rejects_more_than_the_bounded_request_size() {
         let segments = [PhysicalIoSegment::new(0x20_000, 256 * 1024 + 512)];
         assert!(to_lwext4_physical_segments(&segments).is_none());
+    }
+
+    #[cfg(feature = "test-ramdisk")]
+    #[test]
+    fn ext4_anonymous_entries_own_native_lifetime_without_namespace_publication() {
+        crate::highlevel::init_test_page_allocator();
+        let filesystem = Ext4Filesystem::new_for_sync_test(formatted_ext4_device()).unwrap();
+        let mount = Mountpoint::new_root(&filesystem);
+        let root = mount.root_location();
+        let native = root.entry().downcast::<Inode>().unwrap().filesystem();
+        let before = native.lock().stat().unwrap().free_inodes_count;
+        let options = AnonymousOptions {
+            node_type: NodeType::RegularFile,
+            permission: NodePermission::from_bits_truncate(0o640),
+            user: Some((123, 456)),
+            linkable: true,
+            initial_attributes: Default::default(),
+        };
+        let anonymous = root.create_anonymous(&options).unwrap();
+        let ino = anonymous.metadata().unwrap().inode as u32;
+        let metadata = anonymous.metadata().unwrap();
+        assert_eq!(
+            (
+                metadata.nlink,
+                metadata.uid,
+                metadata.gid,
+                metadata.mode.bits()
+            ),
+            (0, 123, 456, 0o640)
+        );
+        assert_eq!(metadata.device, root.metadata().unwrap().device);
+        assert!(matches!(
+            root.lookup_no_follow(FsName::new(b"published")),
+            Err(VfsError::NotFound)
+        ));
+        // An open pipeline rejected after native creation drops this private
+        // entry. No named-cache owner may keep its zero-link inode alive.
+        drop(anonymous);
+        native.lock().flush().unwrap();
+        assert!(!native.lock().inode_is_allocated(ino).unwrap());
+        assert_eq!(native.lock().stat().unwrap().free_inodes_count, before);
+
+        // A normal buffered write must not keep a private inode pinned in
+        // the closed-file cache after its final descriptor/Location goes away.
+        let mut open = crate::OpenOptions::new();
+        open.read(true).write(true);
+        let never_linked = root.create_anonymous(&options).unwrap();
+        let never_linked_ino = never_linked.metadata().unwrap().inode as u32;
+        let private_file = open
+            .open_loc(never_linked.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        private_file.write_at_slice(b"temporary", 0).unwrap();
+        drop(private_file);
+        drop(never_linked);
+        native.lock().flush().unwrap();
+        assert!(!native.lock().inode_is_allocated(never_linked_ino).unwrap());
+        assert_eq!(native.lock().stat().unwrap().free_inodes_count, before);
+
+        let anonymous = root.create_anonymous(&options).unwrap();
+        let ino = anonymous.metadata().unwrap().inode as u32;
+        let file = open
+            .open_loc(anonymous.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert_eq!(file.write_at_slice(b"private", 0).unwrap(), 7);
+        let linked = root.link(FsName::new(b"published"), &anonymous).unwrap();
+        assert_eq!(linked.metadata().unwrap().inode, ino as u64);
+        assert_eq!(linked.metadata().unwrap().nlink, 1);
+        drop(anonymous);
+        drop(file);
+        let file = open.open_loc(linked.clone()).unwrap().into_file().unwrap();
+        let mut data = [0; 7];
+        assert_eq!(file.read_at_slice(&mut data, 0).unwrap(), 7);
+        assert_eq!(&data, b"private");
+        root.unlink(FsName::new(b"published"), false).unwrap();
+        assert_eq!(linked.metadata().unwrap().nlink, 0);
+        assert!(matches!(
+            root.link(FsName::new(b"published"), &linked),
+            Err(VfsError::NotFound)
+        ));
+        drop(linked);
+        while axfs_ng_vfs::drain_deferred_dentry_cache_cleanup() {}
+        native.lock().flush().unwrap();
+        assert!(native.lock().inode_is_allocated(ino).unwrap());
+        assert_eq!(file.read_at_slice(&mut data, 0).unwrap(), 7);
+        assert_eq!(&data, b"private");
+        drop(file);
+        native.lock().flush().unwrap();
+        assert!(!native.lock().inode_is_allocated(ino).unwrap());
+
+        let exclusive = root
+            .create_anonymous(&AnonymousOptions {
+                linkable: false,
+                ..options
+            })
+            .unwrap();
+        let ino = exclusive.metadata().unwrap().inode as u32;
+        assert!(matches!(
+            root.link(FsName::new(b"published"), &exclusive),
+            Err(VfsError::NotFound)
+        ));
+        drop(exclusive);
+        native.lock().flush().unwrap();
+        assert!(!native.lock().inode_is_allocated(ino).unwrap());
+        assert_eq!(native.lock().stat().unwrap().free_inodes_count, before);
+        drop(root);
+        drop(mount);
+        drop(native);
+        drop(filesystem);
+        while axfs_ng_vfs::drain_deferred_dentry_cache_cleanup() {}
+        crate::drain_deferred_filesystem_finalizers(|| {});
     }
 
     #[cfg(feature = "test-ramdisk")]

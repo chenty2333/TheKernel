@@ -54,6 +54,7 @@ pub(crate) fn create(name: &[u8], plan: MemfdPlan, uid: u32, gid: u32) -> AxResu
             permission: NodePermission::from_bits_truncate(inode_mode(plan)),
             user: Some((uid, gid)),
             linkable: false,
+            initial_attributes: Default::default(),
         })?;
     // A private alias supplies a stable display path to VFS policy without
     // publishing a directory entry or adding a hard link to the inode.

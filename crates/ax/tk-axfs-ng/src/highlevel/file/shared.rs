@@ -170,6 +170,9 @@ pub(super) struct CachedFileShared {
     pub(super) eviction_completion: WaitQueue,
     pub(super) evict_listeners: Mutex<LinkedList<EvictListenerAdapter>>,
     pub(super) unlinked: AtomicBool,
+    /// An anonymous alias has used this inode cache. This is provenance, not
+    /// an unlink decision: retention still checks its current native nlink.
+    pub(super) anonymous_origin: AtomicBool,
     /// Set once an unlinked inode has no open handles but a direct/effect
     /// range lease still prevents whole-file cache discard. The last
     /// relevant lease drop synchronously retries the bounded cleanup.
@@ -592,6 +595,7 @@ impl CachedFileShared {
             eviction_completion: WaitQueue::new(),
             evict_listeners: Mutex::new(LinkedList::default()),
             unlinked: AtomicBool::new(false),
+            anonymous_origin: AtomicBool::new(false),
             unlinked_cleanup_pending: AtomicBool::new(false),
             unlinked_cleanup_lock: Mutex::new(()),
             open_handles: AtomicUsize::new(0),

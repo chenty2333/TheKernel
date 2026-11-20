@@ -3097,7 +3097,7 @@ mod tests {
         options.write(true).mode(0o600);
 
         let err = options
-            .create_anonymous_location(fs.root_dir(), true)
+            .create_anonymous_location(fs.root_dir(), true, Default::default())
             .unwrap_err();
         assert_eq!(err.canonicalize(), VfsError::OperationNotSupported);
     }

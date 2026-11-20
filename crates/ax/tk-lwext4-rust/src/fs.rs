@@ -302,6 +302,9 @@ impl ShutdownState {
 struct InodeHandleState {
     handles: usize,
     pending_delete: Option<PendingDelete>,
+    /// One-shot permission to give an O_TMPFILE inode its first name. This
+    /// never permits resurrecting an ordinary unlinked inode or a dead token.
+    anonymous_linkable: bool,
     namespace_epoch: Arc<AtomicU64>,
 }
 
@@ -1343,10 +1346,28 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             InodeHandleState {
                 handles: 1,
                 pending_delete: None,
+                anonymous_linkable: false,
                 namespace_epoch: namespace_epoch.clone(),
             },
         );
         Ok((token, namespace_epoch))
+    }
+
+    /// Retains an exact, already live identity without requiring a directory
+    /// link. The caller owns a retained VFS entry; inode-number lookups and
+    /// exported handles must continue to use `retain_inode_handle` instead.
+    pub fn retain_live_inode_handle(&mut self, token: InodeToken) -> Ext4Result<Arc<AtomicU64>> {
+        self.ensure_active()?;
+        let state = self
+            .inode_handles
+            .get_mut(&token)
+            .filter(|state| state.handles != 0)
+            .ok_or_else(|| Ext4Error::new(ENOENT as _, "no live ext4 inode identity"))?;
+        state.handles = state
+            .handles
+            .checked_add(1)
+            .ok_or_else(|| Ext4Error::new(ENOMEM as _, "inode handle count overflow"))?;
+        Ok(state.namespace_epoch.clone())
     }
 
     pub fn release_inode_handle(&mut self, token: InodeToken) {
@@ -2322,6 +2343,123 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         combine_operation_and_release(free, inode.finish())
     }
 
+    /// Allocates a zero-link regular inode without ever adding a directory
+    /// entry. It uses the same live-token and final-delete ownership as
+    /// unlink: this is not journal/orphan-list crash recovery. A metadata I/O
+    /// error keeps the allocation accounted and poisons the filesystem rather
+    /// than publishing a handle or freeing an ambiguously written inode.
+    pub fn create_anonymous(
+        &mut self,
+        parent: u32,
+        mode: u32,
+        project_id: Option<u32>,
+        user: Option<(u32, u32)>,
+        initial_time: Option<Duration>,
+        linkable: bool,
+        access_acl: Option<&[u8]>,
+    ) -> Ext4Result<(InodeToken, Arc<AtomicU64>)> {
+        self.ensure_metadata_writable()?;
+        self.drain_hot_inodes()?;
+        self.reap_pending_unlinked_inodes(NAMESPACE_REAP_BUDGET)?;
+        self.with_inode_ref(parent, |inode| {
+            if inode.is_dir() {
+                Ok(())
+            } else {
+                Err(Ext4Error::new(
+                    ENOTDIR as _,
+                    "anonymous inode parent is not a directory",
+                ))
+            }
+        })?;
+        if self.inode_handles.len() >= MAX_TRACKED_INODE_IDENTITIES {
+            return Err(Ext4Error::new(
+                ENOMEM as _,
+                "ext4 retained inode identity limit reached",
+            ));
+        }
+        self.inode_handles
+            .try_reserve(1)
+            .map_err(|_| Ext4Error::new(ENOMEM as _, "ext4 inode identity allocation failed"))?;
+        let namespace_epoch = try_namespace_epoch()?;
+        // Every fallible Rust allocation is admitted before changing the disk.
+        let mut child = self.alloc_inode(InodeType::RegularFile)?;
+        let token = child.token();
+        if self
+            .inode_handles
+            .keys()
+            .any(|tracked| tracked.ino() == token.ino())
+        {
+            self.metadata_poisoned = true;
+            child.inner.dirty = false;
+            return combine_operation_and_release(
+                Err(Ext4Error::new(
+                    EIO as _,
+                    "ext4 allocator reused a retained inode slot",
+                )),
+                child.finish(),
+            );
+        }
+        self.inode_handles.insert(
+            token,
+            InodeHandleState {
+                handles: 1,
+                pending_delete: Some(PendingDelete::Ready(InodeType::RegularFile)),
+                anonymous_linkable: linkable,
+                namespace_epoch: namespace_epoch.clone(),
+            },
+        );
+        child.set_nlink(0);
+        child.set_mode((child.mode() & !0o7777) | (mode & 0o7777));
+        if let Some((uid, gid)) = user {
+            child.set_owner(uid, gid);
+        }
+        if let Some(project_id) = project_id {
+            child.set_project_id(project_id);
+        }
+        if let Some(now) = initial_time {
+            child.set_atime(&now);
+            child.set_btime(&now);
+            child.set_mtime(&now);
+            child.set_ctime(&now);
+        }
+        if let Some(acl) = access_acl
+            && let Err(primary) = child.set_xattr(b"system.posix_acl_access", acl)
+        {
+            self.release_inode_handle(token);
+            if primary.metadata_may_have_changed() {
+                self.metadata_poisoned = true;
+                self.set_pending_delete_state(token, PendingDelete::Failed)?;
+                return Err(preserve_operation_error(primary, child.finish()));
+            }
+            // The ACL operation declined before any ambiguous mutation. The
+            // inode has no name or published handle, so undo the allocation.
+            // Retain its bookkeeping until cleanup proves it was freed.
+            return match self.discard_unpublished_inode(child) {
+                Ok(()) => {
+                    self.inode_handles.remove(&token);
+                    Err(primary)
+                }
+                Err(cleanup) => {
+                    self.metadata_poisoned = true;
+                    self.set_pending_delete_state(token, PendingDelete::Failed)?;
+                    Err(preserve_operation_error(primary, Err(cleanup)))
+                }
+            };
+        }
+        match child.finish() {
+            Ok(()) => Ok((token, namespace_epoch)),
+            Err(error) => {
+                // No fd/VFS entry was published. Drop its provisional live
+                // hold, but retain the zero-link allocation in the filesystem
+                // deletion ledger. A dirty-ref failure is not a rollback point.
+                self.release_inode_handle(token);
+                self.metadata_poisoned = true;
+                self.set_pending_delete_state(token, PendingDelete::Failed)?;
+                Err(error.with_metadata_may_have_changed(true))
+            }
+        }
+    }
+
     fn create_inner(
         &mut self,
         parent_ino: u32,
@@ -2385,6 +2523,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             InodeHandleState {
                 handles: 1,
                 pending_delete: None,
+                anonymous_linkable: false,
                 namespace_epoch: namespace_epoch.clone(),
             },
         );
@@ -3133,7 +3272,18 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         if child_ref.is_dir() {
             return Err(Ext4Error::new(EISDIR as _, "cannot link to directory"));
         }
-        if child_ref.nlink() == 0 {
+        let first_anonymous_link = child_ref.nlink() == 0;
+        if first_anonymous_link
+            && !self
+                .inode_handles
+                .get(&child_ref.token())
+                .is_some_and(|state| {
+                    state.handles != 0
+                        && state.anonymous_linkable
+                        && state.pending_delete
+                            == Some(PendingDelete::Ready(InodeType::RegularFile))
+                })
+        {
             return Err(Ext4Error::new(
                 ENOENT as _,
                 "cannot relink an unlinked inode",
@@ -3144,6 +3294,17 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             let operation = combine_operation_and_release::<()>(Err(error), child_ref.finish());
             let operation = combine_operation_and_release(operation, dir_ref.finish());
             return self.observe_metadata_result(operation);
+        }
+        if first_anonymous_link {
+            // The name/link count committed under the same filesystem lock.
+            // Consume I_LINKABLE only now, so a rejected add cannot turn a
+            // still-private tmpfile into a permanently unlinkable object.
+            let state = self
+                .inode_handles
+                .get_mut(&child_ref.token())
+                .expect("admitted anonymous link lost its retained identity");
+            state.anonymous_linkable = false;
+            state.pending_delete = None;
         }
         if let Some(now) = ctime {
             apply_hardlink_timestamps(&mut dir_ref, &mut child_ref, &now);
@@ -3231,6 +3392,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
                 Some(InodeHandleState {
                     handles: 0,
                     pending_delete: None,
+                    anonymous_linkable: false,
                     namespace_epoch: try_namespace_epoch()?,
                 })
             } else {
@@ -3469,6 +3631,331 @@ mod tests {
         reference.inner.fs = fs;
         reference.inner.inode = inode;
         reference
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn anonymous_inodes_are_unnameable_until_linked_and_reaped_after_last_handle() {
+        use std::{
+            fs,
+            process::Command,
+            string::String,
+            sync::{Arc as StdArc, Mutex},
+        };
+
+        struct PrivateDisk(StdArc<Mutex<Vec<u8>>>);
+        impl BlockDevice for PrivateDisk {
+            fn read_blocks(&mut self, block: u64, buffer: &mut [u8]) -> Ext4Result<usize> {
+                let start = block as usize * EXT4_DEV_BSIZE;
+                buffer.copy_from_slice(&self.0.lock().unwrap()[start..start + buffer.len()]);
+                Ok(buffer.len())
+            }
+            fn write_blocks(&mut self, block: u64, buffer: &[u8]) -> Ext4Result<usize> {
+                let start = block as usize * EXT4_DEV_BSIZE;
+                self.0.lock().unwrap()[start..start + buffer.len()].copy_from_slice(buffer);
+                Ok(buffer.len())
+            }
+            fn num_blocks(&self) -> Ext4Result<u64> {
+                Ok((self.0.lock().unwrap().len() / EXT4_DEV_BSIZE) as u64)
+            }
+        }
+        fn names(fs: &mut Ext4Filesystem<DummyHal, PrivateDisk>, dir: u32) -> Vec<Vec<u8>> {
+            let mut reader = fs.read_dir(dir, 0).unwrap();
+            let mut result = Vec::new();
+            while let Some(entry) = reader.current() {
+                result.push(entry.name().to_vec());
+                reader.step().unwrap();
+            }
+            reader.finish().unwrap();
+            result
+        }
+        fn acl_value(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+            let mut value = 2u32.to_le_bytes().to_vec();
+            for &(tag, permission, id) in entries {
+                value.extend_from_slice(&tag.to_le_bytes());
+                value.extend_from_slice(&permission.to_le_bytes());
+                value.extend_from_slice(&id.to_le_bytes());
+            }
+            value
+        }
+        struct RemoveImage(std::path::PathBuf);
+        impl Drop for RemoveImage {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let temporary = std::env::temp_dir();
+        let image = RemoveImage(temporary.join(alloc::format!(
+            "thekernel-ext4-anonymous-{}.img",
+            std::process::id()
+        )));
+        let file = fs::File::create_new(&image.0).unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        drop(file);
+        assert!(
+            Command::new("mke2fs")
+                .args([
+                    "-q",
+                    "-t",
+                    "ext4",
+                    "-F",
+                    "-b",
+                    "4096",
+                    "-O",
+                    concat!(
+                        "none,has_journal,ext_attr,dir_index,filetype,extent,64bit,flex_bg,",
+                        "sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum"
+                    ),
+                ])
+                .arg(&image.0)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bytes = StdArc::new(Mutex::new(fs::read(&image.0).unwrap()));
+        let mut fs = Ext4Filesystem::<DummyHal, _>::new(
+            PrivateDisk(bytes.clone()),
+            FsConfig { bcache_size: 32 },
+        )
+        .unwrap();
+        let (parent, _) = fs
+            .create(
+                EXT4_ROOT_INO,
+                b"tmpfiles",
+                InodeType::Directory,
+                0o700,
+                None,
+                Some((123, 456)),
+                None,
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap();
+        fs.flush().unwrap();
+        let names_before = names(&mut fs, parent.ino());
+        let free_before = fs.stat().unwrap();
+        let handles_before = fs.inode_handles.len();
+        let mut too_many = vec![(1, 6, u32::MAX)];
+        too_many.extend((0..1024).map(|id| (2, 4, id)));
+        too_many.extend([(4, 4, u32::MAX), (16, 4, u32::MAX), (32, 0, u32::MAX)]);
+        let oversized_acl = acl_value(&too_many);
+        let rejected = fs
+            .create_anonymous(
+                parent.ino(),
+                0o640,
+                None,
+                None,
+                None,
+                true,
+                Some(&oversized_acl),
+            )
+            .unwrap_err();
+        assert_eq!(rejected.code, ENOSPC as i32);
+        assert!(!rejected.metadata_may_have_changed());
+        assert!(!fs.metadata_poisoned);
+        assert_eq!(fs.inode_handles.len(), handles_before);
+        assert_eq!(
+            fs.stat().unwrap().free_inodes_count,
+            free_before.free_inodes_count
+        );
+        assert_eq!(
+            fs.stat().unwrap().free_blocks_count,
+            free_before.free_blocks_count
+        );
+        let acl = acl_value(&[
+            (1, 6, u32::MAX),
+            (2, 4, 65534),
+            (4, 5, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ]);
+        let (token, _) = fs
+            .create_anonymous(
+                parent.ino(),
+                0o640,
+                Some(27),
+                Some((123, 456)),
+                Some(Duration::from_secs(2)),
+                true,
+                Some(&acl),
+            )
+            .unwrap();
+        let mut attr = FileAttr::default();
+        fs.with_inode_ref(token.ino(), |inode| {
+            assert_eq!(inode.get_xattr(b"system.posix_acl_access")?, acl);
+            Ok(())
+        })
+        .unwrap();
+        fs.get_attr(token.ino(), &mut attr).unwrap();
+        assert_eq!(
+            (
+                attr.nlink,
+                attr.uid,
+                attr.gid,
+                attr.mode & 0o7777,
+                attr.project_id
+            ),
+            (0, 123, 456, 0o640, 27)
+        );
+        assert_eq!(attr.node_type, InodeType::RegularFile);
+        assert_eq!(names(&mut fs, parent.ino()), names_before);
+        assert_eq!(
+            fs.lookup_inode(parent.ino(), b"private").unwrap_err().code,
+            ENOENT as i32
+        );
+        assert_eq!(
+            fs.create_anonymous(token.ino(), 0o600, None, None, None, true, None)
+                .unwrap_err()
+                .code,
+            ENOTDIR as i32
+        );
+        assert_eq!(
+            fs.stat().unwrap().free_inodes_count,
+            free_before.free_inodes_count - 1
+        );
+        fs.write_at(token.ino(), b"private", 0).unwrap();
+        fs.retain_live_inode_handle(token).unwrap();
+        fs.release_inode_handle(token);
+        fs.flush().unwrap();
+        assert!(fs.inode_is_allocated(token.ino()).unwrap());
+        assert_eq!(fs.inode_handles[&token].handles, 1);
+        let (other, _) = fs
+            .create_anonymous(parent.ino(), 0o600, None, None, None, false, None)
+            .unwrap();
+        assert_ne!(other.ino(), token.ino());
+        assert_eq!(
+            fs.link(parent.ino(), b"exclusive", other.ino(), None)
+                .unwrap_err()
+                .code,
+            ENOENT as i32
+        );
+        fs.release_inode_handle(other);
+        fs.flush().unwrap();
+        assert!(!fs.inode_is_allocated(other.ino()).unwrap());
+
+        assert!(fs.inode_handles[&token].anonymous_linkable);
+        fs.link(parent.ino(), b"private", token.ino(), None)
+            .unwrap();
+        fs.get_attr(token.ino(), &mut attr).unwrap();
+        assert_eq!(attr.nlink, 1);
+        assert!(!fs.inode_handles[&token].anonymous_linkable);
+        assert!(fs.inode_handles[&token].pending_delete.is_none());
+        assert_eq!(
+            fs.lookup_inode(parent.ino(), b"private").unwrap().0,
+            token.ino()
+        );
+        fs.release_inode_handle(token);
+        fs.flush().unwrap();
+        assert!(fs.inode_is_allocated(token.ino()).unwrap());
+        assert!(!fs.inode_handles.contains_key(&token));
+        assert_eq!(fs.retain_inode_handle(token.ino()).unwrap().0, token);
+        fs.unlink(parent.ino(), b"private").unwrap();
+        assert_eq!(
+            fs.link(parent.ino(), b"resurrected", token.ino(), None)
+                .unwrap_err()
+                .code,
+            ENOENT as i32
+        );
+        let mut payload = [0; 7];
+        assert_eq!(fs.read_at(token.ino(), &mut payload, 0).unwrap(), 7);
+        assert_eq!(&payload, b"private");
+        fs.release_inode_handle(token);
+        assert_eq!(
+            fs.retain_live_inode_handle(token).unwrap_err().code,
+            ENOENT as i32
+        );
+        fs.flush().unwrap();
+        assert!(!fs.inode_is_allocated(token.ino()).unwrap());
+        assert!(!fs.inode_handles.contains_key(&token));
+        assert_eq!(names(&mut fs, parent.ino()), names_before);
+        assert_eq!(
+            fs.stat().unwrap().free_inodes_count,
+            free_before.free_inodes_count
+        );
+        assert_eq!(
+            fs.stat().unwrap().free_blocks_count,
+            free_before.free_blocks_count
+        );
+
+        // Reuse is legal only after the final holder releases it, and changes generation.
+        let (replacement, _) = fs
+            .create_anonymous(parent.ino(), 0o600, None, None, None, true, None)
+            .unwrap();
+        assert_eq!(replacement.ino(), token.ino());
+        assert_ne!(replacement, token);
+        assert_eq!(
+            fs.retain_live_inode_handle(token).unwrap_err().code,
+            ENOENT as i32
+        );
+        assert_eq!(fs.inode_handles[&replacement].handles, 1);
+        fs.release_inode_handle(replacement);
+        let (persistent, _) = fs
+            .create_anonymous(
+                parent.ino(),
+                0o640,
+                None,
+                Some((123, 456)),
+                None,
+                true,
+                Some(&acl),
+            )
+            .unwrap();
+        fs.write_at(persistent.ino(), b"saved", 0).unwrap();
+        fs.link(parent.ino(), b"persistent", persistent.ino(), None)
+            .unwrap();
+        fs.release_inode_handle(persistent);
+        fs.release_inode_handle(parent);
+        fs.flush().unwrap();
+        fs.shutdown().unwrap();
+        drop(fs);
+
+        // A first link turns the temporary allocation into an ordinary inode,
+        // which survives all live handles and a clean unmount/remount.
+        let mut fs = Ext4Filesystem::<DummyHal, _>::new(
+            PrivateDisk(bytes.clone()),
+            FsConfig { bcache_size: 32 },
+        )
+        .unwrap();
+        let parent_ino = fs.lookup_inode(EXT4_ROOT_INO, b"tmpfiles").unwrap().0;
+        assert_eq!(
+            fs.lookup_inode(parent_ino, b"persistent").unwrap().0,
+            persistent.ino()
+        );
+        fs.get_attr(persistent.ino(), &mut attr).unwrap();
+        fs.with_inode_ref(persistent.ino(), |inode| {
+            assert_eq!(inode.get_xattr(b"system.posix_acl_access")?, acl);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            (attr.nlink, attr.uid, attr.gid, attr.mode & 0o7777),
+            (1, 123, 456, 0o640)
+        );
+        let mut saved = [0; 5];
+        assert_eq!(fs.read_at(persistent.ino(), &mut saved, 0).unwrap(), 5);
+        assert_eq!(&saved, b"saved");
+        fs.unlink(parent_ino, b"persistent").unwrap();
+        fs.flush().unwrap();
+        assert_eq!(
+            fs.stat().unwrap().free_inodes_count,
+            free_before.free_inodes_count
+        );
+        assert_eq!(
+            fs.stat().unwrap().free_blocks_count,
+            free_before.free_blocks_count
+        );
+        fs.shutdown().unwrap();
+        fs::write(&image.0, &*bytes.lock().unwrap()).unwrap();
+        let check = Command::new("e2fsck")
+            .args(["-f", "-n"])
+            .arg(&image.0)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr)
+        );
     }
 
     #[cfg(feature = "std")]
@@ -4620,6 +5107,7 @@ mod tests {
             InodeHandleState {
                 handles: 1,
                 pending_delete: None,
+                anonymous_linkable: false,
                 namespace_epoch: Arc::new(AtomicU64::new(0)),
             },
         )]);
@@ -4639,6 +5127,7 @@ mod tests {
             InodeHandleState {
                 handles: 1,
                 pending_delete: Some(PendingDelete::Ready(InodeType::RegularFile)),
+                anonymous_linkable: false,
                 namespace_epoch: Arc::new(AtomicU64::new(0)),
             },
         )]);

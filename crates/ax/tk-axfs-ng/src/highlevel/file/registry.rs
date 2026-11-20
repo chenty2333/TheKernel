@@ -752,6 +752,10 @@ pub(super) fn cached_file_shared_for_location_or_create(
         (shared, retired_entry, released_retained, true)
     };
 
+    if location.entry().is_anonymous() {
+        shared.anonymous_origin.store(true, Ordering::Release);
+    }
+
     // Cached ownership may release filesystem or inode state. Never run those
     // destructors while the registry is locked: teardown can re-enter here.
     if released_retained.is_some() {

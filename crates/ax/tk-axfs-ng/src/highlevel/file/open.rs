@@ -427,7 +427,12 @@ impl OpenOptions {
     }
 
     /// Creates an anonymous inode in `dir` using this option set.
-    pub fn create_anonymous_location(&self, dir: &Location, linkable: bool) -> VfsResult<Location> {
+    pub fn create_anonymous_location(
+        &self,
+        dir: &Location,
+        linkable: bool,
+        initial_attributes: axfs_ng_vfs::PreparedInitialAttributes,
+    ) -> VfsResult<Location> {
         if !self.is_valid() || self.directory || self.path {
             return Err(VfsError::InvalidInput);
         }
@@ -436,6 +441,7 @@ impl OpenOptions {
             permission: NodePermission::from_bits_truncate(self.mode as _),
             user: self.user,
             linkable,
+            initial_attributes,
         })
     }
 

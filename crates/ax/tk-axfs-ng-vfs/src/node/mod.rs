@@ -1377,6 +1377,12 @@ impl DirEntry {
         &self.0.reference.name
     }
 
+    /// Whether this alias was created without a namespace reference. This
+    /// describes the alias's origin, not the inode's current link count.
+    pub fn is_anonymous(&self) -> bool {
+        self.0.reference.anonymous_id.is_some()
+    }
+
     /// Checks if the entry is a root of a mount point.
     pub fn is_root_of_mount(&self) -> bool {
         self.0.reference.is_root()

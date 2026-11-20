@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 /* Native x86_64 syscall numbers (arch/x86/entry/syscalls/syscall_64.tbl). */
@@ -51,6 +52,9 @@
 #endif
 #ifndef SYS_pidfd_getfd
 #define SYS_pidfd_getfd 438
+#endif
+#ifndef SYS_faccessat2
+#define SYS_faccessat2 439
 #endif
 
 /* include/uapi/linux/close_range.h:6,9 */
@@ -133,6 +137,9 @@ static void cleanup(void) {
         (void)unlinkat(dirfd, "slink", 0);
         (void)unlinkat(dirfd, "dangling", 0);
         (void)unlinkat(dirfd, "stale", 0);
+        (void)unlinkat(dirfd, "tmp-linked", 0);
+        (void)unlinkat(dirfd, "acl/named", 0);
+        (void)unlinkat(dirfd, "acl", AT_REMOVEDIR);
         (void)unlinkat(dirfd, "sub/inner", 0);
         (void)unlinkat(dirfd, "sub/slink", 0);
         (void)unlinkat(dirfd, "sub", AT_REMOVEDIR);
@@ -363,6 +370,85 @@ static void case_close_range(void) {
 /* ==================================================================== */
 /* openat2(2) -- fs/open.c:1133-1306,1393-1418                          */
 /* ==================================================================== */
+static size_t fixture_directory_entries(void) {
+    int directory = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    check(directory >= 0, "tmpfile-directory-open");
+    size_t count = 0;
+    char entries[4096];
+    long length;
+    while ((length = syscall(SYS_getdents64, directory, entries, sizeof(entries))) > 0) {
+        for (size_t offset = 0; offset < (size_t)length;) {
+            uint16_t record_length;
+            check(offset + 20 <= (size_t)length, "tmpfile-directory-record");
+            memcpy(&record_length, entries + offset + 16, sizeof(record_length));
+            check(record_length >= 20 && offset + record_length <= (size_t)length,
+                  "tmpfile-directory-record-length");
+            offset += record_length;
+            count++;
+        }
+    }
+    check(length == 0, "tmpfile-directory-read");
+    check(close(directory) == 0, "tmpfile-directory-close");
+    return count;
+}
+
+static void check_tmpfile_acl_inheritance(void) {
+    struct acl_entry { uint16_t tag, permissions; uint32_t id; };
+    struct acl_value { uint32_t version; struct acl_entry entries[5]; };
+    const struct acl_value parent_acl = { 2, {
+        { 0x01, 7, UINT32_MAX }, /* owner */
+        { 0x02, 4, 65534 },      /* named user: read, never write */
+        { 0x04, 5, UINT32_MAX }, /* owning group */
+        { 0x10, 5, UINT32_MAX }, /* mask */
+        { 0x20, 0, UINT32_MAX }, /* other */
+    }};
+    struct acl_value expected = parent_acl, named_acl, anonymous_acl;
+    expected.entries[0].permissions = 6;
+    expected.entries[3].permissions = 4;
+    check(mkdirat(dirfd, "acl", 0700) == 0, "tmpfile-acl-directory");
+    int parent = openat(dirfd, "acl", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    check(parent >= 0 && fsetxattr(parent, "system.posix_acl_default",
+          &parent_acl, sizeof(parent_acl), 0) == 0, "tmpfile-acl-default");
+    mode_t old_mask = umask(077);
+    int named = openat(parent, "named", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0666);
+    int anonymous = openat(parent, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0666);
+    umask(old_mask);
+    struct stat named_stat, anonymous_stat;
+    check(named >= 0 && anonymous >= 0 && fstat(named, &named_stat) == 0 &&
+          fstat(anonymous, &anonymous_stat) == 0 &&
+          (named_stat.st_mode & 0777) == 0640 && (anonymous_stat.st_mode & 0777) == 0640 &&
+          named_stat.st_uid == anonymous_stat.st_uid && named_stat.st_gid == anonymous_stat.st_gid,
+          "tmpfile-acl-inherited-mode");
+    check(fgetxattr(named, "system.posix_acl_access", &named_acl, sizeof(named_acl)) == sizeof(named_acl) &&
+          fgetxattr(anonymous, "system.posix_acl_access", &anonymous_acl, sizeof(anonymous_acl)) == sizeof(anonymous_acl) &&
+          memcmp(&named_acl, &expected, sizeof(expected)) == 0 &&
+          memcmp(&anonymous_acl, &expected, sizeof(expected)) == 0,
+          "tmpfile-acl-inherited-entries");
+    pid_t child = fork();
+    check(child >= 0, "tmpfile-acl-access-fork");
+    if (child == 0) {
+        if (setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(1);
+        int descriptors[] = { named, anonymous };
+        for (size_t i = 0; i < sizeof(descriptors) / sizeof(descriptors[0]); i++) {
+            if (syscall(SYS_faccessat2, descriptors[i], "", R_OK, AT_EMPTY_PATH | AT_EACCESS)) _exit(2);
+            errno = 0;
+            if (syscall(SYS_faccessat2, descriptors[i], "", W_OK, AT_EMPTY_PATH | AT_EACCESS) != -1 ||
+                errno != EACCES) _exit(3);
+        }
+        _exit(0);
+    }
+    check(wait_status(child) == 0, "tmpfile-acl-no-excess-permission");
+    check(close(named) == 0 && close(anonymous) == 0 &&
+          unlinkat(parent, "named", 0) == 0 && close(parent) == 0 &&
+          unlinkat(dirfd, "acl", AT_REMOVEDIR) == 0, "tmpfile-acl-cleanup");
+    old_mask = umask(077);
+    anonymous = openat(dirfd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0666);
+    umask(old_mask);
+    check(anonymous >= 0 && fstat(anonymous, &anonymous_stat) == 0 &&
+          (anonymous_stat.st_mode & 0777) == 0600 && close(anonymous) == 0,
+          "tmpfile-without-acl-keeps-umask");
+}
+
 static void case_legacy_open(void) {
     begin("legacy-open.raw-differential");
     const int unknown = (int)0xc2000000U;
@@ -421,10 +507,50 @@ static void case_legacy_open(void) {
     ERROR(syscall(SYS_openat, dirfd, "", O_WRONLY | O_EMPTYPATH, 0), EISDIR, "legacy-empty-dir-write");
     mark("EMPTY_CWD_AND_TYPE_ERRORS");
 
+    size_t names_before = fixture_directory_entries();
     fd = (int)syscall(SYS_openat, dirfd, "", O_TMPFILE | O_RDWR | O_EMPTYPATH | O_CLOEXEC, 0600);
     check(fd >= 0 && fstat(fd, &target) == 0 && S_ISREG(target.st_mode) &&
           target.st_nlink == 0 && fd_cloexec(fd), "legacy-empty-tmpfile");
+    check(fstat(dirfd, &source) == 0 && source.st_dev == target.st_dev &&
+          target.st_uid == geteuid() && target.st_gid == getegid() &&
+          (target.st_mode & 07777) == 0600, "legacy-tmpfile-filesystem-owner-mode");
+    check(fixture_directory_entries() == names_before, "legacy-tmpfile-no-directory-name");
+    ERROR(fstatat(dirfd, "tmp-linked", &source, AT_SYMLINK_NOFOLLOW), ENOENT,
+          "legacy-tmpfile-not-yet-linked");
+    check(write(fd, "private", 7) == 7, "legacy-tmpfile-write");
+    int retained = dup(fd);
+    check(retained >= 0 && close(fd) == 0 && fstat(retained, &source) == 0 &&
+          source.st_ino == target.st_ino && source.st_nlink == 0,
+          "legacy-tmpfile-duplicate-retains-inode");
+    int another = openat(dirfd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    check(another >= 0 && fstat(another, &source) == 0 &&
+          source.st_ino != target.st_ino && close(another) == 0,
+          "legacy-tmpfile-live-inode-not-reused");
+    ERROR(linkat(retained, "", dirfd, "file", AT_EMPTY_PATH), EEXIST,
+          "legacy-tmpfile-failed-link-retryable");
+    check(linkat(retained, "", dirfd, "tmp-linked", AT_EMPTY_PATH) == 0 &&
+          fstatat(dirfd, "tmp-linked", &source, 0) == 0 &&
+          source.st_dev == target.st_dev && source.st_ino == target.st_ino &&
+          source.st_nlink == 1 && fixture_directory_entries() == names_before + 1,
+          "legacy-tmpfile-first-link");
+    fd = openat(dirfd, "tmp-linked", O_RDONLY | O_CLOEXEC);
+    char payload[8] = {0};
+    check(fd >= 0 && close(retained) == 0 && read(fd, payload, 7) == 7 &&
+          memcmp(payload, "private", 7) == 0, "legacy-tmpfile-named-lifetime");
+    check(unlinkat(dirfd, "tmp-linked", 0) == 0 && fstat(fd, &source) == 0 &&
+          source.st_nlink == 0 && pread(fd, payload, 7, 0) == 7 &&
+          memcmp(payload, "private", 7) == 0, "legacy-tmpfile-unlinked-retained-data");
+    ERROR(linkat(fd, "", dirfd, "tmp-linked", AT_EMPTY_PATH), ENOENT,
+          "legacy-tmpfile-no-second-resurrection");
     check(close(fd) == 0, "legacy-empty-tmpfile-close");
+    fd = openat(dirfd, ".", O_TMPFILE | O_RDWR | O_EXCL | O_CLOEXEC, 0600);
+    check(fd >= 0 && fstat(fd, &target) == 0 && target.st_nlink == 0,
+          "legacy-tmpfile-exclusive-open");
+    ERROR(linkat(fd, "", dirfd, "tmp-linked", AT_EMPTY_PATH), ENOENT,
+          "legacy-tmpfile-exclusive-not-linkable");
+    check(close(fd) == 0 && fixture_directory_entries() == names_before,
+          "legacy-tmpfile-final-directory-unchanged");
+    check_tmpfile_acl_inheritance();
     mark("EMPTY_TMPFILE_DIRECTORY");
     done();
 }

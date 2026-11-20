@@ -560,6 +560,7 @@ struct AppendTestState {
     write_offsets: Mutex<Vec<u64>>,
     written_payloads: Mutex<Vec<(u64, Vec<u8>)>>,
     read_calls: AtomicUsize,
+    metadata_calls: AtomicUsize,
     async_read_calls: AtomicUsize,
     async_write_mode: AtomicU8,
     write_calls: AtomicUsize,
@@ -570,6 +571,7 @@ struct AppendTestState {
     last_read_buf: AtomicUsize,
     last_write_buf: AtomicUsize,
     inode_len: AtomicU64,
+    nlink: AtomicU64,
     append_limit: AtomicUsize,
     fail_read_call: AtomicUsize,
     fail_write_call: AtomicUsize,
@@ -592,6 +594,7 @@ impl AppendTestState {
             write_offsets: Mutex::new(Vec::new()),
             written_payloads: Mutex::new(Vec::new()),
             read_calls: AtomicUsize::new(0),
+            metadata_calls: AtomicUsize::new(0),
             async_read_calls: AtomicUsize::new(0),
             async_write_mode: AtomicU8::new(0),
             write_calls: AtomicUsize::new(0),
@@ -602,6 +605,7 @@ impl AppendTestState {
             last_read_buf: AtomicUsize::new(0),
             last_write_buf: AtomicUsize::new(0),
             inode_len: AtomicU64::new(inode_len),
+            nlink: AtomicU64::new(1),
             append_limit: AtomicUsize::new(usize::MAX),
             fail_read_call: AtomicUsize::new(usize::MAX),
             fail_write_call: AtomicUsize::new(usize::MAX),
@@ -631,10 +635,11 @@ impl NodeOps for AppendTestFile {
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
+        self.state.metadata_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Metadata {
             device: 0,
             inode: 1,
-            nlink: 1,
+            nlink: self.state.nlink.load(Ordering::Acquire),
             mode: NodePermission::from_bits_truncate(0o600),
             node_type: NodeType::RegularFile,
             uid: 0,
@@ -873,7 +878,7 @@ fn mutable_noatime_suppresses_and_restores_real_read_updates_for_one_open() {
     assert_eq!(state.atime_updates.load(Ordering::Acquire), 2);
 }
 
-fn init_test_page_allocator() {
+pub(crate) fn init_test_page_allocator() {
     static PAGE_ALLOCATOR_INIT: StdOnce = StdOnce::new();
     PAGE_ALLOCATOR_INIT.call_once(|| {
         const TEST_PAGE_MEMORY: usize = 16 * 1024 * 1024;
@@ -898,6 +903,84 @@ fn cached_append_test_file(inode_len: u64) -> (CachedFile, Location, Arc<AppendT
     let location = Mountpoint::new_root(&fs).root_location();
     let cached = CachedFile::get_or_create(location.clone());
     (cached, location, state)
+}
+
+#[test]
+fn zero_link_cached_last_close_drains_without_retaining_an_inode_anchor() {
+    let (cached, location, state) = cached_append_test_file(PAGE_SIZE as u64);
+    cached
+        .shared
+        .anonymous_origin
+        .store(true, Ordering::Release);
+    state.nlink.store(0, Ordering::Release);
+    state.full_page_io.store(true, Ordering::Release);
+    cached.write_at_slice(b"temporary", 0).unwrap();
+    let key = cached_file_registry_key(&location);
+    let weak_entry = location.entry().downgrade();
+    let shared = cached.shared.clone();
+    assert!(!shared.unlinked.load(Ordering::Acquire));
+    drop(cached);
+    assert_eq!(state.write_calls.load(Ordering::Acquire), 1);
+    assert!(shared.page_cache.lock().is_empty());
+    assert!(
+        file_cache_registry()
+            .lock()
+            .get(&key)
+            .is_none_or(|entry| { entry.retained.is_none() && entry.writeback_anchor.is_none() })
+    );
+    drop(location);
+    assert!(weak_entry.upgrade().is_none());
+}
+
+#[test]
+fn first_link_before_cached_last_close_preserves_named_file_data() {
+    let (cached, location, state) = cached_append_test_file(PAGE_SIZE as u64);
+    cached
+        .shared
+        .anonymous_origin
+        .store(true, Ordering::Release);
+    state.nlink.store(0, Ordering::Release);
+    state.full_page_io.store(true, Ordering::Release);
+    cached.write_at_slice(b"published", 0).unwrap();
+    // Giving the inode its first name changes its actual metadata, not a
+    // permanent "unlinked" flag which could later discard named data.
+    state.nlink.store(1, Ordering::Release);
+    let key = cached_file_registry_key(&location);
+    drop(cached);
+    assert_eq!(state.write_calls.load(Ordering::Acquire), 0);
+    assert!(
+        file_cache_registry()
+            .lock()
+            .get(&key)
+            .is_some_and(|entry| entry.retained.is_some())
+    );
+    let reopened = CachedFile::get_or_create(location.clone());
+    let mut data = [0; 9];
+    assert_eq!(reopened.read_at_slice(&mut data, 0).unwrap(), 9);
+    assert_eq!(&data, b"published");
+    reopened.sync(true).unwrap();
+    assert_eq!(state.write_calls.load(Ordering::Acquire), 1);
+    mark_cached_file_unlinked(&location);
+    drop(reopened);
+}
+
+#[test]
+fn ordinary_named_cached_last_close_does_not_query_metadata() {
+    let (cached, location, state) = cached_append_test_file(PAGE_SIZE as u64);
+    state.full_page_io.store(true, Ordering::Release);
+    cached.write_at_slice(b"named", 0).unwrap();
+    let queries = state.metadata_calls.load(Ordering::Acquire);
+    let key = cached_file_registry_key(&location);
+    assert!(!cached.shared.anonymous_origin.load(Ordering::Acquire));
+    drop(cached);
+    assert_eq!(state.metadata_calls.load(Ordering::Acquire), queries);
+    assert!(
+        file_cache_registry()
+            .lock()
+            .get(&key)
+            .is_some_and(|entry| entry.retained.is_some())
+    );
+    mark_cached_file_unlinked(&location);
 }
 
 #[test]

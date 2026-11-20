@@ -2333,6 +2333,11 @@ impl DirNodeOps for MemoryNode {
         if options.node_type == NodeType::Directory {
             return Err(VfsError::OperationNotSupported);
         }
+        if options.initial_attributes.project_inherit
+            || options.initial_attributes.default_acl.is_some()
+        {
+            return Err(VfsError::InvalidInput);
+        }
         let ino = self.fs.try_reserve_inode_number()?;
         let inode = Inode::try_new_unpublished(
             &self.fs,
@@ -2341,10 +2346,23 @@ impl DirNodeOps for MemoryNode {
             options.node_type,
             options.permission,
         )?;
-        if let Some((uid, gid)) = options.user {
+        {
             let mut metadata = inode.metadata.lock();
-            metadata.uid = uid;
-            metadata.gid = gid;
+            if let Some((uid, gid)) = options.user {
+                metadata.uid = uid;
+                metadata.gid = gid;
+            }
+            if let Some(project_id) = options.initial_attributes.project_id {
+                metadata.project_id = project_id;
+            }
+        }
+        if let Some(access) = options.initial_attributes.access_acl.as_ref() {
+            let mut xattrs = inode.xattrs.lock();
+            xattrs.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
+            xattrs.insert(
+                Vec::from(b"system.posix_acl_access".as_slice()),
+                access.as_bytes().to_vec(),
+            );
         }
         *inode.anonymous_linkable.lock() = options.linkable;
         let entry = self.new_anonymous_entry(options.node_type, inode.clone())?;
@@ -3134,6 +3152,7 @@ mod tests {
             permission: NodePermission::from_bits_truncate(0o700),
             user: Some((1000, 1001)),
             linkable: true,
+            initial_attributes: Default::default(),
         };
         assert_eq!(
             root.create_anonymous(&directory_options).unwrap_err(),
@@ -3141,17 +3160,37 @@ mod tests {
         );
         assert_eq!(directory_names(&root), before);
 
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, permission, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 4, 1234),
+            (4, 4, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&permission.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
         let options = AnonymousOptions {
             node_type: NodeType::RegularFile,
             permission: NodePermission::from_bits_truncate(0o640),
             user: Some((1000, 1001)),
             linkable: true,
+            initial_attributes: axfs_ng_vfs::PreparedInitialAttributes {
+                access_acl: Some(axfs_ng_vfs::PreparedPosixAcl::parse(acl.clone()).unwrap()),
+                ..Default::default()
+            },
         };
 
         let anonymous = root.create_anonymous(&options).unwrap();
         let anonymous_meta = anonymous.metadata().unwrap();
         assert_eq!(anonymous_meta.nlink, 0);
         assert_eq!((anonymous_meta.uid, anonymous_meta.gid), (1000, 1001));
+        assert_eq!(
+            anonymous.get_xattr(b"system.posix_acl_access").unwrap(),
+            acl
+        );
         assert!(!anonymous.entry().is_root_of_mount());
         assert_ne!(anonymous.entry().object_key(), root.entry().object_key());
         assert_eq!(

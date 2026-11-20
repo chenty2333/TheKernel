@@ -549,6 +549,9 @@ pub struct AnonymousOptions {
     pub permission: NodePermission,
     pub user: Option<(u32, u32)>,
     pub linkable: bool,
+    /// Apply before returning any handle, just as named creation applies
+    /// these attributes before publishing its directory entry.
+    pub initial_attributes: PreparedInitialAttributes,
 }
 
 pub struct DirNode {

@@ -1486,7 +1486,7 @@ fn open_in_fs_with_policy<P: PathwalkPolicy + ?Sized>(
             inode_flags::check_content_mutable(dir)?;
             check_create_permissions_with_vfs_security(dir, security.vfs_security())?;
             let parent = dir.metadata()?;
-            let (final_mode, owner) = initial_named_create_owner_mode_with_security_at(
+            let (mut final_mode, owner) = initial_named_create_owner_mode_with_security_at(
                 dir,
                 &parent,
                 security.vfs_security(),
@@ -1494,6 +1494,11 @@ fn open_in_fs_with_policy<P: PathwalkPolicy + ?Sized>(
                 requested_mode,
                 security.umask,
             )?;
+            if let Some(default_mode) = crate::file::posix_acl::initial_mode(dir, requested_mode)? {
+                final_mode = NodePermission::from_bits_truncate(
+                    (final_mode.bits() & !0o777) | (default_mode.bits() & 0o777),
+                );
+            }
             authorize_named_inode_create(
                 dir,
                 &parent,
@@ -1940,13 +1945,25 @@ fn open_tmpfile_in_fs<P: PathwalkPolicy + ?Sized>(
     check_create_permissions_with_vfs_security(&dir_loc, security.vfs_security())?;
 
     let parent_meta = dir_loc.metadata()?;
-    let (final_mode, owner) = initial_named_create_owner_mode_with_security_at(
+    let requested_mode = NodePermission::from_bits_truncate(mode as u16);
+    let (mut final_mode, owner) = initial_named_create_owner_mode_with_security_at(
         &dir_loc,
         &parent_meta,
         security.vfs_security(),
         NodeType::RegularFile,
-        NodePermission::from_bits_truncate(mode as u16),
+        requested_mode,
         security.umask,
+    )?;
+    if let Some(default_mode) = crate::file::posix_acl::initial_mode(&dir_loc, requested_mode)? {
+        final_mode = NodePermission::from_bits_truncate(
+            (final_mode.bits() & !0o777) | (default_mode.bits() & 0o777),
+        );
+    }
+    let (project_id, project_inherit) = inode_flags::prepare_inherited_project_id(&dir_loc, false)?;
+    let (access_acl, default_acl) = crate::file::posix_acl::prepare_inherited_default(
+        &dir_loc,
+        NodeType::RegularFile,
+        final_mode,
     )?;
 
     let open_flags = flags as u32 & !(O_TMPFILE | O_DIRECTORY | O_EXCL);
@@ -1955,7 +1972,16 @@ fn open_tmpfile_in_fs<P: PathwalkPolicy + ?Sized>(
         final_mode.bits() as __kernel_mode_t,
         owner,
     );
-    let loc = options.create_anonymous_location(&dir_loc, flags as u32 & O_EXCL == 0)?;
+    let loc = options.create_anonymous_location(
+        &dir_loc,
+        flags as u32 & O_EXCL == 0,
+        PreparedInitialAttributes {
+            project_id,
+            project_inherit,
+            access_acl,
+            default_acl,
+        },
+    )?;
     let file_open_operation =
         file_open_operation(open_flags, true, true)?.ok_or(AxError::InvalidInput)?;
     let mut write_open = if open_has_data_write(open_flags) {

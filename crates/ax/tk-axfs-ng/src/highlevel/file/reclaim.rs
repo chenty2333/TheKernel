@@ -841,6 +841,20 @@ pub(super) fn try_retain_closed_cached_file(
     if shared.open_handles.load(Ordering::Acquire) != 0 {
         return false;
     }
+    // A newly created disk O_TMPFILE has never received an unlink event.
+    // Retaining its dirty cache would keep the writeback Location (and native
+    // inode) alive after every real owner closed it. Read before any cache or
+    // registry lock: this may perform provider I/O. Normal named-file closes
+    // never query metadata. A first link racing this check may cause a
+    // conservative drain, which preserves the backing data; it must not
+    // install a permanent "unlinked" state on a now-named inode.
+    if shared.anonymous_origin.load(Ordering::Acquire)
+        && !location
+            .metadata()
+            .is_ok_and(|metadata| metadata.nlink != 0)
+    {
+        return false;
+    }
 
     let key = cached_file_registry_key(location);
     loop {
