@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/input-event-codes.h>
@@ -90,7 +91,7 @@ static void buffer_release(void *data, struct wl_buffer *buffer) {
     }
 }
 static const struct wl_buffer_listener buffer_listener = { .release = buffer_release };
-static void repaint(struct app *a, uint32_t accent, const char *checkpoint) {
+static void submit_frame(struct app *a, uint32_t accent, const char *checkpoint, int request_callback) {
     unsigned int selected = BUFFER_COUNT;
     for (unsigned int offset = 0; offset < BUFFER_COUNT; ++offset) {
         unsigned int index = (a->next_buffer + offset) % BUFFER_COUNT;
@@ -110,7 +111,78 @@ static void repaint(struct app *a, uint32_t accent, const char *checkpoint) {
     paint(a, accent); a->checkpoint = checkpoint; wl_surface_attach(a->surface, a->buffer, 0, 0);
     if (a->benchmark) wl_surface_damage_buffer(a->surface, 0, 0, WIDTH, HEIGHT / 10);
     else wl_surface_damage_buffer(a->surface, 0, 0, WIDTH, HEIGHT);
-    struct wl_callback *callback = wl_surface_frame(a->surface); wl_callback_add_listener(callback, &frame_listener, a); wl_surface_commit(a->surface);
+    if (request_callback) {
+        struct wl_callback *callback = wl_surface_frame(a->surface);
+        wl_callback_add_listener(callback, &frame_listener, a);
+    }
+    wl_surface_commit(a->surface);
+}
+
+static void repaint(struct app *a, uint32_t accent, const char *checkpoint) {
+    submit_frame(a, accent, checkpoint, 1);
+}
+
+static int wait_for_benchmark_focus(struct app *a) {
+    const uint64_t deadline = monotonic_ns() + UINT64_C(5000000000);
+    for (;;) {
+        if (wl_display_dispatch_pending(a->display) < 0)
+            return -1;
+        if (a->pointer && a->keyboard && a->keyboard_focused)
+            return 0;
+
+        uint64_t now = monotonic_ns();
+        if (now >= deadline) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (wl_display_prepare_read(a->display) != 0)
+            continue;
+
+        int flushed = wl_display_flush(a->display);
+        if (flushed < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(a->display);
+            return -1;
+        }
+        struct pollfd fd = {
+            .fd = wl_display_get_fd(a->display),
+            .events = POLLIN | (flushed < 0 ? POLLOUT : 0),
+        };
+        int remaining_ms = (int)((deadline - now + 999999) / 1000000);
+        int ready = poll(&fd, 1, remaining_ms);
+        int poll_error = errno;
+        if (ready > 0 && (fd.revents & POLLIN) && !(fd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            if (wl_display_read_events(a->display) < 0)
+                return -1;
+        } else {
+            wl_display_cancel_read(a->display);
+            if (ready == 0) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            if ((ready < 0 && poll_error != EINTR) ||
+                (ready > 0 && (fd.revents & (POLLERR | POLLHUP | POLLNVAL))))
+                return -1;
+        }
+    }
+}
+
+static int start_benchmark(struct app *a) {
+    // The earlier empty commit got xdg_surface.configure but did not map the
+    // toplevel. Weston cannot deliver its focus until a real buffer is
+    // attached. Do not count the mapping submission as a measured callback.
+    a->keyboard_focused = 0;
+    submit_frame(a, a->benchmark_accent, NULL, 0);
+    if (a->failed || wait_for_benchmark_focus(a) < 0) {
+        fprintf(stderr, "THEKERNEL_Q35_WAYLAND_READY state=INFO pointer=%d keyboard=%d focused=%d\n",
+                a->pointer != NULL, a->keyboard != NULL, a->keyboard_focused);
+        fail("input_focus_after_map");
+        return -1;
+    }
+    a->input_armed = 1;
+    puts("THEKERNEL_GRAPHICS_BENCHMARK_READY");
+    fflush(stdout);
+    repaint(a, a->benchmark_accent, "THEKERNEL_Q35_WAYLAND_REPAINT_READY");
+    return a->failed ? -1 : 0;
 }
 static void pointer_enter(void *data, struct wl_pointer *p, uint32_t s, struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y) { struct app *a = data; (void)p; (void)s; (void)surface; (void)x; (void)y; if (a->benchmark) benchmark_input(a); else { a->input_ns = monotonic_ns(); repaint(a, 0xff0066ff, "THEKERNEL_Q35_WAYLAND_POINTER_REPAINT"); } }
 static void pointer_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *surface) { (void)d; (void)p; (void)s; (void)surface; }
@@ -131,8 +203,8 @@ static const struct wl_pointer_listener pointer_listener = {
     .axis_discrete = pointer_axis_discrete,
 };
 static void keymap(void *d, struct wl_keyboard *k, uint32_t f, int fd, uint32_t size) { (void)d; (void)k; (void)f; (void)size; close(fd); }
-static void keyboard_enter(void *data, struct wl_keyboard *k, uint32_t s, struct wl_surface *surface, struct wl_array *keys) { struct app *a = data; (void)k; (void)s; (void)surface; (void)keys; a->keyboard_focused = 1; }
-static void keyboard_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *surface) { (void)d; (void)k; (void)s; (void)surface; }
+static void keyboard_enter(void *data, struct wl_keyboard *k, uint32_t s, struct wl_surface *surface, struct wl_array *keys) { struct app *a = data; (void)k; (void)s; (void)keys; if (surface == a->surface) a->keyboard_focused = 1; }
+static void keyboard_leave(void *data, struct wl_keyboard *k, uint32_t s, struct wl_surface *surface) { struct app *a = data; (void)k; (void)s; if (surface == a->surface) a->keyboard_focused = 0; }
 static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state) { struct app *a = data; (void)k; (void)s; (void)t; if (state && key == KEY_F12 && a->smoke_exit && !a->benchmark) { a->done = 1; return; } if (state) { if (a->benchmark) benchmark_input(a); else { a->input_ns = monotonic_ns(); repaint(a, 0xffff00ff, "THEKERNEL_Q35_WAYLAND_KEY_REPAINT"); } } }
 static void keyboard_modifiers(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a, uint32_t b, uint32_t c, uint32_t group) { (void)d; (void)k; (void)s; (void)a; (void)b; (void)c; (void)group; }
 static void keyboard_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) { (void)d; (void)k; (void)rate; (void)delay; }
@@ -156,7 +228,38 @@ static int create_buffer(struct app *a) {
     int length = snprintf(name, sizeof(name), "%s/thekernel-wl-shm-XXXXXX", runtime_dir);
     if (length < 0 || (size_t)length >= sizeof(name)) { errno = ENAMETOOLONG; return -1; }
     int fd = mkstemp(name); if (fd < 0) return -1; unlink(name); size_t bytes = (size_t)STRIDE * HEIGHT; size_t total = bytes * BUFFER_COUNT; if (ftruncate(fd, (off_t)total) < 0) { close(fd); return -1; } uint32_t *mapping = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); if (mapping == MAP_FAILED) { close(fd); return -1; } struct wl_shm_pool *pool = wl_shm_create_pool(a->shm, fd, (int)total); close(fd); for (unsigned int index = 0; index < BUFFER_COUNT; ++index) { a->buffer_pixels[index] = mapping + (bytes / sizeof(*mapping)) * index; a->buffers[index] = wl_shm_pool_create_buffer(pool, (int)(bytes * index), WIDTH, HEIGHT, STRIDE, WL_SHM_FORMAT_XRGB8888); if (!a->buffers[index]) { wl_shm_pool_destroy(pool); return -1; } wl_buffer_add_listener(a->buffers[index], &buffer_listener, a); } wl_shm_pool_destroy(pool); return 0; }
-int main(void) { struct app a = { .benchmark = getenv("THEKERNEL_GRAPHICS_BENCHMARK") != NULL, .benchmark_accent = 0xffff0000, .smoke_exit = getenv("THEKERNEL_GRAPHICS_SMOKE_EXIT") != NULL }; const char *abort_after = getenv("THEKERNEL_GRAPHICS_ABORT_AFTER"); if (abort_after) a.abort_after = strtoul(abort_after, NULL, 10); a.display = wl_display_connect(NULL); if (!a.display) { fail("wayland_connect"); return 1; } struct wl_registry *registry = wl_display_get_registry(a.display); wl_registry_add_listener(registry, &registry_listener, &a); if (wl_display_roundtrip(a.display) < 0 || !a.compositor || !a.shm || !a.wm || !a.seat) { fail("wayland_globals"); return 1; } a.surface = wl_compositor_create_surface(a.compositor); a.xdg_surface = xdg_wm_base_get_xdg_surface(a.wm, a.surface); a.toplevel = xdg_surface_get_toplevel(a.xdg_surface); xdg_surface_add_listener(a.xdg_surface, &xdg_surface_listener, &a); xdg_toplevel_add_listener(a.toplevel, &top_listener, &a); xdg_toplevel_set_title(a.toplevel, "TheKernel deterministic SHM"); xdg_toplevel_set_fullscreen(a.toplevel, NULL); wl_surface_commit(a.surface); while (!a.configured && wl_display_dispatch(a.display) >= 0) {} if (!a.configured || create_buffer(&a)) { fail("shm_buffer"); return 1; } if (a.benchmark) { if (!a.pointer || !a.keyboard || wl_display_roundtrip(a.display) < 0 || !a.keyboard_focused) { fail("input_focus_roundtrip"); return 1; } puts("THEKERNEL_GRAPHICS_BENCHMARK_READY"); fflush(stdout); a.input_armed = 1; } repaint(&a, a.benchmark_accent, a.benchmark ? "THEKERNEL_Q35_WAYLAND_REPAINT_READY" : "THEKERNEL_Q35_WESTON_READY"); int input_ready = 0;
+int main(void) {
+    struct app a = {
+        .benchmark = getenv("THEKERNEL_GRAPHICS_BENCHMARK") != NULL,
+        .benchmark_accent = 0xffff0000,
+        .smoke_exit = getenv("THEKERNEL_GRAPHICS_SMOKE_EXIT") != NULL,
+    };
+    const char *abort_after = getenv("THEKERNEL_GRAPHICS_ABORT_AFTER");
+    if (abort_after) a.abort_after = strtoul(abort_after, NULL, 10);
+    a.display = wl_display_connect(NULL);
+    if (!a.display) { fail("wayland_connect"); return 1; }
+    struct wl_registry *registry = wl_display_get_registry(a.display);
+    wl_registry_add_listener(registry, &registry_listener, &a);
+    if (wl_display_roundtrip(a.display) < 0 || !a.compositor || !a.shm || !a.wm || !a.seat) {
+        fail("wayland_globals");
+        return 1;
+    }
+    a.surface = wl_compositor_create_surface(a.compositor);
+    a.xdg_surface = xdg_wm_base_get_xdg_surface(a.wm, a.surface);
+    a.toplevel = xdg_surface_get_toplevel(a.xdg_surface);
+    xdg_surface_add_listener(a.xdg_surface, &xdg_surface_listener, &a);
+    xdg_toplevel_add_listener(a.toplevel, &top_listener, &a);
+    xdg_toplevel_set_title(a.toplevel, "TheKernel deterministic SHM");
+    xdg_toplevel_set_fullscreen(a.toplevel, NULL);
+    wl_surface_commit(a.surface);
+    while (!a.configured && wl_display_dispatch(a.display) >= 0) {}
+    if (!a.configured || create_buffer(&a)) { fail("shm_buffer"); return 1; }
+    if (a.benchmark) {
+        if (start_benchmark(&a) < 0) { wl_display_disconnect(a.display); return 1; }
+    } else {
+        repaint(&a, a.benchmark_accent, "THEKERNEL_Q35_WESTON_READY");
+    }
+    int input_ready = 0;
     while (!a.done) {
         if (wl_display_dispatch(a.display) < 0) {
             int dispatch_errno = errno;

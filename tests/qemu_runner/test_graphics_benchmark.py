@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -23,6 +25,35 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class GraphicsBenchmarkProtocolTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cc"), "requires a host C compiler")
+    def test_shm_mapping_precedes_real_focus_and_the_first_measured_callback(self) -> None:
+        source = (REPO_ROOT / "config/graphics/q35-wayland-shm-client.c").read_text()
+        submit = source[source.index("static void submit_frame("):source.index("static void pointer_enter(")]
+        focus = source[source.index("static void keyboard_enter("):source.index("static void keyboard_leave(")]
+        fixture = REPO_ROOT / "tests/host/graphics/wayland_benchmark_startup_fake.c"
+        with test_tmpdir() as directory:
+            root = Path(directory)
+            (root / "benchmark-startup-under-test.inc").write_text(submit + "\n" + focus + "\n")
+            binary = root / "benchmark-startup"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", root,
+                            fixture, "-o", binary], check=True, capture_output=True, text=True)
+
+            def run(peer):
+                return subprocess.run([binary, peer], capture_output=True, text=True, timeout=5)
+
+            focused = run("focus")
+            self.assertEqual(focused.returncode, 0, focused.stderr)
+            self.assertEqual(focused.stdout.splitlines(), [
+                "map commit", "focus event", BENCHMARK_READY_MARKER, "timed callback",
+            ])
+            for peer in ("no-focus", "unrelated"):
+                with self.subTest(peer=peer):
+                    result = run(peer)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("input_focus_after_map", result.stderr)
+                    self.assertNotIn(BENCHMARK_READY_MARKER, result.stdout)
+                    self.assertNotIn("timed callback", result.stdout)
+
     def test_benchmark_clients_receive_the_live_weston_session_environment(self) -> None:
         script = (REPO_ROOT / "config/graphics/overlay/q35-graphics-benchmark/etc/init.d/S90q35-graphics-benchmark").read_text()
         start = script.index("benchmark_session() {")
@@ -38,7 +69,11 @@ class GraphicsBenchmarkProtocolTests(unittest.TestCase):
                 return subprocess.run(["sh", "-eu"], input=body, text=True, capture_output=True)
 
             self.assertNotEqual(check().returncode, 0)
-            weston.bind(str(runtime / "wayland-0"))
+            fd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                weston.bind(f"/proc/self/fd/{fd}/wayland-0")
+            finally:
+                os.close(fd)
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), ["/var/lib/weston", str(runtime), "wayland-0"])
