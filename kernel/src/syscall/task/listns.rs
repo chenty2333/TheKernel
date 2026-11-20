@@ -68,23 +68,15 @@ fn read_request<M: UserMemory + ?Sized>(
     // copy_struct_from_user() checks the unknown suffix before copying the
     // known prefix. spare2 is part of the current ABI and is not checked.
     if size > REQUEST_V0_SIZE {
-        const WORD: usize = size_of::<usize>();
         let end = request.checked_add(size).ok_or(AxError::BadAddress)?;
         if end > USER_SPACE_BASE + USER_SPACE_SIZE {
             return Err(AxError::BadAddress);
         }
         let start = request + REQUEST_V0_SIZE;
-        // Linux checks one aligned word at a time, ignoring bytes outside
-        // the extension. A nonzero word wins over a later unreadable page.
-        for addr in ((start & !(WORD - 1))..end).step_by(WORD) {
-            let mut word = [0; WORD];
-            memory
-                .read_into(addr, &mut word)
-                .map_err(|_| AxError::BadAddress)?;
-            let tail = &word[start.saturating_sub(addr)..(end - addr).min(WORD)];
-            if tail.iter().any(|byte| *byte != 0) {
-                return Err(AxError::ArgumentListTooLong);
-            }
+        if !tk_linux_usercopy::user_bytes_are_zero(memory, start, end - start)
+            .map_err(|_| AxError::BadAddress)?
+        {
+            return Err(AxError::ArgumentListTooLong);
         }
     }
 

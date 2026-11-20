@@ -54,6 +54,17 @@ unsafe impl UserMemory for TestMemory {
     }
 }
 
+#[test]
+fn nonzero_tail_word_precedes_fault_in_later_word() {
+    let mut mem = StructMemory::new(&[0; 64]);
+    mem.bytes[16] = 1;
+    mem.fail_read_at = Some(24);
+    assert_eq!(
+        copy_struct_from_user::<_, Pair>(&mut UserMemoryContext::new(&mut mem), core::ptr::null(), 48),
+        Err(CopyStructError::NonZeroTrailing)
+    );
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 struct Pair {

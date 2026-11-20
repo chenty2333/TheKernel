@@ -222,6 +222,27 @@ fn checked_end(start: usize, len: usize) -> VmResult<usize> {
     start.checked_add(len).ok_or(UserCopyError::BadAddress)
 }
 
+/// Test an unknown ABI extension without reading past the first nonzero native
+/// word. A later unreadable page must not mask an already-detected extension.
+pub fn user_bytes_are_zero<M: UserMemory + ?Sized>(
+    memory: &mut UserMemoryContext<'_, M>,
+    mut start: usize,
+    len: usize,
+) -> VmResult<bool> {
+    const WORD: usize = core::mem::size_of::<usize>();
+    let end = start.checked_add(len).ok_or(UserCopyError::BadAddress)?;
+    while start < end {
+        let count = (end - start).min(WORD - start % WORD);
+        let mut word = [0; WORD];
+        memory.read_into(start, &mut word[..count])?;
+        if word[..count].iter().any(|&byte| byte != 0) {
+            return Ok(false);
+        }
+        start += count;
+    }
+    Ok(true)
+}
+
 /// Copies a versioned userspace structure into a zero-initialized value.
 ///
 /// Short userspace structures leave the kernel value's suffix zeroed.  For a
@@ -240,23 +261,9 @@ pub fn copy_struct_from_user<M: UserMemory + ?Sized, T: Pod + Zeroable>(
     let mut value = T::zeroed();
 
     if user_size > kernel_size {
-        let mut offset = kernel_size;
-        while offset < user_size {
-            let count = (user_size - offset).min(32);
-            let address = (src as usize)
-                .checked_add(offset)
-                .ok_or(UserCopyError::BadAddress)?;
-            let mut trailing = [MaybeUninit::<u8>::uninit(); 32];
-            memory.read_bytes(address, &mut trailing[..count])?;
-            let nonzero = trailing[..count].iter().any(|byte| {
-                // SAFETY: UserMemory::read initializes every requested byte
-                // on success; the check is restricted to exactly that range.
-                unsafe { byte.assume_init() != 0 }
-            });
-            if nonzero {
-                return Err(CopyStructError::NonZeroTrailing);
-            }
-            offset += count;
+        let start = (src as usize).checked_add(kernel_size).ok_or(UserCopyError::BadAddress)?;
+        if !user_bytes_are_zero(memory, start, user_size - kernel_size)? {
+            return Err(CopyStructError::NonZeroTrailing);
         }
     }
 

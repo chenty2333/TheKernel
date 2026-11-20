@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 from tests.support import test_tmpdir
 import unittest
@@ -675,6 +676,11 @@ fn dispatch_later_syscall(syscall: LaterSyscall) {
             linux_tree = root / "linux_mock"
             uapi = linux_tree / "include/uapi"
             uapi.mkdir(parents=True)
+            makefile = linux_tree / "Makefile"
+            makefile.write_text("VERSION = 7\nPATCHLEVEL = 3\nSUBLEVEL = 3\nEXTRAVERSION =\n")
+            with self.assertRaisesRegex(gate.GateError, "7.2.3"):
+                gate.validate_citations({}, linux_tree)
+            makefile.write_text("VERSION = 7\nPATCHLEVEL = 2\nSUBLEVEL = 3\nEXTRAVERSION =\n")
             test_file = linux_tree / "fs/test.c"
             test_file.parent.mkdir(parents=True)
             test_file.write_text("line 1\nline 2\nline 3\n", encoding="utf-8")
@@ -697,11 +703,21 @@ fn dispatch_later_syscall(syscall: LaterSyscall) {
             with self.assertRaisesRegex(gate.GateError, "test symbol does not exist"):
                 gate.contract_cells(contracts, entries)
             contracts = self.contracts(root)
-            text = contracts.read_text().replace(
-                'validation_gaps = ["uretprobe has a source-reviewed contract but no bound Linux 7.2.3 guest behavior test"]',
-                'validation_gaps = ["explicit-none"]')
-            contracts.write_text(text)
-            with self.assertRaisesRegex(gate.GateError, "without tests must report"):
+            separator = "\n[[cell]]\n"
+            sections = contracts.read_text().split(separator)
+            targets = [i for i, section in enumerate(sections)
+                       if '\nname = "uretprobe"\n' in section]
+            self.assertEqual(len(targets), 1)
+            index = targets[0]
+            sections[index], replacements = re.subn(
+                r"(?m)^(tests|validation_gaps) = .*",
+                lambda match: ('tests = []' if match[1] == 'tests'
+                               else 'validation_gaps = ["explicit-none"]'),
+                sections[index],
+            )
+            self.assertEqual(replacements, 2)
+            contracts.write_text(separator.join(sections))
+            with self.assertRaisesRegex(gate.GateError, "uretprobe without tests must report"):
                 gate.contract_cells(contracts, entries)
 
     def test_all_declared_non_ni_cells_bind_dispatch_handlers(self) -> None:

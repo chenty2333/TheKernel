@@ -535,8 +535,18 @@ def validate_citations(definitions: dict[str, dict], linux_tree: Path | None = N
     if linux_tree is None or not (linux_tree / "include/uapi").is_dir():
         return 0
 
+    makefile = linux_tree / "Makefile"
+    try:
+        version = dict(re.findall(r"^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)[ \t]*=[ \t]*(.*)$",
+                                  makefile.read_text(encoding="utf-8"), re.MULTILINE))
+    except OSError as error:
+        raise GateError(f"cannot verify Linux 7.2.3 source release in {makefile}: {error}") from error
+    if version != {"VERSION": "7", "PATCHLEVEL": "2", "SUBLEVEL": "3", "EXTRAVERSION": ""}:
+        raise GateError(f"citation check requires Linux 7.2.3 release sources, found {version} in {makefile}")
+
     citation_pattern = re.compile(r"Linux ([A-Za-z0-9_./*-]+):([0-9]+)(?:-([0-9]+))?")
     checked = 0
+    lengths: dict[Path, int] = {}
     for ident, definition in definitions.items():
         for field, value in definition.items():
             if field == "id" or not isinstance(value, list):
@@ -549,7 +559,9 @@ def validate_citations(definitions: dict[str, dict], linux_tree: Path | None = N
                         raise GateError(
                             f"contract {ident} cites nonexistent Linux file '{rel_path}' in {linux_tree}"
                         )
-                    line_count = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
+                    if target not in lengths:
+                        lengths[target] = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
+                    line_count = lengths[target]
                     start = int(start_s)
                     end = int(end_s) if end_s else start
                     if start <= 0 or start > line_count or end < start or end > line_count:
