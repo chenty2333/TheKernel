@@ -144,6 +144,7 @@ pub(super) fn try_zeroed_pinned_io_bounce(len: usize) -> VfsResult<Vec<u8>> {
     Ok(bounce)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct PinnedPhysicalCursor<'a> {
     pub(super) segments: &'a [PinnedPhysicalSegment],
     pub(super) index: usize,
@@ -157,6 +158,21 @@ impl<'a> PinnedPhysicalCursor<'a> {
             index: 0,
             offset: 0,
         }
+    }
+
+    /// Checks every destination fragment in the next `len` bytes, leaving
+    /// the live cursor untouched. The descriptors were validated at admission.
+    pub(super) fn overlaps_next(&self, len: usize, range: Range<usize>) -> VfsResult<bool> {
+        let mut probe = *self;
+        let mut remaining = len;
+        let mut overlaps = false;
+        while remaining != 0 {
+            let (paddr, part) = probe.take(remaining).ok_or(VfsError::InvalidInput)?;
+            let end = paddr.checked_add(part).ok_or(VfsError::InvalidInput)?;
+            overlaps |= paddr < range.end && range.start < end;
+            remaining -= part;
+        }
+        Ok(overlaps)
     }
 
     pub(super) fn take(&mut self, limit: usize) -> Option<(usize, usize)> {

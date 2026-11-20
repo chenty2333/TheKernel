@@ -1910,6 +1910,80 @@ fn pinned_same_cache_page_read_and_scatter_read_use_overlap_bounce() {
 }
 
 #[test]
+fn disjoint_cached_pinned_read_crosses_pages_and_stops_at_eof_without_bounce() {
+    let (cached, _, state) = cached_append_test_file((PAGE_SIZE + 7) as u64);
+    seed_cached_page(&cached, 0, 0x51, false);
+    seed_cached_page(&cached, 1, 0x92, false);
+    let reads_before = state.read_calls.load(Ordering::Acquire);
+    let mut first = [0xffu8; 1];
+    let mut second = [0xffu8; 13];
+    let segments = [
+        PinnedPhysicalSegment::new(first.as_mut_ptr() as usize, first.len()),
+        PinnedPhysicalSegment::new(second.as_mut_ptr() as usize, second.len()),
+    ];
+    let mut scratch = None;
+    // SAFETY: the test's live stack buffers are non-overlapping physical
+    // ranges in the host physical-mapping adapter.
+    let result = unsafe {
+        cached.read_at_pinned_segments_with_scratch(
+            &segments,
+            (PAGE_SIZE - 3) as u64,
+            false,
+            &mut scratch,
+        )
+    };
+    assert_eq!(result, Ok(10));
+    assert_eq!(first, [0x51]);
+    assert_eq!(&second[..2], &[0x51; 2]);
+    assert_eq!(&second[2..9], &[0x92; 7]);
+    assert_eq!(&second[9..], &[0xff; 4]);
+    assert!(
+        scratch.is_none(),
+        "ordinary pinned cache reads need no bounce storage"
+    );
+    assert_eq!(state.read_calls.load(Ordering::Acquire), reads_before);
+}
+
+#[test]
+fn cached_pinned_read_rechecks_each_page_and_stages_all_bytes_before_alias_write() {
+    let (cached, _, _) = cached_append_test_file((2 * PAGE_SIZE) as u64);
+    seed_cached_page(&cached, 0, 0x4a, false);
+    let alias = seed_cached_page(&cached, 1, 0, false);
+    let original: Vec<u8> = (0..64).collect();
+    cached.with_page(1, |page| page.unwrap().data()[..64].copy_from_slice(&original));
+    let pin = cached.pin_cached_page_by_paddr(1, alias, true).unwrap();
+    let mut prefix = [0xffu8; 8];
+    let mut tail = [0xffu8; 32];
+    // The first part of the second page lands over the source of the last
+    // segment. An independent memcpy per destination segment corrupts it.
+    let segments = [
+        PinnedPhysicalSegment::new(prefix.as_mut_ptr() as usize, prefix.len()),
+        PinnedPhysicalSegment::new(usize::from(alias) + 16, 32),
+        PinnedPhysicalSegment::new(tail.as_mut_ptr() as usize, tail.len()),
+    ];
+    let mut scratch = None;
+    // SAFETY: the two stack buffers and the cache frame stay pinned and their
+    // destination ranges are disjoint. The middle destination aliases source
+    // cache data, which the API permits but must stage before copying.
+    assert_eq!(
+        unsafe {
+            cached.read_at_pinned_segments_with_scratch(
+                &segments,
+                (PAGE_SIZE - 8) as u64,
+                false,
+                &mut scratch,
+            )
+        },
+        Ok(72)
+    );
+    assert_eq!(prefix, [0x4a; 8]);
+    assert_eq!(tail, original[32..64]);
+    cached.with_page(1, |page| assert_eq!(&page.unwrap().data()[16..48], &original[..32]));
+    assert!(scratch.is_some());
+    drop(pin);
+}
+
+#[test]
 fn single_page_buffered_reads_reuse_one_backing_read() {
     for kind in ["pinned", "generic", "slice", "vectored"] {
         let (cached, _, state) = cached_append_test_file(PAGE_SIZE as u64);

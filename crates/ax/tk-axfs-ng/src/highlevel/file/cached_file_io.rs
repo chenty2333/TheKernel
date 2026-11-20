@@ -2,6 +2,12 @@
 
 use super::*;
 
+enum PinnedReadPage {
+    Copied(usize),
+    Staged(usize),
+    NeedsScratch,
+}
+
 impl CachedFile {
     pub(super) fn with_pages<T>(
         &self,
@@ -260,13 +266,31 @@ impl CachedFile {
     /// Every nonempty destination range must remain pinned, mapped, writable,
     /// and accessible for the complete call. Destination ranges must not
     /// overlap each other. Concurrent userspace access is permitted; this path
-    /// creates no Rust reference to the physical ranges and copies through
-    /// kernel-owned storage. `try_async` is a hint and may be ignored.
+    /// creates no Rust reference to the destination ranges. A destination
+    /// overlapping the source cache page is staged through kernel-owned
+    /// storage. `try_async` is a hint and may be ignored.
     pub unsafe fn read_at_pinned_segments(
         &self,
         dst: &[PinnedPhysicalSegment],
         offset: u64,
         try_async: bool,
+    ) -> VfsResult<usize> {
+        // SAFETY: forwards the caller's complete pinned-segment contract.
+        unsafe { self.read_at_pinned_segments_with_scratch(dst, offset, try_async, &mut None) }
+    }
+
+    /// Performs the same read with scratch storage allocated lazily on the
+    /// first source alias. `scratch`, if already populated, has one page.
+    ///
+    /// # Safety
+    ///
+    /// Same pin and access requirements as [Self::read_at_pinned_segments].
+    pub(super) unsafe fn read_at_pinned_segments_with_scratch(
+        &self,
+        dst: &[PinnedPhysicalSegment],
+        offset: u64,
+        try_async: bool,
+        scratch: &mut Option<Vec<u8>>,
     ) -> VfsResult<usize> {
         let requested = validate_pinned_physical_segments(dst, true)?;
         let file_len = self.inner.len()?;
@@ -286,7 +310,6 @@ impl CachedFile {
         let native_gate = Some(held_native_writeback_gate(&native_mutation));
         let _direct_guard = self.shared.direct_io_lock.lock();
         let mut cursor = PinnedPhysicalCursor::new(dst);
-        let mut bounce = try_zeroed_pinned_io_bounce(PAGE_SIZE)?;
         let mut total = 0usize;
         let mut current = offset;
         while current < end {
@@ -297,29 +320,60 @@ impl CachedFile {
             let next = current
                 .checked_add(chunk as u64)
                 .ok_or(VfsError::InvalidInput)?;
-            let copied = match self.with_pages(
+            let page = self.with_pages(
                 current..next,
-                |_| Ok(0usize),
+                |_| Ok(PinnedReadPage::Copied(0)),
                 |_, _| true,
                 |_, page, _page_start, range| {
-                    let copied = range.end - range.start;
-                    bounce[..copied].copy_from_slice(&page.data()[range]);
-                    Ok(copied)
+                    let copied = range.len();
+                    let paddr = usize::from(page.paddr());
+                    let page_end = paddr.checked_add(PAGE_SIZE).ok_or(VfsError::InvalidInput)?;
+                    if cursor.overlaps_next(copied, paddr..page_end)? {
+                        let Some(bounce) = scratch.as_mut() else {
+                            return Ok(PinnedReadPage::NeedsScratch);
+                        };
+                        bounce[..copied].copy_from_slice(&page.data()[range]);
+                        return Ok(PinnedReadPage::Staged(copied));
+                    }
+
+                    // SAFETY: the caller still owns the destination pins,
+                    // and every target byte was checked against the entire
+                    // source page behind this borrow. Only the raw copy is
+                    // performed here, with no writer callback or MM lock.
+                    unsafe { copy_to_pinned_physical_segments(&mut cursor, &page.data()[range]) }?;
+                    Ok(PinnedReadPage::Copied(copied))
                 },
                 false,
                 try_async,
                 true,
                 native_gate,
-            ) {
-                Ok(copied) => copied,
+            );
+            let copied = match page {
+                Ok(PinnedReadPage::Copied(copied)) => copied,
+                Ok(PinnedReadPage::Staged(copied)) => {
+                    let bounce = scratch.as_ref().expect("staging requires scratch storage");
+                    // SAFETY: the source cache borrow has ended, and the
+                    // staged bytes reside in private storage disjoint from
+                    // the caller's pinned destinations.
+                    match unsafe { copy_to_pinned_physical_segments(&mut cursor, &bounce[..copied]) } {
+                        Ok(()) => copied,
+                        Err(_) if total != 0 => break,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(PinnedReadPage::NeedsScratch) => {
+                    // Allocate after releasing the cache borrow. No bytes or
+                    // cursor state changed; retry against the current page.
+                    match try_zeroed_pinned_io_bounce(PAGE_SIZE) {
+                        Ok(bounce) => *scratch = Some(bounce),
+                        Err(_) if total != 0 => break,
+                        Err(error) => return Err(error),
+                    }
+                    continue;
+                }
                 Err(_) if total != 0 => break,
                 Err(error) => return Err(error),
             };
-            match unsafe { copy_to_pinned_physical_segments(&mut cursor, &bounce[..copied]) } {
-                Ok(()) => {}
-                Err(_) if total != 0 => break,
-                Err(error) => return Err(error),
-            }
             total += copied;
             current = next;
         }
