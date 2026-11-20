@@ -9,31 +9,44 @@ fn grant_is_consumable_only_in_its_own_slice() {
     let now = 137;
     assert_eq!(slice.grant(now), Some(now + RSEQ_SLICE_EXTENSION_NS));
     assert_eq!(slice.grant(now + 1), None);
-    assert!(slice.on_syscall(now + 2, true));
+    assert!(slice.on_syscall(true));
     assert!(slice.take_yielded());
     assert!(!slice.take_yielded());
-    assert!(!slice.on_syscall(now + 3, true));
+    assert!(!slice.on_syscall(true));
 }
 
 #[test]
 fn other_syscall_expiry_and_switchout_never_report_yielded() {
     let mut slice = RseqSliceState::new(true);
     assert!(slice.grant(0).is_some());
-    assert!(slice.on_syscall(1, false));
+    assert!(slice.on_syscall(false));
     assert!(!slice.take_yielded());
     assert!(slice.clear_pending());
     assert_eq!(slice.grant(2), None);
     slice.user_cleared();
 
-    let deadline = slice.grant(13).unwrap();
-    assert!(slice.on_syscall(deadline, true));
-    assert!(!slice.take_yielded());
-    slice.user_cleared();
-
-    assert!(slice.grant(deadline).is_some());
+    assert!(slice.grant(13).is_some());
     assert!(slice.revoke());
-    assert!(!slice.on_syscall(deadline + 1, true));
+    assert!(!slice.on_syscall(true));
     assert!(!slice.take_yielded());
+}
+
+#[test]
+fn consumed_expiry_rejects_yield_but_entry_does_not_rejudge_a_live_grant() {
+    let mut live = RseqSliceState::new(true);
+    let deadline = live.grant(13).unwrap();
+    let mut expired = live;
+    // The timer only requests a reschedule. The real expiry IRQ/switch edge
+    // retires the grant before that task is allowed to call yield again.
+    assert_eq!(expired.deadline(), Some(deadline));
+    assert!(expired.revoke());
+    assert!(!expired.on_syscall(true));
+    assert!(!expired.take_yielded());
+
+    // Conversely, entry for the still-live grant may have spent time in
+    // bookkeeping. Without a revocation, it still reports the CPU handoff.
+    assert!(live.on_syscall(true));
+    assert!(live.take_yielded());
 }
 
 #[test]

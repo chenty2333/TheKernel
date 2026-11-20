@@ -154,7 +154,7 @@ impl Thread {
             let registration = self.with_rseq_state(|state| {
                 state
                     .slice_mut()
-                    .on_syscall(monotonic_time_nanos(), syscall == RSEQ_SLICE_YIELD_SYSCALL)
+                    .on_syscall(syscall == RSEQ_SLICE_YIELD_SYSCALL)
                     .then(|| state.registration())
                     .flatten()
             });

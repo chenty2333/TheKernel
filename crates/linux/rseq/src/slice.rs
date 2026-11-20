@@ -95,14 +95,14 @@ impl RseqSliceState {
         granted
     }
 
-    /// Any syscall with an outstanding grant must reschedule. Only a yield
-    /// syscall entering before its expiry publishes a positive result.
-    pub fn on_syscall(&mut self, now: u64, yield_call: bool) -> bool {
-        let Some(deadline) = self.deadline.take() else {
+    /// Any syscall with an outstanding grant must reschedule. A yield is
+    /// credited only while the grant remains live; the timer/switch path,
+    /// not a wall-clock read after entry bookkeeping, revokes it.
+    pub fn on_syscall(&mut self, yield_call: bool) -> bool {
+        if !self.revoke() {
             return false;
-        };
-        self.clear_pending = true;
-        self.yielded |= yield_call && now < deadline;
+        }
+        self.yielded |= yield_call;
         true
     }
 
