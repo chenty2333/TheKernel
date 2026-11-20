@@ -4,8 +4,8 @@ use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
 use axfs_ng_vfs::{FsName, FsNameBuf, NodePermission, VfsError, VfsResult};
 
 use super::{
-    DirMaker, DirMapping, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs,
-    dir::{ChildNames, try_boxed_names},
+    ChildNames, DirMaker, DirMapping, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs,
+    try_boxed_names,
 };
 #[derive(Clone, Copy)]
 enum View {

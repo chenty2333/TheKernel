@@ -4,8 +4,8 @@ use alloc::{borrow::Cow, format, sync::Arc, vec::Vec};
 use axfs_ng_vfs::{FsName, FsNameBuf, VfsError, VfsResult};
 
 use super::{
-    DirMapping, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs,
-    dir::{ChildNames, try_boxed_names},
+    ChildNames, DirMapping, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs,
+    try_boxed_names,
 };
 struct Zones {
     fs: Arc<SimpleFs>,
