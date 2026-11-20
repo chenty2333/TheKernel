@@ -126,9 +126,12 @@ int main(int argc, char **argv)
 
     cpu_set_t affinity;
     check(sched_getaffinity(0, sizeof(affinity), &affinity) == 0, "get-affinity");
-    int cpu = 0;
+    /* Prefer a non-housekeeping CPU like the upstream slice test. */
+    int cpu = 1;
     while (cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &affinity))
         cpu++;
+    if (cpu == CPU_SETSIZE && CPU_ISSET(0, &affinity))
+        cpu = 0;
     check(cpu < CPU_SETSIZE, "available-cpu");
     CPU_ZERO(&affinity);
     CPU_SET(cpu, &affinity);
