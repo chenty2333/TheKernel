@@ -195,6 +195,17 @@ impl<Hal: SystemHal> DirLookupResult<Hal> {
 
     pub(crate) fn set_entry_ino(&mut self, ino: u32) -> Ext4Result<()> {
         self.entry()?.raw_entry_mut().set_ino(ino);
+        self.mark_entry_modified()
+    }
+
+    pub(crate) fn set_entry_inode(&mut self, inode: &InodeRef<Hal>) -> Ext4Result<()> {
+        let entry = self.entry()?;
+        entry.inner.set_ino(inode.ino());
+        entry.inner.set_inode_type(entry.sb, inode.inode_type());
+        self.mark_entry_modified()
+    }
+
+    fn mark_entry_modified(&mut self) -> Ext4Result<()> {
         self.entry_modified = true;
         let Some(parent) = self.parent.as_mut() else {
             return Err(Ext4Error::new(
@@ -272,6 +283,22 @@ impl RawDirEntry {
                 EXT4_DE_SOCK => InodeType::Socket,
                 _ => InodeType::Unknown,
             }
+        }
+    }
+
+    fn set_inode_type(&mut self, sb: &ext4_sblock, ty: InodeType) {
+        // In early directory layouts this byte is part of the name length.
+        if revision_tuple(sb) >= (0, 5) {
+            self.inner.in_.inode_type = match ty {
+                InodeType::Directory => EXT4_DE_DIR,
+                InodeType::RegularFile => EXT4_DE_REG_FILE,
+                InodeType::Symlink => EXT4_DE_SYMLINK,
+                InodeType::CharacterDevice => EXT4_DE_CHRDEV,
+                InodeType::BlockDevice => EXT4_DE_BLKDEV,
+                InodeType::Fifo => EXT4_DE_FIFO,
+                InodeType::Socket => EXT4_DE_SOCK,
+                InodeType::Unknown => EXT4_DE_UNKNOWN,
+            } as u8;
         }
     }
 }

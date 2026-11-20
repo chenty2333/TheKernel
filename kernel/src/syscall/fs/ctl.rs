@@ -2383,11 +2383,12 @@ fn validate_rename_directory_intent(
     new_requires_directory: bool,
     source_is_directory: bool,
     destination_is_directory: Option<bool>,
+    exchange: bool,
 ) -> AxResult<()> {
-    if (old_requires_directory || new_requires_directory) && !source_is_directory {
+    if exchange && new_requires_directory && destination_is_directory != Some(true) {
         return Err(AxError::NotADirectory);
     }
-    if new_requires_directory && destination_is_directory == Some(false) {
+    if !source_is_directory && (old_requires_directory || (!exchange && new_requires_directory)) {
         return Err(AxError::NotADirectory);
     }
     Ok(())
@@ -2408,7 +2409,8 @@ pub fn sys_renameat2<M: UserMemory + ?Sized>(
     if flags & !SUPPORTED_RENAMEAT2_FLAGS != 0 {
         return Err(AxError::InvalidInput);
     }
-    if flags & RENAME_EXCHANGE != 0 && flags & (RENAME_NOREPLACE | RENAME_WHITEOUT) != 0 {
+    let exchange = flags & RENAME_EXCHANGE != 0;
+    if exchange && flags & (RENAME_NOREPLACE | RENAME_WHITEOUT) != 0 {
         return Err(AxError::InvalidInput);
     }
     let old_path = old_filename?;
@@ -2452,19 +2454,39 @@ pub fn sys_renameat2<M: UserMemory + ?Sized>(
     // make both transaction identity checks and the eventual EBUSY wrong.
     let old_loc = old_dir.lookup_no_follow_in_mount(old_final.name)?;
     let new_existing = lookup_optional_in_mount(&new_dir, new_final.name)?;
-    if flags & RENAME_EXCHANGE != 0 && new_existing.is_none() {
+    if exchange && new_existing.is_none() {
         // Exchange has no create half: both names must have been resolved
         // under their exact parent mounts before any permission or backend
         // admission is attempted.
         return Err(AxError::NotFound);
     }
-    // A no-replace request reports the existing destination before ordinary
-    // rename's same-inode no-op.  All other modes short-circuit here, before
-    // immutable/append and active-swap admission can reject a mutation that
-    // will not occur.
     if flags & RENAME_NOREPLACE != 0 && new_existing.is_some() {
         return Err(AxError::AlreadyExists);
     }
+
+    // Linux checks both directory traps and trailing slashes in
+    // filename_renameat2(), before vfs_rename() can return a same-inode no-op.
+    old_dir
+        .validate_rename_ancestry_checked(&old_loc, &new_dir, new_existing.as_ref())
+        .map_err(|error| {
+            let error = AxError::from(error);
+            if exchange && error == AxError::DirectoryNotEmpty {
+                AxError::InvalidInput
+            } else {
+                error
+            }
+        })?;
+    let old_is_dir = old_loc.is_dir();
+    validate_rename_directory_intent(
+        old_final.requires_directory,
+        new_final.requires_directory,
+        old_is_dir,
+        new_existing.as_ref().map(Location::is_dir),
+        exchange,
+    )?;
+
+    // The no-op includes distinct hard-link names and does not perform the
+    // removal, immutable/append, swap or inode-rename checks of a mutation.
     if new_existing
         .as_ref()
         .is_some_and(|destination| destination.same_node(&old_loc))
@@ -2495,27 +2517,7 @@ pub fn sys_renameat2<M: UserMemory + ?Sized>(
         .map(crate::mm::admit_mutation)
         .transpose()?;
 
-    // lock_rename() classifies the two directory-topology traps after lookup
-    // but before trailing-slash checks, path hooks, DAC, or inode hooks.
-    old_dir.validate_rename_ancestry_checked(&old_loc, &new_dir, new_existing.as_ref())?;
-
-    // Linux performs these trailing-slash checks after both locked lookups.
-    // A missing destination with a slash is valid when the source is a
-    // directory; a symlink itself never satisfies this no-follow requirement.
-    validate_rename_directory_intent(
-        old_final.requires_directory,
-        new_final.requires_directory,
-        old_loc.is_dir(),
-        new_existing.as_ref().map(Location::is_dir),
-    )?;
-
-    // vfs_rename returns immediately when the looked-up source and target are
-    // the same inode. This includes distinct hard-link names and intentionally
-    // precedes may_delete and the inode_rename hook. RENAME_NOREPLACE has
-    // already returned EEXIST above.
-    let old_is_dir = old_loc.is_dir();
-
-    let outcome = if flags & RENAME_EXCHANGE != 0 {
+    let outcome = if exchange {
         namespace_mutation::rename_exchange(
             &mount_operation,
             &old_dir,
@@ -3598,29 +3600,41 @@ mod tests {
     }
 
     #[test]
-    fn renameat_trailing_slash_requires_the_source_and_existing_target_directory() {
+    fn renameat_trailing_slash_checks_the_source_or_each_exchange_endpoint() {
         for (old_requires, new_requires) in [(true, false), (false, true), (true, true)] {
             assert_eq!(
-                validate_rename_directory_intent(old_requires, new_requires, false, None),
+                validate_rename_directory_intent(old_requires, new_requires, false, None, false),
                 Err(AxError::NotADirectory)
             );
         }
 
         assert_eq!(
-            validate_rename_directory_intent(false, true, true, Some(false)),
+            validate_rename_directory_intent(false, true, true, Some(false), false),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rename_directory_intent(false, true, true, None, false),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rename_directory_intent(true, true, true, Some(true), true),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rename_directory_intent(false, true, false, Some(true), true),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rename_directory_intent(true, false, true, Some(false), true),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rename_directory_intent(false, true, true, Some(false), true),
             Err(AxError::NotADirectory)
         );
         assert_eq!(
-            validate_rename_directory_intent(false, true, true, None),
-            Ok(())
-        );
-        assert_eq!(
-            validate_rename_directory_intent(true, true, true, Some(true)),
-            Ok(())
-        );
-        assert_eq!(
-            validate_rename_directory_intent(false, false, false, Some(true)),
-            Ok(())
+            validate_rename_directory_intent(true, false, false, Some(true), true),
+            Err(AxError::NotADirectory)
         );
     }
 

@@ -43,6 +43,18 @@
 #define NR_PWRITEV2 328
 #define NR_SYNC 162
 #define NR_SYNCFS 306
+#ifndef SYS_renameat2
+#define SYS_renameat2 316
+#endif
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1U << 1)
+#endif
+#ifndef RENAME_WHITEOUT
+#define RENAME_WHITEOUT (1U << 2)
+#endif
 
 #define PIPE_BUF_FLAGS_VALID (O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_EXCL)
 #define O_NOTIFICATION_PIPE O_EXCL /* include/uapi/linux/pipe_fs_i.h */
@@ -114,8 +126,12 @@
 #define UMOUNT_NOFOLLOW 8
 #endif
 
+#ifndef FALLOC_FL_KEEP_SIZE
 #define FALLOC_FL_KEEP_SIZE 0x01
+#endif
+#ifndef FALLOC_FL_PUNCH_HOLE
 #define FALLOC_FL_PUNCH_HOLE 0x02
+#endif
 #define FALLOC_FL_COLLAPSE_RANGE 0x08
 #define FALLOC_FL_ZERO_RANGE 0x10
 #define FALLOC_FL_UNSHARE_RANGE 0x40
@@ -166,6 +182,7 @@ static int file = -1;
 static int rofile = -1;
 static int fifo = -1;
 static int sock[2] = { -1, -1 };
+static int exchange_mount_active;
 
 static void cleanup(void) {
     if (sock[0] >= 0) {
@@ -196,6 +213,8 @@ static void cleanup(void) {
         (void)unlinkat(dirfd, "pdir", AT_REMOVEDIR);
         (void)close(dirfd);
     }
+    if (exchange_mount_active)
+        (void)syscall(SYS_umount2, mnt, MNT_DETACH);
     (void)rmdir(mnt);
     (void)rmdir(root);
 }
@@ -2511,12 +2530,13 @@ int main(void) {
          * ordinary rename replaces it, and unlinkat(AT_REMOVEDIR) removes a
          * directory while plain unlinkat(2) on one is EISDIR. */
         check(renameat(pdir, "phard", pdir, "pren") == 0, "renameat");
-        check(renameat2(pdir, "pren", pdir, "pfile", RENAME_NOREPLACE) == -1 &&
-              errno == EEXIST, "renameat2-noreplace");
-        check(renameat2(pdir, "pren", pdir, "pren2", RENAME_NOREPLACE) == 0,
+        ERROR(syscall(SYS_renameat2, pdir, "pren", pdir, "pfile", RENAME_NOREPLACE),
+              EEXIST, "renameat2-noreplace");
+        check(syscall(SYS_renameat2, pdir, "pren", pdir, "pren2", RENAME_NOREPLACE) == 0,
               "renameat2-move");
         ERROR(unlinkat(pdir, "pren2", AT_REMOVEDIR), ENOTDIR, "unlinkat-dir-as-file");
-        ERROR(renameat2(pdir, "pren2", pdir, "pren", 0x8), EINVAL, "renameat2-bad-flag");
+        ERROR(syscall(SYS_renameat2, pdir, "pren2", pdir, "pren", 0x8),
+              EINVAL, "renameat2-bad-flag");
         ERROR(syscall(SYS_renameat2, pdir, BAD, pdir, BAD, 0x8), EINVAL,
               "renameat2-unknown-flags-before-filename-errors");
         ERROR(syscall(SYS_renameat2, pdir, BAD, pdir, BAD, RENAME_EXCHANGE | RENAME_NOREPLACE),
@@ -2532,6 +2552,51 @@ int main(void) {
         ERROR(syscall(SYS_renameat, pdir, "", pdir, BAD), ENOENT, "renameat-old-empty-name-first");
         ERROR(syscall(SYS_renameat2, pdir, "pmissing", pdir, BAD, 0),
               EFAULT, "renameat2-new-copy-error-before-final-source-lookup");
+        /* Two names of one regular inode are a no-op only after the final
+         * slash checks. EXCHANGE binds each slash to its own endpoint. */
+        ERROR(renameat(pdir, "pren2/", pdir, "pfile"),
+              ENOTDIR, "rename-same-inode-source-slash");
+        ERROR(renameat(pdir, "pren2", pdir, "pfile/"),
+              ENOTDIR, "rename-same-inode-destination-slash");
+        ERROR(syscall(SYS_renameat2, pdir, "pren2", pdir, "pfile/", RENAME_EXCHANGE),
+              ENOTDIR, "exchange-same-inode-destination-slash");
+        check(renameat(pdir, "pren2", pdir, "pfile") == 0, "rename-same-inode-noop");
+        check(fstatat(pdir, "pren2", &st, 0) == 0 && st.st_nlink == 2,
+              "rename-same-inode-preserves-both-names");
+
+        /* Test provider-independent successful exchanges on a private tmpfs.
+         * The ext4-backed pathname assertions above remain on the rootfs. */
+        check(syscall(SYS_mount, "none", mnt, "tmpfs", 0, NULL) == 0,
+              "exchange-tmpfs");
+        exchange_mount_active = 1;
+        int exchange_fd = open(mnt, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        check(exchange_fd >= 0, "exchange-tmpfs-open");
+        int exchange_file = openat(exchange_fd, "file", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        check(exchange_file >= 0 && close(exchange_file) == 0, "exchange-file-create");
+        check(mkdirat(exchange_fd, "directory", 0700) == 0, "exchange-mkdir");
+        ERROR(syscall(SYS_renameat2, exchange_fd, "directory", exchange_fd, "file/", RENAME_EXCHANGE),
+              ENOTDIR, "exchange-directory-source-does-not-validate-file-destination-slash");
+        check(syscall(SYS_renameat2, exchange_fd, "file", exchange_fd, "directory/", RENAME_EXCHANGE) == 0,
+              "exchange-file-with-destination-directory-slash");
+        check(fstatat(exchange_fd, "file", &st, 0) == 0 && S_ISDIR(st.st_mode),
+              "exchange-destination-directory-moved");
+        check(fstatat(exchange_fd, "directory", &st, 0) == 0 && S_ISREG(st.st_mode),
+              "exchange-source-file-moved");
+        check(syscall(SYS_renameat2, exchange_fd, "file/", exchange_fd, "directory", RENAME_EXCHANGE) == 0,
+              "exchange-directory-source-slash-with-file");
+        check(mkdirat(exchange_fd, "directory/child", 0700) == 0, "exchange-ancestor-child");
+        ERROR(syscall(SYS_renameat2, exchange_fd, "directory/child", exchange_fd, "directory", RENAME_EXCHANGE),
+              EINVAL, "exchange-destination-ancestor");
+        ERROR(renameat(exchange_fd, "directory/child", exchange_fd, "directory"),
+              ENOTEMPTY, "rename-destination-ancestor");
+        check(syscall(SYS_renameat2, exchange_fd, "file", exchange_fd, "directory/child/", RENAME_EXCHANGE) == 0,
+              "exchange-cross-parent-file-with-directory-slash");
+        check(fstatat(exchange_fd, "file", &st, 0) == 0 && S_ISDIR(st.st_mode) &&
+              fstatat(exchange_fd, "directory/child", &st, 0) == 0 && S_ISREG(st.st_mode),
+              "exchange-cross-parent-types");
+        check(close(exchange_fd) == 0 && syscall(SYS_umount2, mnt, 0) == 0,
+              "exchange-tmpfs-cleanup");
+        exchange_mount_active = 0;
         /* A rename moves the link, even if its target never existed. */
         check(symlinkat("../absent-target", pdir, "move-link") == 0, "rename-symlink-create");
         check(renameat(pdir, "move-link", pdir, "moved-link") == 0, "rename-dangling-symlink");

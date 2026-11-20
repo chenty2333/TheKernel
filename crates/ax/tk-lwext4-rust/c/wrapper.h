@@ -4,6 +4,7 @@
 #include "lwext4/include/ext4_extent.h"
 #include "lwext4/include/ext4_fs.h"
 #include "lwext4/include/ext4_inode.h"
+#include "lwext4/include/ext4_journal.h"
 #include "lwext4/include/ext4_mbr.h"
 #include "lwext4/include/ext4_mkfs.h"
 #include "lwext4/include/ext4_trans.h"

@@ -2691,32 +2691,21 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         // filesystem instead of returning a retryable half-exchange.
         let source_is_dir = src_ref.is_dir();
         let destination_is_dir = dst_ref.is_dir();
-        let mut source_parent = if src_dir != dst_dir && source_is_dir != destination_is_dir {
-            Some(self.inode_ref(src_dir)?)
-        } else {
-            None
-        };
-        let mut destination_parent = if src_dir != dst_dir && source_is_dir != destination_is_dir {
-            Some(self.inode_ref(dst_dir)?)
-        } else {
-            None
-        };
-        // A directory exchanged with a non-directory transfers exactly one
-        // parent link. Admit the receiving parent before any dentry block is
-        // dirtied; directory↔directory and file↔file exchanges are balanced.
-        if src_dir != dst_dir && source_is_dir != destination_is_dir {
-            if source_is_dir {
-                destination_parent
-                    .as_ref()
-                    .ok_or_else(|| Ext4Error::new(EIO as _, "missing exchange destination parent"))?
-                    .ensure_can_inc_nlink()?;
+        // A mixed exchange transfers one parent link only across distinct
+        // parents. Admit the receiving parent before dirtying any dentry.
+        let mut parent_transfer = if src_dir != dst_dir && source_is_dir != destination_is_dir {
+            let (losing_dir, gaining_dir) = if source_is_dir {
+                (src_dir, dst_dir)
             } else {
-                source_parent
-                    .as_ref()
-                    .ok_or_else(|| Ext4Error::new(EIO as _, "missing exchange source parent"))?
-                    .ensure_can_inc_nlink()?;
-            }
-        }
+                (dst_dir, src_dir)
+            };
+            let losing_parent = self.inode_ref(losing_dir)?;
+            let gaining_parent = self.inode_ref(gaining_dir)?;
+            gaining_parent.ensure_can_inc_nlink()?;
+            Some((losing_parent, gaining_parent))
+        } else {
+            None
+        };
         let mut source_entry = self.lookup(src_dir, src_name)?;
         let mut destination_entry = self.lookup(dst_dir, dst_name)?;
         let mut source_dotdot = if source_is_dir && src_dir != dst_dir {
@@ -2730,32 +2719,17 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             None
         };
         let operation = (|| {
-            source_entry.set_entry_ino(dst)?;
-            destination_entry.set_entry_ino(src)?;
+            source_entry.set_entry_inode(&dst_ref)?;
+            destination_entry.set_entry_inode(&src_ref)?;
             if let Some(dotdot) = source_dotdot.as_mut() {
                 dotdot.set_entry_ino(dst_dir)?;
             }
             if let Some(dotdot) = destination_dotdot.as_mut() {
                 dotdot.set_entry_ino(src_dir)?;
             }
-            if source_is_dir && !destination_is_dir {
-                source_parent
-                    .as_mut()
-                    .ok_or_else(|| Ext4Error::new(EIO as _, "missing exchange source parent"))?
-                    .dec_parent_dir_nlink();
-                destination_parent
-                    .as_mut()
-                    .ok_or_else(|| Ext4Error::new(EIO as _, "missing exchange destination parent"))?
-                    .inc_nlink();
-            } else if destination_is_dir && !source_is_dir {
-                destination_parent
-                    .as_mut()
-                    .ok_or_else(|| Ext4Error::new(EIO as _, "missing exchange destination parent"))?
-                    .dec_parent_dir_nlink();
-                source_parent
-                    .as_mut()
-                    .ok_or_else(|| Ext4Error::new(EIO as _, "missing exchange source parent"))?
-                    .inc_nlink();
+            if let Some((losing_parent, gaining_parent)) = parent_transfer.as_mut() {
+                losing_parent.dec_parent_dir_nlink();
+                gaining_parent.inc_nlink();
             }
             Ok(())
         })();
@@ -2769,12 +2743,11 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             Some(dotdot) => combine_operation_and_release(operation, dotdot.finish()),
             None => operation,
         };
-        let operation = match source_parent {
-            Some(parent) => combine_operation_and_release(operation, parent.finish()),
-            None => operation,
-        };
-        let operation = match destination_parent {
-            Some(parent) => combine_operation_and_release(operation, parent.finish()),
+        let operation = match parent_transfer {
+            Some((losing_parent, gaining_parent)) => combine_operation_and_release(
+                combine_operation_and_release(operation, losing_parent.finish()),
+                gaining_parent.finish(),
+            ),
             None => operation,
         };
         let operation = combine_operation_and_release(operation, src_ref.finish());
@@ -3496,6 +3469,139 @@ mod tests {
         reference.inner.fs = fs;
         reference.inner.inode = inode;
         reference
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn ext4_rename_exchange_preserves_directory_entries_and_parent_links() {
+        use std::{fs, process::Command};
+
+        struct PrivateDisk(Vec<u8>);
+
+        impl BlockDevice for PrivateDisk {
+            fn read_blocks(&mut self, block: u64, buffer: &mut [u8]) -> Ext4Result<usize> {
+                let start = block as usize * EXT4_DEV_BSIZE;
+                buffer.copy_from_slice(&self.0[start..start + buffer.len()]);
+                Ok(buffer.len())
+            }
+
+            fn write_blocks(&mut self, block: u64, buffer: &[u8]) -> Ext4Result<usize> {
+                let start = block as usize * EXT4_DEV_BSIZE;
+                self.0[start..start + buffer.len()].copy_from_slice(buffer);
+                Ok(buffer.len())
+            }
+
+            fn num_blocks(&self) -> Ext4Result<u64> {
+                Ok((self.0.len() / EXT4_DEV_BSIZE) as u64)
+            }
+        }
+
+        let image = std::env::temp_dir().join(alloc::format!(
+            "thekernel-ext4-exchange-{}.img",
+            std::process::id(),
+        ));
+        let image_file = fs::File::create_new(&image).unwrap();
+        image_file.set_len(16 * 1024 * 1024).unwrap();
+        drop(image_file);
+        let status = Command::new("mke2fs")
+            .args([
+                "-q", "-t", "ext4", "-F", "-b", "4096", "-O",
+                concat!(
+                    "none,has_journal,ext_attr,dir_index,filetype,extent,64bit,flex_bg,sparse_super,",
+                    "large_file,huge_file,dir_nlink,extra_isize,metadata_csum",
+                ),
+            ])
+            .arg(&image)
+            .status();
+        let contents = fs::read(&image);
+        fs::remove_file(image).unwrap();
+        assert!(
+            status
+                .expect("mke2fs is required for the ext4 provider test")
+                .success()
+        );
+        let disk = PrivateDisk(contents.unwrap());
+        let mut journal_fs_storage: jbd_fs = unsafe { mem::zeroed() };
+        let mut journal_storage: jbd_journal = unsafe { mem::zeroed() };
+        let journal_fs = &raw mut journal_fs_storage;
+        let journal = &raw mut journal_storage;
+        let mut fs = Ext4Filesystem::<DummyHal, _>::new(disk, FsConfig { bcache_size: 32 }).unwrap();
+
+        // The ordinary Rust mount does not yet install a JBD journal. Start
+        // one only for this private disk to test the provider's transaction.
+        unsafe {
+            jbd_get_fs(fs.inner.as_mut(), journal_fs)
+                .context("jbd_get_fs")
+                .unwrap();
+            jbd_journal_start(journal_fs, journal)
+                .context("jbd_journal_start")
+                .unwrap();
+            fs.inner.jbd_fs = journal_fs;
+            fs.inner.jbd_journal = journal;
+        }
+
+        let mut create = |parent, name: &[u8], ty| {
+            fs.create(parent, name, ty, 0o700, None, None, None, None)
+                .unwrap()
+                .0
+        };
+        let left = create(EXT4_ROOT_INO, b"left", InodeType::Directory).ino();
+        let right = create(EXT4_ROOT_INO, b"right", InodeType::Directory).ino();
+        let cases = [
+            (left, b"same_dir".as_slice(), b"same_file".as_slice()),
+            (right, b"cross_dir".as_slice(), b"cross_file".as_slice()),
+        ]
+        .map(|(target, dir_name, file_name)| {
+            let directory = create(left, dir_name, InodeType::Directory);
+            let file = create(target, file_name, InodeType::RegularFile);
+            (target, dir_name, directory, file_name, file)
+        });
+
+        for (target, dir_name, directory, file_name, file) in cases {
+            let snapshot = |fs: &mut Ext4Filesystem<DummyHal, PrivateDisk>| {
+                (
+                    fs.lookup_inode(left, dir_name).unwrap(),
+                    fs.lookup_inode(target, file_name).unwrap(),
+                    fs.lookup_inode(directory.ino(), b"..").unwrap(),
+                    fs.with_inode_ref(left, |inode| Ok(inode.nlink())).unwrap(),
+                    fs.with_inode_ref(target, |inode| Ok(inode.nlink())).unwrap(),
+                )
+            };
+            let before = snapshot(&mut fs);
+            assert_eq!(
+                fs.rename_exchange(left, dir_name, target, file_name, directory, directory, None)
+                    .unwrap_err()
+                    .code,
+                ENOENT as i32,
+            );
+            assert_eq!(snapshot(&mut fs), before);
+            fs.rename_exchange(left, dir_name, target, file_name, directory, file, None)
+                .unwrap();
+            let transferred = u16::from(left != target);
+            assert_eq!(
+                snapshot(&mut fs),
+                (
+                    (file.ino(), InodeType::RegularFile),
+                    (directory.ino(), InodeType::Directory),
+                    (target, InodeType::Directory),
+                    before.3 - transferred,
+                    before.4 + transferred,
+                ),
+            );
+            fs.rename_exchange(left, dir_name, target, file_name, file, directory, None)
+                .unwrap();
+            assert_eq!(snapshot(&mut fs), before);
+        }
+
+        unsafe {
+            jbd_journal_stop(journal)
+                .context("jbd_journal_stop")
+                .unwrap();
+            jbd_put_fs(journal_fs).context("jbd_put_fs").unwrap();
+            fs.inner.jbd_journal = core::ptr::null_mut();
+            fs.inner.jbd_fs = core::ptr::null_mut();
+        }
+        fs.shutdown().unwrap();
     }
 
     #[test]
