@@ -141,8 +141,7 @@ impl Device {
         permissions: NodePermission,
         ops: Arc<dyn DeviceOps>,
     ) -> VfsResult<Arc<Self>> {
-        let node = SimpleFsNode::new(fs, node_type, permissions);
-        node.metadata.lock().rdev = device_id;
+        let node = SimpleFsNode::new(fs, node_type, permissions).with_device(device_id);
         Arc::try_new(Self { node, ops }).map_err(|_| VfsError::NoMemory)
     }
 
@@ -164,8 +163,7 @@ impl Device {
         permissions: NodePermission,
         ops: Arc<dyn DeviceOps>,
     ) -> Arc<Self> {
-        let node = SimpleFsNode::new(fs, node_type, permissions);
-        node.metadata.lock().rdev = device_id;
+        let node = SimpleFsNode::new(fs, node_type, permissions).with_device(device_id);
         Arc::new(Self { node, ops })
     }
 
@@ -217,7 +215,7 @@ impl NodeOps for Device {
     }
 
     fn persistent_user_data(&self) -> Option<&axfs_ng_vfs::NodeUserData> {
-        Some(&self.node.user_data)
+        self.node.persistent_user_data()
     }
 
     fn xattr_provider(&self) -> Option<&dyn XattrProvider> {

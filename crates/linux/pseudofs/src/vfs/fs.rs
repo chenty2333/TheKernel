@@ -9,12 +9,11 @@ use axfs_ng_vfs::{
     NodePermission, NodeType, NodeUserData, Reference, StatFs, VfsError, VfsResult, XattrProvider,
     XattrSetMode, path::MAX_NAME_LEN,
 };
-use axhal::time::wall_time;
-use axsync::Mutex;
 use hashbrown::HashMap;
+use lock_api::Mutex;
 use slab::Slab;
 
-use super::DirMaker;
+use super::{DirMaker, Runtime};
 
 /// Returns statistics for a metadata-only pseudo filesystem.
 pub fn pseudo_stat_fs(fs_type: u32) -> StatFs {
@@ -35,15 +34,15 @@ pub fn pseudo_stat_fs(fs_type: u32) -> StatFs {
 }
 
 /// A simple filesystem implementation that uses a slab allocator for inodes.
-pub struct SimpleFs {
+pub struct SimpleFs<R: Runtime> {
     name: String,
     fs_type: u32,
-    inodes: Mutex<Slab<()>>,
+    inodes: Mutex<R::RawMutex, Slab<()>>,
     next_ephemeral_inode: AtomicU64,
-    root: Mutex<Option<DirEntry>>,
+    root: Mutex<R::RawMutex, Option<DirEntry>>,
 }
 
-impl SimpleFs {
+impl<R: Runtime> SimpleFs<R> {
     /// Creates a new simple filesystem.
     pub fn new_with(
         name: String,
@@ -88,7 +87,7 @@ impl SimpleFs {
     }
 }
 
-impl FilesystemOps for SimpleFs {
+impl<R: Runtime> FilesystemOps for SimpleFs<R> {
     fn name(&self) -> &str {
         &self.name
     }
@@ -107,23 +106,23 @@ impl FilesystemOps for SimpleFs {
 }
 
 /// Filesystem node for [`SimpleFs`].
-pub struct SimpleFsNode {
-    fs: Arc<SimpleFs>,
+pub struct SimpleFsNode<R: Runtime> {
+    fs: Arc<SimpleFs<R>>,
     ino: u64,
     tracked_inode: bool,
-    pub(crate) metadata: Mutex<Metadata>,
-    pub(crate) user_data: NodeUserData,
+    metadata: Mutex<R::RawMutex, Metadata>,
+    user_data: NodeUserData,
     // This is inode state, not driver state. An unlinked device Arc retains
     // its xattrs for old descriptors while a re-published generation gets a
     // fresh SimpleFsNode and therefore fresh ACL/xattr storage.
-    xattrs: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+    xattrs: Mutex<R::RawMutex, HashMap<Vec<u8>, Vec<u8>>>,
 }
 
-impl SimpleFsNode {
+impl<R: Runtime> SimpleFsNode<R> {
     /// Creates a new filesystem node.
-    pub fn new(fs: Arc<SimpleFs>, node_type: NodeType, mode: NodePermission) -> Self {
+    pub fn new(fs: Arc<SimpleFs<R>>, node_type: NodeType, mode: NodePermission) -> Self {
         let ino = fs.alloc_inode();
-        let now = wall_time();
+        let now = R::wall_time();
         let metadata = Metadata {
             device: 0,
             inode: ino,
@@ -157,12 +156,12 @@ impl SimpleFsNode {
     /// reused: a later constructor failure consumes an ID, avoiding rollback
     /// races and identity reuse without retaining any heap allocation.
     pub fn try_new(
-        fs: Arc<SimpleFs>,
+        fs: Arc<SimpleFs<R>>,
         node_type: NodeType,
         mode: NodePermission,
     ) -> VfsResult<Self> {
         let ino = fs.try_alloc_ephemeral_inode()?;
-        let now = wall_time();
+        let now = R::wall_time();
         let metadata = Metadata {
             device: 0,
             inode: ino,
@@ -190,9 +189,39 @@ impl SimpleFsNode {
             xattrs: Mutex::new(HashMap::new()),
         })
     }
+
+    /// Set the ownership of a newly created inode before publishing it.
+    pub fn with_owner(mut self, uid: u32, gid: u32) -> Self {
+        let metadata = self.metadata.get_mut();
+        metadata.uid = uid;
+        metadata.gid = gid;
+        self
+    }
+
+    /// Set the size of a newly created inode before publishing it.
+    pub fn with_size(mut self, size: u64) -> Self {
+        self.metadata.get_mut().size = size;
+        self
+    }
+
+    /// Set the device ID of a newly created special inode.
+    pub fn with_device(mut self, device: DeviceId) -> Self {
+        self.metadata.get_mut().rdev = device;
+        self
+    }
+
+    /// Record the length of the last generated contents.
+    pub fn set_observed_size(&self, size: u64) {
+        self.metadata.lock().size = size;
+    }
+
+    /// Return retained metadata without regenerating file contents.
+    pub fn metadata_snapshot(&self) -> Metadata {
+        self.metadata.lock().clone()
+    }
 }
 
-impl XattrProvider for SimpleFsNode {
+impl<R: Runtime> XattrProvider for SimpleFsNode<R> {
     fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>> {
         let xattrs = self.xattrs.lock();
         let value = xattrs
@@ -258,7 +287,7 @@ impl XattrProvider for SimpleFsNode {
     }
 }
 
-impl Drop for SimpleFsNode {
+impl<R: Runtime> Drop for SimpleFsNode<R> {
     fn drop(&mut self) {
         if self.tracked_inode {
             self.fs.release_inode(self.ino);
@@ -266,7 +295,7 @@ impl Drop for SimpleFsNode {
     }
 }
 
-impl NodeOps for SimpleFsNode {
+impl<R: Runtime> NodeOps for SimpleFsNode<R> {
     fn inode(&self) -> u64 {
         self.ino
     }
@@ -311,7 +340,7 @@ impl NodeOps for SimpleFsNode {
         if let Some(ctime) = update.ctime {
             metadata.ctime = ctime;
         } else if status_changed {
-            metadata.ctime = wall_time().into();
+            metadata.ctime = R::wall_time().into();
         }
         Ok(())
     }
@@ -335,11 +364,11 @@ impl NodeOps for SimpleFsNode {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::Host, *};
 
     #[test]
     fn ephemeral_nodes_use_unique_allocation_free_inode_range() {
-        let fs = Arc::new(SimpleFs {
+        let fs = Arc::new(SimpleFs::<Host> {
             name: String::new(),
             fs_type: 0,
             inodes: Mutex::new(Slab::new()),

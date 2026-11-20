@@ -3,22 +3,16 @@
 
 use alloc::sync::Arc;
 
-use tk_linux_pseudofs::inventory::{FilesystemType, render_filesystems};
+use tk_linux_pseudofs::inventory::render_filesystems;
 
 use super::{DirMapping, SimpleFile, SimpleFs};
+use crate::mounts::filesystems::FILESYSTEM_TYPES;
 
 pub(super) fn register(root: &mut DirMapping, fs: &Arc<SimpleFs>) {
     root.add(
         "filesystems",
         SimpleFile::new_regular(fs.clone(), || {
-            Ok(render_filesystems(
-                crate::syscall::fs::proc_filesystem_types().map(|(name, requires_device)| {
-                    FilesystemType {
-                        name,
-                        requires_device,
-                    }
-                }),
-            ))
+            Ok(render_filesystems(FILESYSTEM_TYPES.iter().copied()))
         }),
     );
     // All providers are linked into the image. Linux lists loaded modules,
@@ -28,17 +22,34 @@ pub(super) fn register(root: &mut DirMapping, fs: &Arc<SimpleFs>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::mounts::filesystems::has_filesystem_type;
+
     #[test]
-    fn filesystem_inventory_uses_unique_mount_providers() {
-        let providers: alloc::vec::Vec<_> = crate::syscall::fs::proc_filesystem_types().collect();
-        for (index, (name, requires_device)) in providers.iter().enumerate() {
-            assert!(!providers[..index].iter().any(|(other, _)| other == name));
+    fn inventory_and_mount_share_unique_providers() {
+        for (index, entry) in FILESYSTEM_TYPES.iter().enumerate() {
+            assert!(
+                !FILESYSTEM_TYPES[..index]
+                    .iter()
+                    .any(|other| other.name == entry.name)
+            );
+            assert!(has_filesystem_type(entry.name));
             assert_eq!(
-                *requires_device,
-                matches!(*name, "ext4" | "vfat" | "btrfs" | "xfs")
+                entry.requires_device,
+                matches!(entry.name, "ext4" | "vfat" | "btrfs" | "xfs")
             );
         }
-        assert!(providers.contains(&("proc", false)));
-        assert!(providers.contains(&("cgroup2", false)));
+        for needed in ["proc", "cgroup2"] {
+            assert!(
+                FILESYSTEM_TYPES
+                    .iter()
+                    .any(|entry| entry.name == needed && !entry.requires_device)
+            );
+        }
+        for alias in ["fat", "msdos"] {
+            assert!(has_filesystem_type(alias));
+            assert!(!FILESYSTEM_TYPES.iter().any(|entry| entry.name == alias));
+        }
+        assert!(!has_filesystem_type("not-a-filesystem"));
     }
 }

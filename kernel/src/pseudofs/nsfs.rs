@@ -125,11 +125,7 @@ pub(super) fn proc_link(
         NodePermission::from_bits_truncate(0o777),
     )?;
     let ids = task.as_thread().current_cred().ids();
-    {
-        let mut metadata = node.metadata.lock();
-        metadata.uid = ids.euid.into_raw();
-        metadata.gid = ids.egid.into_raw();
-    }
+    let node = node.with_owner(ids.euid.into_raw(), ids.egid.into_raw());
     Ok(Arc::try_new(NamespaceLink {
         node,
         task: Arc::downgrade(task),
@@ -166,7 +162,7 @@ impl NamespaceLink {
 #[inherit_methods(from = "self.node")]
 impl NodeOps for NamespaceLink {
     fn persistent_user_data(&self) -> Option<&NodeUserData> {
-        Some(&self.node.user_data)
+        self.node.persistent_user_data()
     }
     fn inode(&self) -> u64;
     fn metadata(&self) -> VfsResult<Metadata>;

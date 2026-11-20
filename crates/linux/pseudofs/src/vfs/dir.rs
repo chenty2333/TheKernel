@@ -10,7 +10,7 @@ use axfs_ng_vfs::{
 };
 use inherit_methods_macro::inherit_methods;
 
-use super::{DirMaker, NodeOpsMux, SimpleFs, SimpleFsNode};
+use super::{DirMaker, NodeOpsMux, Runtime, SimpleFs, SimpleFsNode};
 
 /// Fallible owned iterator returned by simple pseudo-directory enumerators.
 pub type ChildNames<'a> = Box<dyn Iterator<Item = Cow<'a, FsName>> + 'a>;
@@ -121,7 +121,8 @@ impl DirMapping {
         self.0.insert(name, ops.into());
     }
 
-    pub(crate) fn contains_name(&self, name: &FsName) -> bool {
+    /// Check whether this map contains a previously registered name.
+    pub fn contains_name(&self, name: &FsName) -> bool {
         self.0.contains_key(name)
     }
 }
@@ -163,23 +164,24 @@ impl<A: SimpleDirOps, B: SimpleDirOps> SimpleDirOps for ChainedDirOps<A, B> {
 }
 
 /// Simple directory.
-pub struct SimpleDir<O> {
-    node: Arc<SimpleFsNode>,
+pub struct SimpleDir<O, R: Runtime> {
+    node: Arc<SimpleFsNode<R>>,
     this: WeakDirEntry,
     ops: Arc<O>,
 }
 
-impl<O: SimpleDirOps> SimpleDir<O> {
-    fn new(node: Arc<SimpleFsNode>, ops: Arc<O>, this: WeakDirEntry) -> Arc<Self> {
+impl<O: SimpleDirOps, R: Runtime> SimpleDir<O, R> {
+    fn new(node: Arc<SimpleFsNode<R>>, ops: Arc<O>, this: WeakDirEntry) -> Arc<Self> {
         Arc::new(Self { node, this, ops })
     }
 
+    /// Return the directory provider that supplies its live entries.
     pub fn ops(&self) -> &Arc<O> {
         &self.ops
     }
 
     /// Create a [`DirMaker`] from given directory operations.
-    pub fn new_maker(fs: Arc<SimpleFs>, ops: Arc<O>) -> DirMaker {
+    pub fn new_maker(fs: Arc<SimpleFs<R>>, ops: Arc<O>) -> DirMaker {
         // A factory can be called again after its parent's namespace changes.
         // Keep inode identity and metadata stable so existing mounts and open
         // references still identify this directory after dentry revalidation.
@@ -193,7 +195,7 @@ impl<O: SimpleDirOps> SimpleDir<O> {
 }
 
 #[inherit_methods(from = "self.node")]
-impl<O: SimpleDirOps> NodeOps for SimpleDir<O> {
+impl<O: SimpleDirOps, R: Runtime> NodeOps for SimpleDir<O, R> {
     fn inode(&self) -> u64;
 
     fn metadata(&self) -> VfsResult<Metadata> {
@@ -211,11 +213,11 @@ impl<O: SimpleDirOps> NodeOps for SimpleDir<O> {
     }
 
     fn persistent_user_data(&self) -> Option<&NodeUserData> {
-        Some(&self.node.user_data)
+        self.node.persistent_user_data()
     }
 }
 
-impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
+impl<O: SimpleDirOps, R: Runtime> DirNodeOps for SimpleDir<O, R> {
     fn read_dir(&self, offset: u64, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let children = [DOT, DOTDOT]
             .into_iter()
@@ -311,18 +313,20 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::Host, *};
 
     struct ChangingChildren {
-        fs: Arc<SimpleFs>,
+        fs: Arc<SimpleFs<Host>>,
         missing_error: VfsError,
     }
 
     impl SimpleDirOps for ChangingChildren {
         fn child_names<'a>(&'a self) -> VfsResult<ChildNames<'a>> {
-            try_boxed_names([b"gone".as_slice(), b"kept"].into_iter().map(|name| {
-                Cow::Borrowed(FsName::new(name))
-            }))
+            try_boxed_names(
+                [b"gone".as_slice(), b"kept"]
+                    .into_iter()
+                    .map(|name| Cow::Borrowed(FsName::new(name))),
+            )
         }
 
         fn lookup_child(&self, name: &FsName) -> VfsResult<NodeOpsMux> {
@@ -339,13 +343,12 @@ mod tests {
 
     #[test]
     fn enumeration_skips_disappeared_children_without_hiding_other_errors() {
-        let _test_context = crate::test_support::scheduler_test_context();
         for missing_error in [
             VfsError::NotFound,
             axerrno::LinuxError::ENOENT.into(),
             VfsError::PermissionDenied,
         ] {
-            let filesystem = SimpleFs::new_with("changing-dir-test".into(), 0, move |fs| {
+            let filesystem = SimpleFs::<Host>::new_with("changing-dir-test".into(), 0, move |fs| {
                 SimpleDir::new_maker(fs.clone(), Arc::new(ChangingChildren { fs, missing_error }))
             });
             let root = filesystem.root_dir();
@@ -367,15 +370,14 @@ mod tests {
 
     #[test]
     fn simple_dir_exposes_a_stable_writeback_error_source() {
-        let _test_context = crate::test_support::scheduler_test_context();
-        let filesystem = SimpleFs::new_with("simple-dir-test".into(), 0, |fs| {
+        let filesystem = SimpleFs::<Host>::new_with("simple-dir-test".into(), 0, |fs| {
             SimpleDir::new_maker(fs, Arc::new(DirMapping::new()))
         });
         let dir = filesystem
             .root_dir()
             .as_dir()
             .unwrap()
-            .downcast::<SimpleDir<DirMapping>>()
+            .downcast::<SimpleDir<DirMapping, Host>>()
             .unwrap();
 
         let persistent = dir.persistent_user_data().unwrap();
@@ -383,9 +385,6 @@ mod tests {
         let actual = dir.writeback_error_state().unwrap();
 
         assert!(Arc::ptr_eq(&actual, &expected));
-        assert!(Arc::ptr_eq(
-            &actual,
-            &dir.writeback_error_state().unwrap()
-        ));
+        assert!(Arc::ptr_eq(&actual, &dir.writeback_error_state().unwrap()));
     }
 }

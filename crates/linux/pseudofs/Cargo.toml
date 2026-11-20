@@ -5,13 +5,26 @@ version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
 authors.workspace = true
-description = "Linux procfs and sysfs text contracts for no_std kernels"
+description = "Linux procfs and sysfs nodes and text contracts for no_std kernels"
 license = "Apache-2.0"
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
 keywords = ["kernel", "linux", "no-std", "procfs", "sysfs"]
 categories = ["no-std", "os"]
+
+[dependencies]
+axerrno = "0.2"
+axfs-ng-vfs.workspace = true
+axpoll = { package = "tk-axpoll", path = "../../ax/tk-axpoll", version = "0.1.1" }
+hashbrown = "0.16"
+inherit-methods-macro = "0.1"
+lock_api = { version = "0.4", default-features = false }
+memory_addr = "0.4"
+slab = { version = "0.4.9", default-features = false }
+
+[dev-dependencies]
+spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex", "lock_api"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

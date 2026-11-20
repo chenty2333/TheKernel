@@ -41,6 +41,7 @@ use crate::{
     mm::map_usercopy_error,
     mounts::{
         self,
+        filesystems::has_filesystem_type,
         nfs::{
             clone_nfs_mount_registration, nfs_mount_transport, register_nfs_mount,
             unregister_nfs_mount,
@@ -111,125 +112,6 @@ fn current_user_namespace_may_admin() -> bool {
     let curr = current();
     let actor = curr.as_thread().current_cred();
     ns_capable(&actor, actor.user_ns(), CAP_SYS_ADMIN)
-}
-
-/// One authoritative filesystem-type registry for both legacy mount and the
-/// fsopen family.  A descriptor deliberately names a provider *kind* rather
-/// than duplicating creation code: fsconfig/fsmount and mount(2) dispatch into
-/// the same helpers below.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum FsContextOps {
-    Pseudo,
-    Block,
-    Fuse,
-    Nfs,
-    Overlay,
-}
-
-#[derive(Clone, Copy)]
-struct FilesystemType {
-    name: &'static str,
-    ops: FsContextOps,
-}
-
-const FILESYSTEM_TYPES: &[FilesystemType] = &[
-    FilesystemType {
-        name: "devpts",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "tmpfs",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "hugetlbfs",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "bpf",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "cgroup",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "cgroup2",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "tracefs",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "debugfs",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "mqueue",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "rpc_pipefs",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "proc",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "sysfs",
-        ops: FsContextOps::Pseudo,
-    },
-    FilesystemType {
-        name: "vfat",
-        ops: FsContextOps::Block,
-    },
-    FilesystemType {
-        name: "ext4",
-        ops: FsContextOps::Block,
-    },
-    FilesystemType {
-        name: "btrfs",
-        ops: FsContextOps::Block,
-    },
-    FilesystemType {
-        name: "xfs",
-        ops: FsContextOps::Block,
-    },
-    FilesystemType {
-        name: "fuse",
-        ops: FsContextOps::Fuse,
-    },
-    FilesystemType {
-        name: "nfs4",
-        ops: FsContextOps::Nfs,
-    },
-    FilesystemType {
-        name: "overlay",
-        ops: FsContextOps::Overlay,
-    },
-];
-
-/// Export the same provider registry used by mount(2) and fsopen(2).
-/// The boolean has Linux's FS_REQUIRES_DEV meaning, not "has a source".
-pub(crate) fn proc_filesystem_types() -> impl Iterator<Item = (&'static str, bool)> {
-    FILESYSTEM_TYPES
-        .iter()
-        .map(|entry| (entry.name, entry.ops == FsContextOps::Block))
-}
-
-fn filesystem_type(name: &str) -> Option<FilesystemType> {
-    let canonical = match name {
-        // The FAT driver exposes Linux's traditional spelling aliases while
-        // retaining one provider and one fs-context implementation.
-        "fat" | "msdos" => "vfat",
-        _ => name,
-    };
-    FILESYSTEM_TYPES
-        .iter()
-        .copied()
-        .find(|entry| entry.name == canonical)
 }
 
 /// Resolve a v6.18 `mnt_id_req.ns_id` before looking at a mount.  A caller
@@ -2704,7 +2586,7 @@ pub fn sys_fsopen<M: UserMemory + ?Sized>(
     .map_err(|_| AxError::IllegalBytes)?;
     debug!("sys_fsopen <= fs_name: {fs_name:?}, flags: {flags:#x}");
 
-    if filesystem_type(&fs_name).is_none() {
+    if !has_filesystem_type(&fs_name) {
         return Err(AxError::NoSuchDevice);
     }
     let overlay = fs_name == "overlay";
@@ -4997,7 +4879,7 @@ pub fn sys_mount<M: UserMemory + ?Sized>(
     if source.is_empty() || fs_type.is_empty() {
         return Err(AxError::InvalidInput);
     }
-    if filesystem_type(normalized_fs).is_none() {
+    if !has_filesystem_type(normalized_fs) {
         return Err(AxError::NoSuchDevice);
     }
     let mount_flags = normalize_mount_atime(flags_u32, None) & !(MS_REC | MS_SILENT);

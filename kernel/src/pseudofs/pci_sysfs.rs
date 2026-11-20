@@ -79,8 +79,8 @@ impl ConfigFile {
             fs,
             NodeType::RegularFile,
             NodePermission::from_bits_truncate(0o444),
-        )?;
-        node.metadata.lock().size = size as u64;
+        )?
+        .with_size(size as u64);
         Arc::try_new(Self {
             node,
             address,
@@ -95,7 +95,7 @@ impl ConfigFile {
 impl NodeOps for ConfigFile {
     fn inode(&self) -> u64;
     fn metadata(&self) -> VfsResult<Metadata> {
-        let mut metadata = self.node.metadata.lock().clone();
+        let mut metadata = self.node.metadata_snapshot();
         metadata.size = self.size as u64;
         Ok(metadata)
     }
@@ -109,7 +109,7 @@ impl NodeOps for ConfigFile {
         NodeFlags::NON_CACHEABLE | NodeFlags::OPEN_CREDENTIAL
     }
     fn persistent_user_data(&self) -> Option<&NodeUserData> {
-        Some(&self.node.user_data)
+        self.node.persistent_user_data()
     }
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self

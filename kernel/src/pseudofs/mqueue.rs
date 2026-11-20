@@ -168,13 +168,9 @@ impl MqueueFile {
             fs,
             NodeType::RegularFile,
             NodePermission::from_bits_truncate((mode & 0o777) as u16),
-        )?;
-        {
-            let mut metadata = node.metadata.lock();
-            metadata.uid = uid;
-            metadata.gid = gid;
-            metadata.size = size;
-        }
+        )?
+        .with_owner(uid, gid)
+        .with_size(size);
         let readiness = mqueuefs_readiness(&queue);
         Arc::try_new(Self {
             node,

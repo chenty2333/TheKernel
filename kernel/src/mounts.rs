@@ -24,6 +24,7 @@ use crate::{
     time::wall_time,
 };
 
+pub(crate) mod filesystems;
 pub(crate) mod nfs;
 
 pub struct MountRecord {

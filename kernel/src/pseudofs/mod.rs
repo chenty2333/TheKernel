@@ -12,9 +12,6 @@ mod cpu_thermal;
 pub mod dev;
 mod device;
 pub(crate) mod device_registry;
-mod dir;
-mod file;
-mod fs;
 mod graphics_metrics;
 mod mm_sysfs;
 pub(crate) mod hugetlb;
@@ -49,7 +46,7 @@ use alloc::sync::Arc;
 
 use axerrno::LinuxResult;
 use axfs::FsContext;
-use axfs_ng_vfs::{DirNodeOps, FileNodeOps, Filesystem, FsPath, NodePermission, WeakDirEntry};
+use axfs_ng_vfs::{Filesystem, FsPath, NodePermission};
 pub use tmp::MemoryFs;
 
 pub(crate) use self::proc::{
@@ -57,34 +54,28 @@ pub(crate) use self::proc::{
     bpf_network_namespace_from_fd, check_proc_pid_dir_search, namespace_target_from_proc_file,
     proc_namespace_location_from_object, process_data_from_proc_dir,
 };
-pub use self::{device::*, dir::*, file::*, fs::*};
+pub use self::device::*;
+pub use tk_linux_pseudofs::vfs::{
+    ChildNames, DirMaker, DirMapping, NodeOpsMux, RwFile, SimpleDirOps, SimpleFileOperation,
+    SimpleFileOps, pseudo_stat_fs, try_boxed_names,
+};
 use crate::mounts;
 
-/// A callback that builds a `Arc<dyn DirNodeOps>` for a given
-/// `WeakDirEntry`.
-pub type DirMaker = Arc<dyn Fn(WeakDirEntry) -> Arc<dyn DirNodeOps> + Send + Sync>;
+/// TheKernel's sleeping lock and wall clock for pseudo-inode state.
+pub struct KernelPseudoRuntime;
 
-/// An enum containing either a directory ([`DirMaker`]) or a file (`Arc<dyn
-/// FileNodeOps>`).
-#[derive(Clone)]
-pub enum NodeOpsMux {
-    /// A directory node.
-    Dir(DirMaker),
-    /// A file node.
-    File(Arc<dyn FileNodeOps>),
-}
+impl tk_linux_pseudofs::vfs::Runtime for KernelPseudoRuntime {
+    type RawMutex = axsync::RawMutex;
 
-impl From<DirMaker> for NodeOpsMux {
-    fn from(maker: DirMaker) -> Self {
-        Self::Dir(maker)
+    fn wall_time() -> core::time::Duration {
+        axhal::time::wall_time()
     }
 }
 
-impl<T: FileNodeOps> From<Arc<T>> for NodeOpsMux {
-    fn from(ops: Arc<T>) -> Self {
-        Self::File(ops)
-    }
-}
+pub type SimpleFs = tk_linux_pseudofs::vfs::SimpleFs<KernelPseudoRuntime>;
+pub type SimpleFsNode = tk_linux_pseudofs::vfs::SimpleFsNode<KernelPseudoRuntime>;
+pub type SimpleDir<O> = tk_linux_pseudofs::vfs::SimpleDir<O, KernelPseudoRuntime>;
+pub type SimpleFile = tk_linux_pseudofs::vfs::SimpleFile<KernelPseudoRuntime>;
 
 const DIR_PERMISSION: NodePermission = NodePermission::from_bits_truncate(0o755);
 const VAR_TMP_CAPACITY_BYTES: u64 = 512 * 1024 * 1024;

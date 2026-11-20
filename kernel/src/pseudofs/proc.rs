@@ -776,7 +776,7 @@ impl NodeOps for ProcBpfStatsFile {
     fn inode(&self) -> u64;
 
     fn persistent_user_data(&self) -> Option<&NodeUserData> {
-        Some(&self.node.user_data)
+        self.node.persistent_user_data()
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
@@ -817,7 +817,7 @@ impl NodeOps for ProcBpfStatsFile {
         }
         *snapshot = Some(data);
         drop(snapshot);
-        self.node.metadata.lock().size = data_len;
+        self.node.set_observed_size(data_len);
         Ok(())
     }
 }
@@ -1191,12 +1191,8 @@ impl ProcUserNamespaceFile {
             fs,
             NodeType::RegularFile,
             NodePermission::from_bits_truncate(0o644),
-        )?;
-        {
-            let mut metadata = node.metadata.lock();
-            metadata.uid = owner_uid.into_raw();
-            metadata.gid = owner_gid.into_raw();
-        }
+        )?
+        .with_owner(owner_uid.into_raw(), owner_gid.into_raw());
         Arc::try_new(Self {
             node,
             namespace,
@@ -1278,7 +1274,7 @@ impl ProcUserNamespaceFile {
 #[inherit_methods(from = "self.node")]
 impl NodeOps for ProcUserNamespaceFile {
     fn persistent_user_data(&self) -> Option<&NodeUserData> {
-        Some(&self.node.user_data)
+        self.node.persistent_user_data()
     }
 
     fn inode(&self) -> u64;
@@ -2322,7 +2318,7 @@ impl Drop for ProcNamespaceFile {
 #[inherit_methods(from = "self.node")]
 impl NodeOps for ProcNamespaceFile {
     fn persistent_user_data(&self) -> Option<&NodeUserData> {
-        Some(&self.node.user_data)
+        self.node.persistent_user_data()
     }
 
     fn inode(&self) -> u64 {
@@ -2713,7 +2709,7 @@ impl ProcPagemapFile {
 #[inherit_methods(from = "self.node")]
 impl NodeOps for ProcPagemapFile {
     fn persistent_user_data(&self) -> Option<&NodeUserData> {
-        Some(&self.node.user_data)
+        self.node.persistent_user_data()
     }
 
     fn inode(&self) -> u64;

@@ -9,7 +9,7 @@ use axpoll::{IoEvents, Pollable};
 use inherit_methods_macro::inherit_methods;
 use memory_addr::PAGE_SIZE_4K;
 
-use super::fs::{SimpleFs, SimpleFsNode};
+use super::{Runtime, SimpleFs, SimpleFsNode};
 
 // Linux's proc sysctl write path accepts at most one page minus the trailing
 // NUL it adds before dispatching the handler.  SimpleFile is the shared value
@@ -130,16 +130,16 @@ where
 }
 
 /// A simple file.
-pub struct SimpleFile {
-    node: SimpleFsNode,
+pub struct SimpleFile<R: Runtime> {
+    node: SimpleFsNode<R>,
     ops: Arc<dyn SimpleFileOps>,
     flags: NodeFlags,
     user_data: NodeUserData,
 }
 
-impl SimpleFile {
+impl<R: Runtime> SimpleFile<R> {
     /// Creates a simple file from given file operations.
-    pub fn new(fs: Arc<SimpleFs>, ty: NodeType, ops: impl SimpleFileOps) -> Arc<Self> {
+    pub fn new(fs: Arc<SimpleFs<R>>, ty: NodeType, ops: impl SimpleFileOps) -> Arc<Self> {
         let permission = match ty {
             NodeType::RegularFile => ops.default_permission(),
             _ => NodePermission::default(),
@@ -149,7 +149,7 @@ impl SimpleFile {
 
     /// Creates a simple file from given file operations and permissions.
     pub fn new_with_permission(
-        fs: Arc<SimpleFs>,
+        fs: Arc<SimpleFs<R>>,
         ty: NodeType,
         permission: NodePermission,
         ops: impl SimpleFileOps,
@@ -161,7 +161,7 @@ impl SimpleFile {
     /// Dynamic pseudo-filesystems must report allocation failure before
     /// exposing a new name.
     pub fn try_new_with_permission(
-        fs: Arc<SimpleFs>,
+        fs: Arc<SimpleFs<R>>,
         ty: NodeType,
         permission: NodePermission,
         ops: impl SimpleFileOps,
@@ -170,7 +170,7 @@ impl SimpleFile {
     }
 
     fn new_with_permission_and_flags(
-        fs: Arc<SimpleFs>,
+        fs: Arc<SimpleFs<R>>,
         ty: NodeType,
         permission: NodePermission,
         flags: NodeFlags,
@@ -186,7 +186,7 @@ impl SimpleFile {
     }
 
     fn try_new_with_permission_and_flags(
-        fs: Arc<SimpleFs>,
+        fs: Arc<SimpleFs<R>>,
         ty: NodeType,
         permission: NodePermission,
         flags: NodeFlags,
@@ -205,7 +205,7 @@ impl SimpleFile {
 
     /// Creates a dynamic link that pathwalk policy can distinguish from an
     /// ordinary filesystem symlink.
-    pub fn new_magic_link(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> Arc<Self> {
+    pub fn new_magic_link(fs: Arc<SimpleFs<R>>, ops: impl SimpleFileOps) -> Arc<Self> {
         Self::new_with_permission_and_flags(
             fs,
             NodeType::Symlink,
@@ -217,7 +217,10 @@ impl SimpleFile {
 
     /// Creates a userspace-triggered magic link with fallible inode, operation
     /// object, and file-node publication allocations.
-    pub fn try_new_magic_link(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> VfsResult<Arc<Self>> {
+    pub fn try_new_magic_link(
+        fs: Arc<SimpleFs<R>>,
+        ops: impl SimpleFileOps,
+    ) -> VfsResult<Arc<Self>> {
         Self::try_new_with_permission_and_flags(
             fs,
             NodeType::Symlink,
@@ -228,14 +231,14 @@ impl SimpleFile {
     }
 
     /// Creates a simple file from given file operations.
-    pub fn new_regular(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> Arc<Self> {
+    pub fn new_regular(fs: Arc<SimpleFs<R>>, ops: impl SimpleFileOps) -> Arc<Self> {
         Self::new(fs, NodeType::RegularFile, ops)
     }
 
     /// Fallibly creates a dynamic regular file whose reads/writes consume the
     /// immutable credential stored in its open file description.
     pub fn try_new_regular_with_open_credential(
-        fs: Arc<SimpleFs>,
+        fs: Arc<SimpleFs<R>>,
         ops: impl SimpleFileOps,
     ) -> VfsResult<Arc<Self>> {
         let permission = ops.default_permission();
@@ -250,7 +253,7 @@ impl SimpleFile {
 
     /// Creates a regular file from given file operations and permissions.
     pub fn new_regular_with_permission(
-        fs: Arc<SimpleFs>,
+        fs: Arc<SimpleFs<R>>,
         permission: NodePermission,
         ops: impl SimpleFileOps,
     ) -> Arc<Self> {
@@ -259,7 +262,7 @@ impl SimpleFile {
 }
 
 #[inherit_methods(from = "self.node")]
-impl NodeOps for SimpleFile {
+impl<R: Runtime> NodeOps for SimpleFile<R> {
     fn inode(&self) -> u64;
 
     fn metadata(&self) -> VfsResult<Metadata> {
@@ -267,12 +270,12 @@ impl NodeOps for SimpleFile {
         // Recomputing size there would force read_all() during lookup and then
         // again during the actual read, which is prohibitively expensive for
         // hot procfs paths such as /proc/[pid]/stat.
-        Ok(self.ops.file_metadata(self.node.metadata.lock().clone()))
+        Ok(self.ops.file_metadata(self.node.metadata_snapshot()))
     }
 
     fn len(&self) -> VfsResult<u64> {
         let len = self.ops.read_all()?.len() as u64;
-        self.node.metadata.lock().size = len;
+        self.node.set_observed_size(len);
         Ok(len)
     }
 
@@ -299,10 +302,10 @@ impl NodeOps for SimpleFile {
     }
 }
 
-impl FileNodeOps for SimpleFile {
+impl<R: Runtime> FileNodeOps for SimpleFile<R> {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let data = self.ops.read_all()?;
-        self.node.metadata.lock().size = data.len() as u64;
+        self.node.set_observed_size(data.len() as u64);
         if offset >= data.len() as u64 {
             return Ok(0);
         }
@@ -319,7 +322,7 @@ impl FileNodeOps for SimpleFile {
         // before dispatching to the handler.
         validate_value_write_len(buf.len())?;
         self.ops.write_all(buf)?;
-        self.node.metadata.lock().size = buf.len() as u64;
+        self.node.set_observed_size(buf.len() as u64);
         Ok(buf.len())
     }
 
@@ -328,7 +331,7 @@ impl FileNodeOps for SimpleFile {
         // concatenate generated contents.
         validate_value_write_len(buf.len())?;
         self.ops.write_all(buf)?;
-        self.node.metadata.lock().size = buf.len() as u64;
+        self.node.set_observed_size(buf.len() as u64);
         Ok((buf.len(), buf.len() as u64))
     }
 
@@ -345,7 +348,7 @@ impl FileNodeOps for SimpleFile {
     }
 }
 
-impl Pollable for SimpleFile {
+impl<R: Runtime> Pollable for SimpleFile<R> {
     fn poll(&self) -> IoEvents {
         IoEvents::READABLE | IoEvents::WRITABLE
     }
@@ -363,14 +366,13 @@ impl Pollable for SimpleFile {
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::*;
-    use crate::pseudofs::{DirMapping, SimpleDir};
+    use super::{super::Host, *};
+    use crate::vfs::{DirMapping, SimpleDir};
 
-    fn new_test_file(ops: impl SimpleFileOps) -> Arc<SimpleFile> {
-        let _test_context = crate::test_support::scheduler_test_context();
-        let holder = Arc::new(axsync::Mutex::new(None));
+    fn new_test_file(ops: impl SimpleFileOps) -> Arc<SimpleFile<Host>> {
+        let holder = Arc::new(spin::Mutex::new(None));
         let holder_for_root = holder.clone();
-        let filesystem = SimpleFs::new_with("simple-file-test".into(), 0, move |fs| {
+        let filesystem = SimpleFs::<Host>::new_with("simple-file-test".into(), 0, move |fs| {
             *holder_for_root.lock() = Some(SimpleFile::new_regular(fs.clone(), ops));
             SimpleDir::new_maker(fs, Arc::new(DirMapping::new()))
         });

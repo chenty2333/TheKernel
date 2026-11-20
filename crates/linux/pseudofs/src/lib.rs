@@ -1,7 +1,8 @@
 #![no_std]
+#![feature(allocator_api)]
 #![forbid(unsafe_code)]
 
-//! Linux procfs observations and a provider-backed MM sysfs attribute tree.
+//! Linux pseudo-filesystem nodes, procfs observations, and an MM sysfs tree.
 //!
 //! The caller supplies live observations and effects and enforces actor access.
 //! The MM tree owns discovery, attribute modes and write admission; renderers
@@ -14,3 +15,4 @@ pub mod memory;
 pub mod mm_sysfs;
 pub mod sysfs;
 pub mod task_memory;
+pub mod vfs;
