@@ -171,13 +171,10 @@ fn zombie_scheduler_target(tid: Pid) -> AxResult<Option<SchedTarget>> {
 /// because their entry points already report EINVAL
 /// (`do_sched_setscheduler()`, `kernel/sched/syscalls.c:852-859`).
 ///
-/// Deliberate gap: Linux reaches an unreaped zombie through
-/// `find_task_by_vpid()` here as well, so `sched_getaffinity`,
-/// `sched_setaffinity`, `sched_setparam` and `sched_setscheduler` answer for
-/// one from the still-allocated `task_struct`. TheKernel keeps no scheduler
-/// object for a zombie to mutate through the setter transactions, and the
-/// retained `ZombieSchedulerSnapshot` carries no cpumask, so these calls
-/// report ESRCH for a zombie instead.
+/// The retained scheduler snapshot serves read-only queries including
+/// `sched_getaffinity`. These mutation paths still require a live scheduler
+/// object; Linux can also mutate an unreaped task_struct, which remains a
+/// separate setter-lifecycle limitation.
 fn live_sched_target(pid: i32) -> AxResult<AxTaskRef> {
     if pid < 0 {
         return Err(AxError::NoSuchProcess);
@@ -1138,6 +1135,9 @@ pub fn sys_nanosleep<M: UserMemory + ?Sized>(
         .map_err(map_usercopy_error)?
         .try_into_time_value()?;
     debug!("sys_nanosleep <= req: {req:?}");
+    // Linux resets only after timespec import/validation succeeds; an
+    // invalid new request must leave an earlier restart function intact.
+    current().as_thread().clear_restart_block();
 
     let (actual, deadline) = sleep_relative(AlarmClock::Monotonic, req)?;
 
@@ -1271,6 +1271,9 @@ pub fn sys_clock_nanosleep<M: UserMemory + ?Sized>(
         .vm_read_abi(memory)
         .map_err(map_usercopy_error)?
         .try_into_time_value()?;
+    // clock_nanosleep resets after a valid clock with nsleep support and a
+    // valid imported timespec, but before provider-specific admission.
+    current().as_thread().clear_restart_block();
     // Unique flag bits never make this EINVAL: Linux masks flags with
     // `TIMER_ABSTIME` on every non-alarm path
     // (`common_nsleep()`, `kernel/time/posix-timers.c:1355-1363`).
@@ -1372,7 +1375,17 @@ pub fn sys_sched_getaffinity<M: UserMemory + ?Sized>(
     let admitted = linux_sched::affinity_length(cpusetsize as u32, axconfig::plat::MAX_CPU_NUM)
         .map_err(|_| AxError::InvalidInput)?;
 
-    let mask = live_sched_target(pid)?.cpumask();
+    // Unlike most sched_get* entry points, a negative pid is looked up and
+    // yields ESRCH, not EINVAL. Preserve length validation ahead of lookup.
+    if pid < 0 {
+        return Err(AxError::NoSuchProcess);
+    }
+    let target = SchedTarget::resolve(pid)?;
+    authorize_scheduler_query(&target)?;
+    let mask = match target {
+        SchedTarget::Live(task) => task.cpumask(),
+        SchedTarget::Zombie { snapshot, .. } => snapshot.affinity,
+    };
     let copied = admitted.min(kernel_mask_bytes);
     let mut mask_bytes = Vec::new();
     mask_bytes
@@ -1465,7 +1478,8 @@ pub fn sys_sched_getscheduler(pid: i32) -> AxResult<isize> {
 ///
 /// `SYSCALL_DEFINE1(sched_getscheduler)` (`kernel/sched/syscalls.c:1008`),
 /// `SYSCALL_DEFINE2(sched_getparam)` (`:1039`) and
-/// `sched_rr_get_interval()` (`:1529`) all consult the hook after the lookup
+/// `sched_rr_get_interval()` (`:1529`) and `sched_getaffinity()` (`:1288`)
+/// all consult the hook after the lookup
 /// and before reading any scheduler state; `sched_getattr` does the same
 /// through `SecurityTaskGetSchedulerContext` in its own handler.
 fn authorize_scheduler_query(target: &SchedTarget) -> AxResult<()> {

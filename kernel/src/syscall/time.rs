@@ -709,10 +709,9 @@ fn duration_to_timespec(d: Duration) -> timespec {
 fn itimerspec_to_durations(its: &itimerspec) -> AxResult<(Duration, Duration)> {
     let interval = its.it_interval.try_into_time_value()?;
     let value = its.it_value.try_into_time_value()?;
-    Ok((
-        Duration::new(interval.as_secs(), interval.subsec_nanos()),
-        Duration::new(value.as_secs(), value.subsec_nanos()),
-    ))
+    // POSIX timer disarm discards the interval, but an invalid supplied
+    // interval still fails validation (Linux posix-timers.c:874-879,927-933).
+    Ok((if value.is_zero() { Duration::ZERO } else { interval }, value))
 }
 
 fn duration_from_secs(secs: u64) -> Duration {
@@ -1064,9 +1063,8 @@ pub fn sys_timer_settime<M: UserMemory + ?Sized>(
     if timerid < 0 {
         return Err(AxError::InvalidInput);
     }
-    if flags & !TIMER_ABSTIME as i32 != 0 {
-        return Err(AxError::InvalidInput);
-    }
+    // Both common and CPU POSIX setters consume only TIMER_ABSTIME; unlike
+    // timerfd_settime they do not reject additional bits.
     let absolute = (flags & TIMER_ABSTIME as i32) != 0;
     let curr = current();
     let thr = curr.as_thread();
@@ -1449,27 +1447,23 @@ pub fn sys_clock_settime<M: UserMemory + ?Sized>(
     // bits 2..0 are all set, which selects `clock_posix_dynamic`
     // (`kernel/time/posix-timers.c:1541-1554`).  Both carry a `.clock_set`, so
     // neither is refused before the copy-in.
-    let cpu_clock = decode_cpu_clock_id(clock_id);
-    if clock_id < 0 && (clock_id & CLOCKFD_MASK) != CLOCKFD && cpu_clock.is_none() {
-        return Err(AxError::InvalidInput);
-    }
     let requested = VmPtr::vm_read_abi(ts, memory)
-            .map_err(map_usercopy_error)?
-    .try_into_time_value()?;
+        .map_err(map_usercopy_error)?;
+    if clock_id < 0 && (clock_id & CLOCKFD_MASK) != CLOCKFD {
+        // The encoded CPU-clock setter validates only its clock/target, not
+        // the copied timespec. Invalid time fields cannot override EPERM for
+        // a live target (Linux kernel/time/posix-cpu-timers.c:180-189).
+        decode_cpu_clock_id(clock_id).ok_or(AxError::InvalidInput)?;
+        resolve_cpu_clock_usage(clock_id, false)?;
+        return Err(AxError::OperationNotPermitted);
+    }
+    let requested = requested.try_into_time_value()?;
     // `pc_clock_settime()` checks the timespec strictly, then fails in
     // `get_clock_desc()` with EINVAL because TheKernel has no posix-clock
     // devices (`kernel/time/posix-clock.c:197-215,286-297`).  That path never
     // tests CAP_SYS_TIME and never reaches CLOCK_REALTIME.
     if clock_id < 0 && (clock_id & CLOCKFD_MASK) == CLOCKFD {
         return Err(AxError::InvalidInput);
-    }
-    if cpu_clock.is_some() {
-        // `posix_cpu_clock_set()` runs the permission lookup and then refuses
-        // with EPERM; it never reads the timespec, because `clock_settime(2)`
-        // has already copied it in (`get_timespec64()`,
-        // `kernel/time/posix-timers.c:1131-1133`).
-        resolve_cpu_clock_usage(clock_id, false)?;
-        return Err(AxError::OperationNotPermitted);
     }
     let requested_nanos = requested.as_nanos() as i128;
     // `do_sys_settimeofday64()` validates the wall-clock bound before the
@@ -2186,6 +2180,36 @@ mod tests {
         ] {
             assert_eq!(map_timex_reject(reject), AxError::InvalidInput);
         }
+    }
+
+    #[test]
+    fn posix_timer_disarm_discards_interval_after_validating_it() {
+        let mut request = itimerspec {
+            it_interval: timespec { tv_sec: 30, tv_nsec: 0 },
+            it_value: timespec { tv_sec: 0, tv_nsec: 0 },
+        };
+        assert_eq!(itimerspec_to_durations(&request), Ok((Duration::ZERO, Duration::ZERO)));
+        request.it_interval.tv_nsec = 1_000_000_000;
+        assert_eq!(itimerspec_to_durations(&request), Err(AxError::InvalidInput));
+    }
+
+    #[test]
+    fn clock_settime_copies_all_negative_clock_ids_before_validation() {
+        let mut provider = TestMemory {
+            bytes: vec![],
+            reject_writes: false,
+        };
+        let mut memory = UserMemoryContext::new(&mut provider);
+        // -1 is an invalid encoded CPU clock, not an unknown positive ID.
+        // Linux still reaches the CPU-clock setter after copying its input.
+        assert_eq!(
+            sys_clock_settime(&mut memory, -1, 1usize as *const timespec),
+            Err(AxError::BadAddress)
+        );
+        assert_eq!(
+            sys_clock_settime(&mut memory, 0x7fff, 1usize as *const timespec),
+            Err(AxError::InvalidInput)
+        );
     }
 
     #[test]

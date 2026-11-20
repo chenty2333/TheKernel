@@ -47,10 +47,10 @@ fn validate_clockid(clockid: i32) -> AxResult<crate::file::timerfd::TimerClock> 
         CLOCK_BOOTTIME => Ok(crate::file::timerfd::TimerClock::Boottime),
         // The wake-alarm clocks expire on the same realtime/boottime timeline
         // through the alarm timer subsystem (`timerfd_setup()`, fs/timerfd.c:245-252).
-        // TheKernel has no suspend state to wake from, so the base clock is the
-        // whole observable behavior.
-        CLOCK_REALTIME_ALARM => Ok(crate::file::timerfd::TimerClock::Realtime),
-        CLOCK_BOOTTIME_ALARM => Ok(crate::file::timerfd::TimerClock::Boottime),
+        // Keep the alarm kind even without a suspend state: settime must
+        // recheck CAP_WAKE_ALARM after inheritance or descriptor transfer.
+        CLOCK_REALTIME_ALARM => Ok(crate::file::timerfd::TimerClock::RealtimeAlarm),
+        CLOCK_BOOTTIME_ALARM => Ok(crate::file::timerfd::TimerClock::BoottimeAlarm),
         _ => Err(AxError::InvalidInput),
     }
 }
@@ -113,6 +113,11 @@ pub fn sys_timerfd_settime<M: UserMemory + ?Sized>(
     let (interval, value) = itimerspec_to_durations(&new_value)?;
 
     let tfd = TimerFd::from_fd(fd)?;
+    if let Some(clock_id) = tfd.alarm_clock_id() {
+        // Linux fs/timerfd.c:480-496: input and descriptor validation precede
+        // this check, which also applies to disarming an inherited alarm fd.
+        crate::syscall::time::wake_alarm_admission(clock_id, tk_linux_time::WakeAlarmUse::TimerFd)?;
+    }
     let (old_interval, old_value_dur) = tfd.settime(absolute, cancel_on_set, interval, value)?;
 
     if let Some(old_value) = old_value.nullable() {

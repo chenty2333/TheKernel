@@ -1968,6 +1968,7 @@ mod tests {
 
     #[test]
     fn attribute_copyout_fault_keeps_the_new_nonblocking_flag() {
+        let _context = crate::test_support::scheduler_test_context();
         struct Probe<'a> {
             queue: &'a Mutex<PosixMqueue>,
             namespace: &'a IpcNamespace,

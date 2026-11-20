@@ -37,7 +37,8 @@ use super::AsThread;
 use crate::syscall::ipc::{IpcNamespace, SemUndo, apply_sem_undo};
 
 /// x86 protection-key allocation belongs to an mm, not to an individual
-/// thread. Key zero is permanently reserved. `pkey_free` deliberately only
+/// thread. Key zero starts allocated but may be freed and reallocated, as in
+/// Linux's mm_pkey_allocation_map. `pkey_free` deliberately only
 /// changes this bitmap: Linux leaves existing PTE key fields intact.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProtectionKeyState {
@@ -54,7 +55,7 @@ impl ProtectionKeyState {
 pub(crate) const KEYS: usize = 16;
 
 pub(crate) fn allocate(&mut self) -> AxResult<u8> {
-        for key in 1..Self::KEYS {
+        for key in 0..Self::KEYS {
             let bit = 1u16 << key;
             if self.allocated & bit == 0 {
                 self.allocated |= bit;
@@ -65,7 +66,7 @@ pub(crate) fn allocate(&mut self) -> AxResult<u8> {
     }
 
 pub(crate) fn free(&mut self, key: i32) -> AxResult<()> {
-        if !(1..Self::KEYS as i32).contains(&key) {
+        if !(0..Self::KEYS as i32).contains(&key) {
             return Err(AxError::InvalidInput);
         }
         let bit = 1u16 << key;

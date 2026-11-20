@@ -1,10 +1,14 @@
 use super::ProtectionKeyState;
 
 #[test]
-fn pkey_zero_is_reserved_and_free_reuses_without_touching_other_keys() {
+fn pkey_zero_starts_allocated_but_is_freeable_and_reusable() {
     let mut state = ProtectionKeyState::default();
     assert!(state.is_allocated(0));
+    state.free(0).unwrap();
+    assert!(!state.is_allocated(0));
     assert_eq!(state.free(0).unwrap_err(), axerrno::AxError::InvalidInput);
+    assert_eq!(state.allocate().unwrap(), 0);
+    assert!(state.is_allocated(0));
     assert_eq!(state.allocate().unwrap(), 1);
     assert_eq!(state.allocate().unwrap(), 2);
     state.free(1).unwrap();

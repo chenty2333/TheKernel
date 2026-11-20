@@ -97,7 +97,6 @@ const _: () = assert!(core::mem::align_of::<X86ShstkRegset>() == 8);
 pub enum ArchPolicyError {
     InvalidPkey,
     InvalidPkeyRights,
-    DefaultPkey,
     InvalidCetFlags,
     InvalidCetSignalToken,
     IoPortOverflow,
@@ -112,9 +111,6 @@ impl PkeyPlan {
     pub const fn new(key: u8, rights: u32) -> Result<Self, ArchPolicyError> {
         if key >= PKEY_COUNT {
             return Err(ArchPolicyError::InvalidPkey);
-        }
-        if key == DEFAULT_PKEY {
-            return Err(ArchPolicyError::DefaultPkey);
         }
         if rights & !PKEY_RIGHTS_MASK != 0 {
             return Err(ArchPolicyError::InvalidPkeyRights);
@@ -240,7 +236,11 @@ mod tests {
     use super::*;
     #[test]
     fn pkey_and_port_boundaries() {
-        assert_eq!(PkeyPlan::new(0, 0), Err(ArchPolicyError::DefaultPkey));
+        // Linux permits reallocation of key zero after pkey_free(0).
+        // Updating it must preserve every other key's access rights.
+        assert_eq!(PkeyPlan::new(0, 2).unwrap().apply_to_pkru(0xffff_ffff), 0xffff_fffe);
+        assert_eq!(PkeyPlan::new(0, 0).unwrap().apply_to_pkru(0x5555_5555), 0x5555_5554);
+        assert_eq!(PkeyPlan::new(0, 4), Err(ArchPolicyError::InvalidPkeyRights));
         assert_eq!(PkeyPlan::new(16, 0), Err(ArchPolicyError::InvalidPkey));
         assert_eq!(
             IoPortPlan::new(65535, 2, true),

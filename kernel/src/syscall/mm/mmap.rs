@@ -8,7 +8,7 @@ use axsync::Mutex;
 use axtask::current;
 use linux_raw_sys::general::*;
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
-use tk_linux_arch_x86_64::{ArchPolicyError, PKEY_RIGHTS_MASK, PkeyPlan};
+use tk_linux_arch_x86_64::{PKEY_RIGHTS_MASK, PkeyPlan};
 use tk_linux_mm::{
     MappingKind, MremapOptions, MremapShape, MsyncResult, MsyncStep, ReserveRequest, advice_valid,
     msync_flags_valid, msync_result, msync_step, plan_reserve,
@@ -258,14 +258,16 @@ pub fn sys_map_shadow_stack(addr: usize, size: usize, flags: usize) -> AxResult<
     if flags & SHADOW_STACK_SET_TOKEN != 0 && size < core::mem::size_of::<u64>() {
         return Err(LinuxError::ENOSPC.into());
     }
+    // Linux rejects the explicit low address before token alignment or
+    // page-round overflow can obscure its ERANGE result.
+    if addr != 0 && addr < SHADOW_STACK_MIN_ADDR {
+        return Err(LinuxError::ERANGE.into());
+    }
     if flags & SHADOW_STACK_SET_TOKEN != 0 && !size.is_multiple_of(core::mem::size_of::<u64>()) {
         return Err(AxError::InvalidInput);
     }
     let requested_size = size;
     let size = checked_align_up_4k(size).ok_or(LinuxError::EOVERFLOW)?;
-    if addr != 0 && addr < SHADOW_STACK_MIN_ADDR {
-        return Err(LinuxError::ERANGE.into());
-    }
     if size == 0 {
         return Err(AxError::InvalidInput);
     }
@@ -2053,20 +2055,29 @@ fn sys_mprotect_inner(
 
 /// Linux x86 `pkey_mprotect(2)`.  Key validation happens before the ordinary
 /// mprotect transaction so an invalid/free key never changes VMA permissions.
-/// Key zero remains valid without allocation; all nonzero keys must be owned
-/// by this mm at the instant the page-table transaction starts.
+/// The -1 sentinel uses ordinary mprotect without any PKU requirement. Other
+/// keys, including initially allocated key zero, must still be owned by this mm.
 pub fn sys_pkey_mprotect(addr: usize, length: usize, prot: usize, pkey: i32) -> AxResult<isize> {
+    // do_mprotect_pkey() exempts -1 from allocation validation. This is not
+    // a request for key 15: it retains ordinary mprotect's key and grow-down
+    // behavior, even on CPUs without OSPKE.
+    if pkey == -1 {
+        return sys_mprotect(addr, length, prot);
+    }
     // Keep mprotect's ABI validation/range ordering, including a zero-length
     // request's no-op behavior, before inspecting the key allocation map.
     let Some((length, _)) = preflight_mprotect_geometry(addr, length, prot)? else {
         return Ok(0);
     };
+    // x86 arch_max_pkey() is 1 without OSPKE, so only an allocated key
+    // zero remains usable then. Invalid/free keys are EINVAL, not ENOSPC.
+    let max_key = if axhal::asm::pkeys_enabled() { 16 } else { 1 };
+    if !(0..max_key).contains(&pkey) {
+        return Err(AxError::InvalidInput);
+    }
     let curr = current();
     let thread = curr.as_thread();
-    if !axhal::asm::pkeys_enabled() {
-        return Err(AxError::StorageFull);
-    }
-    if !(0..16).contains(&pkey) || (pkey != 0 && !thread.proc_data.pkey_is_allocated(pkey)) {
+    if !thread.proc_data.pkey_is_allocated(pkey) {
         return Err(AxError::InvalidInput);
     }
 
@@ -2199,25 +2210,29 @@ pub fn sys_pkey_mprotect(addr: usize, length: usize, prot: usize, pkey: i32) -> 
 }
 
 /// Linux x86 `pkey_alloc(2)`.  Only the two PKRU access-disable bits are
-/// accepted, and allocation always chooses the lowest free nonzero key.
+/// accepted, and allocation chooses the lowest free key (including zero if
+/// userspace explicitly freed its initially allocated default key).
 pub fn sys_pkey_alloc(flags: usize, access_rights: usize) -> AxResult<isize> {
     // Linux takes unsigned long arguments and rejects invalid rights before
     // checking hardware support or allocating from the finite key domain.
     if flags != 0 || access_rights & !(PKEY_RIGHTS_MASK as usize) != 0 {
         return Err(AxError::InvalidInput);
     }
-    if !axhal::asm::pkeys_enabled() {
-        return Err(AxError::StorageFull);
-    }
     let curr = current();
     let thread = curr.as_thread();
+    if !axhal::asm::pkeys_enabled() {
+        // The one-key x86 domain is full until key zero is explicitly freed.
+        // With zero free, Linux allocates it, fails arch_set_user_pkey_access
+        // with EINVAL, then refunds it. No persistent state changes either way.
+        return Err(if thread.proc_data.pkey_is_allocated(0) {
+            AxError::StorageFull
+        } else {
+            AxError::InvalidInput
+        });
+    }
     let key = thread.proc_data.allocate_pkey()?;
-    let plan = PkeyPlan::new(key, access_rights as u32).map_err(|error| match error {
-        ArchPolicyError::InvalidPkeyRights
-        | ArchPolicyError::InvalidPkey
-        | ArchPolicyError::DefaultPkey => AxError::InvalidInput,
-        _ => AxError::InvalidInput,
-    });
+    let plan = PkeyPlan::new(key, access_rights as u32)
+        .map_err(|_| AxError::InvalidInput);
     if let Err(error) =
         plan.and_then(|plan| thread.set_pkey_access_rights(plan.key(), plan.rights()))
     {
@@ -3617,6 +3632,26 @@ mod tests {
             physical_mmap_window(0x1000, 0x5000, 0x1000, 4096),
             Ok((0x2000, 0x3000))
         );
+    }
+
+    #[test]
+    fn pkey_mprotect_sentinel_and_invalid_keys_keep_mprotect_precedence() {
+        // All these paths finish before accessing a current task. In
+        // particular, -1 must enter ordinary mprotect's GROWSUP rejection,
+        // not the PKU feature gate or allocation lookup.
+        assert_eq!(
+            sys_pkey_mprotect(0, PAGE_SIZE_4K, PROT_GROWSUP as usize, -1),
+            Err(AxError::InvalidInput),
+        );
+        for key in [16, -2] {
+            assert_eq!(
+                sys_pkey_mprotect(0, PAGE_SIZE_4K, PROT_READ as usize, key),
+                Err(AxError::InvalidInput),
+            );
+        }
+        let unknown_prot = usize::MAX & !(PROT_GROWSDOWN as usize | PROT_GROWSUP as usize);
+        assert_eq!(sys_pkey_mprotect(0, 0, unknown_prot, 16), Ok(0));
+        assert_eq!(sys_pkey_mprotect(1, 0, 0, -1), Err(AxError::InvalidInput));
     }
 
     #[test]

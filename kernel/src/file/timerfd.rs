@@ -36,31 +36,42 @@ pub(crate) enum TimerClock {
     Realtime,
     Monotonic,
     Boottime,
+    RealtimeAlarm,
+    BoottimeAlarm,
 }
 
 impl TimerClock {
+    fn alarm_clock_id(self) -> Option<i32> {
+        use linux_raw_sys::general::{CLOCK_BOOTTIME_ALARM, CLOCK_REALTIME_ALARM};
+        match self {
+            Self::RealtimeAlarm => Some(CLOCK_REALTIME_ALARM as i32),
+            Self::BoottimeAlarm => Some(CLOCK_BOOTTIME_ALARM as i32),
+            _ => None,
+        }
+    }
+
     fn effective_alarm_clock(self, absolute: bool) -> AlarmClock {
         if !absolute {
             return AlarmClock::Monotonic;
         }
         match self {
-            Self::Realtime => AlarmClock::Realtime,
-            Self::Monotonic | Self::Boottime => AlarmClock::Monotonic,
+            Self::Realtime | Self::RealtimeAlarm => AlarmClock::Realtime,
+            Self::Monotonic | Self::Boottime | Self::BoottimeAlarm => AlarmClock::Monotonic,
         }
     }
 
     fn cancellation_enabled(self, absolute: bool, requested: bool) -> bool {
-        requested && absolute && self == Self::Realtime
+        requested && absolute && matches!(self, Self::Realtime | Self::RealtimeAlarm)
     }
 
     fn absolute_deadline_to_host(self, value: Duration) -> Duration {
         match self {
-            Self::Realtime => value,
+            Self::Realtime | Self::RealtimeAlarm => value,
             Self::Monotonic => current()
                 .as_thread()
                 .time_ns()
                 .host_monotonic_deadline(value),
-            Self::Boottime => current()
+            Self::Boottime | Self::BoottimeAlarm => current()
                 .as_thread()
                 .time_ns()
                 .host_boottime_deadline(value),
@@ -202,6 +213,12 @@ pub struct TimerFd {
 }
 
 impl TimerFd {
+    /// Keep the original alarm kind on the shared open file description:
+    /// an inheriting or receiving task must pass CAP_WAKE_ALARM again.
+    pub(crate) fn alarm_clock_id(&self) -> Option<i32> {
+        self.clock.alarm_clock_id()
+    }
+
     pub fn try_new(clock: TimerClock) -> AxResult<Arc<Self>> {
         let alarm = AlarmToken::try_new().map_err(|error| match error {
             // Linux reports timerfd object-allocation failure as ENOMEM.
@@ -438,6 +455,8 @@ mod tests {
             TimerClock::Realtime,
             TimerClock::Monotonic,
             TimerClock::Boottime,
+            TimerClock::RealtimeAlarm,
+            TimerClock::BoottimeAlarm,
         ] {
             assert_eq!(clock.effective_alarm_clock(false), AlarmClock::Monotonic);
         }
@@ -454,6 +473,32 @@ mod tests {
         assert!(!TimerClock::Monotonic.cancellation_enabled(true, true));
         assert!(!TimerClock::Boottime.cancellation_enabled(true, true));
         assert!(!TimerClock::Realtime.cancellation_enabled(true, false));
+        assert!(TimerClock::RealtimeAlarm.cancellation_enabled(true, true));
+        assert!(!TimerClock::BoottimeAlarm.cancellation_enabled(true, true));
+    }
+
+    #[test]
+    fn shared_timer_descriptor_retains_alarm_permission_class() {
+        use linux_raw_sys::general::{CLOCK_BOOTTIME_ALARM, CLOCK_REALTIME_ALARM};
+        for (clock, id) in [
+            (TimerClock::RealtimeAlarm, CLOCK_REALTIME_ALARM),
+            (TimerClock::BoottimeAlarm, CLOCK_BOOTTIME_ALARM),
+        ] {
+            let timer = TimerFd::try_new(clock).unwrap();
+            let transferred = timer.clone();
+            drop(timer);
+            assert_eq!(transferred.alarm_clock_id(), Some(id as i32));
+            assert_eq!(
+                tk_linux_time::admit_wake_alarm(
+                    transferred.alarm_clock_id().unwrap(),
+                    tk_linux_time::WakeAlarmUse::TimerFd,
+                    false,
+                    false,
+                ),
+                Err(tk_linux_time::WakeAlarmReject::NotPermitted)
+            );
+        }
+        assert_eq!(TimerFd::try_new(TimerClock::Realtime).unwrap().alarm_clock_id(), None);
     }
 
     #[test]
