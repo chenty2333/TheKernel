@@ -20,10 +20,7 @@ use super::{
     TrapFrame,
     asm::{read_thread_pointer, write_thread_pointer},
     gdt,
-    trap::{
-        CONTROL_PROTECTION_VECTOR, IRQ_VECTOR_END, IRQ_VECTOR_START, LEGACY_SYSCALL_VECTOR,
-        err_code_to_flags,
-    },
+    trap::{IRQ_VECTOR_END, IRQ_VECTOR_START, LEGACY_SYSCALL_VECTOR, err_code_to_flags},
 };
 pub use crate::uspace_common::{ExceptionKind, ReturnReason};
 
@@ -290,8 +287,8 @@ impl UserContext {
             UserReturnHookAction::EnterUser => {}
         }
 
-        let kernel_segments = (DS::get_reg(), ES::get_reg(), FS::get_reg(), GS::get_reg());
-        let kernel_gs_base = GsBase::read();
+        let kernel_segments = (DS::get_reg(), ES::get_reg(), FS::get_reg());
+        let kernel_gs_selector = GS::get_reg();
         // A shared LDT may have been replaced while this context was parked.
         // Admit only present user data/readable-code descriptors before the
         // assembly performs a privileged segment load.
@@ -318,10 +315,17 @@ impl UserContext {
         self.gs_selector = GS::get_reg().0;
         self.gs_base = KernelGsBase::read().as_u64();
         self.fs_base = read_thread_pointer() as _;
-        // IRQs remain disabled. Restore GS base immediately after changing
-        // its selector, before anything can use a per-CPU GS-relative load.
-        unsafe { GS::set_reg(kernel_segments.3) };
-        GsBase::write(kernel_gs_base);
+        // Assembly has already swapped the kernel GS base back in. SWAPGS
+        // doesn't change the selector; two null selectors need no reload.
+        // For a non-null selector, preserve the live base across the reload:
+        // MOV to GS can replace it. IRQs remain off until GS is whole again.
+        if kernel_gs_selector.0 != 0 || self.gs_selector != 0 {
+            let kernel_gs_base = GsBase::read();
+            // SAFETY: This is the saved kernel selector; restore its base
+            // before performing any per-CPU GS-relative access.
+            unsafe { GS::set_reg(kernel_gs_selector) };
+            GsBase::write(kernel_gs_base);
+        }
         unsafe {
             FS::set_reg(kernel_segments.2);
             write_thread_pointer(kernel_fs_base);
@@ -329,45 +333,45 @@ impl UserContext {
             ES::set_reg(kernel_segments.1);
         };
 
-        let cr2 = Cr2::read().unwrap().as_u64() as usize;
         let vector = self.vector as u8;
 
         const PAGE_FAULT_VECTOR: u8 = ExceptionVector::Page as u8;
 
-        let ret = match (vector, err_code_to_flags(self.error_code)) {
-            (PAGE_FAULT_VECTOR, Ok(flags)) => ReturnReason::PageFault(va!(cr2), flags),
-            (LEGACY_SYSCALL_VECTOR, _) => ReturnReason::Syscall,
-            (1, _) => {
-                // DR6 is CPU-local. Snapshot/acknowledge before enabling IRQs
-                // or permitting migration; #DB has no CPU-pushed error code.
-                let status = debug_status;
-                super::asm::acknowledge_perf_debug_status(status & ((1 << 14) | 0x0f));
-                ReturnReason::Exception(ExceptionInfo {
-                    vector, error_code: status, cr2, address: self.ip(),
-                })
-            }
-            // #CP is a user exception, not an IDT panic path. Preserve its
-            // vector/error-code/IP in ExceptionInfo so the kernel's common
-            // user-fault path emits SIGSEGV/SEGV_CPERR with si_addr = RIP.
-            (CONTROL_PROTECTION_VECTOR, _) => ReturnReason::Exception(ExceptionInfo {
-                vector,
-                error_code: self.error_code,
-                cr2,
-                address: self.ip(),
-            }),
-            (IRQ_VECTOR_START..=IRQ_VECTOR_END, _) => {
+        let ret = match vector {
+            LEGACY_SYSCALL_VECTOR => ReturnReason::Syscall,
+            IRQ_VECTOR_START..=IRQ_VECTOR_END => {
                 // The same frame-aware IRQ dispatch owns CPL attribution,
                 // post-handler observations, and the outermost preemption
                 // boundary for both kernel and user interrupts.
                 handle_trap!(IRQ, vector as _, &self.tf, before_user_irq_exit);
                 ReturnReason::Interrupt
             }
-            _ => ReturnReason::Exception(ExceptionInfo {
-                vector,
-                error_code: self.error_code,
-                cr2,
-                address: self.ip(),
-            }),
+            _ => {
+                // Syscalls and IRQs do not consume CR2 or page-fault flags.
+                let cr2 = Cr2::read().unwrap().as_u64() as usize;
+                if vector == PAGE_FAULT_VECTOR
+                    && let Ok(flags) = err_code_to_flags(self.error_code)
+                {
+                    ReturnReason::PageFault(va!(cr2), flags)
+                } else {
+                    let error_code = if vector == 1 {
+                        // DR6 is CPU-local; acknowledge it before enabling
+                        // IRQs or permitting migration. #DB has no error code.
+                        super::asm::acknowledge_perf_debug_status(
+                            debug_status & ((1 << 14) | 0x0f),
+                        );
+                        debug_status
+                    } else {
+                        self.error_code
+                    };
+                    ReturnReason::Exception(ExceptionInfo {
+                        vector,
+                        error_code,
+                        cr2,
+                        address: self.ip(),
+                    })
+                }
+            }
         };
 
         crate::asm::enable_irqs();

@@ -22,6 +22,7 @@
 #include <sys/statfs.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -339,6 +340,7 @@ static void prctl_cfi_case(void) {
 /* arch_prctl rejects a segment base at or above TASK_SIZE_MAX before it
  * touches the descriptor, so the loaded base is unchanged afterwards. */
 static void arch_prctl_case(void) {
+    static const uint64_t gs_word = UINT64_C(0x1020304050607080);
     begin("arch_prctl.raw-differential");
     unsigned long before = 0;
     unsigned long after = 0;
@@ -347,10 +349,33 @@ static void arch_prctl_case(void) {
     ERROR(syscall(SYS_arch_prctl, ARCH_SET_GS, NON_USER_BASE), EPERM, "set-gs-high");
     check(syscall(SYS_arch_prctl, ARCH_GET_FS, &after) == 0 && after == before,
           "rejected-base-not-applied");
-    check(syscall(SYS_arch_prctl, ARCH_GET_GS, &after) == 0, "get-gs");
+    unsigned long saved_gs = 0;
+    check(syscall(SYS_arch_prctl, ARCH_GET_GS, &saved_gs) == 0, "get-gs");
     ERROR(syscall(SYS_arch_prctl, ARCH_GET_FS, (void *)0), EFAULT, "get-fs-null");
     ERROR(syscall(SYS_arch_prctl, 0x7fff, 0), EINVAL, "unknown-arch-code");
     mark("SEGMENT_BASE_EPERM");
+
+    /* The zero-selector path must still preserve a nonzero user base in
+     * hardware as well as the saved image. A later user MOV to a nonzero
+     * selector changes the live base without writing an arch_prctl value. */
+    check(syscall(SYS_arch_prctl, ARCH_SET_GS, &gs_word) == 0, "set-gs");
+    check(syscall(SYS_sched_yield) == 0, "return-with-null-gs-selector");
+    uint16_t selector;
+    uint64_t word;
+    __asm__ volatile("mov %%gs, %0" : "=r"(selector));
+    __asm__ volatile("movq %%gs:0, %0" : "=r"(word) : : "memory");
+    check(selector == 0 && word == gs_word, "null-gs-keeps-live-base");
+    check(syscall(SYS_arch_prctl, ARCH_GET_GS, &after) == 0 &&
+          after == (uintptr_t)&gs_word, "null-gs-keeps-saved-base");
+
+    uint16_t flat;
+    __asm__ volatile("mov %%ss, %0; mov %0, %%gs" : "=r"(flat) : : "memory");
+    check(syscall(SYS_arch_prctl, ARCH_GET_GS, &after) == 0 && after == 0,
+          "non-null-gs-captures-live-base");
+    __asm__ volatile("mov %%gs, %0" : "=r"(selector));
+    check(flat != 0 && selector == flat, "non-null-gs-keeps-selector");
+    __asm__ volatile("mov %0, %%gs" : : "r"((uint16_t)0) : "memory");
+    check(syscall(SYS_arch_prctl, ARCH_SET_GS, saved_gs) == 0, "restore-gs");
     done();
 }
 
