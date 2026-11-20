@@ -35,6 +35,9 @@ use crate::{
         af_alg, af_xdp, close_file_like, get_file_description, packet_socket::packet_error,
         permission::VfsSecurityContext, reserve_fd,
     },
+    file::scm_rights::{
+        prepare_unix_endpoint_owner, register_unix_connection_owners, register_unix_endpoint_owner,
+    },
     mm::{UserConstPtr, UserMemoryCapability, UserPtr, map_usercopy_error},
     task::{
         NetworkNamespace, ns_capable,
@@ -242,7 +245,7 @@ fn register_socket_endpoint_owner(socket: &PinnedSocketDescription) -> AxResult<
         && let SocketInner::Unix(unix) = &network.inner
         && let Some(endpoint) = unix.connected_endpoint_identity()
     {
-        super::cmsg::register_unix_endpoint_owner(endpoint.raw(), socket.description())?;
+        register_unix_endpoint_owner(endpoint.raw(), socket.description())?;
     }
     Ok(())
 }
@@ -944,7 +947,7 @@ pub fn sys_bind(
                     socket.inode_mode(),
                     snapshot.umask(),
                     |endpoint| {
-                        super::cmsg::prepare_unix_endpoint_owner(
+                        prepare_unix_endpoint_owner(
                             endpoint.raw(),
                             pinned.description(),
                         )
@@ -961,7 +964,7 @@ pub fn sys_bind(
                     addr.clone()
                         .into_unix()
                         .map_err(|_| AxError::InvalidInput)?,
-                    |endpoint| super::cmsg::prepare_unix_endpoint_owner(endpoint.raw(), &owner),
+                    |endpoint| prepare_unix_endpoint_owner(endpoint.raw(), &owner),
                 )?
                 .commit();
             } else {
@@ -1140,7 +1143,7 @@ pub fn sys_connect(
                     &listening,
                     &accepted,
                 ))?;
-                let owners = super::cmsg::register_unix_connection_owners(
+                let owners = register_unix_connection_owners(
                     reservation.listening_identity().raw(),
                     reservation.connecting_identity().raw(),
                     reservation.accepted_identity().raw(),
@@ -1169,7 +1172,7 @@ pub fn sys_connect(
                     &listening,
                     &accepted,
                 ))?;
-                let owners = super::cmsg::register_unix_connection_owners(
+                let owners = register_unix_connection_owners(
                     reservation.listening_identity().raw(),
                     reservation.connecting_identity().raw(),
                     reservation.accepted_identity().raw(),
@@ -1203,7 +1206,7 @@ pub fn sys_connect(
                     &listening,
                     &accepted,
                 ))?;
-                let owners = super::cmsg::register_unix_connection_owners(
+                let owners = register_unix_connection_owners(
                     reservation.listening_identity().raw(),
                     reservation.connecting_identity().raw(),
                     reservation.accepted_identity().raw(),
@@ -1232,7 +1235,7 @@ pub fn sys_connect(
                     &listening,
                     &accepted,
                 ))?;
-                let owners = super::cmsg::register_unix_connection_owners(
+                let owners = register_unix_connection_owners(
                     reservation.listening_identity().raw(),
                     reservation.connecting_identity().raw(),
                     reservation.accepted_identity().raw(),
@@ -1284,7 +1287,7 @@ fn unix_autobind(unix: &UnixSocket, owner: &Arc<FileDescription>) -> AxResult<()
             &tk_linux_net::unix_autobind_name(ordernum)[1..],
         )?);
         match unix.bind_abstract_with_publish(address, |endpoint| {
-            super::cmsg::prepare_unix_endpoint_owner(endpoint.raw(), owner)
+            prepare_unix_endpoint_owner(endpoint.raw(), owner)
         }) {
             Ok(prepared) => {
                 prepared.commit();

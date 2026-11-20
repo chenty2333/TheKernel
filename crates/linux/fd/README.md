@@ -85,3 +85,21 @@ The observable lifetime, rollback, cancellation, bit-filtering, and bounded
 resource contracts are the 0.1 API. Internal maps, queue layout, locks,
 reclamation strategy, RCU/epoch use, and per-CPU caching are deliberately not
 fixed and may evolve during 0.x after profiling.
+
+## SCM_RIGHTS custody
+
+With `alloc`, `ScmRightsGraph` owns the messages, bounded in-flight
+descriptor charge, endpoint registration and owner-to-target reachability.
+A kernel supplies real OFD custody through `ScmCustody`, keeps receive
+endpoint keys tied to the corresponding transport, and maps admission
+errors to its ABI. Usercopy, socket byte limits, and FD publication remain
+in the kernel adapters. MSG_PEEK admits independent pending custody; it does
+not consume the original message. Accept changes the endpoint's owner
+without relocating its queued references.
+
+The collector sees pending messages and external OFD references as roots.
+One rooted outgoing target does not retain the other targets of a dead
+receiver. Swept resources are detached under graph serialization but
+destroyed only after the graph and message locks are released. Fallible
+message/node allocation uses the workspace's pinned nightly
+`allocator_api`; the no-alloc core does not use it.

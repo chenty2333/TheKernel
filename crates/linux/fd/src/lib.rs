@@ -6,6 +6,7 @@
 //! cores also support callers that supply their own external synchronization.
 
 #![no_std]
+#![cfg_attr(feature = "alloc", feature(allocator_api))]
 #![warn(missing_docs)]
 
 #[cfg(feature = "alloc")]
@@ -26,6 +27,8 @@ mod types;
 mod epoll;
 #[cfg(feature = "alloc")]
 mod graph;
+#[cfg(feature = "alloc")]
+mod scm_rights;
 #[cfg(feature = "alloc")]
 mod subscription;
 
@@ -63,6 +66,10 @@ pub use epoll::{
 };
 #[cfg(feature = "alloc")]
 pub use graph::{EpollGraph, EpollGraphLimits, GraphEdgeToken, GraphError, GraphNodeToken};
+#[cfg(feature = "alloc")]
+pub use scm_rights::{
+    ScmCustody, ScmEndpointRegistration, ScmRights, ScmRightsError, ScmRightsGraph,
+};
 #[cfg(feature = "alloc")]
 pub use subscription::{
     AggregateError, ArmError, CancelState, CommitSubscriptionError, PrepareSubscriptionError,

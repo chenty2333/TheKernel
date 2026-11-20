@@ -2089,13 +2089,12 @@ fn recv_impl(
             };
 
             match &*cmsg {
-                CMsg::Rights { graph, .. } => {
-                    let fds = graph.fds.lock();
-                    let expected = fds.len();
-                    let result = builder.push_rights(&fds, cloexec_rights);
-                    if rights_push_was_truncated(expected, result) {
-                        control_truncated = true;
-                    }
+                CMsg::Rights(rights) => {
+                    let truncated = rights.with_custodies(|fds| {
+                        let result = builder.push_rights(fds, cloexec_rights);
+                        rights_push_was_truncated(fds.len(), result)
+                    });
+                    control_truncated |= truncated;
                 }
                 CMsg::Credentials { pid, uid, gid } => {
                     if !builder.push_credentials(*pid, *uid, *gid) {

@@ -32,3 +32,5 @@ undocumented_unsafe_blocks = "deny"
 
 [package.metadata.thekernel]
 layer = "linux_abi"
+toolchain = "nightly"
+nightly-features = ["allocator_api"]

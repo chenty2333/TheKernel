@@ -104,7 +104,7 @@ impl FdLifecycle for KernelFdResources {
         flock::release_posix_owner(table);
     }
     fn collect_cycles() {
-        crate::syscall::collect_scm_rights_cycles();
+        super::scm_rights::collect_scm_rights_cycles();
     }
 }
 

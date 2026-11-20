@@ -1,21 +1,18 @@
-use alloc::{
-    alloc::{Layout, alloc},
-    boxed::Box,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
-use core::{
-    mem::{MaybeUninit, size_of},
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::mem::size_of;
 
-use axerrno::{AxError, AxResult, LinuxError};
+use axerrno::{AxError, AxResult};
 use axnet::CMsgData;
 use linux_raw_sys::net::{SCM_CREDENTIALS, SCM_RIGHTS, SOL_SOCKET, cmsghdr, ucred};
-use spin::{Lazy, Mutex};
 
 use crate::{
-    file::{FileDescription, ScmDescriptorCustody, get_file_description_for_scm, try_reserve_fd},
+    file::{
+        ScmDescriptorCustody, get_file_description_for_scm,
+        scm_rights::{
+            KernelScmRights, admit_scm_rights, bind_scm_rights_to_endpoint, map_scm_rights_error,
+        },
+        try_reserve_fd,
+    },
     mm::{UserMemoryCapability, UserPtr, map_usercopy_error},
 };
 
@@ -27,298 +24,21 @@ pub const SCM_MAX_FD: usize = 253;
 // datagrams from turning fd references into an unmetered resource.
 const SCM_RIGHTS_FD_QUEUE_CHARGE: usize = 64;
 
-// Until Credential v2 can key this ledger by user namespace and real kuid,
-// impose a hard system-wide ceiling. This is deliberately independent of a
-// destination socket's byte budget: blocking sendmsg callers may hold their
-// owned SCM_RIGHTS snapshot while waiting to obtain that socket admission.
-const SCM_RIGHTS_INFLIGHT_LIMIT: usize = 16_384;
-static SCM_RIGHTS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
-static SCM_RIGHTS_GRAPH: Lazy<Mutex<Vec<Weak<RightsGraphNode>>>> =
-    Lazy::new(|| Mutex::new(Vec::new()));
-static UNIX_ENDPOINT_OWNERS: Lazy<Mutex<Vec<(usize, Weak<FileDescription>)>>> =
-    Lazy::new(|| Mutex::new(Vec::new()));
-
-/// One queued SCM_RIGHTS edge set. The retained Arc values are deliberately
-/// behind a short mutex so the collector can sever only unreachable SCCs;
-/// ordinary receive/queue-drop keeps the same exact object and cannot race a
-/// partially copied user control message.
-pub(crate) struct RightsGraphNode {
-    pub(crate) fds: Mutex<Vec<ScmDescriptorCustody>>,
-    // None denotes syscall-owned custody not yet published to a receive queue.
-    owner: Mutex<Option<Weak<FileDescription>>>,
-    receiving_endpoint: AtomicUsize,
-}
-
-fn register_rights_graph(fds: Vec<ScmDescriptorCustody>) -> AxResult<Arc<RightsGraphNode>> {
-    let node = Arc::try_new(RightsGraphNode {
-        fds: Mutex::new(fds),
-        owner: Mutex::new(None),
-        receiving_endpoint: AtomicUsize::new(0),
-    })
-    .map_err(|_| AxError::NoMemory)?;
-    let mut graph = SCM_RIGHTS_GRAPH.lock();
-    graph.retain(|entry| entry.strong_count() != 0);
-    graph.try_reserve(1).map_err(|_| AxError::NoMemory)?;
-    graph.push(Arc::downgrade(&node));
-    Ok(node)
-}
-
-/// Mark/sweep the SCM_RIGHTS ownership graph. A FileDescription whose strong
-/// count exceeds the number of queued SCM edges entering it is rooted by an
-/// fd table, VMA, asynchronous operation, or another non-SCM owner. Marking
-/// then follows every queued edge. Unmarked edge sets are precisely the
-/// unreachable Unix socket/epoll cycles and are severed together.
-pub(crate) fn collect_scm_rights_cycles() {
-    let mut graph = SCM_RIGHTS_GRAPH.lock();
-    graph.retain(|entry| entry.strong_count() != 0);
-    let mut incoming: Vec<(u64, usize)> = Vec::new();
-    let mut marked: Vec<u64> = Vec::new();
-    for weak in graph.iter() {
-        let Some(node) = weak.upgrade() else {
-            continue;
-        };
-        for fd in node.fds.lock().iter() {
-            let id = fd.description().id().get();
-            if let Some((_, count)) = incoming.iter_mut().find(|(known, _)| *known == id) {
-                *count += 1;
-            } else if incoming.try_reserve(1).is_err() {
-                return;
-            } else {
-                incoming.push((id, 1));
-            }
-        }
-    }
-    for weak in graph.iter() {
-        let Some(node) = weak.upgrade() else {
-            continue;
-        };
-        for fd in node.fds.lock().iter() {
-            let description = fd.description();
-            let id = description.id().get();
-            let edges = incoming
-                .iter()
-                .find(|(known, _)| *known == id)
-                .map(|(_, count)| *count)
-                .unwrap_or(0);
-            // The borrowed value below does not clone the Arc. Therefore an
-            // incoming SCM edge accounts for exactly one strong reference and
-            // any surplus is a real fd-table/VMA/in-flight-operation root.
-            if node.owner.lock().is_none()
-                || description.has_live_descriptor_references()
-                || Arc::strong_count(description) > edges
-            {
-                if marked.try_reserve(1).is_err() {
-                    return;
-                }
-                marked.push(id);
-            }
-        }
-    }
-    // A live queue owner is a root even when that socket was never itself
-    // transferred as an SCM target. Otherwise closing a sent shm file can
-    // make its sole queued reference appear unreachable before recvmsg.
-    for weak in graph.iter() {
-        let Some(node) = weak.upgrade() else {
-            continue;
-        };
-        if let Some(owner) = node.owner.lock().as_ref().and_then(Weak::upgrade) {
-            let id = owner.id().get();
-            let edges = incoming
-                .iter()
-                .find(|(known, _)| *known == id)
-                .map(|(_, count)| *count)
-                .unwrap_or(0);
-            // Unlike the borrowed target above, upgrading the weak owner adds
-            // one temporary strong reference. It must not root a dead cycle.
-            if (owner.has_live_descriptor_references()
-                || Arc::strong_count(&owner).saturating_sub(1) > edges)
-                && !marked.contains(&id)
-            {
-                if marked.try_reserve(1).is_err() {
-                    return;
-                }
-                marked.push(id);
-            }
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for weak in graph.iter() {
-            let Some(node) = weak.upgrade() else {
-                continue;
-            };
-            if let Some(owner) = node.owner.lock().as_ref().and_then(Weak::upgrade)
-                && marked.contains(&owner.id().get())
-            {
-                for fd in node.fds.lock().iter() {
-                    let id = fd.description().id().get();
-                    if !marked.contains(&id) {
-                        if marked.try_reserve(1).is_err() {
-                            return;
-                        }
-                        marked.push(id);
-                        changed = true;
-                    }
-                }
-            }
-            // Do not follow a target back through its message to sibling
-            // targets. A rooted transferred fd does not make a dead receiver
-            // or its other queued rights reachable; the only graph edge is
-            // live owner -> message -> each target.
-        }
-    }
-    for weak in graph.iter() {
-        let Some(node) = weak.upgrade() else {
-            continue;
-        };
-        let should_sweep = {
-            let fds = node.fds.lock();
-            let owner_reachable = match node.owner.lock().as_ref() {
-                // Unpublished send/PEEK custody belongs to its syscall.
-                None => true,
-                Some(owner) => owner
-                    .upgrade()
-                    .is_some_and(|owner| marked.contains(&owner.id().get())),
-            };
-            !owner_reachable && !fds.is_empty()
-        };
-        if should_sweep {
-            node.fds.lock().clear();
-        }
-    }
-}
-
-pub(crate) fn register_unix_endpoint_owner(
-    endpoint: usize,
-    owner: &Arc<FileDescription>,
-) -> AxResult<()> {
-    // Accept changes a pending receive queue's owner from the listener to its
-    // new OFD. Move every already queued edge under the same lock as GC.
-    let graph = SCM_RIGHTS_GRAPH.lock();
-    let mut owners = UNIX_ENDPOINT_OWNERS.lock();
-    owners.retain(|(_, weak)| weak.strong_count() != 0);
-    if let Some((_, known)) = owners.iter_mut().find(|(known, _)| *known == endpoint) {
-        *known = Arc::downgrade(owner);
-    } else {
-        owners.try_reserve(1).map_err(|_| AxError::NoMemory)?;
-        owners.push((endpoint, Arc::downgrade(owner)));
-    }
-    for node in graph.iter().filter_map(Weak::upgrade) {
-        if node.receiving_endpoint.load(Ordering::Relaxed) == endpoint {
-            *node.owner.lock() = Some(Arc::downgrade(owner));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) struct UnixEndpointOwnerRegistration {
-    endpoint: usize,
-    owner: Weak<FileDescription>,
-    committed: bool,
-}
-
-impl UnixEndpointOwnerRegistration {
-    pub(crate) fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for UnixEndpointOwnerRegistration {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _graph = SCM_RIGHTS_GRAPH.lock();
-            UNIX_ENDPOINT_OWNERS.lock().retain(|(endpoint, owner)| {
-                *endpoint != self.endpoint || !owner.ptr_eq(&self.owner)
-            });
-        }
-    }
-}
-
-pub(crate) fn prepare_unix_endpoint_owner(
-    endpoint: usize,
-    owner: &Arc<FileDescription>,
-) -> AxResult<UnixEndpointOwnerRegistration> {
-    register_unix_endpoint_owner(endpoint, owner)?;
-    Ok(UnixEndpointOwnerRegistration {
-        endpoint,
-        owner: Arc::downgrade(owner),
-        committed: false,
-    })
-}
-
-pub(crate) fn register_unix_connection_owners(
-    listening: usize,
-    connecting: usize,
-    accepted: usize,
-    client: &Arc<FileDescription>,
-) -> AxResult<(UnixEndpointOwnerRegistration, UnixEndpointOwnerRegistration)> {
-    let listener = UNIX_ENDPOINT_OWNERS
-        .lock()
-        .iter()
-        .find(|(known, _)| *known == listening)
-        .and_then(|(_, owner)| owner.upgrade())
-        .ok_or(AxError::ConnectionRefused)?;
-    let connecting = prepare_unix_endpoint_owner(connecting, client)?;
-    let accepted = prepare_unix_endpoint_owner(accepted, &listener)?;
-    Ok((connecting, accepted))
-}
-
+/// Selects typed rights from opaque Unix transport metadata. The fd domain
+/// performs the actual queue binding as one graph transaction.
 pub(crate) fn set_scm_rights_endpoint_owner(
     cmsgs: &mut [CMsgData],
     endpoint: usize,
 ) -> AxResult<()> {
-    if !cmsgs
-        .iter_mut()
-        .any(|cmsg| matches!(cmsg.downcast_mut::<CMsg>(), Some(CMsg::Rights { .. })))
-    {
-        return Ok(());
-    }
-    let _graph = SCM_RIGHTS_GRAPH.lock();
-    let owner = UNIX_ENDPOINT_OWNERS
-        .lock()
-        .iter()
-        .find(|(known, _)| *known == endpoint)
-        .map(|(_, owner)| owner.clone())
-        .ok_or(AxError::NotConnected)?;
-    for cmsg in cmsgs {
-        if let Some(CMsg::Rights { graph, .. }) = cmsg.downcast_mut::<CMsg>() {
-            graph.receiving_endpoint.store(endpoint, Ordering::Relaxed);
-            *graph.owner.lock() = Some(owner.clone());
-        }
-    }
-    Ok(())
-}
-
-fn try_acquire_scm_rights(count: usize) -> AxResult<()> {
-    SCM_RIGHTS_INFLIGHT
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            current
-                .checked_add(count)
-                .filter(|next| *next <= SCM_RIGHTS_INFLIGHT_LIMIT)
-        })
-        .map_err(|_| AxError::from(LinuxError::ENOBUFS))?;
-    Ok(())
-}
-
-/// RAII ownership of the global inflight charge. Every fallible construction
-/// path retains this guard until the final CMsg value owns it, so graph-node,
-/// clone callback, and type-erasure allocation failures cannot leak quota.
-pub struct ScmRightsReservation {
-    count: usize,
-}
-
-impl ScmRightsReservation {
-    fn acquire(count: usize) -> AxResult<Self> {
-        try_acquire_scm_rights(count)?;
-        Ok(Self { count })
-    }
-}
-
-impl Drop for ScmRightsReservation {
-    fn drop(&mut self) {
-        SCM_RIGHTS_INFLIGHT.fetch_sub(self.count, Ordering::AcqRel);
-    }
+    bind_scm_rights_to_endpoint(
+        endpoint,
+        cmsgs
+            .iter_mut()
+            .filter_map(|cmsg| match cmsg.downcast_mut::<CMsg>() {
+                Some(CMsg::Rights(rights)) => Some(&*rights),
+                _ => None,
+            }),
+    )
 }
 
 const fn cmsg_align(len: usize) -> Option<usize> {
@@ -366,13 +86,14 @@ fn try_box<T>(value: T) -> AxResult<Box<T>> {
     Box::try_new(value).map_err(|_| AxError::NoMemory)
 }
 
-pub enum CMsg {
-    Rights {
-        graph: Arc<RightsGraphNode>,
-        inflight: ScmRightsReservation,
-    },
+pub(crate) enum CMsg {
+    Rights(KernelScmRights),
     /// Kernel-generated `SCM_CREDENTIALS`; this owns no inflight resource.
-    Credentials { pid: u32, uid: u32, gid: u32 },
+    Credentials {
+        pid: u32,
+        uid: u32,
+        gid: u32,
+    },
     /// Per-message SCTP send metadata.  It deliberately has no resource
     /// ownership, unlike SCM_RIGHTS, and is consumed exactly once by the
     /// sequenced-record transport.
@@ -387,14 +108,6 @@ pub enum CMsg {
     /// Linux `SOL_DCCP`/`DCCP_SCM_PRIORITY` metadata.  It is consumed by one
     /// DCCP record and must never be queued as generic ancillary data.
     DccpPriority(u32),
-}
-
-impl Drop for CMsg {
-    fn drop(&mut self) {
-        if let Self::Rights { .. } = self {
-            collect_scm_rights_cycles();
-        }
-    }
 }
 
 impl CMsg {
@@ -506,11 +219,9 @@ impl CMsg {
                     .and_then(|storage| charge.checked_add(storage))
             })
             .ok_or(AxError::NoMemory)?;
-        let inflight = ScmRightsReservation::acquire(fds.len())?;
-        let graph = register_rights_graph(fds)?;
-        collect_scm_rights_cycles();
+        let rights = admit_scm_rights(fds)?;
         Ok(Some(CMsgData::new_peekable(
-            try_box(Self::Rights { graph, inflight })?,
+            try_box(Self::Rights(rights))?,
             charge,
             Self::clone_for_peek,
         )?))
@@ -518,23 +229,9 @@ impl CMsg {
 
     fn clone_for_peek(value: &Self) -> AxResult<Self> {
         match value {
-            Self::Rights { graph, .. } => {
-                let source = graph.fds.lock();
-                let mut fds = Vec::new();
-                fds.try_reserve_exact(source.len())
-                    .map_err(|_| AxError::NoMemory)?;
-                for fd in source.iter() {
-                    fds.push(fd.description().acquire_scm_custody());
-                }
-                // GC takes graph -> fds; release the source lock before
-                // publishing this independent in-flight PEEK snapshot.
-                drop(source);
-                let inflight = ScmRightsReservation::acquire(fds.len())?;
-                Ok(Self::Rights {
-                    graph: register_rights_graph(fds)?,
-                    inflight,
-                })
-            }
+            Self::Rights(rights) => Ok(Self::Rights(
+                rights.try_peek().map_err(map_scm_rights_error)?,
+            )),
             Self::Credentials { pid, uid, gid } => Ok(Self::Credentials {
                 pid: *pid,
                 uid: *uid,
@@ -826,200 +523,6 @@ impl<'a> CMsgBuilder<'a> {
 mod tests {
     use super::*;
 
-    static SCM_ACCOUNT_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
-
-    struct GraphTestFile;
-
-    impl axpoll::Pollable for GraphTestFile {
-        fn poll(&self) -> axpoll::IoEvents {
-            axpoll::IoEvents::empty()
-        }
-
-        fn register<'a>(
-            &'a self,
-            _context: &mut core::task::Context<'_>,
-            _events: axpoll::IoEvents,
-        ) -> Result<axpoll::PollRegistration<'a>, axpoll::PollRegistrationError> {
-            axpoll::PollRegistration::empty()
-        }
-    }
-
-    impl crate::file::FileLike for GraphTestFile {
-        fn stat(&self) -> AxResult<crate::file::Kstat> {
-            Err(AxError::InvalidInput)
-        }
-
-        fn path(&self) -> AxResult<alloc::borrow::Cow<'_, axfs_ng_vfs::FsPath>> {
-            Ok(alloc::borrow::Cow::Borrowed(axfs_ng_vfs::FsPath::new(
-                b"scm-graph-test",
-            )))
-        }
-
-        fn set_nonblocking(&self, _nonblocking: bool) -> AxResult {
-            Ok(())
-        }
-    }
-
-    fn graph_test_description() -> Arc<FileDescription> {
-        let description = FileDescription::new(Arc::new(GraphTestFile)).unwrap();
-        description.begin_descriptor_publication().unwrap().commit();
-        description
-    }
-
-    #[test]
-    fn unpublished_send_custody_survives_concurrent_descriptor_close() {
-        let _guard = SCM_ACCOUNT_TEST_LOCK.lock();
-        let transferred = graph_test_description();
-        let graph = register_rights_graph(alloc::vec![transferred.acquire_scm_custody()]).unwrap();
-        transferred.descriptor_closed();
-        drop(transferred);
-        collect_scm_rights_cycles();
-        assert_eq!(graph.fds.lock().len(), 1);
-        // Once published to a dead receiver, the same edge is collectible.
-        *graph.owner.lock() = Some(Weak::new());
-        collect_scm_rights_cycles();
-        assert!(graph.fds.lock().is_empty());
-    }
-
-    #[test]
-    fn failed_endpoint_publication_releases_its_owner_registration() {
-        let _guard = SCM_ACCOUNT_TEST_LOCK.lock();
-        let owner = graph_test_description();
-        let endpoint = Arc::as_ptr(&owner) as usize;
-        let registration = prepare_unix_endpoint_owner(endpoint, &owner).unwrap();
-        assert!(
-            UNIX_ENDPOINT_OWNERS
-                .lock()
-                .iter()
-                .any(|(id, _)| *id == endpoint)
-        );
-        drop(registration);
-        assert!(
-            !UNIX_ENDPOINT_OWNERS
-                .lock()
-                .iter()
-                .any(|(id, _)| *id == endpoint)
-        );
-        owner.descriptor_closed();
-    }
-
-    #[test]
-    fn accept_transfers_only_its_pending_rights_from_listener_to_receiver() {
-        let _guard = SCM_ACCOUNT_TEST_LOCK.lock();
-        let listener = graph_test_description();
-        let receiver = graph_test_description();
-        let first = graph_test_description();
-        let second = graph_test_description();
-        let first_endpoint = Arc::as_ptr(&first) as usize;
-        let second_endpoint = Arc::as_ptr(&second) as usize;
-        register_unix_endpoint_owner(first_endpoint, &listener).unwrap();
-        register_unix_endpoint_owner(second_endpoint, &listener).unwrap();
-        let mut first_control = alloc::vec![
-            CMsg::from_rights(alloc::vec![first.acquire_scm_custody()])
-                .unwrap()
-                .unwrap()
-        ];
-        let mut second_control = alloc::vec![
-            CMsg::from_rights(alloc::vec![second.acquire_scm_custody()])
-                .unwrap()
-                .unwrap()
-        ];
-        set_scm_rights_endpoint_owner(&mut first_control, first_endpoint).unwrap();
-        set_scm_rights_endpoint_owner(&mut second_control, second_endpoint).unwrap();
-        let first_graph = match first_control[0].downcast_mut::<CMsg>().unwrap() {
-            CMsg::Rights { graph, .. } => graph.clone(),
-            _ => unreachable!(),
-        };
-        let second_graph = match second_control[0].downcast_mut::<CMsg>().unwrap() {
-            CMsg::Rights { graph, .. } => graph.clone(),
-            _ => unreachable!(),
-        };
-        first.descriptor_closed();
-        second.descriptor_closed();
-        drop(first);
-        drop(second);
-        collect_scm_rights_cycles();
-        assert_eq!(first_graph.fds.lock().len(), 1);
-        assert_eq!(second_graph.fds.lock().len(), 1);
-
-        register_unix_endpoint_owner(first_endpoint, &receiver).unwrap();
-        listener.descriptor_closed();
-        drop(listener);
-        collect_scm_rights_cycles();
-        assert_eq!(first_graph.fds.lock().len(), 1);
-        assert!(second_graph.fds.lock().is_empty());
-        receiver.descriptor_closed();
-        drop(receiver);
-        collect_scm_rights_cycles();
-        assert!(first_graph.fds.lock().is_empty());
-    }
-
-    #[test]
-    fn live_scm_owner_preserves_rights_after_original_file_closes() {
-        let _guard = SCM_ACCOUNT_TEST_LOCK.lock();
-        let owner = graph_test_description();
-        let transferred = graph_test_description();
-        let id = transferred.id();
-        let graph = register_rights_graph(alloc::vec![transferred.acquire_scm_custody()]).unwrap();
-        *graph.owner.lock() = Some(Arc::downgrade(&owner));
-        // A Wayland client sends a newly created shm file and closes its
-        // original descriptor before the compositor imports the queued FD.
-        // The live socket owner need never itself appear as a queued target.
-        transferred.descriptor_closed();
-        drop(transferred);
-        collect_scm_rights_cycles();
-        assert_eq!(graph.fds.lock().len(), 1);
-        assert_eq!(graph.fds.lock()[0].description().id(), id);
-
-        owner.descriptor_closed();
-        // A retained non-fd owner (for example an in-flight operation) also
-        // remains a root until that independent reference is released.
-        collect_scm_rights_cycles();
-        assert_eq!(graph.fds.lock().len(), 1);
-        drop(owner);
-        collect_scm_rights_cycles();
-        assert!(graph.fds.lock().is_empty());
-    }
-
-    #[test]
-    fn scm_owner_root_does_not_keep_an_unreachable_cycle_alive() {
-        let _guard = SCM_ACCOUNT_TEST_LOCK.lock();
-        let left = graph_test_description();
-        let right = graph_test_description();
-        let to_right = register_rights_graph(alloc::vec![right.acquire_scm_custody()]).unwrap();
-        let to_left = register_rights_graph(alloc::vec![left.acquire_scm_custody()]).unwrap();
-        *to_right.owner.lock() = Some(Arc::downgrade(&left));
-        *to_left.owner.lock() = Some(Arc::downgrade(&right));
-        left.descriptor_closed();
-        right.descriptor_closed();
-        drop(left);
-        drop(right);
-        collect_scm_rights_cycles();
-        assert!(to_right.fds.lock().is_empty());
-        assert!(to_left.fds.lock().is_empty());
-    }
-
-    #[test]
-    fn externally_open_sibling_does_not_preserve_a_dead_receive_queue() {
-        let _guard = SCM_ACCOUNT_TEST_LOCK.lock();
-        let receiver = graph_test_description();
-        let external = graph_test_description();
-        let receiver_weak = Arc::downgrade(&receiver);
-        let graph = register_rights_graph(alloc::vec![
-            receiver.acquire_scm_custody(),
-            external.acquire_scm_custody(),
-        ])
-        .unwrap();
-        *graph.owner.lock() = Some(receiver_weak.clone());
-        receiver.descriptor_closed();
-        drop(receiver);
-        collect_scm_rights_cycles();
-        assert!(graph.fds.lock().is_empty());
-        assert!(receiver_weak.upgrade().is_none());
-        assert!(external.has_live_descriptor_references());
-        external.descriptor_closed();
-    }
-
     #[test]
     fn cmsg_lengths_match_linux_native_alignment() {
         assert_eq!(cmsg_len(0), Some(size_of::<cmsghdr>()));
@@ -1044,24 +547,5 @@ mod tests {
         assert_eq!(credentials.pid, 0);
         assert_eq!(credentials.uid, 0);
         assert_eq!(credentials.gid, 0);
-    }
-
-    #[test]
-    fn inflight_rights_admission_saturates_and_drop_restores_the_ledger() {
-        let _guard = SCM_ACCOUNT_TEST_LOCK.lock();
-        let baseline = SCM_RIGHTS_INFLIGHT.load(Ordering::Acquire);
-        let available = SCM_RIGHTS_INFLIGHT_LIMIT - baseline;
-        assert!(available > 0);
-        try_acquire_scm_rights(available).unwrap();
-        let admitted = CMsg::Rights {
-            graph: register_rights_graph(Vec::new()).unwrap(),
-            inflight: ScmRightsReservation { count: available },
-        };
-        assert_eq!(
-            try_acquire_scm_rights(1),
-            Err(AxError::from(LinuxError::ENOBUFS))
-        );
-        drop(admitted);
-        assert_eq!(SCM_RIGHTS_INFLIGHT.load(Ordering::Acquire), baseline);
     }
 }

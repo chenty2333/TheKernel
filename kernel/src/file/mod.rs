@@ -59,6 +59,7 @@ pub(crate) mod pipe;
 pub(crate) mod posix_acl;
 pub(crate) mod privilege_metadata;
 pub(crate) mod quota;
+pub(crate) mod scm_rights;
 pub(crate) mod seccomp_notif;
 pub(crate) mod secretmem;
 pub mod signalfd;
