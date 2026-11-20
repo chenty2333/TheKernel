@@ -19,9 +19,9 @@ use axsync::Mutex as StatusTransitionMutex;
 use axtask::{WeakAxTaskRef, current, current_may_uninit};
 use kspin::SpinNoIrq;
 use linux_raw_sys::general::{
-    O_APPEND, O_DIRECT, O_DIRECTORY, O_NONBLOCK, O_PATH, POLL_ERR, POLL_HUP, POLL_IN, POLL_MSG,
-    POLL_OUT, POLL_PRI, POLLERR, POLLHUP, POLLIN, POLLMSG, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM,
-    POLLWRBAND, POLLWRNORM, SI_SIGIO,
+    O_APPEND, O_DIRECT, O_DIRECTORY, O_NOATIME, O_NONBLOCK, O_PATH, POLL_ERR, POLL_HUP, POLL_IN,
+    POLL_MSG, POLL_OUT, POLL_PRI, POLLERR, POLLHUP, POLLIN, POLLMSG, POLLOUT, POLLPRI, POLLRDBAND,
+    POLLRDNORM, POLLWRBAND, POLLWRNORM, SI_SIGIO,
 };
 use spin::Mutex;
 use tk_linux_fd::{ExternalOffset, OfdId, OpenFileDescriptionState};
@@ -40,7 +40,8 @@ use super::{
 use crate::{
     deferred_work::DeferredWorkAccount,
     task::{
-        AsThread, Cred, Kuid, LandlockDomain, ProcessData, ProcessGroup, Thread, get_process_data,
+        AsThread, Cred, Kuid, LandlockDomain, PidNamespace, ProcessData, ProcessGroup, Thread,
+        get_process_data,
         get_process_group, get_visible_task, process_domain, send_queued_signal_thread_inner,
         send_queued_signal_to_process_data, send_signal_thread_inner, send_signal_to_process_data,
     },
@@ -848,45 +849,43 @@ pub enum AsyncIoOwner {
 }
 
 impl AsyncIoOwner {
-    pub(crate) fn tid(id: Pid) -> AxResult<Self> {
-        if id == 0 {
-            return Ok(Self::None(AsyncIoOwnerType::Tid));
+    /// Resolves the caller's local PID number once, then pins the exact
+    /// kernel identity for SIGIO. Local numbers are not runtime-table keys,
+    /// even in the initial PID namespace.
+    pub(crate) fn from_visible_pid(
+        namespace: &PidNamespace,
+        owner_type: AsyncIoOwnerType,
+        visible_pid: Pid,
+    ) -> AxResult<Self> {
+        if visible_pid == 0 {
+            return Ok(Self::None(owner_type));
         }
-        let task = get_visible_task(id)?;
-        Ok(Self::Tid {
-            id,
-            task: Arc::downgrade(&task),
-        })
-    }
-
-    pub(crate) fn pid(id: Pid) -> AxResult<Self> {
-        if id == 0 {
-            return Ok(Self::None(AsyncIoOwnerType::Pid));
-        }
-        let process = get_process_data(id)?;
-        Ok(Self::Pid {
-            id,
-            process: Arc::downgrade(&process),
-        })
-    }
-
-    pub(crate) fn pgrp(id: Pid) -> AxResult<Self> {
-        if id == 0 {
-            return Ok(Self::None(AsyncIoOwnerType::Pgrp));
-        }
-        // The pgid arrives in the caller's pid namespace; the group registry
-        // is keyed by kernel-global leader identity (the same translation
-        // setpgid(2) performs).
-        let id = current()
-            .as_thread()
-            .pid_ns()
-            .resolve_visible_pid(id)
+        let id = namespace
+            .resolve_visible_pid(visible_pid)
             .ok_or(AxError::NoSuchProcess)?;
-        let group = get_process_group(id)?;
-        Ok(Self::Pgrp {
-            id,
-            group: Arc::downgrade(&group),
-        })
+        match owner_type {
+            AsyncIoOwnerType::Tid => {
+                let task = get_visible_task(id)?;
+                Ok(Self::Tid { id, task: Arc::downgrade(&task) })
+            }
+            AsyncIoOwnerType::Pid => {
+                let process = get_process_data(id)?;
+                Ok(Self::Pid { id, process: Arc::downgrade(&process) })
+            }
+            AsyncIoOwnerType::Pgrp => {
+                let group = get_process_group(id)?;
+                Ok(Self::Pgrp { id, group: Arc::downgrade(&group) })
+            }
+        }
+    }
+
+    /// Renders the pinned owner in the reader's PID namespace. An OFD can
+    /// cross namespaces, so the setter's local number cannot be cached.
+    pub(crate) fn visible_pid(&self, namespace: &PidNamespace) -> Pid {
+        if !self.is_live() {
+            return 0;
+        }
+        namespace.visible_pid_checked(self.id()).unwrap_or(0)
     }
 
     pub(crate) fn current_process() -> Self {
@@ -1726,6 +1725,13 @@ impl FileDescription {
         let old = OfdIoStatus::new(self.ofd.lock().status_flags());
         let new = OfdIoStatus::new(update(old));
         apply_backend(old, new)?;
+        if (old.raw() ^ new.raw()) & O_NOATIME != 0
+            && let Some(file) = self.inner.downcast_ref::<File>()
+        {
+            // Timestamp publication belongs to the shared AX open file. Do
+            // not change its atime policy until every fallible step passed.
+            file.inner().set_no_atime(new.raw() & O_NOATIME != 0);
+        }
         self.ofd.lock().commit_status_flags(new.raw());
         Ok(new)
     }
@@ -2363,7 +2369,7 @@ mod tests {
     use axfs::{FileBackend, FileFlags};
     use axfs_ng_vfs::{Mountpoint, NodePermission, NodeType};
     use axpoll::{IoEvents, Pollable};
-    use linux_raw_sys::general::{O_PATH, O_WRONLY};
+    use linux_raw_sys::general::{O_PATH, O_RDONLY, O_WRONLY};
 
     use super::*;
     use crate::pseudofs::tmp::MemoryFs;
@@ -2692,6 +2698,42 @@ mod tests {
         assert_eq!(saturated.load(Ordering::Relaxed), usize::MAX);
         assert!(!release_deferred_file_lease(&saturated));
         assert_eq!(saturated.load(Ordering::Relaxed), usize::MAX);
+    }
+
+    #[test]
+    fn noatime_status_projection_reaches_shared_file_and_preserves_failed_transition() {
+        let fs = MemoryFs::new().unwrap();
+        let loc = Mountpoint::new_root(&fs)
+            .root_location()
+            .create(
+                axfs_ng_vfs::FsName::new(b"mutable-noatime"),
+                NodeType::RegularFile,
+                NodePermission::from_bits_truncate(0o600),
+            )
+            .unwrap();
+        let file = Arc::new(File::new(axfs::File::new(
+            FileBackend::Direct(loc),
+            FileFlags::READ,
+        )));
+        let description = FileDescription::new_with_flags(file.clone(), O_RDONLY).unwrap();
+        let alias = description.clone();
+        description
+            .transition_status_flags(|old| old.raw() | O_NOATIME, |_, _| Ok(()))
+            .unwrap();
+        assert_ne!(alias.status_flags() & O_NOATIME, 0);
+        assert!(file.inner().flags().contains(FileFlags::NOATIME));
+
+        let failed =
+            alias.transition_status_flags(|old| old.raw() & !O_NOATIME, |_, _| Err(AxError::Io));
+        assert!(matches!(failed, Err(AxError::Io)));
+        assert_ne!(description.status_flags() & O_NOATIME, 0);
+        assert!(file.inner().flags().contains(FileFlags::NOATIME));
+
+        alias
+            .transition_status_flags(|old| old.raw() & !O_NOATIME, |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(description.status_flags() & O_NOATIME, 0);
+        assert!(!file.inner().flags().contains(FileFlags::NOATIME));
     }
 
     #[test]
@@ -3280,17 +3322,12 @@ mod tests {
 
     #[test]
     fn empty_owner_preserves_requested_f_setown_ex_type() {
-        assert_eq!(
-            AsyncIoOwner::pgrp(0).unwrap().owner_type(),
-            AsyncIoOwnerType::Pgrp
-        );
-        assert_eq!(
-            AsyncIoOwner::tid(0).unwrap().owner_type(),
-            AsyncIoOwnerType::Tid
-        );
-        assert_eq!(
-            AsyncIoOwner::pid(0).unwrap().owner_type(),
-            AsyncIoOwnerType::Pid
-        );
+        let user = crate::task::UserNamespace::try_new_root().unwrap();
+        let namespace = PidNamespace::try_new_root(user).unwrap();
+        for owner_type in [AsyncIoOwnerType::Pgrp, AsyncIoOwnerType::Tid, AsyncIoOwnerType::Pid] {
+            let owner = AsyncIoOwner::from_visible_pid(&namespace, owner_type, 0).unwrap();
+            assert_eq!(owner.owner_type(), owner_type);
+            assert_eq!(owner.visible_pid(&namespace), 0);
+        }
     }
 }

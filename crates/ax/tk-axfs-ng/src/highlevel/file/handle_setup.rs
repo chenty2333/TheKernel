@@ -46,12 +46,9 @@ impl File {
         if request.policy().nowait && matches!(&self.inner, FileBackend::Direct(_)) {
             return prepare_nowait_unavailable_owned_file_io(request, completion);
         }
+        let update_atime = !self.no_atime();
         if request.policy().nowait
-            && !nowait_terminal_plan_supported(
-                request.opcode(),
-                request.policy(),
-                !self.flags.contains(FileFlags::NOATIME),
-            )
+            && !nowait_terminal_plan_supported(request.opcode(), request.policy(), update_atime)
         {
             return prepare_nowait_unavailable_owned_file_io(request, completion);
         }
@@ -75,22 +72,23 @@ impl File {
         }
         match &self.inner {
             FileBackend::Cached(cache) => {
-                let completion: Box<dyn OwnedFileIoCompletion> =
-                    match self.try_prepare_owned_file_io_time_completion(&request, completion) {
-                        Ok(completion) => completion,
-                        Err(completion) => {
-                            return Err(FileIoPrepareError::new(
-                                VfsError::NoMemory,
-                                request,
-                                completion,
-                            ));
-                        }
-                    };
+                let completion: Box<dyn OwnedFileIoCompletion> = match self
+                    .try_prepare_owned_file_io_time_completion(&request, completion, update_atime)
+                {
+                    Ok(completion) => completion,
+                    Err(completion) => {
+                        return Err(FileIoPrepareError::new(
+                            VfsError::NoMemory,
+                            request,
+                            completion,
+                        ));
+                    }
+                };
                 match CachedOwnedIoSubmission::prepare(
                     cache.clone(),
                     request,
                     completion,
-                    !self.flags.contains(FileFlags::NOATIME),
+                    update_atime,
                 ) {
                     Ok(prepared) => Ok(PreparedOwnedFileIo::new(prepared)),
                     Err(FileIoPrepareError {
@@ -105,7 +103,7 @@ impl File {
                 }
             }
             FileBackend::Direct(location) => {
-                self.prepare_direct_owned_file_io(location, request, completion)
+                self.prepare_direct_owned_file_io(location, request, completion, update_atime)
             }
         }
     }
@@ -117,6 +115,7 @@ impl File {
         &self,
         request: &FileIoRequest,
         completion: Box<dyn OwnedFileIoCompletion>,
+        update_atime: bool,
     ) -> Result<Box<OwnedFileIoTimeCompletion>, Box<dyn OwnedFileIoCompletion>> {
         match Box::try_new(OwnedFileIoTimeCompletion {
             completion: None,
@@ -125,7 +124,7 @@ impl File {
             open_handle: self.open_handle.clone(),
             opcode: request.opcode(),
             policy: request.policy(),
-            update_atime: !self.flags.contains(FileFlags::NOATIME),
+            update_atime,
         }) {
             Ok(mut time_completion) => {
                 time_completion.completion = Some(completion);
@@ -140,6 +139,7 @@ impl File {
         location: &Location,
         request: FileIoRequest,
         completion: Box<dyn OwnedFileIoCompletion>,
+        update_atime: bool,
     ) -> Result<PreparedOwnedFileIo, FileIoPrepareError> {
         let opcode = request.opcode();
         let request_placement = request.placement();
@@ -167,7 +167,7 @@ impl File {
             }
         };
         let time_completion =
-            match self.try_prepare_owned_file_io_time_completion(&request, completion) {
+            match self.try_prepare_owned_file_io_time_completion(&request, completion, update_atime) {
                 Ok(completion) => completion,
                 Err(completion) => {
                     return Err(FileIoPrepareError::new(
@@ -528,8 +528,9 @@ impl File {
             inner,
             open_handle,
             append: AtomicBool::new(flags.contains(FileFlags::APPEND)),
+            no_atime: AtomicBool::new(flags.contains(FileFlags::NOATIME)),
             pending_open_truncate: AtomicBool::new(pending_open_truncate),
-            flags: flags & !FileFlags::APPEND,
+            flags: flags & !(FileFlags::APPEND | FileFlags::NOATIME),
             position_transaction: Mutex::new(()),
             position,
             readahead: AtomicU8::new(FadviseReadahead::Normal as u8),
@@ -560,10 +561,11 @@ impl File {
     /// Checks that the file has the required `flags` and returns the backend.
     pub fn access(&self, flags: FileFlags) -> VfsResult<&FileBackend> {
         let requires_append = flags.contains(FileFlags::APPEND);
-        let required_access = flags & !FileFlags::APPEND;
+        let required_access = flags & !(FileFlags::APPEND | FileFlags::NOATIME);
         if self.flags.contains(required_access)
             && (!requires_append
                 || (self.flags.contains(FileFlags::WRITE) && self.append_enabled()))
+            && (!flags.contains(FileFlags::NOATIME) || self.no_atime())
             && !self.is_path()
         {
             Ok(&self.inner)
@@ -577,11 +579,22 @@ impl File {
         self.flags.contains(FileFlags::PATH)
     }
 
-    /// Returns the access flags this file was opened with.
+    /// Returns the file's access flags and current backend status bits.
     pub fn flags(&self) -> FileFlags {
         let mut flags = self.flags;
         flags.set(FileFlags::APPEND, self.append_enabled());
+        flags.set(FileFlags::NOATIME, self.no_atime());
         flags
+    }
+
+    pub(super) fn no_atime(&self) -> bool {
+        self.no_atime.load(Ordering::Acquire)
+    }
+
+    /// Updates this open file's atime policy. The caller owns permission
+    /// checks and serialization when deriving it from mutable status flags.
+    pub fn set_no_atime(&self, enabled: bool) {
+        self.no_atime.store(enabled, Ordering::Release);
     }
 
     /// Whether ordinary I/O on this open file description owns a cursor.

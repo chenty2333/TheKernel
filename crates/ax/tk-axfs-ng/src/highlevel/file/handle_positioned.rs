@@ -50,7 +50,7 @@ impl File {
         }
         #[cfg(feature = "times")]
         if requested > 0
-            && !self.flags.contains(FileFlags::NOATIME)
+            && !self.no_atime()
             && FsContext::should_update_atime(self.location())
         {
             self.record_time_flags(1);
@@ -84,7 +84,7 @@ impl File {
         }?;
         #[cfg(feature = "times")]
         if matches!(result, PhysicalIoAttempt::Completed(bytes) if bytes != 0)
-            && !self.flags.contains(FileFlags::NOATIME)
+            && !self.no_atime()
             && FsContext::should_update_atime(self.location())
         {
             self.record_time_flags(1);
@@ -117,7 +117,7 @@ impl File {
         };
         #[cfg(feature = "times")]
         if requested > 0
-            && !self.flags.contains(FileFlags::NOATIME)
+            && !self.no_atime()
             && FsContext::should_update_atime(self.location())
         {
             self.record_time_flags(1);
@@ -137,7 +137,7 @@ impl File {
         };
         #[cfg(feature = "times")]
         if requested > 0
-            && !self.flags.contains(FileFlags::NOATIME)
+            && !self.no_atime()
             && FsContext::should_update_atime(self.location())
         {
             self.record_time_flags(1);
@@ -168,7 +168,7 @@ impl File {
         };
         #[cfg(feature = "times")]
         if requested > 0
-            && !self.flags.contains(FileFlags::NOATIME)
+            && !self.no_atime()
             && FsContext::should_update_atime(self.location())
         {
             self.record_time_flags(1);

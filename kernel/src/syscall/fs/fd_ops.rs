@@ -2480,11 +2480,16 @@ pub fn sys_fcntl(
         F_SETOWN => {
             let description = get_file_description(fd)?;
             let owner = arg as c_int;
-            let owner = if owner < 0 {
-                AsyncIoOwner::pgrp(owner.checked_neg().ok_or(AxError::InvalidInput)? as _)?
+            let (kind, visible_pid) = if owner < 0 {
+                (
+                    AsyncIoOwnerType::Pgrp,
+                    owner.checked_neg().ok_or(AxError::InvalidInput)? as u32,
+                )
             } else {
-                AsyncIoOwner::pid(owner as _)?
+                (AsyncIoOwnerType::Pid, owner as u32)
             };
+            let namespace = current().as_thread().pid_ns();
+            let owner = AsyncIoOwner::from_visible_pid(&namespace, kind, visible_pid)?;
             description.set_async_io_owner(owner);
             sync_async_io_to_file_flags(&description, fd, description.io_status_snapshot().raw());
             Ok(0)
@@ -2492,29 +2497,27 @@ pub fn sys_fcntl(
         F_GETOWN => {
             let description = get_file_description(fd)?;
             let owner = description.async_io_state().owner;
-            if !owner.is_live() {
-                return Ok(0);
-            }
-            let owner = match owner.owner_type() {
-                AsyncIoOwnerType::Tid | AsyncIoOwnerType::Pid => owner.id() as c_int,
-                AsyncIoOwnerType::Pgrp => -(owner.id() as c_int),
-            };
-            Ok(owner as isize)
+            let namespace = current().as_thread().pid_ns();
+            let pid = owner.visible_pid(&namespace) as isize;
+            Ok(match owner.owner_type() {
+                AsyncIoOwnerType::Tid | AsyncIoOwnerType::Pid => pid,
+                AsyncIoOwnerType::Pgrp => -pid,
+            })
         }
         F_SETOWN_EX => {
             let description = get_file_description(fd)?;
             let owner = capability
                 .read_abi_value(arg as *const f_owner_ex)
                 .map_err(map_usercopy_error)?;
-            if owner.pid < 0 {
-                return Err(AxError::NoSuchProcess);
-            }
-            let owner = match owner.type_ as u32 {
-                F_OWNER_TID => AsyncIoOwner::tid(owner.pid as _)?,
-                F_OWNER_PID => AsyncIoOwner::pid(owner.pid as _)?,
-                F_OWNER_PGRP => AsyncIoOwner::pgrp(owner.pid as _)?,
+            let kind = match owner.type_ as u32 {
+                F_OWNER_TID => AsyncIoOwnerType::Tid,
+                F_OWNER_PID => AsyncIoOwnerType::Pid,
+                F_OWNER_PGRP => AsyncIoOwnerType::Pgrp,
                 _ => return Err(AxError::InvalidInput),
             };
+            let visible_pid = u32::try_from(owner.pid).map_err(|_| AxError::NoSuchProcess)?;
+            let namespace = current().as_thread().pid_ns();
+            let owner = AsyncIoOwner::from_visible_pid(&namespace, kind, visible_pid)?;
             description.set_async_io_owner(owner);
             sync_async_io_to_file_flags(&description, fd, description.io_status_snapshot().raw());
             Ok(0)
@@ -2522,17 +2525,14 @@ pub fn sys_fcntl(
         F_GETOWN_EX => {
             let description = get_file_description(fd)?;
             let state_owner = description.async_io_state().owner;
+            let namespace = current().as_thread().pid_ns();
             let owner = f_owner_ex {
                 type_: match state_owner.owner_type() {
                     AsyncIoOwnerType::Tid => F_OWNER_TID as _,
                     AsyncIoOwnerType::Pid => F_OWNER_PID as _,
                     AsyncIoOwnerType::Pgrp => F_OWNER_PGRP as _,
                 },
-                pid: if state_owner.is_live() {
-                    state_owner.id() as _
-                } else {
-                    0
-                },
+                pid: state_owner.visible_pid(&namespace) as _,
             };
             let owner_bytes = f_owner_ex_bytes(&owner);
             capability
@@ -2612,7 +2612,7 @@ pub fn sys_fcntl(
         F_SETFL => {
             let description = get_file_description(fd)?;
             let status = description.io_status_snapshot();
-            let current_flags = status.raw();
+            let arg = arg as u32;
             // `S_ISFIFO(inode->i_mode)` in fs/fcntl.c:setfl() covers both
             // anonymous pipes and named FIFOs, because Linux builds both on a
             // `S_IFIFO` inode.
@@ -2639,44 +2639,41 @@ pub fn sys_fcntl(
             // still root-owned inodes on Linux, and `setfl()`
             // (fs/fcntl.c:39-54) asks about the inode, so refusing them here
             // denied the whole CAP_FOWNER class a legal `O_NOATIME` set.
-            let noatime_owner_or_capable = inode_flags::owner_or_capable_uid(
-                stat.uid,
-                &VfsSecurityContext::new(current().as_thread().current_cred()),
-                description.vfs_mount_idmap().as_deref(),
-            );
-            let plan = tk_linux_fd::plan_setfl(
-                arg as u32,
-                current_flags,
-                append_only,
-                noatime_owner_or_capable,
-                can_odirect,
-                is_fifo,
-            )
-            .map_err(|error| match error {
-                tk_linux_fd::SetFlError::NotPermitted => AxError::OperationNotPermitted,
-                tk_linux_fd::SetFlError::InvalidInput => AxError::InvalidInput,
-            })?;
-            let fasync = (arg as u32) & FASYNC;
-            let requested = if current_flags & FASYNC != fasync {
-                if description_supports_fasync(&description, status.path_only()) {
-                    plan.mutable | fasync
-                } else {
-                    // Linux `setfl()` (fs/fcntl.c) skips `->fasync` silently
-                    // when the provider has none and still returns 0, leaving
-                    // the bit unchanged; mirror that instead of failing the
-                    // whole request.
-                    plan.mutable | (current_flags & FASYNC)
-                }
-            } else {
-                plan.mutable | fasync
-            };
+            let noatime_owner_or_capable = arg & O_NOATIME != 0
+                && inode_flags::owner_or_capable_uid(
+                    stat.uid,
+                    &VfsSecurityContext::new(current().as_thread().current_cred()),
+                    description.vfs_mount_idmap().as_deref(),
+                );
+            let supports_fasync = description_supports_fasync(&description, status.path_only());
             description.transition_status_flags(
-                |old| (old.raw() & !FCNTL_SETFL_MUTABLE_FLAGS) | requested,
+                |old| {
+                    // Without ->fasync Linux silently preserves its old bit.
+                    let async_flags = if supports_fasync { arg } else { old.raw() } & FASYNC;
+                    (old.raw() & !FCNTL_SETFL_MUTABLE_FLAGS)
+                        | (arg & tk_linux_fd::SETFL_MASK)
+                        | async_flags
+                },
                 |old, new| {
+                    // Authorize the exact transition under the status lock.
+                    // A racing clear must not turn an unprivileged retention
+                    // of O_NOATIME into an unchecked enable.
+                    tk_linux_fd::plan_setfl(
+                        arg,
+                        old.raw(),
+                        append_only,
+                        noatime_owner_or_capable,
+                        can_odirect,
+                        is_fifo,
+                    )
+                    .map_err(|error| match error {
+                        tk_linux_fd::SetFlError::NotPermitted => AxError::OperationNotPermitted,
+                        tk_linux_fd::SetFlError::InvalidInput => AxError::InvalidInput,
+                    })?;
                     if old.nonblocking() != new.nonblocking() {
                         description.inner.set_nonblocking(new.nonblocking())?;
                     }
-                    if description_supports_fasync(&description, new.path_only()) {
+                    if supports_fasync {
                         sync_async_io_to_file_flags(&description, fd, new.raw());
                     }
                     Ok(())

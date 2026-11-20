@@ -9,6 +9,8 @@ pub struct File {
     /// Mutable open-file-description append status. Access admission remains
     /// in `flags`; toggling append must never manufacture write authority.
     pub(super) append: AtomicBool,
+    /// Mutable atime policy for this open file, shared by its aliases.
+    pub(super) no_atime: AtomicBool,
     /// One-shot O_TRUNC capability installed only by the deferred-open path.
     /// It belongs to the OFD, so duplicated descriptors share one commit.
     pub(super) pending_open_truncate: AtomicBool,

@@ -2,22 +2,53 @@
 
 use super::*;
 
+enum BulkBypass {
+    Read,
+    Write,
+}
+
 impl CachedFile {
+    fn bulk_bypass_range(&self, offset: u64, len: usize, kind: BulkBypass) -> Option<Range<u32>> {
+        let (in_memory, unaligned, eligible) = match kind {
+            BulkBypass::Read => (
+                &READ_BYPASS_REJECT_IN_MEMORY,
+                &READ_BYPASS_REJECT_UNALIGNED,
+                &READ_BYPASS_ELIGIBLE,
+            ),
+            BulkBypass::Write => (
+                &WRITE_BYPASS_REJECT_IN_MEMORY,
+                &WRITE_BYPASS_REJECT_UNALIGNED,
+                &WRITE_BYPASS_ELIGIBLE,
+            ),
+        };
+        if self.in_memory {
+            record_cached_file_counter(in_memory, 1);
+            return None;
+        }
+        let Some(pages) = Self::aligned_page_range(offset, len) else {
+            record_cached_file_counter(unaligned, 1);
+            return None;
+        };
+        // A one-page buffered request is a demand-cache access, not a bulk
+        // streaming transfer. Read bypass never publishes a page, and write
+        // bypass writes back and discards the page before replacing its data.
+        // Explicit direct I/O uses FileBackend::Direct, not this path.
+        if pages.end - pages.start == 1 {
+            return None;
+        }
+        record_cached_file_counter(eligible, 1);
+        Some(pages)
+    }
+
     pub(super) fn try_read_aligned_bypass(
         &self,
         dst: &mut (impl Write + IoBufMut),
         offset: u64,
         len: usize,
     ) -> VfsResult<Option<usize>> {
-        if self.in_memory {
-            record_cached_file_counter(&READ_BYPASS_REJECT_IN_MEMORY, 1);
-            return Ok(None);
-        }
-        let Some(pages) = Self::aligned_page_range(offset, len) else {
-            record_cached_file_counter(&READ_BYPASS_REJECT_UNALIGNED, 1);
+        let Some(pages) = self.bulk_bypass_range(offset, len, BulkBypass::Read) else {
             return Ok(None);
         };
-        record_cached_file_counter(&READ_BYPASS_ELIGIBLE, 1);
 
         let _direct_guard = self.shared.direct_io_lock.lock();
         let _mutation = match self.begin_cache_invalidating_mutation() {
@@ -84,15 +115,9 @@ impl CachedFile {
         dst: &mut [u8],
         offset: u64,
     ) -> VfsResult<Option<usize>> {
-        if self.in_memory {
-            record_cached_file_counter(&READ_BYPASS_REJECT_IN_MEMORY, 1);
-            return Ok(None);
-        }
-        let Some(pages) = Self::aligned_page_range(offset, dst.len()) else {
-            record_cached_file_counter(&READ_BYPASS_REJECT_UNALIGNED, 1);
+        let Some(pages) = self.bulk_bypass_range(offset, dst.len(), BulkBypass::Read) else {
             return Ok(None);
         };
-        record_cached_file_counter(&READ_BYPASS_ELIGIBLE, 1);
 
         let _direct_guard = self.shared.direct_io_lock.lock();
         let _mutation = match self.begin_cache_invalidating_mutation() {
@@ -131,16 +156,10 @@ impl CachedFile {
         dst: &mut [&mut [u8]],
         offset: u64,
     ) -> VfsResult<Option<usize>> {
-        if self.in_memory {
-            record_cached_file_counter(&READ_BYPASS_REJECT_IN_MEMORY, 1);
-            return Ok(None);
-        }
         let len = dst.iter().map(|buf| buf.len()).sum();
-        let Some(pages) = Self::aligned_page_range(offset, len) else {
-            record_cached_file_counter(&READ_BYPASS_REJECT_UNALIGNED, 1);
+        let Some(pages) = self.bulk_bypass_range(offset, len, BulkBypass::Read) else {
             return Ok(None);
         };
-        record_cached_file_counter(&READ_BYPASS_ELIGIBLE, 1);
 
         let _direct_guard = self.shared.direct_io_lock.lock();
         let _mutation = match self.begin_cache_invalidating_mutation() {
@@ -177,15 +196,9 @@ impl CachedFile {
         len: usize,
         _try_async: bool,
     ) -> VfsResult<Option<usize>> {
-        if self.in_memory {
-            record_cached_file_counter(&READ_BYPASS_REJECT_IN_MEMORY, 1);
-            return Ok(None);
-        }
-        let Some(pages) = Self::aligned_page_range(offset, len) else {
-            record_cached_file_counter(&READ_BYPASS_REJECT_UNALIGNED, 1);
+        let Some(pages) = self.bulk_bypass_range(offset, len, BulkBypass::Read) else {
             return Ok(None);
         };
-        record_cached_file_counter(&READ_BYPASS_ELIGIBLE, 1);
 
         // Cache invalidation and pin admission must exclude cached aliases
         // before the raw copy into caller-pinned memory starts.
@@ -215,21 +228,6 @@ impl CachedFile {
         Ok(Some(read))
     }
 
-    pub(super) fn try_write_aligned_bypass(
-        &self,
-        src: &mut (impl Read + IoBuf),
-        offset: u64,
-        len: usize,
-    ) -> VfsResult<Option<usize>> {
-        let native_mutation = begin_source_location_writeback_mutation(&self.inner)?;
-        self.try_write_aligned_bypass_with_held_native_mutation(
-            src,
-            offset,
-            len,
-            held_native_writeback_gate(&native_mutation),
-        )
-    }
-
     pub(super) fn try_write_aligned_bypass_with_held_native_mutation(
         &self,
         src: &mut (impl Read + IoBuf),
@@ -237,15 +235,9 @@ impl CachedFile {
         len: usize,
         native_gate: HeldNativeWritebackGate<'_>,
     ) -> VfsResult<Option<usize>> {
-        if self.in_memory {
-            record_cached_file_counter(&WRITE_BYPASS_REJECT_IN_MEMORY, 1);
-            return Ok(None);
-        }
-        let Some(pages) = Self::aligned_page_range(offset, len) else {
-            record_cached_file_counter(&WRITE_BYPASS_REJECT_UNALIGNED, 1);
+        let Some(pages) = self.bulk_bypass_range(offset, len, BulkBypass::Write) else {
             return Ok(None);
         };
-        record_cached_file_counter(&WRITE_BYPASS_ELIGIBLE, 1);
 
         let _direct_guard = self.shared.direct_io_lock.lock();
         let _writeback_guard = self.shared.writeback_lock.write();
@@ -312,15 +304,9 @@ impl CachedFile {
         src: &[u8],
         offset: u64,
     ) -> VfsResult<Option<usize>> {
-        if self.in_memory {
-            record_cached_file_counter(&WRITE_BYPASS_REJECT_IN_MEMORY, 1);
-            return Ok(None);
-        }
-        let Some(pages) = Self::aligned_page_range(offset, src.len()) else {
-            record_cached_file_counter(&WRITE_BYPASS_REJECT_UNALIGNED, 1);
+        let Some(pages) = self.bulk_bypass_range(offset, src.len(), BulkBypass::Write) else {
             return Ok(None);
         };
-        record_cached_file_counter(&WRITE_BYPASS_ELIGIBLE, 1);
 
         let native_mutation = begin_source_location_writeback_mutation(&self.inner)?;
         let _direct_guard = self.shared.direct_io_lock.lock();
@@ -362,16 +348,10 @@ impl CachedFile {
         src: &[&[u8]],
         offset: u64,
     ) -> VfsResult<Option<usize>> {
-        if self.in_memory {
-            record_cached_file_counter(&WRITE_BYPASS_REJECT_IN_MEMORY, 1);
-            return Ok(None);
-        }
         let len = src.iter().map(|buf| buf.len()).sum();
-        let Some(pages) = Self::aligned_page_range(offset, len) else {
-            record_cached_file_counter(&WRITE_BYPASS_REJECT_UNALIGNED, 1);
+        let Some(pages) = self.bulk_bypass_range(offset, len, BulkBypass::Write) else {
             return Ok(None);
         };
-        record_cached_file_counter(&WRITE_BYPASS_ELIGIBLE, 1);
 
         let native_mutation = begin_source_location_writeback_mutation(&self.inner)?;
         let _direct_guard = self.shared.direct_io_lock.lock();
@@ -439,15 +419,9 @@ impl CachedFile {
         _try_async: bool,
         native_gate: HeldNativeWritebackGate<'_>,
     ) -> VfsResult<Option<usize>> {
-        if self.in_memory {
-            record_cached_file_counter(&WRITE_BYPASS_REJECT_IN_MEMORY, 1);
-            return Ok(None);
-        }
-        let Some(pages) = Self::aligned_page_range(offset, len) else {
-            record_cached_file_counter(&WRITE_BYPASS_REJECT_UNALIGNED, 1);
+        let Some(pages) = self.bulk_bypass_range(offset, len, BulkBypass::Write) else {
             return Ok(None);
         };
-        record_cached_file_counter(&WRITE_BYPASS_ELIGIBLE, 1);
 
         // Own the complete invalidation domain before copying from the pinned
         // source through kernel-owned bounce storage.

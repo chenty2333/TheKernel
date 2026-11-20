@@ -562,6 +562,7 @@ struct AppendTestState {
     async_read_calls: AtomicUsize,
     async_write_mode: AtomicU8,
     write_calls: AtomicUsize,
+    atime_updates: AtomicUsize,
     append_calls: AtomicUsize,
     open_calls: AtomicUsize,
     set_len_calls: AtomicUsize,
@@ -592,6 +593,7 @@ impl AppendTestState {
             async_read_calls: AtomicUsize::new(0),
             async_write_mode: AtomicU8::new(0),
             write_calls: AtomicUsize::new(0),
+            atime_updates: AtomicUsize::new(0),
             append_calls: AtomicUsize::new(0),
             open_calls: AtomicUsize::new(0),
             set_len_calls: AtomicUsize::new(0),
@@ -647,7 +649,10 @@ impl NodeOps for AppendTestFile {
         })
     }
 
-    fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        if update.atime.is_some() {
+            self.state.atime_updates.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -833,6 +838,36 @@ fn append_test_file_with_access(
 
 fn append_test_file(flags: NodeFlags, inode_len: u64) -> (File, Arc<AppendTestState>) {
     append_test_file_with_access(flags, inode_len, FileFlags::WRITE | FileFlags::APPEND)
+}
+
+#[cfg(feature = "times")]
+#[test]
+fn mutable_noatime_suppresses_and_restores_real_read_updates_for_one_open() {
+    let (file, state) = append_test_file_with_access(
+        NodeFlags::NON_CACHEABLE,
+        8,
+        FileFlags::READ | FileFlags::NOATIME,
+    );
+    let file = Arc::new(file);
+    let alias = file.clone();
+    let independent = File::new(FileBackend::new_direct(file.location().clone()), FileFlags::READ);
+    let mut bytes = [0; 4];
+
+    assert_eq!(alias.read_at_slice(&mut bytes, 0), Ok(4));
+    assert_eq!(&bytes, b"abcd");
+    assert_eq!(state.atime_updates.load(Ordering::Acquire), 0);
+
+    alias.set_no_atime(false);
+    assert_eq!(file.read_at_slice(&mut bytes, 2), Ok(4));
+    assert_eq!(&bytes, b"cdef");
+    assert_eq!(state.atime_updates.load(Ordering::Acquire), 1);
+
+    file.set_no_atime(true);
+    assert_eq!(alias.read_at_slice(&mut bytes, 4), Ok(4));
+    assert_eq!(&bytes, b"efgh");
+    assert_eq!(state.atime_updates.load(Ordering::Acquire), 1);
+    assert_eq!(independent.read_at_slice(&mut bytes, 0), Ok(4));
+    assert_eq!(state.atime_updates.load(Ordering::Acquire), 2);
 }
 
 fn init_test_page_allocator() {
@@ -1872,6 +1907,144 @@ fn pinned_same_cache_page_read_and_scatter_read_use_overlap_bounce() {
 }
 
 #[test]
+fn single_page_buffered_reads_reuse_one_backing_read() {
+    for kind in ["pinned", "generic", "slice", "vectored"] {
+        let (cached, _, state) = cached_append_test_file(PAGE_SIZE as u64);
+        assert!(!cached.in_memory());
+        state.full_page_io.store(true, Ordering::Release);
+        state.stored_first_byte.store(0x5a, Ordering::Release);
+        assert!(!cached.is_page_cached(0));
+
+        let mut page = vec![0u8; PAGE_SIZE];
+        for _ in 0..2 {
+            page.fill(0xff);
+            let read = match kind {
+                "pinned" => {
+                    let segment =
+                        [PinnedPhysicalSegment::new(page.as_mut_ptr() as usize, PAGE_SIZE)];
+                    // On the host the physical mapper uses the allocation's
+                    // address unchanged, and the owned buffer outlives the call.
+                    unsafe { cached.read_at_pinned_segments(&segment, 0, false) }
+                }
+                "generic" => cached.read_at(&mut &mut page[..], 0),
+                "slice" => cached.read_at_slice(&mut page, 0),
+                "vectored" => cached.read_at_vectored(&mut [&mut page], 0),
+                _ => unreachable!(),
+            };
+            assert_eq!(read, Ok(PAGE_SIZE), "{kind}");
+            assert_eq!(page[0], 0x5a, "{kind}");
+            assert!(page[1..].iter().all(|&byte| byte == 0), "{kind}");
+        }
+        assert_eq!(state.read_calls.load(Ordering::Acquire), 1, "{kind}");
+        assert!(cached.is_page_cached(0), "{kind}");
+    }
+}
+
+#[test]
+fn single_page_explicit_direct_reads_do_not_populate_buffered_cache() {
+    let (cached, location, state) = cached_append_test_file(PAGE_SIZE as u64);
+    state.full_page_io.store(true, Ordering::Release);
+    state.stored_first_byte.store(0x5a, Ordering::Release);
+    let direct = FileBackend::new_direct(location);
+    let mut page = vec![0u8; PAGE_SIZE];
+    for _ in 0..2 {
+        page.fill(0xff);
+        let segment = [PinnedPhysicalSegment::new(page.as_mut_ptr() as usize, PAGE_SIZE)];
+        // The owned buffer is stable and exclusive for this host call.
+        assert_eq!(
+            unsafe { direct.read_at_pinned_segments(&segment, 0, false) },
+            Ok(PAGE_SIZE)
+        );
+        assert_eq!(page[0], 0x5a);
+        assert!(page[1..].iter().all(|&byte| byte == 0));
+    }
+    assert_eq!(state.read_calls.load(Ordering::Acquire), 2);
+    assert!(!cached.is_page_cached(0));
+}
+
+#[test]
+fn single_page_buffered_overwrites_only_write_the_new_dirty_page_at_sync() {
+    for kind in ["pinned", "generic", "slice", "vectored"] {
+        let (cached, _, state) = cached_append_test_file(PAGE_SIZE as u64);
+        state.full_page_io.store(true, Ordering::Release);
+        let mapped_frame = seed_cached_page(&cached, 0, 0x52, true);
+        let reads_before = state.read_calls.load(Ordering::Acquire);
+        let new = vec![0x6au8; PAGE_SIZE];
+        let written = match kind {
+            "pinned" => {
+                let segment = [PinnedPhysicalSegment::new(new.as_ptr() as usize, PAGE_SIZE)];
+                // The host's address translation preserves the source buffer.
+                unsafe { cached.write_at_pinned_segments(&segment, 0, false) }
+            }
+            "generic" => cached.write_at(&mut &new[..], 0),
+            "slice" => cached.write_at_slice(&new, 0),
+            "vectored" => cached.write_at_vectored(&[&new], 0),
+            _ => unreachable!(),
+        };
+        assert_eq!(written, Ok(PAGE_SIZE), "{kind}");
+        assert_eq!(state.write_calls.load(Ordering::Acquire), 0, "{kind}");
+        assert_eq!(
+            state.read_calls.load(Ordering::Acquire),
+            reads_before,
+            "{kind}"
+        );
+        cached.with_page(0, |page| {
+            let page = page.expect("buffered overwrite must preserve the cached page");
+            assert_eq!(page.paddr(), mapped_frame);
+            assert!(page.is_dirty());
+            assert_eq!(page.data(), new.as_slice());
+        });
+
+        assert_eq!(cached.sync(true), Ok(()), "{kind}");
+        assert_eq!(state.write_calls.load(Ordering::Acquire), 1, "{kind}");
+        assert_eq!(state.stored_first_byte.load(Ordering::Acquire), 0x6a);
+        assert_eq!(state.inode_len.load(Ordering::Acquire), PAGE_SIZE as u64);
+    }
+}
+
+#[test]
+fn single_page_buffered_write_publishes_eof_before_sync() {
+    let (cached, _, state) = cached_append_test_file(0);
+    state.full_page_io.store(true, Ordering::Release);
+    let new = vec![0x3cu8; PAGE_SIZE];
+    let segment = [PinnedPhysicalSegment::new(new.as_ptr() as usize, PAGE_SIZE)];
+    // The host's address translation preserves the source buffer.
+    assert_eq!(
+        unsafe { cached.write_at_pinned_segments(&segment, 0, false) },
+        Ok(PAGE_SIZE)
+    );
+    assert_eq!(state.inode_len.load(Ordering::Acquire), PAGE_SIZE as u64);
+    assert_eq!(state.set_len_calls.load(Ordering::Acquire), 1);
+    assert_eq!(state.read_calls.load(Ordering::Acquire), 0);
+    assert_eq!(state.write_calls.load(Ordering::Acquire), 0);
+
+    let mut data = vec![0; PAGE_SIZE];
+    assert_eq!(cached.read_at_slice(&mut data, 0), Ok(PAGE_SIZE));
+    assert_eq!(data, new);
+    assert_eq!(cached.read_at_slice(&mut data, PAGE_SIZE as u64), Ok(0));
+    assert_eq!(cached.sync(true), Ok(()));
+    assert_eq!(state.write_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn single_page_explicit_direct_overwrite_preserves_flush_and_invalidation() {
+    let (cached, location, state) = cached_append_test_file(PAGE_SIZE as u64);
+    state.full_page_io.store(true, Ordering::Release);
+    seed_cached_page(&cached, 0, 0x52, true);
+    let direct = FileBackend::new_direct(location);
+    assert_eq!(
+        direct.write_at_slice(&vec![0x6a; PAGE_SIZE], 0),
+        Ok(PAGE_SIZE)
+    );
+    assert_eq!(state.write_calls.load(Ordering::Acquire), 2);
+    assert_eq!(state.stored_first_byte.load(Ordering::Acquire), 0x6a);
+    assert!(!cached.is_page_cached(0));
+    let mut page = vec![0; PAGE_SIZE];
+    assert_eq!(cached.read_at_slice(&mut page, 0), Ok(PAGE_SIZE));
+    assert_eq!(page[0], 0x6a);
+}
+
+#[test]
 fn mutable_pinned_segment_validation_is_fixed_and_bounded() {
     let segments: [PinnedPhysicalSegment; MAX_MUTABLE_PINNED_PHYSICAL_SEGMENTS] =
         core::array::from_fn(|index| PinnedPhysicalSegment::new(0x1000 + index * 0x1000, 0x1000));
@@ -1937,25 +2110,32 @@ fn pinned_same_cache_page_write_and_scatter_write_use_overlap_bounce() {
 
 #[test]
 fn aligned_same_cache_page_pin_falls_back_from_direct_bypass() {
-    let (cached, _location, _state) = cached_append_test_file(PAGE_SIZE as u64);
-    let paddr = seed_cached_page(&cached, 0, 0x5a, false);
-    let segment = [PinnedPhysicalSegment::new(paddr.into(), PAGE_SIZE)];
-    let pin = cached.pin_cached_page_by_paddr(0, paddr, true).unwrap();
+    let (cached, _location, _state) = cached_append_test_file(2 * PAGE_SIZE as u64);
+    let first = seed_cached_page(&cached, 0, 0x5a, false);
+    let second = seed_cached_page(&cached, 1, 0x3c, false);
+    let segments = [
+        PinnedPhysicalSegment::new(first.into(), PAGE_SIZE),
+        PinnedPhysicalSegment::new(second.into(), PAGE_SIZE),
+    ];
+    let pin_first = cached.pin_cached_page_by_paddr(0, first, true).unwrap();
+    let pin_second = cached.pin_cached_page_by_paddr(1, second, true).unwrap();
 
     assert_eq!(
-        unsafe { cached.read_at_pinned_segments(&segment, 0, true) },
-        Ok(PAGE_SIZE)
+        unsafe { cached.read_at_pinned_segments(&segments, 0, true) },
+        Ok(2 * PAGE_SIZE)
     );
     assert_eq!(
-        unsafe { cached.write_at_pinned_segments(&segment, 0, true) },
-        Ok(PAGE_SIZE)
+        unsafe { cached.write_at_pinned_segments(&segments, 0, true) },
+        Ok(2 * PAGE_SIZE)
     );
-    drop(pin);
-    cached.with_page(0, |page| {
-        let page = page.unwrap();
-        assert!(page.is_dirty());
-        assert!(page.data().iter().all(|byte| *byte == 0x5a));
-    });
+    drop((pin_first, pin_second));
+    for (index, expected) in [(0, 0x5a), (1, 0x3c)] {
+        cached.with_page(index, |page| {
+            let page = page.unwrap();
+            assert!(page.is_dirty());
+            assert!(page.data().iter().all(|&byte| byte == expected));
+        });
+    }
 }
 
 #[test]
@@ -2584,7 +2764,7 @@ fn direct_invalidation_holds_pin_admission_through_lower_operation() {
 
 #[test]
 fn aligned_write_bypass_waits_for_existing_writeback_reader() {
-    let (cached, _location, state) = cached_append_test_file(PAGE_SIZE as u64);
+    let (cached, _location, state) = cached_append_test_file(2 * PAGE_SIZE as u64);
     seed_cached_page(&cached, 0, 0x52, true);
     state.full_page_io.store(true, Ordering::Release);
 
@@ -2592,10 +2772,11 @@ fn aligned_write_bypass_waits_for_existing_writeback_reader() {
     let writeback_reader = observer.shared.writeback_lock.read();
     let (started_tx, started_rx) = mpsc::channel();
     let (result_tx, result_rx) = mpsc::channel();
-    let new_page = vec![0x6a; PAGE_SIZE];
+    // A bulk write still uses the same bypass and writeback exclusion.
+    let new_pages = vec![0x6a; 2 * PAGE_SIZE];
     let writer = thread::spawn(move || {
         started_tx.send(()).unwrap();
-        result_tx.send(cached.write_at_slice(&new_page, 0)).unwrap();
+        result_tx.send(cached.write_at_slice(&new_pages, 0)).unwrap();
     });
     started_rx.recv().unwrap();
 
@@ -2625,7 +2806,7 @@ fn aligned_write_bypass_waits_for_existing_writeback_reader() {
     drop(writeback_reader);
     assert_eq!(
         result_rx.recv_timeout(Duration::from_secs(1)),
-        Ok(Ok(PAGE_SIZE))
+        Ok(Ok(2 * PAGE_SIZE))
     );
     writer.join().unwrap();
     assert_eq!(state.write_calls.load(Ordering::Acquire), 2);
