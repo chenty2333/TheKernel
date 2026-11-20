@@ -5,6 +5,8 @@
 #define NATIVE_PAGES 64U
 #define NATIVE_ECHO_BYTES 64U
 #define NATIVE_TCP_CHUNK 16384U
+#define NATIVE_SEQ_PAGES 32U
+#define NATIVE_SEQ_BYTES (NATIVE_SEQ_PAGES * NATIVE_PAGE)
 
 static volatile sig_atomic_t native_child;
 
@@ -356,6 +358,16 @@ static uint64_t native_stat(void *opaque, unsigned i, unsigned count, unsigned b
     return (uint64_t)i + 1;
 }
 
+static uint64_t native_open_close(void *opaque, unsigned i, unsigned count, unsigned base)
+{
+    (void)count; (void)base;
+    const struct native_disk *disk = opaque;
+    int fd = open(disk->path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) fail("native hot open");
+    if (close(fd)) fail("native hot close");
+    return (uint64_t)i + 1;
+}
+
 static uint64_t native_pread(void *opaque, unsigned i, unsigned count, unsigned base)
 {
     (void)count; (void)base;
@@ -382,6 +394,61 @@ static void native_pwrite_verify(void *opaque, unsigned iterations)
         else if (block < NATIVE_WARMUP)
             ticket += NATIVE_PAGES;
         native_disk_read(opaque, block, ticket);
+    }
+}
+
+struct native_sequential {
+    struct native_disk *disk;
+    unsigned char expected[NATIVE_SEQ_BYTES], received[NATIVE_SEQ_BYTES];
+};
+
+static void native_sequential_payload(struct native_sequential *state, uint64_t first_ticket)
+{
+    for (unsigned page = 0; page < NATIVE_SEQ_PAGES; page++)
+        native_payload_ticket(state->expected + page * NATIVE_PAGE, first_ticket + page);
+}
+
+static uint64_t native_sequential_read(void *opaque, unsigned i, unsigned count, unsigned base)
+{
+    (void)count; (void)base;
+    struct native_sequential *state = opaque;
+    unsigned block = (i % (NATIVE_PAGES / NATIVE_SEQ_PAGES)) * NATIVE_SEQ_PAGES;
+    native_sequential_payload(state, block + 1);
+    ssize_t result = pread(state->disk->fd, state->received, sizeof(state->received), (off_t)block * NATIVE_PAGE);
+    if (result < 0) fail("native sequential pread");
+    native_require(result == NATIVE_SEQ_BYTES, "native short sequential pread");
+    native_payload_result(state->received, state->expected, sizeof(state->expected));
+    return (uint64_t)i + 1;
+}
+
+static uint64_t native_sequential_write(void *opaque, unsigned i, unsigned count, unsigned base)
+{
+    (void)count;
+    struct native_sequential *state = opaque;
+    unsigned block = (i % (NATIVE_PAGES / NATIVE_SEQ_PAGES)) * NATIVE_SEQ_PAGES;
+    native_sequential_payload(state, NATIVE_PAGES + (uint64_t)(base + i) * NATIVE_SEQ_PAGES + 1);
+    ssize_t result = pwrite(state->disk->fd, state->expected, sizeof(state->expected), (off_t)block * NATIVE_PAGE);
+    if (result < 0) fail("native sequential pwrite");
+    native_require(result == NATIVE_SEQ_BYTES, "native short sequential pwrite");
+    return (uint64_t)i + 1;
+}
+
+static void native_sequential_write_verify(void *opaque, unsigned iterations)
+{
+    struct native_sequential *state = opaque;
+    const unsigned groups = NATIVE_PAGES / NATIVE_SEQ_PAGES;
+    for (unsigned group = 0; group < groups; group++) {
+        /* The CLI admits at least 32 operations, so both groups were written
+         * in the measured phase. Verify every page's last ticket and body. */
+        native_require(iterations >= groups, "native sequential iteration count");
+        unsigned last = group + (iterations - 1 - group) / groups * groups;
+        uint64_t ticket = NATIVE_PAGES + (uint64_t)(NATIVE_WARMUP + last) * NATIVE_SEQ_PAGES + 1;
+        native_sequential_payload(state, ticket);
+        ssize_t result = pread(state->disk->fd, state->received, sizeof(state->received),
+                               (off_t)group * NATIVE_SEQ_BYTES);
+        if (result < 0) fail("native sequential write readback");
+        native_require(result == NATIVE_SEQ_BYTES, "native short sequential write readback");
+        native_payload_result(state->received, state->expected, sizeof(state->expected));
     }
 }
 
@@ -422,10 +489,21 @@ static uint64_t native_first_touch(void *opaque, unsigned i, unsigned count, uns
     return state->fd >= 0 ? ticket + (i - page) : ticket;
 }
 
+static void native_socket_deadlines(int fd)
+{
+    /* A silent peer must fail this lane, not consume the whole 600-second
+     * suite watchdog. Apply to both endpoints, including forked receivers. */
+    const struct timeval timeout = {.tv_sec = 5};
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)))
+        fail("native socket deadlines");
+}
+
 static int native_loopback_socket(int type, struct sockaddr_in *address)
 {
     int fd = socket(AF_INET, type | SOCK_CLOEXEC, 0);
     if (fd < 0) fail("native loopback socket");
+    native_socket_deadlines(fd);
     *address = (struct sockaddr_in){.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t length = sizeof(*address);
     if (bind(fd, (struct sockaddr *)address, length) || getsockname(fd, (struct sockaddr *)address, &length))
@@ -453,9 +531,11 @@ static void native_tcp_pair(int endpoints[2], int nodelay)
     if (listen(listener, 4)) fail("native TCP listen");
     endpoints[0] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (endpoints[0] < 0) fail("native TCP client");
+    native_socket_deadlines(endpoints[0]);
     native_connect(endpoints[0], &address);
     endpoints[1] = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
     if (endpoints[1] < 0 || close(listener)) fail("native TCP accept");
+    native_socket_deadlines(endpoints[1]);
     if (nodelay) {
         for (unsigned i = 0; i < 2; i++)
             if (setsockopt(endpoints[i], IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)))
@@ -517,12 +597,15 @@ static void native_tcp_throughput(unsigned iterations, int sender, int receiver)
 static void native_net(unsigned iterations)
 {
     int endpoints[2];
+    puts("THEKERNEL_BENCH_NATIVE_SETUP net tcp_round_trip"); fflush(stdout);
     native_tcp_pair(endpoints, 1);
     native_echo_case("net", "tcp_round_trip", iterations,
                      native_duplex(endpoints[0], 0), native_duplex(endpoints[1], 0), NATIVE_ECHO_BYTES);
+    puts("THEKERNEL_BENCH_NATIVE_SETUP net tcp_throughput"); fflush(stdout);
     native_tcp_pair(endpoints, 0);
     native_tcp_throughput(iterations, endpoints[0], endpoints[1]);
 
+    puts("THEKERNEL_BENCH_NATIVE_SETUP net udp_round_trip"); fflush(stdout);
     struct sockaddr_in client, server;
     endpoints[0] = native_loopback_socket(SOCK_DGRAM, &client);
     endpoints[1] = native_loopback_socket(SOCK_DGRAM, &server);
@@ -531,7 +614,10 @@ static void native_net(unsigned iterations)
     native_echo_case("net", "udp_round_trip", iterations,
                      native_duplex(endpoints[0], 1), native_duplex(endpoints[1], 1), NATIVE_ECHO_BYTES);
 
+    puts("THEKERNEL_BENCH_NATIVE_SETUP net unix_stream_round_trip"); fflush(stdout);
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, endpoints)) fail("native Unix socketpair");
+    native_socket_deadlines(endpoints[0]);
+    native_socket_deadlines(endpoints[1]);
     native_echo_case("net", "unix_stream_round_trip", iterations,
                      native_duplex(endpoints[0], 0), native_duplex(endpoints[1], 0), NATIVE_ECHO_BYTES);
 }
@@ -585,9 +671,20 @@ static void native_suite(const char *suite, unsigned iterations, const char *bin
         struct native_disk disk;
         native_disk_open(&disk, path);
         native_case("fs", "stat_path_hot", "lookup", iterations, 0, &disk, native_stat, NULL, NULL);
+        native_case("fs", "open_close_path_hot", "open_close", iterations, 0, &disk, native_open_close, NULL, NULL);
         native_case("fs", "pread_4k_hot", "block", iterations, NATIVE_PAGE, &disk, native_pread, NULL, NULL);
+        struct native_sequential *sequential = calloc(1, sizeof(*sequential));
+        if (!sequential) fail("native sequential buffers");
+        sequential->disk = &disk;
+        for (unsigned page = 0; page < NATIVE_SEQ_PAGES; page++)
+            native_payload_init(sequential->expected + page * NATIVE_PAGE, NATIVE_PAGE);
+        native_case("fs", "pread_128k_sequential_hot", "block", iterations, NATIVE_SEQ_BYTES,
+                    sequential, native_sequential_read, NULL, NULL);
         native_case("fs", "pwrite_4k_buffered", "block", iterations, NATIVE_PAGE,
                     &disk, native_pwrite, NULL, native_pwrite_verify);
+        native_case("fs", "pwrite_128k_sequential_buffered", "block", iterations, NATIVE_SEQ_BYTES,
+                    sequential, native_sequential_write, NULL, native_sequential_write_verify);
+        free(sequential);
         native_disk_close(&disk);
     }
     if (all || !strcmp(suite, "net")) native_net(iterations);

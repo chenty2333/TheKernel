@@ -52,6 +52,9 @@ NATIVE_WORKLOADS = {
     ("fs", "pread_4k_hot"): NativeWorkload("block", 4096, throughput=True),
     ("fs", "pwrite_4k_buffered"): NativeWorkload("block", 4096, throughput=True),
     ("fs", "stat_path_hot"): NativeWorkload("lookup"),
+    ("fs", "open_close_path_hot"): NativeWorkload("open_close"),
+    ("fs", "pread_128k_sequential_hot"): NativeWorkload("block", 131072, throughput=True),
+    ("fs", "pwrite_128k_sequential_buffered"): NativeWorkload("block", 131072, throughput=True),
     ("net", "tcp_round_trip"): NativeWorkload("round_trip", 128),
     ("net", "tcp_throughput"): NativeWorkload("chunk", 16384, throughput=True),
     ("net", "udp_round_trip"): NativeWorkload("round_trip", 128),
@@ -145,13 +148,22 @@ def _validate_native_row(row: dict, iterations: int) -> None:
         raise RunnerError("unexpected native benchmark round-trip samples")
 
 
+def _native_progress(text: str) -> str:
+    stages = re.findall(r"^THEKERNEL_BENCH_NATIVE_(SETUP|BEGIN) ([a-z]+) ([a-z0-9_]+)$",
+                        text, re.MULTILINE)
+    if not stages:
+        return ""
+    stage, suite, workload = stages[-1]
+    return f" last_native={suite}/{workload} ({stage.lower()})"
+
+
 def parse_benchmark_log(path: Path, suite: str, iterations: int, *, linux: bool = False,
                         workers: int | None = None, io_target: bool = False) -> dict[tuple, dict]:
     """Reject partial/duplicate matrices, silent failures and mismatched work."""
     text = path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
     if lines.count(COMPLETE_MARKER) != 1:
-        raise RunnerError(f"benchmark completion marker missing or duplicated: {path}")
+        raise RunnerError(f"benchmark completion marker missing or duplicated: {path}{_native_progress(text)}")
     complete_index = lines.index(COMPLETE_MARKER)
     if any(line.lstrip().startswith('{"suite":') for line in lines[complete_index + 1:]):
         raise RunnerError(f"benchmark records follow completion: {path}")
@@ -525,7 +537,8 @@ def run_benchmark_experiment(config: BenchmarkConfig) -> dict:
                             qmp=QmpControls(socket=current / "qmp.sock", vcpu_host_cpus=host_cpus[:config.cpus]),
                         ), console_stream=quiet)
                         if not result.guest_clean_shutdown or result.error_message is not None or result.runner_termination_reason is not None:
-                            raise RunnerError(f"benchmark guest failed: target={target.name} exit={result.returncode} log={result.log_path}")
+                            progress = _native_progress(result.log_path.read_text(encoding="utf-8", errors="replace")) if result.log_path.is_file() else ""
+                            raise RunnerError(f"benchmark guest failed: target={target.name} exit={result.returncode} log={result.log_path}{progress}")
                         mapping = result.vcpu_affinity
                         if (len(mapping) != config.cpus
                             or tuple((index, host) for index, _tid, host in mapping) != tuple(enumerate(host_cpus[:config.cpus]))

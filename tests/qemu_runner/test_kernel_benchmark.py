@@ -101,6 +101,16 @@ class KernelBenchmarkTests(unittest.TestCase):
                 with self.assertRaises(RunnerError):
                     parse_benchmark_log(log, "net", 32)
 
+    def test_incomplete_network_run_names_the_last_started_lane(self):
+        with test_tmpdir() as temporary:
+            log = Path(temporary) / "console.log"
+            log.write_text("THEKERNEL_BENCH_NATIVE_BEGIN net tcp_round_trip\n"
+                           "THEKERNEL_BENCH_NATIVE_SETUP net udp_round_trip\n"
+                           "THEKERNEL_BENCH_NATIVE_BEGIN net udp_round_trip\n"
+                           "native datagram transfer: Resource temporarily unavailable\n")
+            with self.assertRaisesRegex(RunnerError, "last_native=net/udp_round_trip.*begin"):
+                parse_benchmark_log(log, "net", 32)
+
     @unittest.skipUnless(shutil.which("gcc"), "requires the guest C compiler (gcc)")
     def test_native_guest_workloads_produce_verified_results_without_kvm(self):
         with test_tmpdir() as temporary:
@@ -117,7 +127,7 @@ class KernelBenchmarkTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(data.exists())
             rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"suite":')]
-            self.assertEqual(len(rows), 16)
+            self.assertEqual(len(rows), 19)
             # Smoke builds must not be accepted as formal guest observations.
             write_log(console, rows)
             with self.assertRaises(RunnerError):
@@ -130,10 +140,75 @@ class KernelBenchmarkTests(unittest.TestCase):
                 "getpid_raw", "fork_wait", "fork_exec_wait", "posix_spawn_wait", "pipe_round_trip",
                 "futex_shared_round_trip", "anon_mmap_munmap_4k", "anon_first_touch_4k",
                 "file_first_touch_4k_hot", "pread_4k_hot", "pwrite_4k_buffered", "stat_path_hot",
+                "open_close_path_hot", "pread_128k_sequential_hot", "pwrite_128k_sequential_buffered",
                 "tcp_round_trip", "tcp_throughput", "udp_round_trip", "unix_stream_round_trip",
             })
             self.assertEqual(parsed[("fs", "pread_4k_hot")]["bytes"], 266240)
+            for workload in ("pread_128k_sequential_hot", "pwrite_128k_sequential_buffered"):
+                self.assertEqual(parsed[("fs", workload)]["bytes"], 8519680)
             self.assertEqual(parsed[("ipc", "futex_shared_round_trip")]["digest"], 2145)
+
+    @unittest.skipUnless(shutil.which("gcc"), "requires the guest C compiler (gcc)")
+    def test_native_socket_deadline_bounds_a_peer_that_sends_nothing(self):
+        with test_tmpdir() as temporary:
+            root = Path(temporary)
+            source, binary = root / "deadline.c", root / "deadline"
+            source.write_text('''#define main benchmark_main
+#include "''' + str(repo_root() / "tests/guest/tools/kernel-bench.c") + '''"
+#undef main
+int main(void) {
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) return 1;
+    native_socket_deadlines(sockets[0]);
+    uint64_t start = now_ns();
+    char byte;
+    ssize_t result = read(sockets[0], &byte, 1);
+    int timed_out = result == -1 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    uint64_t elapsed = now_ns() - start;
+    close(sockets[0]); close(sockets[1]);
+    return !(timed_out && elapsed >= 1000000000ULL && elapsed < 8000000000ULL);
+}
+''')
+            subprocess.run(["gcc", "-std=c11", "-O2", "-static", "-Wall", "-Wextra", "-Werror",
+                            "-pthread", "-DKERNEL_BENCH_NATIVE_SMOKE", str(source), "-o", str(binary)],
+                           check=True, timeout=60)
+            result = subprocess.run([str(binary)], capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("gcc"), "requires the guest C compiler (gcc)")
+    def test_sequential_lanes_reject_corruption_beyond_the_first_page(self):
+        with test_tmpdir() as temporary:
+            root = Path(temporary)
+            source, binary = root / "corrupt.c", root / "corrupt"
+            source.write_text('''#define main benchmark_main
+#include "''' + str(repo_root() / "tests/guest/tools/kernel-bench.c") + '''"
+#undef main
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    struct native_disk disk;
+    native_disk_open(&disk, argv[1]);
+    struct native_sequential *state = calloc(1, sizeof(*state));
+    if (!state) return 2;
+    state->disk = &disk;
+    for (unsigned page = 0; page < NATIVE_SEQ_PAGES; page++)
+        native_payload_init(state->expected + page * NATIVE_PAGE, NATIVE_PAGE);
+    if (!strcmp(argv[2], "write"))
+        for (unsigned i = 0; i < 32; i++) native_sequential_write(state, i, 32, NATIVE_WARMUP);
+    char corrupt = 0;
+    if (pwrite(disk.fd, &corrupt, 1, NATIVE_SEQ_BYTES - 1) != 1) return 2;
+    if (!strcmp(argv[2], "write")) native_sequential_write_verify(state, 32);
+    else native_sequential_read(state, 0, 32, 0);
+    return 0;
+}
+''')
+            subprocess.run(["gcc", "-std=c11", "-O2", "-static", "-Wall", "-Wextra", "-Werror",
+                            "-pthread", "-DKERNEL_BENCH_NATIVE_SMOKE", str(source), "-o", str(binary)],
+                           check=True, timeout=60)
+            for lane in ("read", "write"):
+                result = subprocess.run([str(binary), str(root / lane), lane],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("native payload mismatch", result.stderr)
 
     def test_parser_rejects_partial_duplicate_and_starved_pressure(self):
         with test_tmpdir() as temporary:

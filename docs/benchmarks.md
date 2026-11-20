@@ -12,7 +12,7 @@ Iterations must be 32–1,000,000. The data file must not already exist. Choose
 disk-backed storage, including when invoking the executable on the host. Host
 builds belong under `/home/ava/.cache/thekernel-targets/`. Each result is a JSON
 line emitted after its scenario completes: scheduler produces four rows, I/O
-72 rows, and `native` 16 rows. `all` runs these three groups (92 rows);
+72 rows, and `native` 19 rows. `all` runs these three groups (95 rows);
 the graphics comparison still has its own configuration and correctness gates.
 
 | Suite | Work done per observation |
@@ -21,12 +21,18 @@ the graphics comparison still has its own configuration and correctness gates.
 | `process` | Fork and collect, fork+exec and collect, `posix_spawn` and collect |
 | `ipc` | Verified pipe and shared-futex token round trips; not every futex exchange is guaranteed to sleep |
 | `memory` | Anonymous map/unmap, anonymous first write/read, hot file first touch; scenarios include setup and are not hardware fault counts |
-| `fs` | Hot stat and buffered 4 KiB pread/pwrite on a bounded hot ring; not cold-storage or durability measurements |
+| `fs` | Hot stat, open+close, buffered 4 KiB pread/pwrite, and sequential 128 KiB pread/pwrite on a bounded hot ring; not cold-storage or durability measurements |
 | `net` | TCP, UDP and Unix stream loopback round trips and checked TCP loopback throughput; no physical NIC measurement |
 
 Native workloads use fixed warmups and verify operation counts, bytes and
 payloads. The host-only smoke is not a guest baseline. Application throughput
 and paired graphics confidence intervals are not yet part of this matrix.
+The native filesystem corpus is a 256 KiB ring. Sequential lanes transfer
+128 KiB at consecutive offsets, wrap at the corpus boundary, and include
+payload preparation/checking in elapsed time. Write readback is outside timing;
+successful writes are not a durability claim. Network sockets have five-second
+send/receive deadlines on both endpoints; a stalled lane fails instead of
+silently waiting for the whole-suite watchdog.
 
 For a focused perf resource-lifecycle regression, run
 `/opt/thekernel-tests/bin/thekernel-kernel-bench perf-lifecycle` in the guest.
