@@ -334,6 +334,16 @@ def _open_qemu_input(
     return fd, Path(f"/proc/self/fd/{fd}")
 
 
+def _open_qmp_endpoint(path: Path) -> tuple[int, Path]:
+    """Shorten a Linux AF_UNIX path for both the QEMU and Python QMP endpoints."""
+    fd = os.open(path.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    endpoint = Path(f"/proc/self/fd/{fd}") / path.name
+    if len(os.fsencode(endpoint)) >= 108:
+        os.close(fd)
+        raise RunnerError(f"QMP socket basename is too long: {path.name}")
+    return fd, endpoint
+
+
 def _initrd_args_with_path(extra_args: tuple[str, ...], path: Path | None) -> tuple[str, ...]:
     if path is None:
         return extra_args
@@ -588,6 +598,11 @@ def run(
 
     opened_fds: list[int] = []
     try:
+        # Keep validation and the socket's actual filesystem location at the
+        # requested output path. Only bind/connect names need to fit sun_path.
+        if qmp_socket is not None and len(os.fsencode(qmp_socket)) >= 108:
+            qmp_fd, qmp_socket = _open_qmp_endpoint(qmp_socket)
+            opened_fds.append(qmp_fd)
         kernel_fd, qemu_kernel = _open_qemu_input(kernel, label="kernel")
         opened_fds.append(kernel_fd)
         qemu_rootfs = None

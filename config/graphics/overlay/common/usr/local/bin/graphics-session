@@ -47,8 +47,15 @@ if grep -qx q35-software-desktop /etc/thekernel-graphics-flavor; then
     if [ ! -e "$config_dir/user-dirs.dirs" ] && [ ! -L "$config_dir/user-dirs.dirs" ]; then
         cp /etc/xdg/user-dirs.dirs "$config_dir/user-dirs.dirs"
     fi
-    stage="PulseAudio startup"
-    pulseaudio --start --exit-idle-time=-1 --log-target="file:$XDG_RUNTIME_DIR/pulse.log"
+    # A prepared browser acceptance rootfs uses its own disposable home.
+    # Audio follows the product's persistent-home setup and is not under
+    # test in that graphical path.
+    WESTON_HOME_MOUNT=/var/lib/weston
+    [ ! -r /etc/default/weston ] || . /etc/default/weston
+    if [ -n "$WESTON_HOME_MOUNT" ]; then
+        stage="PulseAudio startup"
+        pulseaudio --start --exit-idle-time=-1 --log-target="file:$XDG_RUNTIME_DIR/pulse.log"
+    fi
 fi
 stage="Weston exec"
 exec weston "$@"

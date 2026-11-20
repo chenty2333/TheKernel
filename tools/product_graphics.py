@@ -462,6 +462,8 @@ def _seatd_smoke_checkpoints(
 
 
 def graphics_smoke_cmd(args: argparse.Namespace) -> int:
+    if args.flavor == "q35-software-desktop":
+        return desktop_browser_smoke_cmd(args)
     if args.graphics_profile == "venus-interactive":
         # The Phase-7 reference topology is intentionally fixed.  Do not
         # silently run Venus with the smaller software/legacy-virgl guest.
@@ -545,6 +547,29 @@ def graphics_smoke_cmd(args: argparse.Namespace) -> int:
             run_cpus=args.smp,
         ),
     )
+
+
+def desktop_browser_smoke_cmd(args: argparse.Namespace) -> int:
+    from tools.product_suites import paired_guest
+    from tools.qemu_runner.app_acceptance import AppConfig, run_desktop_browser, validate_desktop_browser_rootfs
+
+    if args.platform != "q35-uefi" or args.graphics_profile != "headless":
+        raise ProductError("desktop browser requires Q35 with --graphics-profile headless (DRM/Pixman)")
+    if not args.linux_kernel:
+        raise ProductError("desktop browser requires an existing Linux 7.2.3 --linux-kernel")
+    if args.allow_skip or args.gdb:
+        raise ProductError("paired desktop browser does not accept --allow-skip or --gdb")
+    rootfs = Path(args.rootfs).expanduser().resolve()
+    validate_desktop_browser_rootfs(rootfs)
+    with paired_guest(args, "desktop-browser", str(rootfs), profile="system") as (targets, rootfs, output):
+        directory = run_desktop_browser(
+            AppConfig(targets, rootfs, output, cpus=product_boot.resolve_run_cpus(args.smp, args.run_cpus),
+                      memory=args.memory, timeout=args.timeout, accel=args.accel),
+            Path(args.screenshot),
+        )
+    scope = "TCG diagnostic only, not KVM acceptance" if args.accel == "tcg" else "KVM"
+    print(f"desktop browser comparison ({scope}): Weston/WebKitGTK frames passed on both guests; logs={directory}")
+    return 0
 
 
 def graphics_benchmark_cmd(args: argparse.Namespace) -> int:

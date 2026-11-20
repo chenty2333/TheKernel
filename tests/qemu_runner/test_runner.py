@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,40 @@ from tools.qemu_runner.runner import (
 
 
 class RunnerTests(unittest.TestCase):
+    def test_qmp_can_bind_and_connect_in_a_long_private_workdir(self):
+        with test_tmpdir() as directory:
+            root = Path(directory)
+            kernel = root / "kernel"
+            kernel.write_bytes(b"kernel")
+            workdir = root / ("private-workdir-" * 10)
+            endpoint = workdir / "browser.qmp"
+            config = RunConfig(arch="x86_64", kernel=kernel, rootfs=None,
+                               workdir=workdir, log_path=workdir / "console.log",
+                               direct_kernel=True, qmp=QmpControls(socket=endpoint))
+            socket_fds = []
+
+            def capture(**kwargs):
+                address = kwargs["qmp_socket"]
+                command = kwargs["command"]
+                self.assertIn(f"unix:{address},server=on,wait=off", command)
+                fd = int(address.parent.name)
+                self.assertIn(fd, kwargs["pass_fds"])
+                socket_fds.append(fd)
+                with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as peer:
+                    listener.bind(str(address))
+                    self.assertTrue(endpoint.is_socket())
+                    listener.listen()
+                    peer.connect(str(address))
+                    accepted, _ = listener.accept()
+                    accepted.close()
+                return RunResult(0, kwargs["log_path"])
+
+            with patch("tools.qemu_runner.runner.run_process", side_effect=capture):
+                self.assertEqual(run(config).returncode, 0)
+            self.assertEqual(len(socket_fds), 1)
+            with self.assertRaises(OSError):
+                os.fstat(socket_fds[0])
+
     def test_usb_disk_is_opened_and_wired_to_xhci(self):
         with test_tmpdir() as directory:
             root = Path(directory)
