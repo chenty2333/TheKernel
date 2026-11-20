@@ -32,7 +32,7 @@ use crate::{
         AcceptedSocketSecurityRef, AfAlgSocket, BareAcceptedSocketSecurityRef, FileDescription,
         FileHandle, FileLike, HciSocket, NetlinkSocket, PacketSocket, PendingSocketSecurityRef,
         PinnedSocketDescription, PreparedSocketAddress, Socket, SocketBackendKind, XdpSocket,
-        af_alg, af_xdp, close_file_like, packet_socket::packet_error,
+        af_alg, af_xdp, close_file_like, get_file_description, packet_socket::packet_error,
         permission::VfsSecurityContext, reserve_fd,
     },
     mm::{UserConstPtr, UserMemoryCapability, UserPtr, map_usercopy_error},
@@ -1383,13 +1383,18 @@ pub fn sys_accept4(
 ) -> AxResult<isize> {
     debug!("sys_accept <= fd: {fd}, flags: {flags}");
 
-    // `__sys_accept4` resolves the descriptor first (`net/socket.c:2082-2087`)
-    // and only `__sys_accept4_file` tests `flags & ~(SOCK_CLOEXEC |
-    // SOCK_NONBLOCK)` with EINVAL (`:2061-2062`), so `accept4(-1, …, 0x40)` is
-    // EBADF rather than EINVAL.
+    // Linux fdget rejects missing and O_PATH descriptors before validating
+    // accept4 flags. FD_ADD then reserves the result slot before do_accept
+    // checks the file type or consumes a connection (net/socket.c:1997-2013,
+    // 2062-2068, 2083-2091; include/linux/file.h:195-202).
     let snapshot = SocketSyscallSnapshot::capture();
-    let pinned = PinnedSocketDescription::from_fd(fd)?;
+    let description = get_file_description(fd)?;
+    if description.is_path_only() {
+        return Err(AxError::BadFileDescriptor);
+    }
     let (nonblocking, cloexec) = parse_accept4_flags(flags)?;
+    let fd_slot = reserve_fd(cloexec)?;
+    let pinned = PinnedSocketDescription::from_description(description)?;
     let actor = snapshot.actor();
     let listening_ref = pinned.security_ref()?;
     if matches!(
@@ -1426,7 +1431,7 @@ pub fn sys_accept4(
                 .write_value(addrlen.address().as_usize() as *mut socklen_t, 0)
                 .map_err(map_usercopy_error)?;
         }
-        return publish_new_socket_like(request, cloexec).map(|fd| fd as isize);
+        return fd_slot.publish(request.into_description()).map(|fd| fd as isize);
     }
 
     let listener = pinned.network()?;
@@ -1455,10 +1460,10 @@ pub fn sys_accept4(
     }
 
     let socket = prepare_new_socket_like(socket, nonblocking)?;
-    let fd = publish_new_socket_like(socket, cloexec).map(|fd| fd as isize)?;
+    let fd = fd_slot.publish(socket.into_description())?;
     debug!("sys_accept => fd: {fd}, addr: {remote_addr:?}");
 
-    Ok(fd)
+    Ok(fd as isize)
 }
 
 pub fn sys_shutdown(fd: i32, how: u32) -> AxResult<isize> {

@@ -42,8 +42,8 @@ use crate::{
         WriteBuf, af_alg::AfAlgSendRequest, netlink::SockaddrNl, permission::VfsSecurityContext,
     },
     mm::{
-        IoVec, IoVectorBuf, IoVectorBufIo, UserConstPtr, UserMemoryCapability, UserPtr,
-        map_usercopy_error,
+        IoVec, IoVectorBuf, IoVectorBufIo, MAX_RW_COUNT, UserConstPtr, UserMemoryCapability, UserPtr,
+        check_io_user_range, map_usercopy_error,
     },
     syscall::net::{CMsg, CMsgBuilder, SCM_MAX_FD},
     task::{
@@ -1436,6 +1436,14 @@ fn read_netlink_send_address(
     Ok(address)
 }
 
+/// Linux's import_ubuf clamps the count before access_ok (lib/iov_iter.c).
+/// This check admits a virtual address range, not the pages within it.
+fn socket_user_buffer_len(address: usize, requested: usize) -> AxResult<usize> {
+    let len = requested.min(MAX_RW_COUNT);
+    check_io_user_range(address, len)?;
+    Ok(len)
+}
+
 pub fn sys_sendto(
     capability: UserMemoryCapability,
     fd: i32,
@@ -1445,6 +1453,7 @@ pub fn sys_sendto(
     addr: UserConstPtr<sockaddr>,
     addrlen: socklen_t,
 ) -> AxResult<isize> {
+    let len = socket_user_buffer_len(buf as usize, len)?;
     let snapshot = SocketSyscallSnapshot::capture();
     // Payload access is deliberately deferred to the transport's actual
     // read. Stream transports can then report bytes copied before a later page
@@ -2184,6 +2193,7 @@ pub fn sys_recvfrom(
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> AxResult<isize> {
+    let len = socket_user_buffer_len(buf as usize, len)?;
     let snapshot = SocketSyscallSnapshot::capture();
     let socket = PinnedSocketDescription::from_fd(fd)?;
     // Do not pre-fault destinations. Stream transports return a prefix when a
@@ -2690,6 +2700,25 @@ pub fn sys_recvmmsg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_user_buffer_caps_extent_before_range_admission() {
+        let end = crate::config::TASK_SIZE_MAX;
+        assert_eq!(
+            socket_user_buffer_len(end - MAX_RW_COUNT, usize::MAX),
+            Ok(MAX_RW_COUNT)
+        );
+        assert_eq!(
+            socket_user_buffer_len(end - MAX_RW_COUNT + 1, usize::MAX),
+            Err(AxError::BadAddress)
+        );
+        // Even an unmapped low VA does not fault until a provider copies it.
+        assert_eq!(socket_user_buffer_len(1, 1), Ok(1));
+        assert_eq!(
+            socket_user_buffer_len(usize::MAX, 0),
+            Err(AxError::BadAddress)
+        );
+    }
 
     #[test]
     fn hci_cmsg_timestamp_uses_microsecond_timeval() {

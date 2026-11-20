@@ -292,7 +292,7 @@ impl PinnedSocketDescription {
         Self::pin_with(|| get_file_description(fd))
     }
 
-    /// Stabilizes an already allocated but unpublished socket description.
+    /// Classifies an exact, already retained OFD without another fd lookup.
     pub(crate) fn from_description(description: Arc<FileDescription>) -> AxResult<Self> {
         Self::from_lookup(|| Ok(description))
     }

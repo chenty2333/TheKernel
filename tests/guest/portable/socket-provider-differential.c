@@ -12,13 +12,17 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/netlink.h>
 #include <netinet/in.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <linux/if_ether.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -1091,6 +1095,90 @@ static void netlink_option_table(void) {
     close(fd);
 }
 
+/* Linux's __sys_accept4 does fdget (including O_PATH rejection), then flag
+ * admission, then FD_ADD. Only the reserved-FD path calls do_accept, which
+ * checks the socket type and consumes a queued connection (net/socket.c:
+ * 1997-2068, 2083-2098; include/linux/file.h:195-202). */
+static void native_socket_admission(void) {
+    int plain = open("/dev/null", O_RDONLY);
+    int path = open("/dev/null", O_PATH);
+    check("ACCEPT_ADMISSION_OPEN_FILES", plain >= 0 && path >= 0);
+
+    errno = 0;
+    check("ACCEPT4_FLAGS_BEFORE_SOCKET_TYPE",
+          accept4(plain, NULL, NULL, 0x40) == -1 && errno == EINVAL);
+    errno = 0;
+    check("ACCEPT4_OPATH_BEFORE_FLAGS",
+          accept4(path, NULL, NULL, 0x40) == -1 && errno == EBADF);
+
+    int first_free = dup(plain);
+    check("ACCEPT_ADMISSION_FREE_SLOT", first_free >= 0 && close(first_free) == 0);
+    errno = 0;
+    check("ACCEPT_NOT_SOCKET", accept(plain, NULL, NULL) == -1 && errno == ENOTSOCK);
+    int reused = dup(plain);
+    check("ACCEPT_FAILURE_RELEASES_SLOT", reused == first_free && close(reused) == 0);
+
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    int name_len = snprintf(address.sun_path + 1, sizeof(address.sun_path) - 1,
+                            "tk-accept-admission-%ld", (long)getpid());
+    check("ACCEPT_ADMISSION_LISTENER", listener >= 0 && client >= 0 &&
+          name_len > 0 && (size_t)name_len < sizeof(address.sun_path) - 1);
+    socklen_t addr_len = offsetof(struct sockaddr_un, sun_path) + 1 + (size_t)name_len;
+    check("ACCEPT_ADMISSION_QUEUE",
+          bind(listener, (struct sockaddr *)&address, addr_len) == 0 &&
+          listen(listener, 1) == 0 &&
+          connect(client, (struct sockaddr *)&address, addr_len) == 0);
+
+    struct rlimit restore;
+    check("ACCEPT_ADMISSION_GETLIMIT", getrlimit(RLIMIT_NOFILE, &restore) == 0);
+    struct rlimit no_slots = restore;
+    no_slots.rlim_cur = 0;
+    check("ACCEPT_ADMISSION_SETLIMIT", setrlimit(RLIMIT_NOFILE, &no_slots) == 0);
+    errno = 0;
+    check("ACCEPT_NO_SLOT_BEFORE_SOCKET_TYPE",
+          accept(plain, NULL, NULL) == -1 && errno == EMFILE);
+    errno = 0;
+    check("ACCEPT4_FLAGS_BEFORE_NO_SLOT",
+          accept4(plain, NULL, NULL, 0x40) == -1 && errno == EINVAL);
+    errno = 0;
+    check("ACCEPT4_NO_SLOT_WITH_QUEUED_CLIENT",
+          accept4(listener, NULL, NULL, SOCK_CLOEXEC) == -1 && errno == EMFILE);
+    check("ACCEPT_ADMISSION_RESTORELIMIT", setrlimit(RLIMIT_NOFILE, &restore) == 0);
+
+    int peer = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    check("ACCEPT4_CLIENT_STILL_QUEUED", peer >= 0);
+    int fd_flags = fcntl(peer, F_GETFD);
+    int file_flags = fcntl(peer, F_GETFL);
+    check("ACCEPT4_RESERVED_FD_FLAGS",
+          fd_flags >= 0 && (fd_flags & FD_CLOEXEC) &&
+          file_flags >= 0 && (file_flags & O_NONBLOCK));
+    check("ACCEPT_ADMISSION_CLOSE", close(peer) == 0 && close(client) == 0 &&
+          close(listener) == 0 && close(path) == 0 && close(plain) == 0);
+
+    /* import_ubuf runs before fdget (net/socket.c:2225-2234, 2288-2298)
+     * and admits virtual ranges only (lib/iov_iter.c:1445-1453). */
+    void *outside_userspace = (void *)((uintptr_t)1 << 63);
+    void *low_unmapped = (void *)(uintptr_t)1;
+    errno = 0;
+    check("SENDTO_RANGE_BEFORE_FD",
+          syscall(SYS_sendto, -1, outside_userspace, 1, MSG_DONTWAIT, NULL, 0) == -1 &&
+          errno == EFAULT);
+    errno = 0;
+    check("SENDTO_DOES_NOT_PREFAULT",
+          syscall(SYS_sendto, -1, low_unmapped, 1, MSG_DONTWAIT, NULL, 0) == -1 &&
+          errno == EBADF);
+    errno = 0;
+    check("RECVFROM_RANGE_BEFORE_FD",
+          syscall(SYS_recvfrom, -1, outside_userspace, 1, MSG_DONTWAIT, NULL, NULL) == -1 &&
+          errno == EFAULT);
+    errno = 0;
+    check("RECVFROM_DOES_NOT_PREFAULT",
+          syscall(SYS_recvfrom, -1, low_unmapped, 1, MSG_DONTWAIT, NULL, NULL) == -1 &&
+          errno == EBADF);
+}
+
 /* A provider without accept/listen/shutdown installs the `sock_no_*` stubs,
  * which answer EOPNOTSUPP rather than the ENOTSOCK a non-socket descriptor
  * reports.  `shutdown` reaches that stub before it validates the direction. */
@@ -1172,6 +1260,7 @@ static void null_operations(void) {
     mark("SOCKETPAIR_RESERVES_FDS",
          socketpair(AF_INET, SOCK_STREAM, 0, pair) == -1 && errno == EOPNOTSUPP &&
              pair[0] >= 0 && pair[1] >= 0 && pair[0] != pair[1]);
+    native_socket_admission();
 }
 
 /* Reports whether every byte of `buffer` still holds `filler`.  A provider that
