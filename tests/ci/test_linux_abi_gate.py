@@ -620,10 +620,13 @@ fn dispatch_later_syscall(syscall: LaterSyscall) {
                 gate.UNREVIEWED_ERRNO_ORDER), encoding="utf-8")
             with self.assertRaisesRegex(gate.GateError, "unreviewed errno_order"):
                 gate.contract_cells(path, entries)
-            # The same placeholder is tolerated while its contract is still
-            # baselined, which is why the committed ledger passes.
-            self.assertIn("linux-open", gate.load_ratchet(
-                gate.load_toml(self.contracts(root), "contracts"))["unreviewed_errno_order"])
+            # Exercise historical debt explicitly; no real syscall needs to
+            # remain unreviewed merely to keep this test meaningful.
+            identifier = "linux-probe-baselined-placeholder"
+            gate.record_ratchet({identifier: {"id": identifier,
+                "errno_order": [gate.UNREVIEWED_ERRNO_ORDER]}}, {
+                **{field: set() for field in gate.RATCHET_FIELDS},
+                "uncited_contracts": {identifier}, "unreviewed_errno_order": {identifier}})
 
     def test_the_unreviewed_placeholder_may_not_enter_the_ledger(self) -> None:
         placeholder = gate.UNREVIEWED_ERRNO_ORDER
@@ -648,16 +651,24 @@ fn dispatch_later_syscall(syscall: LaterSyscall) {
 
     def test_an_implemented_cell_on_an_unreviewed_record_is_not_final(self) -> None:
         with test_tmpdir() as temporary:
-            root = Path(temporary); source, entries = self.source(root / "linux")
-            dispatch = root / "dispatch.rs"; self.contract_dispatch(dispatch, entries)
-            gate.schema(self.manifest(), self.contracts(root), source, dispatch, final=True)
-            # `2:open` is `implemented`, binds its differential case and
-            # declares no validation gap.  Only the placeholder ordering of its
-            # contract record keeps it out of final strength, so dropping that
-            # one allowlist entry must fail the check.
-            path = self.contracts(root, ('    "2:open",\n', ""))
+            path = Path(temporary) / "contracts.toml"
+            def write_allowlist(identifiers):
+                path.write_text("[ratchet]\n" + "\n".join(
+                    f"{field} = {identifiers if field == 'final_static_allowlist' else []!r}"
+                    for field in gate.RATCHET_FIELDS), encoding="utf-8")
+            # This synthetic cell isolates the unreviewed-ordering rule from
+            # the evolving status and evidence of the real open syscall.
+            cell = {"number": 2, "name": "open", "status": "implemented",
+                    "tests": ["tests/guest/portable/fs-abi-differential.c:main"],
+                    "validation_gaps": ["explicit-none"],
+                    "errno_order": [gate.UNREVIEWED_ERRNO_ORDER]}
+            write_allowlist(["2:open"])
+            gate.final_static(path, {2: cell}, {2: "open"})
+            write_allowlist([])
             with self.assertRaisesRegex(gate.GateError, "outside the final allowlist"):
-                gate.schema(self.manifest(), path, source, dispatch, final=True)
+                gate.final_static(path, {2: cell}, {2: "open"})
+            cell["errno_order"] = ["errno:flags before pathname acquisition"]
+            gate.final_static(path, {2: cell}, {2: "open"})
 
     def test_the_landlock_records_cite_the_abi10_uapi(self) -> None:
         text = (ROOT / "config/linux-contracts.toml").read_text(encoding="utf-8")
