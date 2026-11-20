@@ -578,36 +578,30 @@ impl<B: FdLifecycle, const N: usize> ManagedFdTable<B, N> {
         Some(removed)
     }
 
-    /// Closes an inclusive range after admitting all cleanup storage.
-    pub fn close_range(&self, first: u32, last: u32) -> Result<ManagedCloseBatch<B>, B::Error> {
-        let mut removed = ManagedCloseBatch::with_capacity(N)?;
-        {
-            let mut entries = self.entries.write();
-            entries
-                .close_range(
-                    FdNumber::new(first),
-                    FdNumber::new(last),
-                    removed.table_entries_mut()?,
-                )
-                .map_err(B::map_error)?;
-            for entry in removed
-                .table_entries
-                .as_ref()
-                .ok_or(B::map_error(FdTableError::StaleToken))?
-                .entries()
-            {
-                if let Some(mark) = B::detach_watch(self.id, B::description_id(entry.description()))
-                {
-                    removed.dnotify.push(mark);
-                }
-            }
+    /// Close a numeric range in ascending order without allocating a table-sized
+    /// batch. As in Linux __range_close(), callbacks may use the table between
+    /// removals: an fd reused below the cursor must not be closed a second time.
+    /// This is deliberately not the atomic close-on-exec detach operation.
+    pub fn close_range(&self, mut first: u32, last: u32) {
+        while first <= last {
+            let (fd, entry, watch) = {
+                let mut entries = self.entries.write();
+                let Some((fd, entry)) = entries.take_next_in_range(
+                    FdNumber::new(first), FdNumber::new(last),
+                ) else {
+                    break;
+                };
+                let watch = B::detach_watch(self.id, B::description_id(entry.description()));
+                (fd.get(), entry, watch)
+            };
+            drop(watch);
+            let (description, _) = entry.into_parts();
+            let closed = B::closed(description);
+            self.finish_close(&closed);
+            drop(closed);
+            let Some(next) = fd.checked_add(1) else { break };
+            first = next;
         }
-        removed.finish_dnotify();
-        removed.finish_table_entries()?;
-        for descriptor in &removed.descriptors {
-            self.finish_close(descriptor);
-        }
-        Ok(removed)
     }
 
     /// Prepares a table-bound, full-capacity close-on-exec transaction.

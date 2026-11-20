@@ -223,6 +223,11 @@ pub struct FdTableSlot {
 }
 
 impl FdTableSlot {
+    /// Access the prospective files table before installing an unshare result.
+    pub(crate) fn files(&self) -> &Arc<crate::file::FdTable> {
+        &self.table
+    }
+
     fn try_snapshot(slot: &SpinNoIrq<Option<Arc<Self>>>) -> Option<Arc<crate::file::FdTable>> {
         slot.lock().as_ref().map(|slot| slot.table.clone())
     }

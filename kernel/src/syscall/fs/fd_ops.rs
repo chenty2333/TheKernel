@@ -2302,24 +2302,31 @@ bitflags! {
 }
 
 pub fn sys_close_range(first: u32, last: u32, flags: u32) -> AxResult<isize> {
+    let flags = CloseRangeFlags::from_bits(flags).ok_or(AxError::InvalidInput)?;
     if last < first {
         return Err(AxError::InvalidInput);
     }
-    let flags = CloseRangeFlags::from_bits(flags).ok_or(AxError::InvalidInput)?;
     debug!("sys_close_range <= fds: [{first}, {last}], flags: {flags:?}");
-    if flags.contains(CloseRangeFlags::UNSHARE) {
-        let curr = current();
-        let thread = curr.as_thread();
-        if let Some(replacement) = thread.try_clone_fd_table_if_shared()? {
-            drop(thread.replace_fd_table(replacement));
-        }
-    }
-
+    let curr = current();
+    let thread = curr.as_thread();
+    let private = if flags.contains(CloseRangeFlags::UNSHARE) {
+        thread.try_clone_fd_table_if_shared()?
+    } else {
+        None
+    };
+    let table = private.as_ref().map_or_else(|| thread.fd_table(), |slot| slot.files().clone());
     let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
     if cloexec {
-        current_fd_table().mark_cloexec_range(first, last);
+        table.mark_cloexec_range(first, last);
     } else {
-        drop(current_fd_table().close_range(first, last)?);
+        table.close_range(first, last);
+    }
+    // No observer should see the new private table before the operation
+    // finishes. This also keeps shared-table peers entirely out of the close.
+    if let Some(private) = private {
+        drop(thread.replace_fd_table(private));
+    }
+    if !cloexec {
         wait_current_close_notifications();
     }
 

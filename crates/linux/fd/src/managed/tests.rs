@@ -298,3 +298,24 @@ fn prepared_commit_linearizes_after_inflight_fork_snapshot() {
         &description
     ));
 }
+
+#[test]
+fn range_close_skips_pending_publications_and_outside_descriptors() {
+    let table = Arc::new(Table::new().unwrap());
+    let a = Description::new(&table, 1);
+    let b = Description::new(&table, 2);
+    let c = Description::new(&table, 3);
+    table.add_at_least(a.clone(), 0, 8, false).unwrap();
+    let pending = table.reserve(1, 8, false).unwrap();
+    table.add_at_least(b.clone(), 2, 8, false).unwrap();
+    table.add_at_least(c.clone(), 7, 8, true).unwrap();
+    table.close_range(1, 6);
+    assert_eq!(b.flushes.load(Ordering::SeqCst), 1);
+    assert_eq!(a.flushes.load(Ordering::SeqCst), 0);
+    assert_eq!(c.flushes.load(Ordering::SeqCst), 0);
+    assert_eq!(pending.publish(b.clone()).unwrap(), 1);
+    table.close_range(1, u32::MAX);
+    assert_eq!(b.flushes.load(Ordering::SeqCst), 2);
+    assert_eq!(c.flushes.load(Ordering::SeqCst), 1);
+    assert_eq!(table.try_fd_numbers().unwrap(), [0]);
+}

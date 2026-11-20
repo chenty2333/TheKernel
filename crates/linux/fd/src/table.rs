@@ -924,17 +924,22 @@ impl<D, const N: usize> FdTable<D, N> {
         Ok(())
     }
 
-    /// Detaches an inclusive numeric range after proving batch capacity.
-    pub fn close_range(
+    /// Remove the first *visible* fd in an inclusive range. Reservations are
+    /// skipped, including a pending publication which is not yet visible.
+    /// The returned entry and any associated resources are owned by the caller.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn take_next_in_range(
         &mut self,
         first: FdNumber,
         last: FdNumber,
-        batch: &mut CloseBatch<D>,
-    ) -> Result<(), FdTableError> {
-        if last < first {
-            return Err(FdTableError::BadDescriptor);
-        }
-        self.detach_matching(batch, |fd, _| fd >= first.index() && fd <= last.index())
+    ) -> Option<(FdNumber, DescriptorEntry<D>)> {
+        let end = last.index().saturating_add(1).min(self.slots.len());
+        let slots = self.slots.get_mut(first.index()..end)?;
+        let offset = slots.iter().position(|slot| slot.visible_entry().is_some())?;
+        let entry = core::mem::replace(&mut slots[offset], Slot::Vacant)
+            .into_visible_entry()
+            .ok()?;
+        Some((FdNumber::new(first.get() + offset as u32), entry))
     }
 
     /// Transactionally detaches every close-on-exec descriptor.
