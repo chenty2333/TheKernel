@@ -46,7 +46,7 @@ static struct wl_pointer pointer;
 static uint32_t pixels[BUFFER_COUNT][WIDTH * HEIGHT];
 static struct app client;
 static int attached, mapped, reader_prepared, focus_sent, focus_mode;
-static int motion_sent, motion_mode, sync_sent, sync_done, lose_focus;
+static int motion_sent, motion_mode, sync_sent, sync_done, lose_focus, stall_sync;
 static const struct wl_callback_listener *sync_listener;
 
 static uint64_t monotonic_ns(void) { return UINT64_C(1000000000); }
@@ -94,6 +94,7 @@ static void wl_display_cancel_read(struct wl_display *d)
 { assert(d == &display && reader_prepared); reader_prepared = 0; }
 static int wl_display_flush(struct wl_display *d) { assert(d == &display); return 0; }
 static int wl_display_get_fd(struct wl_display *d) { assert(d == &display); return 7; }
+static int wl_display_get_error(struct wl_display *d) { assert(d == &display); return 0; }
 static void keyboard_enter(void *, struct wl_keyboard *, uint32_t, struct wl_surface *, struct wl_array *);
 static void keyboard_leave(void *, struct wl_keyboard *, uint32_t, struct wl_surface *);
 static void pointer_enter(void *, struct wl_pointer *, uint32_t, struct wl_surface *, wl_fixed_t, wl_fixed_t);
@@ -136,7 +137,7 @@ static int peer_poll(struct pollfd *fd, nfds_t count, int timeout)
     assert(reader_prepared && count == 1 && fd->fd == 7 && timeout > 0 && fd->events == POLLIN);
     if (!mapped || (!focus_sent && !focus_mode) ||
         (focus_sent && !(client.pointer_prime_sent && !motion_sent && motion_mode) &&
-                       !(sync_sent && !sync_done)))
+                       !(sync_sent && !sync_done && !stall_sync)))
         return 0;
     fd->revents = POLLIN;
     return 1;
@@ -155,6 +156,7 @@ int main(int argc, char **argv)
     motion_mode = strcmp(argv[1], "prime-no-motion") == 0 ? 0
         : strcmp(argv[1], "prime-wrong-surface") == 0 ? 2 : 1;
     lose_focus = strcmp(argv[1], "prime-lost-focus") == 0;
+    stall_sync = strcmp(argv[1], "prime-sync-stalled") == 0;
     client = (struct app){ .display = &display, .surface = &surface,
                            .benchmark = 1, .pointer_priming = prime, .benchmark_accent = 0xffff0000 };
     for (unsigned int i = 0; i < BUFFER_COUNT; ++i) {

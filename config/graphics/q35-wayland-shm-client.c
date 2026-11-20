@@ -134,14 +134,16 @@ static void pointer_prime_done(void *data, struct wl_callback *callback, uint32_
 }
 static const struct wl_callback_listener pointer_prime_listener = { .done = pointer_prime_done };
 
-static int wait_for_benchmark_focus(struct app *a) {
+/* NULL means both focus and any required prime sync are ready. On failure,
+ * identify the blocked operation without logging inside the wait loop. */
+static const char *wait_for_benchmark_focus(struct app *a, struct pollfd *fd) {
     const uint64_t deadline = monotonic_ns() + UINT64_C(5000000000);
     for (;;) {
         if (wl_display_dispatch_pending(a->display) < 0)
-            return -1;
+            return "dispatch_pending";
         if (a->keyboard && a->keyboard_focused) {
             if (!a->pointer_priming && a->pointer)
-                return 0;
+                return NULL;
             if (a->pointer_priming && !a->pointer_prime_sent) {
                 // Weston 15 advertises a pointer only after a real pointer
                 // event. Authorize the runner's untimed motion after map and
@@ -152,14 +154,15 @@ static int wait_for_benchmark_focus(struct app *a) {
             }
             if (a->pointer_priming && a->pointer && a->pointer_focused && a->pointer_prime_seen) {
                 if (a->pointer_prime_flushed)
-                    return 0;
+                    return NULL;
                 // Drain the motion/enter and its queued effects with the same
                 // bounded dispatch loop before accepting measured events.
                 if (!a->pointer_prime_sync) {
                     a->pointer_prime_sync = wl_display_sync(a->display);
-                    if (!a->pointer_prime_sync ||
-                        wl_callback_add_listener(a->pointer_prime_sync, &pointer_prime_listener, a) < 0)
-                        return -1;
+                    if (!a->pointer_prime_sync)
+                        return "sync_create";
+                    if (wl_callback_add_listener(a->pointer_prime_sync, &pointer_prime_listener, a) < 0)
+                        return "sync_listener";
                 }
             }
         }
@@ -167,35 +170,42 @@ static int wait_for_benchmark_focus(struct app *a) {
         uint64_t now = monotonic_ns();
         if (now >= deadline) {
             errno = ETIMEDOUT;
-            return -1;
+            return "deadline";
         }
         if (wl_display_prepare_read(a->display) != 0)
             continue;
 
         int flushed = wl_display_flush(a->display);
         if (flushed < 0 && errno != EAGAIN) {
+            int flush_error = errno;
             wl_display_cancel_read(a->display);
-            return -1;
+            errno = flush_error;
+            return "flush";
         }
-        struct pollfd fd = {
+        *fd = (struct pollfd){
             .fd = wl_display_get_fd(a->display),
             .events = POLLIN | (flushed < 0 ? POLLOUT : 0),
         };
         int remaining_ms = (int)((deadline - now + 999999) / 1000000);
-        int ready = poll(&fd, 1, remaining_ms);
+        int ready = poll(fd, 1, remaining_ms);
         int poll_error = errno;
-        if (ready > 0 && (fd.revents & POLLIN) && !(fd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        if (ready > 0 && (fd->revents & POLLIN) && !(fd->revents & (POLLERR | POLLHUP | POLLNVAL))) {
             if (wl_display_read_events(a->display) < 0)
-                return -1;
+                return "read_events";
         } else {
             wl_display_cancel_read(a->display);
             if (ready == 0) {
                 errno = ETIMEDOUT;
-                return -1;
+                return "poll_timeout";
             }
-            if ((ready < 0 && poll_error != EINTR) ||
-                (ready > 0 && (fd.revents & (POLLERR | POLLHUP | POLLNVAL))))
-                return -1;
+            if (ready < 0 && poll_error != EINTR) {
+                errno = poll_error;
+                return "poll";
+            }
+            if (ready > 0 && (fd->revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                errno = 0;
+                return "poll_revents";
+            }
         }
     }
 }
@@ -206,9 +216,19 @@ static int start_benchmark(struct app *a) {
     // attached. Do not count the mapping submission as a measured callback.
     a->keyboard_focused = 0;
     submit_frame(a, a->benchmark_accent, NULL, 0);
-    if (a->failed || wait_for_benchmark_focus(a) < 0) {
-        fprintf(stderr, "THEKERNEL_Q35_WAYLAND_READY state=INFO pointer=%d keyboard=%d focused=%d\n",
-                a->pointer != NULL, a->keyboard != NULL, a->keyboard_focused);
+    struct pollfd fd = {0};
+    const char *failed_at = a->failed ? "map_submit" : wait_for_benchmark_focus(a, &fd);
+    if (failed_at) {
+        const int wait_error = a->failed ? 0 : errno;
+        fprintf(stderr, "THEKERNEL_Q35_WAYLAND_READY state=INFO wait=%s errno=%d display_error=%d "
+                "last_poll_events=%#x last_poll_revents=%#x "
+                "pointer_bound=%d keyboard_bound=%d keyboard_focused=%d "
+                "pointer_focused=%d prime_sent=%d prime_seen=%d sync_pending=%d sync_done=%d\n",
+                failed_at, wait_error, wl_display_get_error(a->display),
+                (unsigned int)fd.events, (unsigned int)fd.revents,
+                a->pointer != NULL, a->keyboard != NULL, a->keyboard_focused,
+                a->pointer_focused, a->pointer_prime_sent, a->pointer_prime_seen,
+                a->pointer_prime_sync != NULL, a->pointer_prime_flushed);
         fail("input_focus_after_map");
         return -1;
     }

@@ -63,10 +63,19 @@ class GraphicsBenchmarkProtocolTests(unittest.TestCase):
                 "map commit", "focus event", BENCHMARK_POINTER_PRIME_MARKER,
                 "pointer event", "pointer sync done", BENCHMARK_READY_MARKER, "timed callback",
             ])
-            for peer in ("prime-no-motion", "prime-wrong-surface", "prime-lost-focus", "prime-no-focus"):
+            startup_failures = {
+                "prime-no-motion": "pointer_bound=0",
+                "prime-wrong-surface": "pointer_focused=0 prime_sent=1 prime_seen=0 sync_pending=0 sync_done=0",
+                "prime-sync-stalled": "pointer_focused=1 prime_sent=1 prime_seen=1 sync_pending=1 sync_done=0",
+                "prime-lost-focus": "pointer_focused=0 prime_sent=1 prime_seen=1 sync_pending=0 sync_done=1",
+                "prime-no-focus": "keyboard_focused=0",
+            }
+            for peer, diagnostic in startup_failures.items():
                 with self.subTest(peer=peer):
                     result = run(peer)
                     self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("wait=poll_timeout", result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
                     self.assertNotIn(BENCHMARK_READY_MARKER, result.stdout)
                     self.assertNotIn("timed callback", result.stdout)
                     self.assertEqual(BENCHMARK_POINTER_PRIME_MARKER in result.stdout,
