@@ -1719,7 +1719,7 @@ impl Thread {
     /// x86 protection key.  PKRU is per-thread (unlike the mm allocation
     /// bitmap), so this deliberately does not change sibling threads.
     pub(crate) fn set_pkey_access_rights(&self, key: u8, rights: u32) -> AxResult<()> {
-        if key == 0 || key >= 16 || rights & !0x3 != 0 {
+        if key >= 16 || rights & !0x3 != 0 {
             return Err(AxError::InvalidInput);
         }
         let shift = u32::from(key) * 2;

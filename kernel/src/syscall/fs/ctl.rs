@@ -2638,10 +2638,11 @@ pub fn sys_sync() -> AxResult<isize> {
 }
 
 pub fn sys_syncfs(fd: i32) -> AxResult<isize> {
-    // Retain this exact OFD: close/reuse must not redirect its errseq cursor
-    // or filesystem anchor.  Do not apply I/O access checks: Linux permits
-    // O_PATH and read-only descriptors for syncfs.
-    get_file_description(fd)?.sync_filesystem()?;
+    // syncfs uses fdget, not fdget_raw: O_PATH is not an acquired fd.
+    // A read-only description is sufficient for the superblock operation.
+    let description = get_file_description(fd)?;
+    description.check_io_access()?;
+    description.sync_filesystem()?;
     Ok(0)
 }
 

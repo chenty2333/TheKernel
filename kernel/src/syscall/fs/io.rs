@@ -4188,6 +4188,9 @@ pub fn sys_truncate(
     path: *const c_char,
     length: __kernel_off_t,
 ) -> AxResult<isize> {
+    if length < 0 {
+        return Err(AxError::InvalidInput);
+    }
     let path = FsPathBuf::from_vec(
         memory
             .load_until_nul(path.cast::<u8>())
@@ -4196,9 +4199,6 @@ pub fn sys_truncate(
     debug!("sys_truncate <= {path:?} {length}");
     if path.as_bytes().is_empty() {
         return Err(AxError::NotFound);
-    }
-    if length < 0 {
-        return Err(AxError::InvalidInput);
     }
     let curr = axtask::current();
     let security = VfsSecurityContext::new(curr.as_thread().current_cred());
@@ -4702,6 +4702,7 @@ pub fn sys_fsync(fd: c_int) -> AxResult<isize> {
     // Keep the Arc returned by this single lookup through completion: a close
     // followed by fd-number reuse must not redirect fsync to another OFD.
     let description = crate::file::get_file_description(fd)?;
+    description.check_io_access()?;
     description.sync(false)?;
     Ok(0)
 }
@@ -4709,6 +4710,7 @@ pub fn sys_fsync(fd: c_int) -> AxResult<isize> {
 pub fn sys_fdatasync(fd: c_int) -> AxResult<isize> {
     debug!("sys_fdatasync <= {fd}");
     let description = crate::file::get_file_description(fd)?;
+    description.check_io_access()?;
     description.sync(true)?;
     Ok(0)
 }

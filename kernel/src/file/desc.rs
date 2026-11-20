@@ -1676,9 +1676,9 @@ impl FileDescription {
         self.take_unseen_sync_error().map_or(Ok(()), Err)
     }
 
-    /// Linux syncfs is superblock-scoped, not an f_op sync callback: any
-    /// retained fd with a filesystem anchor (including O_PATH and read-only
-    /// opens) can drive it.  Always advance the superblock errseq even when
+    /// Superblock operation after descriptor admission. The syscall rejects
+    /// O_PATH before reaching here; read-only opens need no write permission.
+    /// Always advance the superblock errseq even when
     /// the synchronous flush itself fails; that primary flush errno wins.
     pub(crate) fn sync_filesystem(&self) -> AxResult<()> {
         let Some(filesystem) = self.inner.syncfs_filesystem() else {

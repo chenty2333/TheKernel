@@ -1171,8 +1171,8 @@ pub trait FileLike: Pollable + DowncastSync {
     }
 
     /// A filesystem anchor is intentionally independent of ordinary I/O
-    /// permission.  syncfs accepts an O_PATH fd when its object belongs to a
-    /// mounted filesystem, while anonymous and special descriptors have none.
+    /// permission. Even an O_PATH object may carry a mounted filesystem
+    /// anchor; this does not bypass the syncfs syscall's fdget admission.
     ///
     /// `None` does not make syncfs fail: such objects have no dirty data and
     /// no backing store, which is exactly the pseudo-superblock (pipefs,
