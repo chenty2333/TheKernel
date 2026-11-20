@@ -2859,6 +2859,21 @@ pub fn try_user_nofault_transaction<R>(
     operation(&transaction)
 }
 
+/// IRQ-gate counterpart: verify the captured current-mm binding without
+/// waiting on a sibling's image publication or a page-table writer.
+#[cfg(feature = "rseq-slice-extension")]
+pub(crate) fn try_current_irq_user_nofault_transaction<R>(
+    aspace_handle: &Arc<Mutex<AddrSpace>>,
+    operation: impl FnOnce(&UserNofaultTransaction<'_>) -> Result<R, UserNofaultError>,
+) -> Result<R, UserNofaultError> {
+    match axtask::current().as_thread().proc_data.try_image_matches(aspace_handle) {
+        Some(true) => {}
+        Some(false) | None => return Err(UserNofaultError::Retry),
+    }
+    let aspace = aspace_handle.try_lock().ok_or(UserNofaultError::Retry)?;
+    operation(&UserNofaultTransaction { aspace: &aspace, allow_secret: true })
+}
+
 /// Populates one bounded user span in task context for a nofault retry.
 ///
 /// Unlike the nofault transaction, this helper may block, allocate page-table

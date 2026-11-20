@@ -122,12 +122,13 @@ fn initialize_rseq_area<M: UserMemory + ?Sized>(
     memory: &mut UserMemoryContext<'_, M>,
     area_address: usize,
     area_length: u32,
+    slice_flags: Option<u32>,
 ) -> Result<(), UserCopyError> {
     if field_present(area_length, RSEQ_CS_OFFSET, core::mem::size_of::<u64>()) {
         write_u64(memory, area_address, RSEQ_CS_OFFSET, 0)?;
     }
     if field_present(area_length, FLAGS_OFFSET, core::mem::size_of::<u32>()) {
-        write_u32(memory, area_address, FLAGS_OFFSET, 0)?;
+        write_u32(memory, area_address, FLAGS_OFFSET, slice_flags.unwrap_or(0))?;
     }
     if field_present(
         area_length,
@@ -155,6 +156,9 @@ fn initialize_rseq_area<M: UserMemory + ?Sized>(
     if field_present(area_length, MM_CID_OFFSET, core::mem::size_of::<u32>()) {
         write_u32(memory, area_address, MM_CID_OFFSET, 0)?;
     }
+    if slice_flags.is_some() {
+        write_u32(memory, area_address, tk_linux_rseq::RSEQ_SLICE_CONTROL_OFFSET, 0)?;
+    }
     Ok(())
 }
 
@@ -178,6 +182,7 @@ fn register(
     thr: &Thread,
     aspace: &Arc<Mutex<AddrSpace>>,
     request: RseqRegistrationRequest,
+    slice_flags: Option<u32>,
 ) -> AxResult<isize> {
     let plan = thr
         .with_rseq_state(|state| state.prepare_register(request))
@@ -195,11 +200,17 @@ fn register(
                 &mut memory,
                 request.area_address() as usize,
                 request.area_length(),
+                slice_flags,
             ) {
                 Ok(()) => {
                     // Do not expose the registration to scheduler/return
                     // paths until every initial user write has succeeded.
-                    thr.with_rseq_state(|state| state.commit_register(plan));
+                    thr.with_rseq_state(|state| {
+                        state.commit_register(plan);
+                        state.slice_mut().set_enabled(
+                            slice_flags.unwrap_or(0) & tk_linux_rseq::RSEQ_SLICE_EXT_ENABLED != 0,
+                        );
+                    });
                     Ok(0)
                 }
                 Err(error) => {
@@ -254,9 +265,34 @@ pub fn sys_rseq(
     let curr = current();
     let thr = curr.as_thread();
     match operation {
-        RseqRegistrationOperation::Register => register(thr, &aspace, request),
+        RseqRegistrationOperation::Register => {
+            let slice_flags = registration_slice_flags(area_length, flags);
+            register(thr, &aspace, request, slice_flags)
+        }
         RseqRegistrationOperation::Unregister => unregister(thr, aspace, request),
     }
+}
+
+fn registration_slice_flags(_length: u32, _flags: u32) -> Option<u32> {
+    #[cfg(feature = "rseq-slice-extension")]
+    if _length as usize > tk_linux_rseq::RSEQ_AREA_SIZE {
+        let mut published = 0;
+        if crate::task::rseq_slice_enabled() {
+            published = tk_linux_rseq::RSEQ_SLICE_EXT_AVAILABLE;
+            if _flags & tk_linux_rseq::RSEQ_FLAG_SLICE_EXT_DEFAULT_ON != 0 {
+                published |= tk_linux_rseq::RSEQ_SLICE_EXT_ENABLED;
+            }
+        }
+        return Some(published);
+    }
+    None
+}
+
+/// Native 7.2 rseq slice yield. The entry path has already relinquished
+/// a live extension and restored the scheduler's preemption request.
+#[cfg(feature = "rseq-slice-extension")]
+pub fn sys_rseq_slice_yield() -> AxResult<isize> {
+    Ok(current().as_thread().take_rseq_slice_yielded())
 }
 
 #[cfg(test)]
@@ -330,7 +366,7 @@ mod tests {
             fail_at: None,
         };
         let mut memory = UserMemoryContext::new(&mut provider);
-        initialize_rseq_area(&mut memory, 0, RSEQ_AREA_SIZE as u32).unwrap();
+        initialize_rseq_area(&mut memory, 0, RSEQ_AREA_SIZE as u32, None).unwrap();
         assert_eq!(
             &provider.bytes[0..4],
             &RSEQ_CPU_ID_UNINITIALIZED.to_ne_bytes()
@@ -347,13 +383,28 @@ mod tests {
     }
 
     #[test]
+    fn modern_registration_publishes_slice_flags_and_initializes_control_only() {
+        let mut provider = TestMemory {
+            bytes: vec![0xaa; tk_linux_rseq::RSEQ_ABI_SIZE],
+            fail_at: None,
+        };
+        let flags = tk_linux_rseq::RSEQ_SLICE_EXT_AVAILABLE | tk_linux_rseq::RSEQ_SLICE_EXT_ENABLED;
+        let mut memory = UserMemoryContext::new(&mut provider);
+        initialize_rseq_area(&mut memory, 0, tk_linux_rseq::RSEQ_ABI_SIZE as u32, Some(flags))
+            .unwrap();
+        assert_eq!(&provider.bytes[16..20], &flags.to_ne_bytes());
+        assert_eq!(&provider.bytes[28..32], &[0; 4]);
+        assert_eq!(provider.bytes[32], 0xaa);
+    }
+
+    #[test]
     fn registration_initialization_respects_field_length() {
         let mut provider = TestMemory {
             bytes: vec![0xaa; RSEQ_AREA_SIZE],
             fail_at: None,
         };
         let mut memory = UserMemoryContext::new(&mut provider);
-        initialize_rseq_area(&mut memory, 0, NODE_ID_OFFSET as u32 + 4).unwrap();
+        initialize_rseq_area(&mut memory, 0, NODE_ID_OFFSET as u32 + 4, None).unwrap();
         assert_eq!(&provider.bytes[8..16], &0u64.to_ne_bytes());
         assert_eq!(
             &provider.bytes[0..4],
@@ -376,7 +427,7 @@ mod tests {
         let mut provider = AddressSpaceUserMemory::new(aspace);
         let mut memory = UserMemoryContext::new(&mut provider);
         assert_eq!(
-            initialize_rseq_area(&mut memory, 0x4000, RSEQ_AREA_SIZE as u32),
+            initialize_rseq_area(&mut memory, 0x4000, RSEQ_AREA_SIZE as u32, None),
             Err(UserCopyError::AccessDenied)
         );
     }
@@ -389,7 +440,7 @@ mod tests {
         };
         let mut memory = UserMemoryContext::new(&mut provider);
         assert_eq!(
-            initialize_rseq_area(&mut memory, 0, RSEQ_AREA_SIZE as u32),
+            initialize_rseq_area(&mut memory, 0, RSEQ_AREA_SIZE as u32, None),
             Err(UserCopyError::BadAddress)
         );
         assert_eq!(&provider.bytes, &[0xaa; RSEQ_AREA_SIZE]);
@@ -405,7 +456,7 @@ mod tests {
             fail_at: Some(RSEQ_CS_OFFSET),
         };
         let mut memory = UserMemoryContext::new(&mut provider);
-        assert!(initialize_rseq_area(&mut memory, 0, request.area_length()).is_err());
+        assert!(initialize_rseq_area(&mut memory, 0, request.area_length(), None).is_err());
         state.cancel_register(plan);
         assert!(!state.is_registered());
         assert!(!state.has_pending_operation());

@@ -1142,6 +1142,11 @@ pub(crate) fn image_matches(&self, aspace: &Arc<Mutex<AddrSpace>>) -> bool {
         Arc::ptr_eq(&self.image_binding.read().aspace, aspace)
     }
 
+    #[cfg(feature = "rseq-slice-extension")]
+    pub(crate) fn try_image_matches(&self, aspace: &Arc<Mutex<AddrSpace>>) -> Option<bool> {
+        Some(Arc::ptr_eq(&self.image_binding.try_read()?.aspace, aspace))
+    }
+
     /// Pins the current image only when the same coherent access snapshot is
     /// user-dumpable. The returned Arc remains bound to that image across any
     /// later exec publication.

@@ -23,6 +23,7 @@ mod error;
 mod layout;
 mod registration;
 mod restart;
+mod slice;
 mod thread;
 
 pub use abi::{
@@ -46,6 +47,10 @@ pub use registration::{
     UnregisterPlan, ValidatedRegistrationRequest,
 };
 pub use restart::{RestartDecision, decide_restart, restart_gate};
+pub use slice::{
+    RSEQ_SLICE_CONTROL_OFFSET, RSEQ_SLICE_EXT_AVAILABLE, RSEQ_SLICE_EXT_ENABLED,
+    RSEQ_SLICE_EXTENSION_NS, RSEQ_SLICE_YIELD_SYSCALL, RseqSliceControl, RseqSliceState,
+};
 pub use thread::{
     ExecPlan, ForkMode, ForkPlan, ResumePlan, RseqEventMask, RseqRevision, ThreadRegisterPlan,
     ThreadRseq, ThreadUnregisterPlan,

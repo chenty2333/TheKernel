@@ -61,6 +61,7 @@ irq-exit = [
     "axtask/irq-exit",
 ]
 multitask = ["axtask/multitask"]
+preempt-deadline = ["irq-exit", "axtask/preempt"]
 net-ng = [
     "axdriver",
     "dep:axnet-ng",

@@ -18,6 +18,8 @@ pub(crate) mod registers;
 mod resources;
 mod restart;
 mod rseq;
+#[cfg(feature = "rseq-slice-extension")]
+pub(crate) use rseq::rseq_slice_enabled;
 mod scheduler_observer;
 pub(crate) mod scheduling;
 mod seccomp;

@@ -304,6 +304,34 @@ static NEXT_PERIODIC_DEADLINE: u64 = 0;
 #[percpu::def_percpu]
 static EARLY_DEADLINE: u64 = u64::MAX;
 
+/// The CPU-local hard preemption deadline shares the existing hardware
+/// one-shot with periodic ticks and the ordinary alarm deadline. Keeping
+/// separate ownership prevents one alarm rearm from extending a preemption.
+#[cfg(feature = "preempt-deadline")]
+#[derive(Clone, Copy)]
+struct PreemptDeadline {
+    at: u64,
+    owner: u64,
+}
+
+#[cfg(feature = "preempt-deadline")]
+impl PreemptDeadline {
+    const EMPTY: Self = Self { at: u64::MAX, owner: 0 };
+
+    fn consume_due(&mut self, now: u64, task: u64) -> bool {
+        if self.owner == 0 || now < self.at {
+            return false;
+        }
+        let matches = self.owner == task;
+        *self = Self::EMPTY;
+        matches
+    }
+}
+
+#[cfg(feature = "preempt-deadline")]
+#[percpu::def_percpu]
+static PREEMPT_DEADLINE: PreemptDeadline = PreemptDeadline::EMPTY;
+
 /// The timer context observer records the origin CPL before the generic IRQ
 /// path constructs its no-preempt guard. `0` means ring 0 and `1` ring 3;
 /// the ordinary timer callback consumes this CPU-local value for that same
@@ -366,7 +394,39 @@ fn rearm_timer(now_ns: u64) {
     let periodic = periodic_deadline(now_ns);
     // Safety: callers either run in the timer IRQ path or hold the IRQ-save guard.
     let early = unsafe { EARLY_DEADLINE.read_current_raw() };
-    axhal::time::set_oneshot_timer(core::cmp::min(periodic, early));
+    let deadline = core::cmp::min(periodic, early);
+    #[cfg(feature = "preempt-deadline")]
+    let deadline = deadline.min(unsafe { PREEMPT_DEADLINE.current_ref_raw() }.at);
+    axhal::time::set_oneshot_timer(deadline);
+}
+
+/// Requests a reschedule of the currently running task at an absolute,
+/// CPU-local monotonic deadline. The owner must cancel on switch-out and
+/// check expiry before returning to userspace.
+#[cfg(feature = "preempt-deadline")]
+pub fn arm_current_preempt_deadline(at: u64) {
+    let _guard = kernel_guard::IrqSave::new();
+    let owner = axtask::current().id().as_u64();
+    // SAFETY: IRQs are masked; this CPU exclusively owns its timer slot.
+    unsafe { *PREEMPT_DEADLINE.current_ref_mut_raw() = PreemptDeadline { at, owner } };
+    rearm_timer(axhal::time::monotonic_time_nanos());
+}
+
+/// Cancels the caller's CPU-local deadline, without perturbing a different
+/// task's deadline. A stale hardware firing simply re-evaluates the ordinary
+/// deadlines; cancellation never needs to reprogram hardware under a runqueue
+/// lock.
+#[cfg(feature = "preempt-deadline")]
+pub fn cancel_current_preempt_deadline() {
+    let _guard = kernel_guard::IrqSave::new();
+    let owner = axtask::current().id().as_u64();
+    // SAFETY: IRQs are masked and only this CPU accesses its timer slot.
+    unsafe {
+        let deadline = PREEMPT_DEADLINE.current_ref_mut_raw();
+        if deadline.owner == owner {
+            *deadline = PreemptDeadline::EMPTY;
+        }
+    }
 }
 
 #[cfg(all(feature = "irq", feature = "multitask"))]
@@ -885,6 +945,18 @@ fn timer_irq_handler() {
     let periodic_due = advance_periodic_deadline(now_ns);
     let early_due = consume_early_deadline(now_ns);
 
+    #[cfg(feature = "preempt-deadline")]
+    {
+        // SAFETY: the timer callback is non-nested with IRQs masked. Consume
+        // the slot before requesting preemption to prevent a second firing.
+        let deadline = unsafe { PREEMPT_DEADLINE.current_ref_mut_raw() };
+        if deadline.owner != 0
+            && deadline.consume_due(now_ns, axtask::current().id().as_u64())
+        {
+            axtask::request_resched_current();
+        }
+    }
+
     #[cfg(not(feature = "multitask"))]
     let _ = (periodic_due, early_due);
 
@@ -898,6 +970,21 @@ fn timer_irq_handler() {
     }
 
     rearm_timer(axhal::time::monotonic_time_nanos());
+}
+
+#[cfg(all(test, feature = "preempt-deadline"))]
+mod hard_preempt_deadline_tests {
+    #[test]
+    fn deadline_is_absolute_owner_specific_and_single_shot() {
+        let mut timer = super::PreemptDeadline { at: 5_000, owner: 7 };
+        assert!(!timer.consume_due(4_999, 7));
+        assert!(timer.consume_due(5_000, 7));
+        assert!(!timer.consume_due(8_000, 7));
+
+        let mut timer = super::PreemptDeadline { at: 5_000, owner: 7 };
+        assert!(!timer.consume_due(5_000, 8));
+        assert!(!timer.consume_due(5_000, 7));
+    }
 }
 
 #[cfg(all(feature = "tls", not(feature = "multitask")))]

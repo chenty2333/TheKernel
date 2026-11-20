@@ -398,6 +398,10 @@ pub struct Thread {
     /// an address space. Scheduler, signal, and final-return callers publish
     /// observations through this state without resolving an implicit task.
     pub(in crate::task) rseq: SpinNoIrq<ThreadRseq>,
+    #[cfg(feature = "rseq-slice-extension")]
+    pub(in crate::task) rseq_slice_work: AtomicBool,
+    #[cfg(feature = "rseq-slice-extension")]
+    pub(in crate::task) rseq_slice_fault: AtomicBool,
 
     /// Per-task operation credential used while an OFD read/write is active.
     /// This is not process Scope state: sibling threads may block or perform
@@ -1108,6 +1112,10 @@ impl Thread {
             landlock: SpinNoIrq::new(landlock),
             personality: AtomicU32::new(personality),
             rseq: SpinNoIrq::new(ThreadRseq::new()),
+            #[cfg(feature = "rseq-slice-extension")]
+            rseq_slice_work: AtomicBool::new(false),
+            #[cfg(feature = "rseq-slice-extension")]
+            rseq_slice_fault: AtomicBool::new(false),
             file_operation_credential: SpinNoIrq::new(None),
             file_write_credentials: SpinNoIrq::new(None),
             set_child_tid: AtomicUsize::new(0),
@@ -2314,6 +2322,8 @@ impl TaskExt for Box<Thread> {
 
     fn on_leave(&self, task: &TaskInner, reason: SwitchReason) {
         let _ = task;
+        #[cfg(feature = "rseq-slice-extension")]
+        self.revoke_rseq_slice();
         // Every scheduler leave is a preemption observation.  The final
         // return gate decides whether the saved IP was in an active critical
         // section and performs any abort before user entry.

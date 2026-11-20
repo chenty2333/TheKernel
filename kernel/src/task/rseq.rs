@@ -20,6 +20,11 @@ use crate::mm::{
     UserNofaultError, fault_user_range_task, read_user_nofault_task, try_user_nofault_transaction,
 };
 
+#[cfg(feature = "rseq-slice-extension")]
+mod slice;
+#[cfg(feature = "rseq-slice-extension")]
+pub(crate) use slice::rseq_slice_enabled;
+
 /// Linux 7.2.3 feature extent, independent of optional slice capabilities.
 /// Legacy length-32 registrations keep their original alignment.
 pub(crate) const AT_RSEQ_FEATURE_SIZE: usize = tk_linux_rseq::RSEQ_ABI_SIZE;
@@ -179,9 +184,23 @@ impl Thread {
         uctx: &mut UserContext,
         aspace: &Arc<Mutex<crate::mm::AddrSpace>>,
     ) -> UserReturnHookAction {
+        #[cfg(feature = "rseq-slice-extension")]
+        if self.rseq_slice_fault.swap(false, core::sync::atomic::Ordering::Relaxed) {
+            return UserReturnHookAction::Fault;
+        }
         let Some(registration) = self.with_rseq_state(|state| state.registration()) else {
             return UserReturnHookAction::EnterUser;
         };
+
+        // A successful V2 IRQ grant cannot have pending restart events or a
+        // pending control clear. The identity that just ran stays current;
+        // Linux's optimized V2 path does not rewrite its unchanged CPU IDs.
+        #[cfg(feature = "rseq-slice-extension")]
+        if self.rseq_slice_work.load(core::sync::atomic::Ordering::Relaxed)
+            && self.with_rseq_state(|state| state.pending_events().is_empty())
+        {
+            return UserReturnHookAction::EnterUser;
+        }
 
         let area_address = match usize::try_from(registration.area_address()) {
             Ok(address) => address,
@@ -202,6 +221,16 @@ impl Thread {
             // published outside a critical window.
             let has_pending_event =
                 self.with_rseq_state(|state| !state.pending_events().is_empty());
+            #[cfg(feature = "rseq-slice-extension")]
+            let slice_clear_address =
+                (registration.area_length() as usize > tk_linux_rseq::RSEQ_AREA_SIZE
+                    && rseq_slice_enabled()
+                    && self.with_rseq_state(|state| {
+                        state.slice().clear_pending()
+                            || state.pending_events().contains(RseqEventMask::PREEMPT)
+                            || state.pending_events().contains(RseqEventMask::MIGRATE)
+                    }))
+                .then_some(area_address + tk_linux_rseq::RSEQ_SLICE_CONTROL_OFFSET);
             let (descriptor, abort_signature) = if !has_pending_event || area.rseq_cs == 0 {
                 (None, 0)
             } else {
@@ -307,6 +336,10 @@ impl Thread {
             transaction.preflight_write(cpu_id_address, &cpu_bytes)?;
             transaction.preflight_write(node_id_address, &node_bytes)?;
             transaction.preflight_write(mm_cid_address, &mm_cid_bytes)?;
+            #[cfg(feature = "rseq-slice-extension")]
+            if let Some(address) = slice_clear_address {
+                transaction.preflight_write(address, &[0; 4])?;
+            }
 
             if let Some(clear_address) = clear_address {
                 transaction.write(clear_address, &clear)?;
@@ -320,6 +353,11 @@ impl Thread {
             transaction.write(cpu_id_address, &cpu_bytes)?;
             transaction.write(node_id_address, &node_bytes)?;
             transaction.write(mm_cid_address, &mm_cid_bytes)?;
+            #[cfg(feature = "rseq-slice-extension")]
+            if let Some(address) = slice_clear_address {
+                transaction.write(address, &[0; 4])?;
+                self.with_rseq_state(|state| state.slice_mut().user_cleared());
+            }
 
             resume.commit();
             Ok(UserReturnHookAction::EnterUser)
@@ -339,6 +377,10 @@ impl Thread {
         aspace: &Arc<Mutex<crate::mm::AddrSpace>>,
     ) -> UserReturnHookAction {
         let _guard = NoPreemptIrqSave::new();
+        #[cfg(feature = "rseq-slice-extension")]
+        if self.revoke_rseq_slice() {
+            axtask::request_resched_current();
+        }
         if let Err(error) = self.notify_rseq(RseqEventMask::SIGNAL) {
             return map_rseq_gate_action(error);
         }

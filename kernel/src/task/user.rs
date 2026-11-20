@@ -146,9 +146,14 @@ pub fn try_new_user_task(name: String, mut uctx: UserContext) -> AxResult<TaskIn
                             super::ptrace_runtime::prepare_user_step(thr, uctx);
                             uctx.debug_registers = thr.hardware_debug.lock().image();
                             thr.install_user_io_permissions();
+                            #[cfg(feature = "rseq-slice-extension")]
+                            return thr.rseq_slice_final_return();
                         }
                         action
-                    }, || {}) {
+                    }, || {
+                        #[cfg(feature = "rseq-slice-extension")]
+                        thr.maybe_extend_rseq_slice(&aspace);
+                    }) {
                         UserReturnHookResult::Returned(reason) => break reason,
                         UserReturnHookResult::Retry => {
                             thr.perf_clock_domain_transition(false);
@@ -192,6 +197,9 @@ pub fn try_new_user_task(name: String, mut uctx: UserContext) -> AxResult<TaskIn
 
                 match reason {
                     ReturnReason::Syscall => {
+                        #[cfg(feature = "rseq-slice-extension")]
+                        thr.rseq_slice_syscall_enter(uctx.sysno());
+                        if thr.pending_exit() { break; }
                         thr.ptrace_orig_rax
                             .store(uctx.sysno() as u64, core::sync::atomic::Ordering::Release);
                         super::ptrace_runtime::handle_traced_syscall(thr, &mut uctx);

@@ -80,6 +80,7 @@ irq-continuation-diagnostics = ["axtask/irq-continuation-diagnostics"]
 # the axtask feature itself supplies the SMP+EEVDF prerequisites.
 idle-steal = ["axtask/idle-steal"]
 sched-wake-locality = ["axtask/sched-wake-locality"]
+rseq-slice-extension = ["axruntime/preempt-deadline"]
 io-submit-batch = []
 io-notify-fastpath = []
 

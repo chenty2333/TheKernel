@@ -1,7 +1,7 @@
 use crate::{
     RegistrationLifecycle, RestartDecision, RseqArea, RseqDescriptor, RseqEpoch, RseqError,
     RseqRegisterPlan, RseqRegistration, RseqRegistrationRequest, RseqRegistrationState,
-    RseqUnregisterPlan, decide_restart,
+    RseqSliceState, RseqUnregisterPlan, decide_restart,
 };
 
 /// Scheduler/signal observations that can require rseq IP fixup.
@@ -138,6 +138,7 @@ struct ForkReservation {
 #[derive(Debug, Eq, PartialEq)]
 pub struct ThreadRseq {
     registration: RseqRegistrationState,
+    slice: RseqSliceState,
     pending_events: RseqEventMask,
     revision: RseqRevision,
     resume_reservation: Option<ResumeReservation>,
@@ -150,6 +151,7 @@ impl ThreadRseq {
     pub const fn new() -> Self {
         Self {
             registration: RseqRegistrationState::new(),
+            slice: RseqSliceState::new(false),
             pending_events: RseqEventMask::EMPTY,
             revision: RseqRevision::new(0),
             resume_reservation: None,
@@ -162,6 +164,7 @@ impl ThreadRseq {
     pub const fn with_revision(revision: RseqRevision) -> Self {
         Self {
             registration: RseqRegistrationState::new(),
+            slice: RseqSliceState::new(false),
             pending_events: RseqEventMask::EMPTY,
             revision,
             resume_reservation: None,
@@ -178,6 +181,16 @@ impl ThreadRseq {
     /// Current active registration, if any.
     pub const fn registration(&self) -> Option<RseqRegistration> {
         self.registration.registration()
+    }
+
+    /// The slice state is owned by this registration and its thread.
+    pub const fn slice(&self) -> &RseqSliceState {
+        &self.slice
+    }
+
+    /// Allows the embedding scheduler to commit a grant/expiry transition.
+    pub fn slice_mut(&mut self) -> &mut RseqSliceState {
+        &mut self.slice
     }
 
     /// Current registration epoch.
@@ -262,6 +275,7 @@ impl ThreadRseq {
     /// Finalizes a successful adapter-side unregister without a stale-plan
     /// branch.
     pub fn commit_unregister(&mut self, plan: ThreadUnregisterPlan) -> RseqRegistration {
+        self.slice = RseqSliceState::new(false);
         self.registration.commit_unregister(plan.plan)
     }
 
@@ -397,6 +411,7 @@ impl ThreadRseq {
         );
         let old = self.registration.reset_after_exec(plan.epoch);
         self.pending_events = RseqEventMask::EMPTY;
+        self.slice = RseqSliceState::new(false);
         old
     }
 
@@ -437,6 +452,9 @@ impl ThreadRseq {
         Ok(ForkPlan {
             child: Self {
                 registration,
+                // A fork syscall already terminated any live slice. Private
+                // VM fork inherits opt-in, not a CPU deadline or yield result.
+                slice: RseqSliceState::new(mode == ForkMode::PrivateVm && self.slice.enabled()),
                 pending_events,
                 revision,
                 resume_reservation: None,

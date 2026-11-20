@@ -562,6 +562,30 @@ pub fn request_resched_current() {
     current().set_preempt_pending(true);
 }
 
+/// Attempts to defer the current task's pending switch at the hardware
+/// IRQ-return boundary *from user mode*. The architecture caller keeps IRQs
+/// masked and runs this before its IRQ-exit scheduling callback. `prepare`
+/// must be bounded/nonblocking and may return true only with a hard deadline
+/// by which the caller will restore the preemption request.
+pub fn defer_user_irq_preempt(prepare: impl FnOnce() -> bool) -> bool {
+    #[cfg(all(feature = "preempt", feature = "irq-exit", target_os = "none"))]
+    {
+        if axhal::asm::irqs_enabled() || !crate::irq_exit::in_irq_context() {
+            return false;
+        }
+        let task = current();
+        if task.can_preempt(0) && task.preempt_pending() && prepare() {
+            // A remote reschedule request racing this single-bit consume is
+            // bounded by the same hardware deadline as the deferred request.
+            let _ = task.take_preempt_pending();
+            return true;
+        }
+    }
+    #[cfg(not(all(feature = "preempt", feature = "irq-exit", target_os = "none")))]
+    let _ = prepare;
+    false
+}
+
 fn map_task_create_error(error: TaskCreateError) -> AxError {
     match error {
         TaskCreateError::InvalidStackSize => AxError::InvalidInput,

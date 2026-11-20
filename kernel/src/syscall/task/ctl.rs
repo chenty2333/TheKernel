@@ -59,6 +59,7 @@ const PR_SET_CFI: u32 = 81;
 /// variant, so the value is returned through the syscall result slot, which
 /// the entry path copies to the return register verbatim. Substituting
 /// `EOPNOTSUPP` here would answer a different errno.
+#[cfg(not(feature = "rseq-slice-extension"))]
 const ENOTSUPP_RESULT: isize = -524;
 
 const NO_ID_CHANGE: u32 = u32::MAX;
@@ -2948,15 +2949,17 @@ pub fn sys_prctl<M: UserMemory + ?Sized>(
             }
         }
         PR_RSEQ_SLICE_EXTENSION => {
-            // kernel/sys.c checks `arg4 || arg5` first, then calls the
-            // `rseq_slice_extension_prctl()` stub that CONFIG_RSEQ_SLICE_EXTENSION=n
-            // (the Kconfig default) selects. That stub ignores both command and
-            // argument and returns -ENOTSUPP, so no request can succeed here.
+            // This outer admission applies even to the compiled-out profile.
             if arg4 != 0 || arg5 != 0 {
                 return Err(AxError::InvalidInput);
             }
-            let _ = (arg2, arg3);
-            return Ok(ENOTSUPP_RESULT);
+            #[cfg(feature = "rseq-slice-extension")]
+            return current().as_thread().rseq_slice_prctl(arg2, arg3);
+            #[cfg(not(feature = "rseq-slice-extension"))]
+            {
+                let _ = (arg2, arg3);
+                return Ok(ENOTSUPP_RESULT);
+            }
         }
         PR_GET_CFI | PR_SET_CFI => {
             // arch/x86 defines neither `arch_prctl_get_branch_landing_pad_state()`
