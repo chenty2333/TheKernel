@@ -558,6 +558,7 @@ fn no_data_open_options_emit_no_data_access_flags() {
 struct AppendTestState {
     read_offsets: Mutex<Vec<u64>>,
     write_offsets: Mutex<Vec<u64>>,
+    written_payloads: Mutex<Vec<(u64, Vec<u8>)>>,
     read_calls: AtomicUsize,
     async_read_calls: AtomicUsize,
     async_write_mode: AtomicU8,
@@ -589,6 +590,7 @@ impl AppendTestState {
         Arc::new(Self {
             read_offsets: Mutex::new(Vec::new()),
             write_offsets: Mutex::new(Vec::new()),
+            written_payloads: Mutex::new(Vec::new()),
             read_calls: AtomicUsize::new(0),
             async_read_calls: AtomicUsize::new(0),
             async_write_mode: AtomicU8::new(0),
@@ -742,6 +744,7 @@ impl FileNodeOps for AppendTestFile {
             return Err(VfsError::InvalidInput);
         }
         if self.state.full_page_io.load(Ordering::Acquire) {
+            self.state.written_payloads.lock().push((offset, buf.to_vec()));
             if offset == 0
                 && let Some(first) = buf.first()
             {
@@ -2000,6 +2003,199 @@ fn single_page_buffered_overwrites_only_write_the_new_dirty_page_at_sync() {
         assert_eq!(state.stored_first_byte.load(Ordering::Acquire), 0x6a);
         assert_eq!(state.inode_len.load(Ordering::Acquire), PAGE_SIZE as u64);
     }
+}
+
+fn buffered_test_write(
+    cached: &CachedFile,
+    kind: &str,
+    data: &[u8],
+    offset: u64,
+) -> VfsResult<usize> {
+    match kind {
+        "pinned" => {
+            let segments = [PinnedPhysicalSegment::new(
+                data.as_ptr() as usize,
+                data.len(),
+            )];
+            // Hosted physical translation is identity; this buffer remains
+            // owned and unchanged for the complete synchronous call.
+            unsafe { cached.write_at_pinned_segments(&segments, offset, false) }
+        }
+        "generic" => cached.write_at(&mut &data[..], offset),
+        "slice" => cached.write_at_slice(data, offset),
+        "vectored" => {
+            let split = data.len() / 2;
+            cached.write_at_vectored(&[&data[..split], &data[split..]], offset)
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn resident_bulk_buffered_overwrites_preserve_frames_and_defer_writeback() {
+    for count in [2u32, 7, 32] {
+        for kind in ["pinned", "generic", "slice", "vectored"] {
+            for mapped in [false, true] {
+                let (cached, _, state) =
+                    cached_append_test_file(u64::from(count + 2) * PAGE_SIZE as u64);
+                state.full_page_io.store(true, Ordering::Release);
+                let frames: Vec<_> = (0..count + 2)
+                    .map(|pn| {
+                        seed_cached_page(&cached, pn, 0x52, pn > 0 && pn <= count && pn % 2 == 0)
+                    })
+                    .collect();
+                let eviction_calls = Arc::new(AtomicUsize::new(0));
+                let calls = eviction_calls.clone();
+                let listener = mapped.then(|| {
+                    cached
+                        .add_evict_listener(CachedFileEvictionOwner::new(81).unwrap(), move |_| {
+                            calls.fetch_add(1, Ordering::AcqRel);
+                            prepared_listener()
+                        })
+                        .unwrap()
+                });
+                let reads_before = state.read_calls.load(Ordering::Acquire);
+                let len = count as usize * PAGE_SIZE;
+                let mut expected = vec![0; len];
+                for generation in [1u8, 2] {
+                    for (index, byte) in expected.iter_mut().enumerate() {
+                        *byte = (index % 251) as u8 ^ generation;
+                    }
+                    assert_eq!(
+                        buffered_test_write(&cached, kind, &expected, PAGE_SIZE as u64),
+                        Ok(len),
+                        "{kind} count={count} mapped={mapped}"
+                    );
+                    assert_eq!(
+                        state.write_calls.load(Ordering::Acquire),
+                        0,
+                        "resident {kind} wrote old or new data before sync"
+                    );
+                    assert_eq!(state.read_calls.load(Ordering::Acquire), reads_before);
+                    assert_eq!(
+                        eviction_calls.load(Ordering::Acquire),
+                        0,
+                        "resident write invalidated mapped aliases"
+                    );
+                    for pn in 1..=count {
+                        cached.with_page(pn, |page| {
+                            let page = page.expect("resident bulk write discarded its page");
+                            assert_eq!(page.paddr(), frames[pn as usize]);
+                            assert!(page.is_dirty());
+                            assert_eq!(
+                                page.data(),
+                                &expected[(pn as usize - 1) * PAGE_SIZE..pn as usize * PAGE_SIZE]
+                            );
+                        });
+                    }
+                }
+                for pn in [0, count + 1] {
+                    cached.with_page(pn, |page| {
+                        let page = page.unwrap();
+                        assert_eq!(page.paddr(), frames[pn as usize]);
+                        assert!(page.data().iter().all(|byte| *byte == 0x52));
+                        assert!(!page.is_dirty());
+                    });
+                }
+                assert_eq!(cached.sync(true), Ok(()));
+                let writes = state.written_payloads.lock();
+                assert_eq!(
+                    writes.iter().map(|(_, bytes)| bytes.len()).sum::<usize>(),
+                    len,
+                    "sync must write only the latest generation once"
+                );
+                let mut persisted = vec![0; len];
+                for (offset, bytes) in writes.iter() {
+                    let begin = *offset as usize - PAGE_SIZE;
+                    persisted[begin..begin + bytes.len()].copy_from_slice(bytes);
+                }
+                assert_eq!(persisted, expected);
+                assert!(state.write_calls.load(Ordering::Acquire) > 0);
+                drop(writes);
+                if let Some(listener) = listener {
+                    // No concurrent callbacks remain after synchronous writeback.
+                    unsafe { cached.remove_evict_listener(listener) };
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_residency_bulk_buffered_write_keeps_bypass_coherent() {
+    for kind in ["pinned", "generic", "slice", "vectored"] {
+        let (cached, _, state) = cached_append_test_file(4 * PAGE_SIZE as u64);
+        state.full_page_io.store(true, Ordering::Release);
+        let outside = seed_cached_page(&cached, 0, 0x33, false);
+        seed_cached_page(&cached, 1, 0x52, true);
+        assert!(!cached.is_page_cached(2));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let listener = cached
+            .add_evict_listener(CachedFileEvictionOwner::new(82).unwrap(), move |_| {
+                observed.fetch_add(1, Ordering::AcqRel);
+                prepared_listener()
+            })
+            .unwrap();
+        let replacement = vec![0x6a; 2 * PAGE_SIZE];
+        assert_eq!(
+            buffered_test_write(&cached, kind, &replacement, PAGE_SIZE as u64),
+            Ok(replacement.len())
+        );
+        assert!(!cached.is_page_cached(1));
+        assert!(!cached.is_page_cached(2));
+        assert!(calls.load(Ordering::Acquire) > 0);
+        let writes = state.written_payloads.lock();
+        assert_eq!(writes[0], (PAGE_SIZE as u64, vec![0x52; PAGE_SIZE]));
+        let mut persisted = vec![0; replacement.len()];
+        for (offset, bytes) in writes.iter().skip(1) {
+            let begin = *offset as usize - PAGE_SIZE;
+            persisted[begin..begin + bytes.len()].copy_from_slice(bytes);
+        }
+        assert_eq!(persisted, replacement);
+        assert_eq!(
+            writes.iter().map(|(_, bytes)| bytes.len()).sum::<usize>(),
+            3 * PAGE_SIZE
+        );
+        drop(writes);
+        cached.with_page(0, |page| {
+            let page = page.unwrap();
+            assert_eq!(page.paddr(), outside);
+            assert!(page.data().iter().all(|byte| *byte == 0x33));
+        });
+        unsafe { cached.remove_evict_listener(listener) };
+    }
+}
+
+#[test]
+fn resident_bulk_explicit_direct_write_flushes_then_invalidates() {
+    let (cached, location, state) = cached_append_test_file(4 * PAGE_SIZE as u64);
+    state.full_page_io.store(true, Ordering::Release);
+    for pn in 0..3 {
+        seed_cached_page(&cached, pn, 0x40 + pn as u8, true);
+    }
+    seed_cached_page(&cached, 3, 0x33, false);
+    let direct = FileBackend::new_direct(location);
+    let replacement = vec![0x6a; 3 * PAGE_SIZE];
+    assert_eq!(
+        direct.write_at_slice(&replacement, 0),
+        Ok(replacement.len())
+    );
+    let writes = state.written_payloads.lock();
+    assert_eq!(writes.len(), 4);
+    for pn in 0..3 {
+        assert_eq!(
+            writes[pn],
+            ((pn * PAGE_SIZE) as u64, vec![0x40 + pn as u8; PAGE_SIZE])
+        );
+        assert!(!cached.is_page_cached(pn as u32));
+    }
+    assert_eq!(writes[3], (0, replacement));
+    assert_eq!(state.write_calls.load(Ordering::Acquire), 4);
+    drop(writes);
+    // The existing scalar Direct path invalidates the whole inode, even its
+    // clean neighboring page. Buffered residency routing must not change it.
+    assert!(!cached.is_page_cached(3));
 }
 
 #[test]

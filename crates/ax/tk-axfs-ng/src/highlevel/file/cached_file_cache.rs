@@ -826,6 +826,18 @@ impl CachedFile {
         pages.clone().any(|pn| guard.contains(&pn))
     }
 
+    /// Residency hint for buffered writes while the caller excludes direct
+    /// I/O. Keep a wholly cached range on the ordinary dirty-page path,
+    /// including pages whose current writeback must finish before mutation.
+    /// A later eviction is harmless: that path already handles cache misses.
+    pub(super) fn range_is_fully_cached(&self, pages: &Range<u32>) -> bool {
+        let guard = self.shared.page_cache.lock();
+        // A huge cold stream cannot be fully resident when it exceeds the
+        // entire cache population; reject it without walking a cached prefix.
+        (pages.end - pages.start) as usize <= guard.len()
+            && pages.clone().all(|pn| guard.contains(&pn))
+    }
+
     /// Demotes resident cache pages in `pages` to the cold end of the LRU.
     /// Missing pages are deliberately left untouched: MADV_COLD must not
     /// fault or allocate file-cache entries.

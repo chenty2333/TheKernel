@@ -240,6 +240,12 @@ impl CachedFile {
         };
 
         let _direct_guard = self.shared.direct_io_lock.lock();
+        // Buffered overwrites of resident data must not write back and evict
+        // the old bytes merely to submit their replacement to the provider.
+        // Cold/mixed ranges retain the coherent streaming bypass below.
+        if self.range_is_fully_cached(&pages) {
+            return Ok(None);
+        }
         let _writeback_guard = self.shared.writeback_lock.write();
         let mutation = match self.begin_cache_invalidating_mutation() {
             Ok(mutation) => mutation,
@@ -310,6 +316,12 @@ impl CachedFile {
 
         let native_mutation = begin_source_location_writeback_mutation(&self.inner)?;
         let _direct_guard = self.shared.direct_io_lock.lock();
+        // Buffered overwrites of resident data must not write back and evict
+        // the old bytes merely to submit their replacement to the provider.
+        // Cold/mixed ranges retain the coherent streaming bypass below.
+        if self.range_is_fully_cached(&pages) {
+            return Ok(None);
+        }
         let _writeback_guard = self.shared.writeback_lock.write();
         let mutation = match self.begin_cache_invalidating_mutation() {
             Ok(mutation) => mutation,
@@ -355,6 +367,12 @@ impl CachedFile {
 
         let native_mutation = begin_source_location_writeback_mutation(&self.inner)?;
         let _direct_guard = self.shared.direct_io_lock.lock();
+        // Buffered overwrites of resident data must not write back and evict
+        // the old bytes merely to submit their replacement to the provider.
+        // Cold/mixed ranges retain the coherent streaming bypass below.
+        if self.range_is_fully_cached(&pages) {
+            return Ok(None);
+        }
         let _writeback_guard = self.shared.writeback_lock.write();
         let mutation = match self.begin_cache_invalidating_mutation() {
             Ok(mutation) => mutation,
@@ -392,7 +410,7 @@ impl CachedFile {
         Ok(Some(written))
     }
 
-    // Direct-I/O pinned bypass for the in-progress write path.
+    // Buffered streaming pinned bypass; explicit Direct dispatch is separate.
     #[allow(dead_code)]
     pub(super) fn try_write_aligned_pinned_bypass(
         &self,
@@ -426,6 +444,12 @@ impl CachedFile {
         // Own the complete invalidation domain before copying from the pinned
         // source through kernel-owned bounce storage.
         let _direct_guard = self.shared.direct_io_lock.lock();
+        // Buffered overwrites of resident data must not write back and evict
+        // the old bytes merely to submit their replacement to the provider.
+        // Cold/mixed ranges retain the coherent streaming bypass below.
+        if self.range_is_fully_cached(&pages) {
+            return Ok(None);
+        }
         let _writeback_guard = self.shared.writeback_lock.write();
         let mutation = match self.begin_cache_invalidating_mutation() {
             Ok(mutation) => mutation,
