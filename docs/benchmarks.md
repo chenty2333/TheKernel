@@ -10,6 +10,9 @@ The executable accepts those suites and the individual native groups below,
 followed by `ITERATIONS EXCLUSIVE_DATA_FILE`.
 `net-tcp`, `net-udp`, and `net-unix` run the corresponding unchanged network
 lanes independently; `net` still runs all four network workloads.
+`net-tcp-rtt` and `net-tcp-stream` select the two TCP workloads separately,
+with the same payload, deadlines and validation as `net-tcp`. A passing RTT
+run is not a throughput result or a pass of the combined TCP suite.
 Iterations must be 32–1,000,000. The data file must not already exist. Choose
 disk-backed storage, including when invoking the executable on the host. Host
 builds belong under `/home/ava/.cache/thekernel-targets/`. Each result is a JSON

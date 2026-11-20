@@ -1344,7 +1344,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 4) {
-        fprintf(stderr, "usage: %s scheduler|io|syscall|process|ipc|memory|fs|net|net-tcp|net-udp|net-unix|native|all"
+        fprintf(stderr, "usage: %s scheduler|io|syscall|process|ipc|memory|fs|net|net-tcp|net-tcp-rtt|net-tcp-stream|net-udp|net-unix|native|all"
                         " ITERATIONS EXCLUSIVE_DATA_FILE\n", argv[0]);
         fprintf(stderr, "       %s perf-lifecycle|diagnostics\n", argv[0]);
         return 2;

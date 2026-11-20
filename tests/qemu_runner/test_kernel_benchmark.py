@@ -151,6 +151,8 @@ class KernelBenchmarkTests(unittest.TestCase):
             # Unix measurements. Subgroups keep the same row/protocol schema.
             for suite, names in {
                 "net-tcp": {"tcp_round_trip", "tcp_throughput"},
+                "net-tcp-rtt": {"tcp_round_trip"},
+                "net-tcp-stream": {"tcp_throughput"},
                 "net-udp": {"udp_round_trip"},
                 "net-unix": {"unix_stream_round_trip"},
             }.items():
@@ -476,7 +478,7 @@ int main(int argc, char **argv) {
     def test_uart_commands_fit_independent_prompt_lines_at_max_iterations(self):
         with test_tmpdir() as temporary:
             for suite in ("scheduler", "io", "syscall", "process", "ipc", "memory", "fs", "net",
-                          "net-tcp", "net-udp", "net-unix", "native", "all"):
+                          "net-tcp", "net-tcp-rtt", "net-tcp-stream", "net-udp", "net-unix", "native", "all"):
                 config = replace(self.config(temporary), suite=suite, iterations=1000000, cpus=4)
                 for linux in (False, True):
                     commands = _benchmark_commands(config, linux=linux)
@@ -486,7 +488,7 @@ int main(int argc, char **argv) {
                     self.assertIn('[ "$failed" != 0 ] || "$b"', commands)
                     self.assertEqual("dmesg -n 4" in commands, linux)
                     self.assertEqual("ip link set lo up" in commands,
-                                     linux and suite in {"net", "net-tcp", "net-udp", "net-unix", "native", "all"})
+                                     linux and suite in {"net", "net-tcp", "net-tcp-rtt", "net-tcp-stream", "net-udp", "net-unix", "native", "all"})
                     if linux:
                         self.assertEqual(commands.splitlines()[:2],
                                          ["failed=0", "/bin/busybox dmesg -n 4 || failed=1"])

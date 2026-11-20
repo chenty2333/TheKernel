@@ -608,11 +608,14 @@ static void native_net(const char *suite, unsigned iterations)
 {
     int endpoints[2];
     int all = !strcmp(suite, "net");
-    if (all || !strcmp(suite, "net-tcp")) {
+    int tcp = all || !strcmp(suite, "net-tcp");
+    if (tcp || !strcmp(suite, "net-tcp-rtt")) {
         puts("THEKERNEL_BENCH_NATIVE_SETUP net tcp_round_trip"); fflush(stdout);
         native_tcp_pair(endpoints, 1);
         native_echo_case("net", "tcp_round_trip", iterations,
                          native_duplex(endpoints[0], 0), native_duplex(endpoints[1], 0), NATIVE_ECHO_BYTES);
+    }
+    if (tcp || !strcmp(suite, "net-tcp-stream")) {
         puts("THEKERNEL_BENCH_NATIVE_SETUP net tcp_throughput"); fflush(stdout);
         native_tcp_pair(endpoints, 0);
         native_tcp_throughput(iterations, endpoints[0], endpoints[1]);
@@ -640,7 +643,7 @@ static void native_net(const char *suite, unsigned iterations)
 static int native_selected(const char *suite)
 {
     const char *const suites[] = {"syscall", "process", "ipc", "memory", "fs", "net",
-                                 "net-tcp", "net-udp", "net-unix", "native"};
+                                 "net-tcp", "net-tcp-rtt", "net-tcp-stream", "net-udp", "net-unix", "native"};
     for (unsigned i = 0; i < sizeof(suites) / sizeof(*suites); i++)
         if (!strcmp(suite, suites[i])) return 1;
     return 0;

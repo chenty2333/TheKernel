@@ -64,6 +64,8 @@ NATIVE_WORKLOADS = {
 NATIVE_SUITES = tuple(dict.fromkeys(suite for suite, _ in NATIVE_WORKLOADS))
 NETWORK_SUITES = {
     "net-tcp": ("tcp_round_trip", "tcp_throughput"),
+    "net-tcp-rtt": ("tcp_round_trip",),
+    "net-tcp-stream": ("tcp_throughput",),
     "net-udp": ("udp_round_trip",),
     "net-unix": ("unix_stream_round_trip",),
 }
