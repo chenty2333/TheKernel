@@ -729,21 +729,18 @@ impl SocketOps for RawSocket {
                 // before releasing the service permit or driving/defering egress:
                 // either action can consume this handle synchronously.
                 drop(handle_slot);
-                let quarantine_edge = if result.is_ok() && !nowait {
-                    // The route permit remains live through the first egress
-                    // pass, so a route/topology writer cannot turn this accepted
-                    // packet into a later router-side source/device drop.
-                    permit.publish_raw_egress()
-                } else {
-                    false
-                };
+                // The route permit remains live through the first egress
+                // pass, so a route/topology writer cannot turn this accepted
+                // packet into a later router-side source/device drop.
+                let readiness =
+                    (result.is_ok() && !nowait).then(|| permit.publish_raw_egress());
                 drop(permit);
                 drop(endpoints);
                 if result.is_ok() {
-                    if quarantine_edge {
-                        self.stack.publish_quarantine_edge();
-                    }
                     self.general.set_device_mask(device_mask);
+                    if let Some(readiness) = readiness {
+                        self.stack.publish_raw_egress_readiness(readiness);
+                    }
                     // Mirror UDP's post-publication path.  It runs only after
                     // dropping both endpoint/service ownership, so loopback
                     // delivery and router hooks cannot recurse on this send.

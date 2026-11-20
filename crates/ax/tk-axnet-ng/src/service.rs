@@ -74,6 +74,13 @@ pub enum ServicePoll {
     Quarantined { continuation: bool },
 }
 
+/// Status and readiness publication are independent: a quiescent pass can
+/// leave newly received data queued in a protocol socket.
+pub(crate) struct ServicePass {
+    pub(crate) status: ServicePoll,
+    pub(crate) sockets_may_have_changed: bool,
+}
+
 fn earliest_deadline(first: Option<Instant>, second: Option<Instant>) -> Option<Instant> {
     match (first, second) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -109,7 +116,7 @@ impl Service {
     /// consumed through smoltcp's single-packet ingress API.  Egress uses the
     /// API's bounded `poll_egress` operation and a bounded router dispatch;
     /// the unbounded `Interface::poll` entry point is intentionally not used.
-    pub fn poll(&mut self, sockets: &mut SocketSet) -> ServicePoll {
+    pub(crate) fn poll(&mut self, sockets: &mut SocketSet) -> ServicePass {
         let timestamp = now();
 
         let rx = self.router.poll(timestamp);
@@ -118,6 +125,7 @@ impl Service {
             .rx_poll_interval_micros()
             .map(|us| timestamp + smoltcp::time::Duration::from_micros(us));
         let mut ingress = 0;
+        let mut sockets_may_have_changed = false;
         while ingress < RX_PASS_BUDGET {
             match self
                 .iface
@@ -126,6 +134,9 @@ impl Service {
                 PollIngressSingleResult::None => break,
                 PollIngressSingleResult::PacketProcessed => ingress += 1,
                 PollIngressSingleResult::SocketStateChanged => {
+                    // smoltcp reports a possible change, not necessarily
+                    // readable data (e.g. a TCP ACK also belongs here).
+                    sockets_may_have_changed = true;
                     ingress += 1;
                 }
             }
@@ -153,22 +164,26 @@ impl Service {
         let tx = self.router.dispatch(timestamp);
         let closed_tcp_abort = self.socket_set.reap_closed_tcp(sockets, timestamp);
 
+        let egress_progress = matches!(egress, PollResult::SocketStateChanged);
         let continuation = closed_tcp_abort || rx.is_continuation()
             || tx.is_continuation()
-            || matches!(egress, PollResult::SocketStateChanged)
+            || egress_progress
             || egress_blocked
             || ingress == RX_PASS_BUDGET
             // Ingress can stop while the router's TX queue is full.  The
             // dispatch pass frees that queue, but must not make this pass
             // quiescent while a packet remains in the software RX queue.
             || self.router.has_rx_backlog();
-        if self.router.has_quarantined_device() {
-            return ServicePoll::Quarantined { continuation };
-        }
-        if continuation {
+        let status = if self.router.has_quarantined_device() {
+            ServicePoll::Quarantined { continuation }
+        } else if continuation {
             ServicePoll::Continuation
         } else {
             ServicePoll::Quiescent
+        };
+        ServicePass {
+            status,
+            sockets_may_have_changed: sockets_may_have_changed || egress_progress || closed_tcp_abort,
         }
     }
 
@@ -579,10 +594,10 @@ mod tests {
         assert!(service.has_rx_backlog());
 
         let mut sockets = socket_set.inner.lock();
-        assert_eq!(service.poll(&mut sockets), ServicePoll::Continuation);
+        assert_eq!(service.poll(&mut sockets).status, ServicePoll::Continuation);
         assert!(service.has_rx_backlog());
 
-        assert_eq!(service.poll(&mut sockets), ServicePoll::Quiescent);
+        assert_eq!(service.poll(&mut sockets).status, ServicePoll::Quiescent);
         assert!(!service.has_rx_backlog());
     }
 }

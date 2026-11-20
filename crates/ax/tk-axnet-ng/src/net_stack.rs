@@ -484,10 +484,13 @@ impl NetStackServicePermit<'_> {
     /// and readiness publication happen after the permit is dropped, while a
     /// concurrent route mutation cannot interpose between raw queue enqueue
     /// and the service's LOCAL_OUT/POSTROUTING traversal.
-    pub(crate) fn publish_raw_egress(&mut self) -> bool {
+    pub(crate) fn publish_raw_egress(&mut self) -> RawEgressReadiness {
         let mut sockets = self.stack.socket_set.inner.lock();
-        let _ = self.service.poll(&mut sockets);
-        self.service.router.take_quarantine_edge()
+        let pass = self.service.poll(&mut sockets);
+        RawEgressReadiness {
+            sockets_may_have_changed: pass.sockets_may_have_changed,
+            quarantine_edge: self.service.router.take_quarantine_edge(),
+        }
     }
 
     /// Claims only records which have already reached the packet broker.
@@ -500,6 +503,12 @@ impl NetStackServicePermit<'_> {
     ) -> AxResult<PacketRecord> {
         endpoint.try_receive(peek)
     }
+}
+
+/// Notifications retained by a raw egress pass until its permit is released.
+pub(crate) struct RawEgressReadiness {
+    sockets_may_have_changed: bool,
+    quarantine_edge: bool,
 }
 
 struct TunEndpoint {
@@ -766,6 +775,14 @@ impl NetStack {
             worker.state.publish_wake();
         }
         self.poll_source.as_ref().wake();
+    }
+
+    pub(crate) fn publish_raw_egress_readiness(&self, readiness: RawEgressReadiness) {
+        if readiness.quarantine_edge {
+            self.publish_quarantine_edge();
+        } else if readiness.sockets_may_have_changed {
+            self.poll_source.as_ref().wake();
+        }
     }
 
     pub(crate) fn publish_quarantine_edge(&self) {
@@ -1725,7 +1742,6 @@ impl NetStack {
             .route_remove_interface_addr(ifindex, addr)
     }
 
-    /// Poll all network interfaces owned by this stack.
     /// Schedule existing task-context service ownership after TCP close has
     /// changed its next retransmit/FIN deadline, without retaining an fd.
     pub(crate) fn wake_protocol_worker(&self) {
@@ -1734,40 +1750,57 @@ impl NetStack {
         }
     }
 
+    /// Poll all network interfaces owned by this stack.
     pub fn poll_interfaces(&self) -> NetPollStatus {
+        self.poll_interfaces_inner(false)
+    }
+
+    fn poll_interfaces_inner(&self, from_rx_worker: bool) -> NetPollStatus {
         if let Some(reason) = self.rx_terminal_reason() {
             return NetPollStatus::Terminal { reason };
         }
-        let (status, quarantine_edge) = {
+        let (pass, quarantine_edge) = {
             let mut service = self.service.lock();
             let mut sockets = self.socket_set.inner.lock();
-            let status = service.poll(&mut sockets);
+            let pass = service.poll(&mut sockets);
             let quarantine_edge = service.router.take_quarantine_edge();
-            (status, quarantine_edge)
+            (pass, quarantine_edge)
         };
         self.packet_broker.drain_staged();
         if let Some(reason) = self.rx_terminal_reason() {
             return NetPollStatus::Terminal { reason };
         }
-        match status {
+        // The caller that progressed the protocol must publish readiness;
+        // the worker's one-shot link wake may already have been consumed,
+        // and worker rearm can see empty link queues after socket delivery.
+        // Neither service nor socket locks may be held across this wake.
+        //
+        // Keep the worker's existing edge for device-only progress (such as
+        // TX completion); normal quiet polling must not consume a token.
+        // Sticky, idle quarantine does not replay a new edge.
+        let worker_publish = from_rx_worker
+            && !matches!(
+                pass.status,
+                ServicePoll::Quarantined {
+                    continuation: false
+                }
+            );
+        if quarantine_edge {
+            if let Some(worker) = &self.rx_worker {
+                worker.state.publish_wake();
+            }
+        }
+        if pass.sockets_may_have_changed || worker_publish || quarantine_edge {
+            self.poll_source.as_ref().wake();
+        }
+
+        match pass.status {
             ServicePoll::Quiescent => NetPollStatus::Quiescent,
             ServicePoll::Continuation => NetPollStatus::Continuation,
-            ServicePoll::Quarantined { continuation } => {
-                // Source quarantine is a task-context event as well as an
-                // IRQ event. Replay only the newly observed edge: the level
-                // remains visible to pollers, but repeatedly waking an idle
-                // healthy source would turn a blocking wait into a spin.
-                if quarantine_edge {
-                    if let Some(worker) = self.rx_worker.as_ref() {
-                        worker.state.publish_wake();
-                    }
-                    self.poll_source.as_ref().wake();
-                }
-                NetPollStatus::Quarantined {
-                    continuation,
-                    edge: quarantine_edge,
-                }
-            }
+            ServicePoll::Quarantined { continuation } => NetPollStatus::Quarantined {
+                continuation,
+                edge: quarantine_edge,
+            },
         }
     }
 
@@ -2072,19 +2105,11 @@ fn net_rx_worker_loop(stack: Weak<NetStack>, worker: Arc<NetRxWorker>) {
             return;
         }
 
-        let status = stack_ref.poll_interfaces();
-        // IRQ and software-device callbacks only wake this task. User
-        // readiness is published from task context after the bounded pass.
-        // A quarantine edge was already replayed by poll_interfaces; only a
-        // retained software continuation needs another wake. Sticky idle
-        // quarantine must not manufacture a second edge for a new waiter.
-        let publish_readiness = match status {
-            NetPollStatus::Quarantined { continuation, edge } => continuation && !edge,
-            _ => true,
-        };
-        if publish_readiness {
-            stack_ref.poll_source.as_ref().wake();
-        }
+        // Measure wakes across the entire pass/rearm transaction. Reading
+        // after the pass could fold a racing one-shot source into the sleep
+        // baseline, especially if a concurrent caller drained its backlog.
+        let snapshot = worker.state.generation.load(Ordering::Acquire);
+        let status = stack_ref.poll_interfaces_inner(true);
         if status.is_terminal() || worker.state.terminal_reason().is_some() {
             return;
         }
@@ -2094,7 +2119,6 @@ fn net_rx_worker_loop(stack: Weak<NetStack>, worker: Arc<NetRxWorker>) {
             continue;
         }
 
-        let snapshot = worker.state.generation.load(Ordering::Acquire);
         // Keep all device wake sources owned by this worker. A registration
         // failure is terminal for that source, but never hands readiness back
         // to users or exits the worker; the service reports quarantine and
@@ -2412,6 +2436,122 @@ mod tests {
             ordinary_registrations,
             receive_attempts,
         )
+    }
+
+    #[test]
+    fn ordinary_udp_poll_wakes_reader_after_worker_bridge_was_consumed() {
+        use core::net::{Ipv4Addr, SocketAddr};
+
+        use crate::{RecvFlags, RecvOptions, SendOptions, SocketAddrEx, SocketOps};
+
+        struct UnlockedWake {
+            stack: Weak<NetStack>,
+            count: AtomicUsize,
+        }
+
+        impl Wake for UnlockedWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                let stack = self.stack.upgrade().unwrap();
+                let _service = stack.service.try_lock().expect("service lock held across wake");
+                let _sockets = stack
+                    .socket_set
+                    .inner
+                    .try_lock()
+                    .expect("socket lock held across wake");
+                self.count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (stack, ..) = physical_stack_with_probe(false);
+        stack.service.lock().iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8).into())
+                .unwrap();
+        });
+        let worker = stack.rx_worker.as_ref().unwrap();
+        let receiver = UdpSocket::new(stack.clone()).unwrap();
+        let sender = UdpSocket::new(stack.clone()).unwrap();
+        let destination = SocketAddrEx::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, 32001)));
+        receiver.bind(destination.clone()).unwrap();
+
+        let send = |payload: &[u8]| {
+            assert_eq!(
+                sender.send(
+                    payload,
+                    SendOptions {
+                        to: Some(destination.clone()),
+                        ..SendOptions::default()
+                    },
+                ),
+                Ok(payload.len())
+            );
+        };
+        let receive = |payload: &[u8]| {
+            let mut buf = [0; 16];
+            assert_eq!(
+                receiver.recv(
+                    &mut buf[..],
+                    RecvOptions {
+                        flags: RecvFlags::DONT_WAIT,
+                        ..RecvOptions::default()
+                    },
+                ),
+                Ok(payload.len())
+            );
+            assert_eq!(&buf[..payload.len()], payload);
+        };
+
+        let generation = worker.state.generation.load(Ordering::Acquire);
+        stack.arm_rx_worker(&worker.irq_waker).unwrap();
+        send(b"first");
+        receive(b"first");
+        let consumed_generation = worker.state.generation.load(Ordering::Acquire);
+        assert_eq!(consumed_generation, generation + 1);
+
+        // Pause the worker after the first send consumed its one-shot bridge:
+        // normal caller polling still gets the next packet into the socket.
+        assert!(!receiver.poll().contains(IoEvents::READABLE));
+        let wake_count = Arc::new(UnlockedWake {
+            stack: Arc::downgrade(&stack),
+            count: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(wake_count.clone());
+        let mut context = Context::from_waker(&waker);
+        let mut read = receiver.register(&mut context, IoEvents::READABLE).unwrap();
+        assert_eq!(stack.poll_interfaces(), NetPollStatus::Quiescent);
+        assert_eq!(read.update(&waker), Ok(()));
+
+        send(b"next");
+        let actual_wakes = wake_count.count.load(Ordering::Acquire);
+        assert_eq!(
+            worker.state.generation.load(Ordering::Acquire),
+            consumed_generation
+        );
+        assert!(!stack.service.lock().has_rx_backlog());
+        receive(b"next");
+        assert_eq!(
+            actual_wakes, 1,
+            "the ordinary pass must also publish readiness"
+        );
+        assert!(
+            read.update(&waker).is_err(),
+            "the original one-shot token was consumed"
+        );
+        drop(read);
+
+        let mut new_read = receiver.register(&mut context, IoEvents::READABLE).unwrap();
+        assert!(!receiver.poll().contains(IoEvents::READABLE));
+        assert_eq!(new_read.update(&waker), Ok(()));
+        assert_eq!(wake_count.count.load(Ordering::Acquire), 1);
+
+        send(b"rearmed");
+        assert_eq!(wake_count.count.load(Ordering::Acquire), 2);
+        assert!(new_read.update(&waker).is_err());
+        receive(b"rearmed");
     }
 
     #[test]
