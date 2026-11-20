@@ -311,8 +311,9 @@ impl<B: FdLifecycle, const N: usize> ManagedFdTable<B, N> {
     /// Copies visible descriptors into a new table with transactional reference accounting.
     pub fn fork_copy(&self) -> Result<Self, B::Error> {
         let id = allocate_fd_table_id().map_err(B::map_error)?;
+        let destination = LinuxFdTable::try_new(id).map_err(B::map_error)?;
         let source = self.entries.read();
-        let entries = source.fork_copy(id).map_err(B::map_error)?;
+        let entries = source.fork_copy_into(destination).map_err(B::map_error)?;
         let mut committed = 0;
         let mut publication_error = None;
         for (_, entry) in entries.iter() {

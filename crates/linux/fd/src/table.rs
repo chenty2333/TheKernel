@@ -7,7 +7,7 @@ use crate::{DescriptorFlags, FdNumber, FdTableId};
 use alloc::{sync::Arc, vec::Vec};
 
 #[cfg(feature = "alloc")]
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// Opaque generation-tagged identity for one published descriptor slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -250,6 +250,11 @@ pub struct FdTable<D, const N: usize> {
     slots: [Slot<D>; N],
     #[cfg(feature = "alloc")]
     slots: Vec<Slot<D>>,
+    // A conservative upper bound for table-wide scans. The vector keeps its
+    // initialized watermark so repeated opens/closes at a high index do not
+    // repeatedly initialize the intervening holes.
+    #[cfg(feature = "alloc")]
+    scan_end: AtomicUsize,
 }
 
 /// Descriptor-table operation failure before errno mapping.
@@ -311,12 +316,10 @@ pub struct CancelPreparedError {
 impl<D, const N: usize> FdTable<D, N> {
     /// Fallibly creates an empty table with an explicit stable identity.
     ///
-    /// With the `alloc` feature, the complete slot array is reserved and
-    /// initialized directly in heap-backed storage. The table value itself
-    /// therefore stays small even for a kernel-sized descriptor ceiling, and
-    /// moving it into an `Arc` or returning it from `fork_copy` does not create
-    /// an `N * size_of::<Slot<D>>()` stack temporary. No later table mutation
-    /// grows this storage.
+    /// With the `alloc` feature, the full ceiling is reserved on the heap but
+    /// the empty table initially has no initialized slots. Writes materialize
+    /// the required prefix within that capacity without reallocating it. This
+    /// keeps the table handle small and avoids touching the unused suffix.
     ///
     /// Without `alloc`, the caller deliberately selects inline fixed storage;
     /// construction remains fallible in the public contract so consumers do
@@ -335,7 +338,6 @@ impl<D, const N: usize> FdTable<D, N> {
             slots
                 .try_reserve_exact(N)
                 .map_err(|_| FdTableError::NoMemory)?;
-            slots.resize_with(N, || Slot::Vacant);
             slots
         };
         #[cfg(not(feature = "alloc"))]
@@ -345,6 +347,8 @@ impl<D, const N: usize> FdTable<D, N> {
             id,
             next_generation: 1,
             slots,
+            #[cfg(feature = "alloc")]
+            scan_end: AtomicUsize::new(0),
         })
     }
 
@@ -360,7 +364,7 @@ impl<D, const N: usize> FdTable<D, N> {
 
     /// Returns the number of visible published descriptors.
     pub fn len(&self) -> usize {
-        self.slots
+        self.scan_slots()
             .iter()
             .filter(|slot| slot.visible_entry().is_some())
             .count()
@@ -378,7 +382,7 @@ impl<D, const N: usize> FdTable<D, N> {
     /// external read lock for the duration without exposing crate-owned
     /// synchronization.
     pub fn iter(&self) -> impl Iterator<Item = (FdNumber, &DescriptorEntry<D>)> {
-        self.slots.iter().enumerate().filter_map(|(fd, slot)| {
+        self.scan_slots().iter().enumerate().filter_map(|(fd, slot)| {
             let entry = slot.visible_entry()?;
             let fd = u32::try_from(fd).ok()?;
             Some((FdNumber::new(fd), entry))
@@ -397,6 +401,47 @@ impl<D, const N: usize> FdTable<D, N> {
         minimum.min(N)..limit.min(N)
     }
 
+    fn materialize_slot(&mut self, fd: usize) -> &mut Slot<D> {
+        debug_assert!(fd < N);
+        #[cfg(feature = "alloc")]
+        {
+            let end = fd + 1;
+            if end > self.slots.len() {
+                // try_new reserved the entire ceiling, and nothing shrinks
+                // capacity. This initializer never enters the allocator.
+                debug_assert!(end <= self.slots.capacity());
+                self.slots.resize_with(end, || Slot::Vacant);
+            }
+            let scan_end = self.scan_end.get_mut();
+            *scan_end = (*scan_end).max(end);
+        }
+        &mut self.slots[fd]
+    }
+
+    fn scan_slots(&self) -> &[Slot<D>] {
+        #[cfg(feature = "alloc")]
+        {
+            let slots = &self.slots[..self.scan_end.load(Ordering::Relaxed)];
+            if matches!(slots.last(), Some(Slot::Vacant)) {
+                let end = slots
+                    .iter()
+                    .rposition(|slot| !matches!(slot, Slot::Vacant))
+                    .map_or(0, |last| last + 1);
+                // A shared borrow prevents structural changes. Concurrent
+                // scans can only tighten this cache to the same bound, and
+                // atomic Prepared visibility changes never make a slot vacant.
+                self.scan_end.store(end, Ordering::Relaxed);
+                &slots[..end]
+            } else {
+                slots
+            }
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            &self.slots
+        }
+    }
+
     /// Reserves the lowest free number in `[minimum, limit)`.
     ///
     /// Reserved slots are excluded from concurrent allocation but invisible to
@@ -409,10 +454,14 @@ impl<D, const N: usize> FdTable<D, N> {
         flags: DescriptorFlags,
     ) -> Result<ReservationToken, FdTableError> {
         let fd = Self::bounded_range(minimum, limit)
-            .find(|&fd| matches!(self.slots[fd], Slot::Vacant))
+            .find(|&fd| {
+                self.slots
+                    .get(fd)
+                    .is_none_or(|slot| matches!(slot, Slot::Vacant))
+            })
             .ok_or(FdTableError::TableFull)?;
         let generation = self.allocate_generation()?;
-        self.slots[fd] = Slot::Reserved { generation, flags };
+        *self.materialize_slot(fd) = Slot::Reserved { generation, flags };
         Ok(ReservationToken {
             table: self.id,
             fd: FdNumber::new(fd as u32),
@@ -436,8 +485,8 @@ impl<D, const N: usize> FdTable<D, N> {
         }
         let fd = reservation.fd.index();
         if matches!(
-            self.slots[fd],
-            Slot::Reserved { generation, .. } if generation == reservation.generation
+            self.slots.get(fd),
+            Some(Slot::Reserved { generation, .. }) if *generation == reservation.generation
         ) {
             Ok(fd)
         } else {
@@ -542,12 +591,12 @@ impl<D, const N: usize> FdTable<D, N> {
         }
         let fd = publication.fd.index();
         let matches = matches!(
-            &self.slots[fd],
-            Slot::Prepared {
+            self.slots.get(fd),
+            Some(Slot::Prepared {
                 generation,
                 state,
                 ..
-            } if *generation == publication.generation
+            }) if *generation == publication.generation
                 && Arc::ptr_eq(state, &publication.state)
                 && state.phase.load(Ordering::Acquire) == PUBLICATION_PENDING
         );
@@ -614,7 +663,10 @@ impl<D, const N: usize> FdTable<D, N> {
         if token.table != self.id || token.fd.index() >= N {
             return Err(FdTableError::StaleToken);
         }
-        let slot = &self.slots[token.fd.index()];
+        let slot = self
+            .slots
+            .get(token.fd.index())
+            .ok_or(FdTableError::StaleToken)?;
         if slot.visible_generation() != Some(token.generation) {
             return Err(FdTableError::StaleToken);
         }
@@ -655,11 +707,11 @@ impl<D, const N: usize> FdTable<D, N> {
 
     /// Marks every visible descriptor in an inclusive range close-on-exec.
     pub fn mark_close_on_exec_range(&mut self, first: FdNumber, last: FdNumber) {
-        if N == 0 || last < first || first.index() >= N {
+        if last < first {
             return;
         }
-        let end = last.index().min(N.saturating_sub(1));
-        for fd in first.index().min(N)..=end {
+        let end = last.index().saturating_add(1).min(self.scan_slots().len());
+        for fd in first.index()..end {
             if let Some(entry) = self.slots[fd].visible_entry_mut() {
                 entry.flags.set(DescriptorFlags::CLOSE_ON_EXEC, true);
             }
@@ -682,7 +734,11 @@ impl<D: Clone, const N: usize> FdTable<D, N> {
         if target.index() >= N {
             return Err(FdTableError::BadDescriptor);
         }
-        if self.slots[target.index()].blocks_replacement() {
+        if self
+            .slots
+            .get(target.index())
+            .is_some_and(Slot::blocks_replacement)
+        {
             return Err(FdTableError::Busy);
         }
         let generation = self.allocate_generation()?;
@@ -690,7 +746,7 @@ impl<D: Clone, const N: usize> FdTable<D, N> {
             generation,
             entry: DescriptorEntry::new(description, flags),
         };
-        let previous = core::mem::replace(&mut self.slots[target.index()], replacement);
+        let previous = core::mem::replace(self.materialize_slot(target.index()), replacement);
         let removed = match previous.into_visible_entry() {
             Ok(entry) => Some(entry),
             Err(Slot::Vacant) => None,
@@ -739,7 +795,11 @@ impl<D: Clone, const N: usize> FdTable<D, N> {
         if target.index() >= N {
             return Err(FdTableError::BadDescriptor);
         }
-        if self.slots[target.index()].blocks_replacement() {
+        if self
+            .slots
+            .get(target.index())
+            .is_some_and(Slot::blocks_replacement)
+        {
             return Err(FdTableError::Busy);
         }
         let description = self.get(source)?.description.clone();
@@ -748,7 +808,7 @@ impl<D: Clone, const N: usize> FdTable<D, N> {
             generation,
             entry: DescriptorEntry::new(description, flags),
         };
-        let previous = core::mem::replace(&mut self.slots[target.index()], replacement);
+        let previous = core::mem::replace(self.materialize_slot(target.index()), replacement);
         let removed = match previous.into_visible_entry() {
             Ok(entry) => Some(entry),
             Err(Slot::Vacant) => None,
@@ -770,15 +830,19 @@ impl<D: Clone, const N: usize> FdTable<D, N> {
     /// Copies visible descriptor entries for fork while sharing every OFD
     /// handle. Unpublished reservations are intentionally not inherited.
     pub fn fork_copy(&self, new_id: FdTableId) -> Result<Self, FdTableError> {
-        let mut copy = Self::try_new(new_id)?;
-        for (fd, slot) in self.slots.iter().enumerate() {
-            if let Some(entry) = slot.visible_entry() {
-                let generation = copy.allocate_generation()?;
-                copy.slots[fd] = Slot::Occupied {
-                    generation,
-                    entry: entry.clone(),
-                };
-            }
+        self.fork_copy_into(Self::try_new(new_id)?)
+    }
+
+    /// Copies into a freshly constructed destination whose full capacity was
+    /// reserved before the caller took the source lock.
+    pub(crate) fn fork_copy_into(&self, mut copy: Self) -> Result<Self, FdTableError> {
+        debug_assert_eq!(copy.next_generation, 1);
+        for (fd, entry) in self.iter() {
+            let generation = copy.allocate_generation()?;
+            *copy.materialize_slot(fd.index()) = Slot::Occupied {
+                generation,
+                entry: entry.clone(),
+            };
         }
         Ok(copy)
     }
@@ -871,7 +935,7 @@ impl<D, const N: usize> FdTable<D, N> {
         &mut self,
         mut prepared: PreparedCloseOnExec<D, N>,
     ) -> CommittedCloseOnExec<D> {
-        for fd in 0..N {
+        for fd in 0..self.scan_slots().len() {
             let should_remove = self.slots[fd]
                 .visible_entry()
                 .is_some_and(|entry| entry.flags.contains(DescriptorFlags::CLOSE_ON_EXEC));
@@ -891,7 +955,7 @@ impl<D, const N: usize> FdTable<D, N> {
         &self,
         mut predicate: impl FnMut(usize, &DescriptorEntry<D>) -> bool,
     ) -> usize {
-        self.slots
+        self.scan_slots()
             .iter()
             .enumerate()
             .filter(|(fd, slot)| {
@@ -910,7 +974,7 @@ impl<D, const N: usize> FdTable<D, N> {
         if count > batch.remaining() {
             return Err(FdTableError::InsufficientCloseStorage);
         }
-        for fd in 0..N {
+        for fd in 0..self.scan_slots().len() {
             let should_remove = self.slots[fd]
                 .visible_entry()
                 .is_some_and(|entry| predicate(fd, entry));
@@ -933,7 +997,7 @@ impl<D, const N: usize> FdTable<D, N> {
         first: FdNumber,
         last: FdNumber,
     ) -> Option<(FdNumber, DescriptorEntry<D>)> {
-        let end = last.index().saturating_add(1).min(self.slots.len());
+        let end = last.index().saturating_add(1).min(self.scan_slots().len());
         let slots = self.slots.get_mut(first.index()..end)?;
         let offset = slots.iter().position(|slot| slot.visible_entry().is_some())?;
         let entry = core::mem::replace(&mut slots[offset], Slot::Vacant)
@@ -955,7 +1019,7 @@ impl<D, const N: usize> FdTable<D, N> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use alloc::sync::Arc;
 
@@ -1068,6 +1132,63 @@ mod tests {
         assert!(core::mem::size_of::<FdTable<Arc<u32>, 1024>>() <= 64);
         let table = FdTable::<Arc<u32>, 1024>::try_new(table_id(1)).unwrap();
         assert_eq!(table.capacity(), 1024);
+        assert!(table.slots.capacity() >= 1024);
+        assert!(table.slots.is_empty());
+    }
+
+    #[test]
+    fn alloc_fork_materializes_only_the_last_visible_descriptor_prefix() {
+        let mut parent = FdTable::<Arc<u32>, 1024>::try_new(table_id(1)).unwrap();
+        let low = parent.reserve(0, 1024, DescriptorFlags::EMPTY).unwrap();
+        let low = parent.publish(low, Arc::new(10)).unwrap();
+        let (visible, previous) = parent
+            .duplicate_replace(low.fd(), FdNumber::new(9), DescriptorFlags::CLOSE_ON_EXEC)
+            .unwrap();
+        assert!(previous.is_none());
+        let pending = parent.reserve(1023, 1024, DescriptorFlags::EMPTY).unwrap();
+        let pending = parent.prepare_publication(pending, Arc::new(20)).unwrap();
+
+        let mut child = parent.fork_copy(table_id(2)).unwrap();
+        assert_eq!(child.slots.len(), 10);
+        assert_eq!(child.get_token(visible), Err(FdTableError::StaleToken));
+        let inherited = child.get(visible.fd()).unwrap();
+        assert_eq!(inherited.flags(), DescriptorFlags::CLOSE_ON_EXEC);
+        assert!(Arc::ptr_eq(
+            inherited.description(),
+            parent.get_token(low).unwrap().description()
+        ));
+        assert_eq!(child.get(pending.fd()), Err(FdTableError::BadDescriptor));
+        let inherited_hole = child.reserve(0, 1024, DescriptorFlags::EMPTY).unwrap();
+        assert_eq!(inherited_hole.fd(), FdNumber::new(1));
+        child.cancel_reservation(inherited_hole).unwrap();
+        let child_high = child.reserve(1023, 1024, DescriptorFlags::EMPTY).unwrap();
+        assert_eq!(child_high.fd(), pending.fd());
+        child.cancel_reservation(child_high).unwrap();
+        parent.cancel_prepared(pending).unwrap();
+    }
+
+    #[test]
+    fn alloc_high_slot_close_shrinks_scan_bound_without_reinitializing_holes() {
+        let mut table = FdTable::<u32, 1024>::try_new(table_id(1)).unwrap();
+        let low = table.reserve(0, 1024, DescriptorFlags::EMPTY).unwrap();
+        table.publish(low, 1).unwrap();
+        let allocation = table.slots.as_ptr();
+        let high = FdNumber::new(1023);
+
+        for id in 2..5 {
+            let (token, previous) = table.replace(high, 2, DescriptorFlags::EMPTY).unwrap();
+            assert!(previous.is_none());
+            assert_eq!(table.scan_slots().len(), 1024);
+            assert_eq!(table.close_token(token).unwrap().into_parts().0, 2);
+            assert_eq!(table.get_token(token), Err(FdTableError::StaleToken));
+            // The backing stays initialized, but no scan visits the vacant
+            // tail again after the first one updates the logical bound.
+            let child = table.fork_copy(table_id(id)).unwrap();
+            assert_eq!(child.slots.len(), 1);
+            assert_eq!(table.scan_end.load(Ordering::Relaxed), 1);
+            assert_eq!(table.slots.len(), 1024);
+            assert_eq!(table.slots.as_ptr(), allocation);
+        }
     }
 
     #[test]
@@ -1203,5 +1324,32 @@ mod tests {
             Err(FdTableError::Busy)
         );
         table.cancel_reservation(target).unwrap();
+    }
+}
+
+#[cfg(all(test, not(feature = "alloc")))]
+mod inline_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_storage_fork_keeps_holes_and_omits_reservations() {
+        let mut parent = FdTable::<u32, 4>::try_new(FdTableId::new(1).unwrap()).unwrap();
+        let low = parent.reserve(0, 4, DescriptorFlags::EMPTY).unwrap();
+        parent.publish(low, 1).unwrap();
+        let pending = parent.reserve(1, 4, DescriptorFlags::EMPTY).unwrap();
+        let high = parent
+            .replace(FdNumber::new(3), 7, DescriptorFlags::CLOSE_ON_EXEC)
+            .unwrap()
+            .0;
+
+        let mut child = parent.fork_copy(FdTableId::new(2).unwrap()).unwrap();
+        assert_eq!(child.capacity(), 4);
+        assert_eq!(child.iter().count(), 2);
+        assert_eq!(child.get_token(high), Err(FdTableError::StaleToken));
+        let entry = child.get(high.fd()).unwrap();
+        assert_eq!(*entry.description(), 7);
+        assert_eq!(entry.flags(), DescriptorFlags::CLOSE_ON_EXEC);
+        let reused = child.reserve(1, 4, DescriptorFlags::EMPTY).unwrap();
+        assert_eq!(reused.fd(), pending.fd());
     }
 }
