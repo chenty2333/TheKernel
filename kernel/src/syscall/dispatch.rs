@@ -110,7 +110,7 @@ pub(super) fn dispatch_later_syscall(
 fn emit_enter(number: u64, uctx: &UserContext) {
     crate::perf_sources::emit_raw_syscall_enter(
         number,
-        [
+        || [
             uctx.arg0() as u64,
             uctx.arg1() as u64,
             uctx.arg2() as u64,
@@ -118,7 +118,7 @@ fn emit_enter(number: u64, uctx: &UserContext) {
             uctx.arg4() as u64,
             uctx.arg5() as u64,
         ],
-        &uctx.linux_pt_regs(number),
+        || uctx.linux_pt_regs(number),
     );
 }
 
@@ -1943,13 +1943,20 @@ pub(super) fn dispatch_syscall(
 }
 
 fn emit_exit(number: u64, uctx: &UserContext, result: &AxResult<isize>) {
-    let raw_exit_result = result.as_ref().map_or_else(
-        |error| -i64::from(LinuxError::from(*error).code()),
-        |value| *value as i64,
+    crate::perf_sources::emit_raw_syscall_exit(
+        number,
+        || {
+            result.as_ref().map_or_else(
+                |error| -i64::from(LinuxError::from(*error).code()),
+                |value| *value as i64,
+            )
+        },
+        |raw_exit_result| {
+            let mut regs = uctx.linux_pt_regs(number);
+            regs.ax = raw_exit_result as u64;
+            regs
+        },
     );
-    let mut raw_exit_regs = uctx.linux_pt_regs(number);
-    raw_exit_regs.ax = raw_exit_result as u64;
-    crate::perf_sources::emit_raw_syscall_exit(number, raw_exit_result, &raw_exit_regs);
 }
 
 #[cfg(test)]

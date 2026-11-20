@@ -68,17 +68,22 @@ struct RawSyscallConsumers {
 }
 
 impl RawSyscallConsumers {
-    fn current() -> Option<Self> {
-        let consumers = Self {
+    fn current() -> Self {
+        Self {
             perf: RAW_SYSCALL_TRACEPOINT_SUBSCRIBERS.load(Ordering::Acquire) != 0,
             #[cfg(feature = "bpf")]
             bpf: crate::bpf::raw_tracepoint_links_active(),
-        };
+        }
+    }
+
+    /// Keep argument/result capture on the subscribed path. A gate inside
+    /// the emitter is too late if its caller has already built pt_regs.
+    fn capture<T>(self, capture: impl FnOnce() -> T) -> Option<(Self, T)> {
         #[cfg(feature = "bpf")]
-        let any = consumers.perf || consumers.bpf;
+        let any = self.perf || self.bpf;
         #[cfg(not(feature = "bpf"))]
-        let any = consumers.perf;
-        any.then_some(consumers)
+        let any = self.perf;
+        any.then(|| (self, capture()))
     }
 }
 
@@ -999,10 +1004,10 @@ fn trace_common(out: &mut [u8], kind: u16) {
 
 pub(crate) fn emit_raw_syscall_enter(
     number: u64,
-    args: [u64; 6],
-    _regs: &axcpu::uspace::LinuxPtRegs,
+    args: impl FnOnce() -> [u64; 6],
+    _regs: impl FnOnce() -> axcpu::uspace::LinuxPtRegs,
 ) {
-    let Some(consumers) = RawSyscallConsumers::current() else {
+    let Some((consumers, args)) = RawSyscallConsumers::current().capture(args) else {
         return;
     };
     // raw_syscalls:sys_enter: common header + long id + unsigned long args[6]
@@ -1020,7 +1025,7 @@ pub(crate) fn emit_raw_syscall_enter(
         // snapshot. The interpreter dereferences it only through the bounded
         // custom capability installed for this synchronous call.
         let mut regs_bytes = [0u8; axcpu::uspace::LinuxPtRegs::BYTE_LEN];
-        _regs.write_native_bytes(&mut regs_bytes);
+        _regs().write_native_bytes(&mut regs_bytes);
         let mut raw_args = [0u8; 16];
         // The VM recognizes the 64-bit ctx[0] field as the bounded registers
         // capability. Keep its scalar bits zero so narrower scalar loads
@@ -1039,8 +1044,12 @@ pub(crate) fn emit_raw_syscall_enter(
     }
 }
 
-pub(crate) fn emit_raw_syscall_exit(number: u64, result: i64, _regs: &axcpu::uspace::LinuxPtRegs) {
-    let Some(consumers) = RawSyscallConsumers::current() else {
+pub(crate) fn emit_raw_syscall_exit(
+    number: u64,
+    result: impl FnOnce() -> i64,
+    _regs: impl FnOnce(i64) -> axcpu::uspace::LinuxPtRegs,
+) {
+    let Some((consumers, result)) = RawSyscallConsumers::current().capture(result) else {
         return;
     };
     // raw_syscalls:sys_exit: common header + long id + long ret
@@ -1052,7 +1061,7 @@ pub(crate) fn emit_raw_syscall_exit(number: u64, result: i64, _regs: &axcpu::usp
     if consumers.bpf {
         // Prototype: `(struct pt_regs *regs, long ret)`.
         let mut regs_bytes = [0u8; axcpu::uspace::LinuxPtRegs::BYTE_LEN];
-        _regs.write_native_bytes(&mut regs_bytes);
+        _regs(result).write_native_bytes(&mut regs_bytes);
         let mut raw_args = [0u8; 16];
         // See sys_enter: ctx[0] is capability-typed only for an exact u64
         // load and must never disclose the host snapshot address as a scalar.
@@ -1229,6 +1238,51 @@ mod tests {
     use axerrno::AxError;
 
     use super::{SCHED_SWITCH_TRACEPOINT_ID, tracefs_format, tracefs_id, tracepoint};
+
+    #[test]
+    fn raw_syscall_capture_is_lazy_without_consumers() {
+        let consumers = super::RawSyscallConsumers {
+            perf: false,
+            #[cfg(feature = "bpf")]
+            bpf: false,
+        };
+        assert!(
+            consumers
+                .capture(|| panic!("inactive tracepoint captured registers"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn raw_syscall_capture_runs_once_for_an_active_consumer() {
+        let calls = core::cell::Cell::new(0);
+        let consumers = super::RawSyscallConsumers {
+            perf: true,
+            #[cfg(feature = "bpf")]
+            bpf: false,
+        };
+        let (consumers, value) = consumers
+            .capture(|| {
+                calls.set(calls.get() + 1);
+                17
+            })
+            .unwrap();
+        assert!(consumers.perf);
+        assert_eq!(value, 17);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "bpf")]
+    fn raw_syscall_capture_keeps_bpf_only_subscribers() {
+        let consumers = super::RawSyscallConsumers {
+            perf: false,
+            bpf: true,
+        };
+        let (consumers, value) = consumers.capture(|| 23).unwrap();
+        assert!(consumers.bpf);
+        assert_eq!(value, 23);
+    }
 
     #[test]
     fn tracefs_registry_has_stable_id_and_format() {

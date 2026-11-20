@@ -296,8 +296,11 @@ impl UserContext {
         self.fs_selector = gdt::sanitize_user_data_selector(self.fs_selector);
         self.gs_selector = gdt::sanitize_user_data_selector(self.gs_selector);
         let kernel_fs_base = read_thread_pointer();
-        unsafe { write_thread_pointer(self.fs_base as _) };
-        KernelGsBase::write(x86_64::VirtAddr::new_truncate(self.gs_base));
+        // enter_user owns both user-base writes, after its FS/GS selector
+        // loads. Preloading them here is redundant: MOV FS may replace its
+        // base, and the GS path swaps first, loads the selector, then writes
+        // the final user base without any intervening GS-relative access.
+        // Keep kernel FS/GS intact while the Rust-side debug overlay runs.
 
         let kernel_debug = self.debug_registers.enabled().then(HardwareDebugRegisters::read);
         if kernel_debug.is_some() { self.debug_registers.install(); }

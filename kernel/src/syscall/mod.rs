@@ -174,14 +174,17 @@ pub fn handle_syscall(uctx: &mut UserContext) {
 
     let curr = current();
     let thr = curr.as_thread();
-    let signal_handler_depth = thr.signal_handler_depth();
     let restart_class = match syscall {
         NativeSyscall::Standard(sysno) => restart_class_for_syscall(sysno, uctx),
         NativeSyscall::Extended(_) => None,
     };
-    let preserve_restart_state =
-        matches!(syscall, NativeSyscall::Standard(Sysno::rt_sigreturn)) || thr.in_signal_handler();
-    thr.enter_syscall(uctx, preserve_restart_state, restart_class);
+    // The restart tracker checks handler nesting under the same lock it uses
+    // to capture this entry. Only sigreturn needs preservation at depth zero.
+    let entry_depth = thr.enter_syscall(
+        uctx,
+        matches!(syscall, NativeSyscall::Standard(Sysno::rt_sigreturn)),
+        restart_class,
+    );
 
     let aspace = || thr.proc_data.aspace();
     let result = match syscall {
@@ -195,15 +198,9 @@ pub fn handle_syscall(uctx: &mut UserContext) {
     maybe_request_syscall_restart(thr, &result);
     debug!("Syscall {syscall} return {result:?}");
 
-    if thr.take_resume_restored_context() {
-        thr.clear_saved_syscall();
-        return;
-    }
-
-    if thr.signal_handler_depth() == signal_handler_depth {
+    if thr.finish_syscall(entry_depth) {
         uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
     }
-    thr.clear_saved_syscall();
 }
 
 #[cfg(test)]

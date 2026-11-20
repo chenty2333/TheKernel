@@ -268,22 +268,33 @@ impl RestartTracker {
         uctx: &UserContext,
         preserve_restart_state: bool,
         restart_class: Option<RestartClass>,
-    ) {
-        let syscall = SavedSyscall::capture(uctx);
+    ) -> usize {
         self.current_restart = restart_class.map(|class| PendingRestart {
             class,
             action: RestartAction {
-                syscall,
+                syscall: SavedSyscall::capture(uctx),
                 kind: RestartActionKind::Replay,
             },
         });
-        if uctx.sysno() != Sysno::restart_syscall as usize {
-            self.armed_restart_block = None;
+        // x86 restore_sigcontext resets the restart function. Ordinary
+        // syscall entry does not: a handler may query getpid (or see a
+        // failed usercopy) before explicitly invoking restart_syscall.
+        if uctx.sysno() == Sysno::rt_sigreturn as usize {
+            self.clear_restart_block();
         }
         if !preserve_restart_state && self.signal_handler_depth == 0 {
             self.restart_states.clear();
             self.resume_restored_context = false;
         }
+        self.signal_handler_depth
+    }
+
+    /// Finish the same entry transaction before publishing a return value.
+    /// A handler or sigreturn may already own the live user register image.
+    fn finish_syscall(&mut self, entry_depth: usize) -> bool {
+        self.current_restart = None;
+        !core::mem::take(&mut self.resume_restored_context)
+            && self.signal_handler_depth == entry_depth
     }
 
     fn in_signal_handler(&self) -> bool {
@@ -299,9 +310,9 @@ impl RestartTracker {
         // `set_restart_fn()` stores the resume function while the syscall is
         // still returning, so a *handler* that calls `restart_syscall()` finds
         // it, and so does the kernel's own transparent restart when no handler
-        // runs. Either way the block is consumed exactly once (`take()` in
-        // `begin_restart_syscall`) and dropped by the next syscall that is not
-        // `restart_syscall` (`enter_syscall`).
+        // runs. Poll/hrtimer keep that function installed even after a
+        // successful restart. Futex's restart function clears itself on
+        // entry; valid new sleeps and sigreturn are the other reset owners.
         self.armed_restart_block = Some(block);
         let Some(restart) = self.current_restart.as_mut() else {
             return;
@@ -309,8 +320,18 @@ impl RestartTracker {
         restart.action.kind = RestartActionKind::RestartBlock(block);
     }
 
+    fn clear_restart_block(&mut self) {
+        self.armed_restart_block = None;
+    }
+
     fn begin_restart_syscall(&mut self, uctx: &UserContext) -> Option<RestartBlock> {
-        let block = self.armed_restart_block.take()?;
+        let block = self.armed_restart_block?;
+        // kernel/futex/waitwake.c:futex_wait_restart explicitly installs
+        // do_no_restart_syscall before re-entering the wait. Poll and both
+        // wall/CPU nanosleep restart handlers do not consume the function.
+        if matches!(block, RestartBlock::FutexWait(_)) {
+            self.clear_restart_block();
+        }
         self.current_restart = Some(PendingRestart {
             // The syscall being restarted here is the caller's
             // `restart_syscall`, and every block in this ledger resumes work
@@ -413,6 +434,7 @@ impl RestartTracker {
         }
     }
 
+    #[cfg(test)]
     fn take_resume_restored_context(&mut self) -> bool {
         core::mem::take(&mut self.resume_restored_context)
     }
@@ -460,9 +482,6 @@ impl RestartTracker {
         }
     }
 
-    fn clear_saved_syscall(&mut self) {
-        self.current_restart = None;
-    }
 }
 
 impl Thread {
@@ -481,10 +500,10 @@ impl Thread {
         uctx: &UserContext,
         preserve_restart_state: bool,
         restart_class: Option<RestartClass>,
-    ) {
+    ) -> usize {
         self.restart
             .lock()
-            .enter_syscall(uctx, preserve_restart_state, restart_class);
+            .enter_syscall(uctx, preserve_restart_state, restart_class)
     }
 
     pub(crate) fn in_signal_handler(&self) -> bool {
@@ -501,6 +520,12 @@ impl Thread {
 
     pub(crate) fn install_restart_block(&self, block: RestartBlock) {
         self.restart.lock().install_restart_block(block);
+    }
+
+    /// Clears only the persistent Linux restart function, not the current
+    /// syscall entry/exit transaction or a saved signal-frame replay.
+    pub(crate) fn clear_restart_block(&self) {
+        self.restart.lock().clear_restart_block();
     }
 
     pub(crate) fn begin_restart_syscall(&self, uctx: &UserContext) -> Option<RestartBlock> {
@@ -525,12 +550,8 @@ impl Thread {
         self.restart.lock().finish_signal_resume(uctx);
     }
 
-    pub(crate) fn take_resume_restored_context(&self) -> bool {
-        self.restart.lock().take_resume_restored_context()
-    }
-
-    pub(crate) fn clear_saved_syscall(&self) {
-        self.restart.lock().clear_saved_syscall();
+    pub(crate) fn finish_syscall(&self, entry_depth: usize) -> bool {
+        self.restart.lock().finish_syscall(entry_depth)
     }
 }
 
@@ -551,6 +572,28 @@ mod tests {
         uctx.set_arg4(0x55);
         uctx.set_arg5(0x66);
         uctx
+    }
+
+    #[test]
+    fn syscall_exit_never_overwrites_a_handler_or_a_restored_context() {
+        let mut tracker = RestartTracker::try_new().unwrap();
+        let frame = make_uctx(1, 2, 0x1000);
+        let entry = tracker.enter_syscall(&frame, false, Some(RestartClass::Sys));
+        assert!(tracker.finish_syscall(entry));
+        assert!(tracker.current_restart.is_none());
+
+        let entry = tracker.enter_syscall(&frame, false, Some(RestartClass::Sys));
+        tracker.finish_signal_delivery(SignalOSAction::Handler, false);
+        assert!(!tracker.finish_syscall(entry));
+        assert!(tracker.current_restart.is_none());
+
+        let entry = tracker.enter_syscall(&frame, true, None);
+        tracker.resume_restored_context = true;
+        assert!(!tracker.finish_syscall(entry));
+        assert!(!tracker.resume_restored_context);
+        // The next ordinary syscall in the handler can publish its own return.
+        let entry = tracker.enter_syscall(&frame, false, None);
+        assert!(tracker.finish_syscall(entry));
     }
 
     #[test]
@@ -750,6 +793,60 @@ mod tests {
         assert_eq!(restored.ip(), 0x1000 - SYSCALL_INSN_LEN);
         assert_eq!(tracker.armed_restart_block, Some(block));
         assert!(tracker.take_resume_restored_context());
+    }
+
+    #[test]
+    fn poll_and_sleep_restart_blocks_survive_success_and_unrelated_syscalls() {
+        for block in [
+            RestartBlock::Poll(PollRestart {
+                fds: 0x4000,
+                nfds: 1,
+                deadline: Some(Duration::from_millis(100)),
+            }),
+            RestartBlock::Nanosleep(NanosleepRestart {
+                deadline: Duration::from_millis(100),
+                clock: SleepClock::Wall(AlarmClock::Monotonic),
+                rem: 0,
+            }),
+        ] {
+            let mut tracker = RestartTracker::try_new().unwrap();
+            tracker.install_restart_block(block);
+            let restart = make_uctx(0, Sysno::restart_syscall as usize, 0x2000);
+            assert_eq!(tracker.begin_restart_syscall(&restart), Some(block));
+            assert!(tracker.finish_syscall(0));
+            let ordinary = make_uctx(0, Sysno::getpid as usize, 0x3000);
+            let entry = tracker.enter_syscall(&ordinary, false, None);
+            assert!(tracker.finish_syscall(entry));
+            assert_eq!(tracker.begin_restart_syscall(&restart), Some(block));
+            assert_eq!(tracker.begin_restart_syscall(&restart), Some(block));
+            tracker.clear_restart_block();
+            assert_eq!(tracker.begin_restart_syscall(&restart), None);
+        }
+    }
+
+    #[test]
+    fn futex_restart_is_consumed_but_sigreturn_clears_any_block() {
+        let block = RestartBlock::FutexWait(FutexWaitRestart {
+            uaddr: 0x1234,
+            expected: 7,
+            bitset: u32::MAX,
+            deadline: Duration::from_millis(100),
+            clock: AlarmClock::Monotonic,
+            private: true,
+        });
+        let mut tracker = RestartTracker::try_new().unwrap();
+        tracker.install_restart_block(block);
+        let restart = make_uctx(0, Sysno::restart_syscall as usize, 0x2000);
+        assert_eq!(tracker.begin_restart_syscall(&restart), Some(block));
+        assert_eq!(tracker.begin_restart_syscall(&restart), None);
+        tracker.install_restart_block(RestartBlock::Poll(PollRestart {
+            fds: 0,
+            nfds: 0,
+            deadline: None,
+        }));
+        let sigreturn = make_uctx(0, Sysno::rt_sigreturn as usize, 0x3000);
+        tracker.enter_syscall(&sigreturn, true, None);
+        assert_eq!(tracker.begin_restart_syscall(&restart), None);
     }
 
     #[test]
