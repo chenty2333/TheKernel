@@ -44,7 +44,8 @@ impl AddrSpace {
         // fork write-protects the parent's COW PTEs. Linux copy_page_range()
         // raises MMU_NOTIFY_PROTECTION_PAGE over the parent's VMAs first.
         let _mmu_scope = self
-            .areas
+            .mappings
+            .tree()
             .iter()
             .map(|area| (area.start().as_usize(), area.end().as_usize()))
             .reduce(|(s0, e0), (s1, e1)| (s0.min(s1), e0.max(e1)))
@@ -98,9 +99,9 @@ impl AddrSpace {
         // generation below remains the conservative PTE/COW admission fence.
         let mut child_parent_lineages = Vec::new();
         child_parent_lineages
-            .try_reserve(self.areas.len())
+            .try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if area
                 .backend()
                 .file_like_mapping()
@@ -132,9 +133,9 @@ impl AddrSpace {
         // final sync removes any DONTFORK-only provisional bindings.
         let mut fork_shared_keys = Vec::new();
         fork_shared_keys
-            .try_reserve(self.areas.len())
+            .try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if area
                 .backend()
                 .file_like_mapping()
@@ -178,7 +179,8 @@ impl AddrSpace {
         guard.madvise_guard_ranges = madvise_guard_ranges;
         guard.madvise_hwpoison_ranges = madvise_hwpoison_ranges;
         let excluded_area_count = self
-            .areas
+            .mappings
+            .tree()
             .iter()
             .filter(|area| {
                 area.backend()
@@ -194,7 +196,7 @@ impl AddrSpace {
             // An intrinsically excluded mapping has no child VMA.  Remove any
             // inherited DONTDUMP interval over it so a later child mmap at
             // the same address does not inherit policy from the absent VMA.
-            for area in self.areas.iter() {
+            for area in self.mappings.tree().iter() {
                 if area
                     .backend()
                     .file_like_mapping()
@@ -240,7 +242,7 @@ impl AddrSpace {
         self.commit_topology_generation(next_topology_generation);
 
         let mut self_modify = self.pt.cursor();
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if area
                 .backend()
                 .file_like_mapping()
@@ -295,7 +297,7 @@ impl AddrSpace {
                         child_lineage.expect("included parent lineage was not prepared"),
                     );
                     let aspace = guard.deref_mut();
-                    aspace.areas.map_with_limit(
+                    aspace.mappings.map_with_limit(
                         new_area,
                         &mut aspace.pt,
                         false,
@@ -364,7 +366,7 @@ impl AddrSpace {
                         child_lineage.expect("included parent lineage was not prepared"),
                     );
                     let aspace = guard.deref_mut();
-                    aspace.areas.map_with_limit(
+                    aspace.mappings.map_with_limit(
                         new_area,
                         &mut aspace.pt,
                         false,
@@ -386,7 +388,7 @@ impl AddrSpace {
         for (page, entry) in &self.swapped {
             if Self::interval_end_covering(&dontfork_ranges, *page).is_some()
                 || Self::interval_end_covering(&wipe_on_fork_ranges, *page).is_some()
-                || self.areas.find(*page).is_some_and(|area| {
+                || self.mappings.tree().find(*page).is_some_and(|area| {
                     area.backend()
                         .file_like_mapping()
                         .is_some_and(|mapping| mapping.excludes_fork_and_dump())
@@ -402,7 +404,8 @@ impl AddrSpace {
         // the parent's ranges: MADV_DONTFORK holes have no child mapping and
         // ordinary mlock state is not inherited by fork.
         let child_secret_ranges: Vec<_> = guard
-            .areas
+            .mappings
+            .tree()
             .iter()
             .filter(|area| area.backend().is_secret())
             .map(|area| (area.start(), area.end()))
@@ -419,8 +422,8 @@ impl AddrSpace {
         // initial peak; unlike CLONE_VM this is a distinct address space.
         guard.publish_resident_highwater();
         debug_assert!(
-            guard.areas.iter().all(|area| mapping_identity(
-                &guard.mapping_identities,
+            guard.mappings.tree().iter().all(|area| mapping_identity(
+                guard.mappings.identities(),
                 area.lineage()
             )
             .is_ok())
@@ -437,6 +440,6 @@ impl AddrSpace {
     /// This is required for `procfs` to generate `/proc/pid/maps`.
     /// Exposing internal state for system introspection is a standard practice.
     pub fn areas(&self) -> impl Iterator<Item = &MemoryArea<Backend>> {
-        self.areas.iter()
+        self.mappings.tree().iter()
     }
 }

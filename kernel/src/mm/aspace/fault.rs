@@ -23,7 +23,7 @@ pub(crate) struct SharedMmapWrprotectPlan {
 
 impl AddrSpace {
     pub(crate) fn has_shared_mmap_mapping(&self, mapping_cookie: usize) -> bool {
-        self.areas.iter().any(|area| {
+        self.mappings.tree().iter().any(|area| {
             area.backend()
                 .shared_mmap_ops()
                 .is_some_and(|ops| ops.mapping_cookie() as usize == mapping_cookie)
@@ -40,7 +40,7 @@ impl AddrSpace {
         let end_pgoff = pgoff.checked_add(nr_pages).ok_or(AxError::InvalidInput)?;
         let end_pfn = pfn.checked_add(nr_pages).ok_or(AxError::InvalidInput)?;
         let mut demote = Vec::new();
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if !area
                 .backend()
                 .shared_mmap_ops()
@@ -72,7 +72,7 @@ impl AddrSpace {
         }
 
         let mut aliases = Vec::new();
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if !area
                 .backend()
                 .shared_mmap_ops()
@@ -145,7 +145,7 @@ impl AddrSpace {
         {
             return VM_FAULT_SIGBUS;
         }
-        let Some(area) = self.areas.find(page) else {
+        let Some(area) = self.mappings.tree().find(page) else {
             return VM_FAULT_SIGBUS;
         };
         if area.start().as_usize() != vma.vm_start as usize
@@ -223,7 +223,7 @@ impl AddrSpace {
         vaddr: VirtAddr,
         access_flags: PageFaultFlags,
     ) -> AxResult<Option<SharedMmapFaultPlan>> {
-        let Some(area) = self.areas.find(vaddr) else {
+        let Some(area) = self.mappings.tree().find(vaddr) else {
             return Ok(None);
         };
         let Some((ops, page_index, pgoff, paddr)) = area
@@ -290,7 +290,7 @@ impl AddrSpace {
         &mut self,
         plan: &SharedMmapFaultPlan,
     ) -> PageFaultResult {
-        let Some(area) = self.areas.find(plan.page) else {
+        let Some(area) = self.mappings.tree().find(plan.page) else {
             return PageFaultResult::Handled;
         };
         if !area.flags().contains(if plan.write {
@@ -375,12 +375,10 @@ impl AddrSpace {
             self.check_protect_range(range.start, range.end.sub_addr(range.start), range.flags)?;
         }
         let next_topology_generation = self.next_topology_generation()?;
-        let mapping_mutations = prepare_mapping_generation_advances_for_range(
-            &self.areas,
-            &self.mapping_identities,
-            start,
-            size,
-        )?;
+        let mapping_mutations = self
+            .mappings
+            .prepare_generation_advances(start, size)
+            .map_err(topology_error)?;
 
         let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
         let protect = VirtAddrRange::new(start, end);
@@ -389,15 +387,14 @@ impl AddrSpace {
 
         let AddrSpace {
             address_space_id,
-            areas,
-            mapping_identities,
+            mappings,
             growdown_starts,
             uffd,
-            topology_generation,
             tlb,
             pt,
             ..
         } = self;
+        let (areas, mapping_identities) = (mappings.tree(), mappings.identities());
         let address_space_id = *address_space_id;
         let uffd_mutation = if let Some(state) = uffd.as_deref_mut() {
             let plan = state.preflight_protect(0, protect_range, |registration, fragment| {
@@ -419,14 +416,17 @@ impl AddrSpace {
             None
         };
 
-        let transaction = PreparedAreaProtect {
-            areas,
-            page_table: pt,
-            start,
-            end,
-            ranges,
-            max_areas: MAX_VMA_FRAGMENTS,
-        };
+        let transaction = mappings
+            .prepare_protect(
+                pt,
+                start,
+                end,
+                ranges,
+                MAX_VMA_FRAGMENTS,
+                mapping_mutations,
+                next_topology_generation,
+            )
+            .map_err(topology_error)?;
         let synchronize_instruction_stream = transaction
             .segments()
             .any(|(area, _, _, flags)| adds_execute_permission(area.flags(), flags));
@@ -435,11 +435,7 @@ impl AddrSpace {
             address_space_id: address_space_id.get(),
             transaction,
             growdown_starts,
-            topology_generation,
-            next_topology_generation,
             tlb,
-            mapping_identities,
-            mapping_mutations,
             uffd_mutation,
             synchronize_instruction_stream,
         })
@@ -454,7 +450,7 @@ impl AddrSpace {
         let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
 
         while start < end {
-            let Some(area) = self.areas.find(start) else {
+            let Some(area) = self.mappings.tree().find(start) else {
                 ax_bail!(NoMemory);
             };
             if area.start() > start {
@@ -482,7 +478,7 @@ impl AddrSpace {
     ) -> AxResult {
         let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
         while start < end {
-            let Some(area) = self.areas.find(start) else {
+            let Some(area) = self.mappings.tree().find(start) else {
                 ax_bail!(NoMemory);
             };
             if area.start() > start {
@@ -501,7 +497,11 @@ impl AddrSpace {
     /// rejection rule as a fully mapped source range.
     pub(crate) fn reject_special_mapping_overlap(&self, start: VirtAddr, size: usize) -> AxResult {
         let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
-        for area in self.areas.iter_overlapping(VirtAddrRange::new(start, end)) {
+        for area in self
+            .mappings
+            .tree()
+            .iter_overlapping(VirtAddrRange::new(start, end))
+        {
             if area.backend().special_mapping_token().is_some() {
                 ax_bail!(OperationNotPermitted);
             }
@@ -531,7 +531,7 @@ impl AddrSpace {
         // locks this unrelated mm (and an identity reset makes snapshots
         // impossible to revalidate).
         self.alias_bindings.clear();
-        drop(core::mem::take(&mut self.mapping_identities));
+        self.mappings.clear_retired_identities();
         self.growdown_starts.clear();
         self.madvise_guard_ranges.clear();
         self.madvise_hwpoison_ranges.clear();
@@ -543,12 +543,10 @@ impl AddrSpace {
         debug_assert!(self.active_long_term_cow_pins.is_empty());
         self.user_io_pins.begin_teardown().map_err(mm_error)?;
         self.user_io_pins.finish_teardown().map_err(mm_error)?;
-        (
-            self.address_space_id,
-            self.topology_mapping_id,
-            self.topology_generation,
-            self.user_io_pins,
-        ) = new_policy;
+        let (address_space_id, mapping_id, generation, pins) = new_policy;
+        self.address_space_id = address_space_id;
+        self.mappings = MappingTopology::new(mapping_id, generation);
+        self.user_io_pins = pins;
         Ok(())
     }
 
@@ -570,7 +568,7 @@ impl AddrSpace {
                 .iter()
                 .copied()
                 .find_map(|current_start| {
-                    let area = self.areas.find(current_start)?;
+                    let area = self.mappings.tree().find(current_start)?;
                     if area.start() != current_start {
                         return None;
                     }
@@ -614,10 +612,14 @@ impl AddrSpace {
         else {
             return PageFaultResult::Failed(PageFaultFailure::AddressNotMapped);
         };
-        if self.areas.overlaps(VirtAddrRange::from_start_size(
-            gap_start,
-            current_start.sub_addr(gap_start),
-        )) {
+        if self
+            .mappings
+            .tree()
+            .overlaps(VirtAddrRange::from_start_size(
+                gap_start,
+                current_start.sub_addr(gap_start),
+            ))
+        {
             return PageFaultResult::Failed(PageFaultFailure::AddressNotMapped);
         }
         // MAP_GROWSDOWN is automatic address-space growth too: do not let a
@@ -722,7 +724,7 @@ impl AddrSpace {
         let Some(mut range) = VirtAddrRange::try_from_start_size(start, size) else {
             return false;
         };
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if area.end() <= range.start {
                 continue;
             }
@@ -799,7 +801,7 @@ impl AddrSpace {
         &mut self,
         page: VirtAddr,
     ) -> AxResult<AnonymousReclaim> {
-        let (backend, area_page_size, droppable) = match self.areas.find(page) {
+        let (backend, area_page_size, droppable) = match self.mappings.tree().find(page) {
             Some(area) => (
                 area.backend().clone(),
                 area.backend().page_size(),
@@ -897,7 +899,7 @@ impl AddrSpace {
             .iter()
             .filter(|(_, entry)| entry.area() == area)
         {
-            let mapping = self.areas.find(*page).ok_or(AxError::BadState)?;
+            let mapping = self.mappings.tree().find(*page).ok_or(AxError::BadState)?;
             if !mapping.backend().supports_uffd_missing_resolver() {
                 return Err(AxError::BadState);
             }
@@ -917,7 +919,11 @@ impl AddrSpace {
         for page in pages {
             match self.swapped.get(&page.page) {
                 Some(entry) if *entry == page.entry => {
-                    let mapping = self.areas.find(page.page).ok_or(AxError::BadState)?;
+                    let mapping = self
+                        .mappings
+                        .tree()
+                        .find(page.page)
+                        .ok_or(AxError::BadState)?;
                     if !mapping.backend().supports_uffd_missing_resolver() {
                         return Err(AxError::BadState);
                     }
@@ -939,7 +945,8 @@ impl AddrSpace {
                 continue;
             }
             let mapping = self
-                .areas
+                .mappings
+                .tree()
                 .find(page.page)
                 .expect("validated swapoff VMA vanished");
             let backend = mapping.backend().clone();
@@ -1006,7 +1013,7 @@ impl AddrSpace {
         vaddr: VirtAddr,
         access_flags: PageFaultFlags,
     ) -> bool {
-        let Some(area) = self.areas.find(vaddr) else {
+        let Some(area) = self.mappings.tree().find(vaddr) else {
             return false;
         };
         if !area.flags().contains(access_flags) {
@@ -1031,7 +1038,7 @@ impl AddrSpace {
     /// while `self` is locked.  The returned handle is revalidated by the
     /// normal fault loop after its transaction finishes.
     pub(crate) fn file_cache_reclaim_for_fault(&self, vaddr: VirtAddr) -> Option<axfs::CachedFile> {
-        let area = self.areas.find(vaddr)?;
+        let area = self.mappings.tree().find(vaddr)?;
         match area.backend() {
             Backend::File(file) => Some(file.cache_for_reclaim()),
             // A MAP_PRIVATE fault loads original bytes from the inode cache
@@ -1057,7 +1064,7 @@ impl AddrSpace {
     ) -> AxResult<Vec<axfs::CachedFile>> {
         let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
         let mut caches: Vec<axfs::CachedFile> = Vec::new();
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if area.end() <= start || area.start() >= end {
                 continue;
             }
@@ -1099,7 +1106,8 @@ impl AddrSpace {
             return PageFaultResult::Failed(PageFaultFailure::BackingUnavailable);
         }
         if let Some((flags, backend, area_end)) = self
-            .areas
+            .mappings
+            .tree()
             .find(vaddr)
             .map(|area| (area.flags(), area.backend().clone(), area.end()))
         {
@@ -1284,7 +1292,7 @@ impl AddrSpace {
     /// owner. This is the forward check of the reverse-map record kept in
     /// `reclaim`, the local equivalent of Linux `folio_mapcount() == 1`.
     fn reclaimable_anonymous_frame(&self, page: VirtAddr) -> Option<PhysAddr> {
-        let area = self.areas.find(page)?;
+        let area = self.mappings.tree().find(page)?;
         let backend = area.backend();
         if backend.page_size() != PageSize::Size4K {
             return None;

@@ -660,6 +660,6 @@ impl AddrSpace {
         &self,
         range: VirtAddrRange,
     ) -> impl Iterator<Item = &MemoryArea<Backend>> {
-        self.areas.iter_overlapping(range)
+        self.mappings.tree().iter_overlapping(range)
     }
 }

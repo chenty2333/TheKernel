@@ -398,6 +398,60 @@ fn intrinsic_file_like_mapping_is_skipped_by_fork_and_coredump_selection() {
     assert!(aspace.coredump_segments().unwrap().is_empty());
 }
 
+pub(super) fn new_mock_topology<B: memory_set::MappingBackend<Addr = VirtAddr>>()
+-> MappingTopology<B> {
+    let mut owner = MappingTopology::new(
+        MappingId::new(10_000).unwrap(),
+        MappingGeneration::new(1).unwrap(),
+    );
+    for raw in [2, 3] {
+        owner.reserve_identity_slot(64).unwrap();
+        owner
+            .insert_reserved_identity(mock_lineage(raw), mock_identity(raw, 1).state)
+            .unwrap();
+    }
+    owner
+}
+pub(super) fn prepare_area_protect<'a, B: memory_set::MappingBackend<Addr = VirtAddr>>(
+    owner: &'a mut MappingTopology<B>,
+    page_table: &'a mut B::PageTable,
+    start: VirtAddr,
+    end: VirtAddr,
+    ranges: Vec<PreparedProtectRange<VirtAddr, B::Flags>>,
+    max_areas: usize,
+) -> PreparedTopologyProtect<'a, B> {
+    let mutations = owner
+        .prepare_generation_advances(start, end - start)
+        .unwrap();
+    let next = owner.next_generation().unwrap();
+    owner
+        .prepare_protect(page_table, start, end, ranges, max_areas, mutations, next)
+        .unwrap()
+}
+fn map_mock_topology_area(
+    owner: &mut MappingTopology<MockBackend>,
+    page_table: &mut Vec<u8>,
+    start: usize,
+    size: usize,
+    flags: u8,
+    backend: u8,
+    lineage: MappingLineage,
+) {
+    owner
+        .map(
+            MemoryArea::new_with_lineage(
+                VirtAddr::from(start),
+                size,
+                flags,
+                MockBackend(backend),
+                lineage,
+            ),
+            page_table,
+            false,
+        )
+        .unwrap();
+}
+
 fn mock_lineage(raw: u64) -> MappingLineage {
     MappingLineage::new(raw).unwrap()
 }
@@ -417,7 +471,7 @@ fn mock_identities(
 ) -> MappingIdentityIndex {
     let entries: Vec<_> = entries.into_iter().collect();
     let mut identities = MappingIdentityIndex::new();
-    identities.states.reserve(entries.len());
+    identities.try_reserve(entries.len()).unwrap();
     for entry in entries {
         identities
             .insert_reserved(entry.lineage, entry.state)
@@ -833,7 +887,7 @@ fn multi_range_planner_handles_thousands_of_vmas_without_nested_scans() {
     let mut areas = MemorySet::new();
     let mut page_table = vec![0; (VMA_COUNT + 1) * STRIDE];
     let mut identities = MappingIdentityIndex::new();
-    identities.states.reserve(VMA_COUNT);
+    identities.try_reserve(VMA_COUNT).unwrap();
     let mut ranges = Vec::with_capacity(VMA_COUNT / 64);
 
     for index in 0..VMA_COUNT {
@@ -1045,7 +1099,7 @@ fn mapping_lineage_limit_is_admitted_before_growth_and_exec_releases_capacity() 
     );
     assert_eq!(identities.len(), 2);
 
-    identities.states.reserve(32);
+    identities.try_reserve(32).unwrap();
     assert!(identities.capacity() > 2);
     drop(core::mem::take(&mut identities));
     assert_eq!(identities.len(), 0);
@@ -1129,9 +1183,9 @@ fn expect_mapping_error<T>(result: MappingResult<T>) -> memory_set::MappingError
 
 #[test]
 fn prepared_area_failure_aborts_uffd_and_success_commits_after_mm() {
-    let mut areas = MemorySet::new();
+    let mut areas = new_mock_topology();
     let mut page_table = vec![0; TEST_SPACE_SIZE];
-    map_mock_area(
+    map_mock_topology_area(
         &mut areas,
         &mut page_table,
         0x1000,
@@ -1154,7 +1208,7 @@ fn prepared_area_failure_aborts_uffd_and_success_commits_after_mm() {
     )
     .unwrap();
     let before_registrations: Vec<_> = uffd.registrations.iter().collect();
-    let before_areas = area_snapshot(&areas);
+    let before_areas = area_snapshot(areas.tree());
     let before_page_table = page_table.clone();
 
     let plan = uffd
@@ -1166,24 +1220,24 @@ fn prepared_area_failure_aborts_uffd_and_success_commits_after_mm() {
         .unwrap();
     let synchronized = Cell::new(false);
     let error = expect_mapping_error(commit_area_before_sidecar(
-        PreparedAreaProtect {
-            areas: &mut areas,
-            page_table: &mut page_table,
-            start: VirtAddr::from(0x2000),
-            end: VirtAddr::from(0x3000),
-            ranges: vec![PreparedProtectRange {
+        prepare_area_protect(
+            &mut areas,
+            &mut page_table,
+            VirtAddr::from(0x2000),
+            VirtAddr::from(0x3000),
+            vec![PreparedProtectRange {
                 start: VirtAddr::from(0x2000),
                 end: VirtAddr::from(0x3000),
                 flags: 3,
             }],
-            max_areas: 1,
-        },
+            1,
+        ),
         PreparedUffdMutation::new(&mut uffd, plan),
         || synchronized.set(true),
     ));
     assert_eq!(error, memory_set::MappingError::NoMemory);
     assert!(synchronized.get());
-    assert_eq!(area_snapshot(&areas), before_areas);
+    assert_eq!(area_snapshot(areas.tree()), before_areas);
     assert_eq!(page_table, before_page_table);
     assert_eq!(
         uffd.registrations.iter().collect::<Vec<_>>(),
@@ -1205,18 +1259,18 @@ fn prepared_area_failure_aborts_uffd_and_success_commits_after_mm() {
         .unwrap();
     synchronized.set(false);
     let (committed_areas, mutation) = commit_area_before_sidecar(
-        PreparedAreaProtect {
-            areas: &mut areas,
-            page_table: &mut page_table,
-            start: VirtAddr::from(0x2000),
-            end: VirtAddr::from(0x3000),
-            ranges: vec![PreparedProtectRange {
+        prepare_area_protect(
+            &mut areas,
+            &mut page_table,
+            VirtAddr::from(0x2000),
+            VirtAddr::from(0x3000),
+            vec![PreparedProtectRange {
                 start: VirtAddr::from(0x2000),
                 end: VirtAddr::from(0x3000),
                 flags: 3,
             }],
-            max_areas: usize::MAX,
-        },
+            usize::MAX,
+        ),
         PreparedUffdMutation::new(&mut uffd, plan),
         || synchronized.set(true),
     )
@@ -1256,7 +1310,7 @@ fn prepared_area_failure_aborts_uffd_and_success_commits_after_mm() {
 
 #[test]
 fn prepared_protect_exposes_all_segments_and_drop_aborts() {
-    let mut areas = MemorySet::new();
+    let mut areas = new_mock_topology();
     let mut page_table = vec![0; TEST_SPACE_SIZE];
     areas
         .map(
@@ -1284,15 +1338,15 @@ fn prepared_protect_exposes_all_segments_and_drop_aborts() {
             false,
         )
         .unwrap();
-    let before_areas = area_snapshot(&areas);
+    let before_areas = area_snapshot(areas.tree());
     let before_page_table = page_table.clone();
 
-    let plan = PreparedAreaProtect {
-        areas: &mut areas,
-        page_table: &mut page_table,
-        start: VirtAddr::from(0x1800),
-        end: VirtAddr::from(0x2800),
-        ranges: vec![
+    let plan = prepare_area_protect(
+        &mut areas,
+        &mut page_table,
+        VirtAddr::from(0x1800),
+        VirtAddr::from(0x2800),
+        vec![
             PreparedProtectRange {
                 start: VirtAddr::from(0x1800),
                 end: VirtAddr::from(0x2000),
@@ -1304,8 +1358,8 @@ fn prepared_protect_exposes_all_segments_and_drop_aborts() {
                 flags: 7,
             },
         ],
-        max_areas: usize::MAX,
-    };
+        usize::MAX,
+    );
     let segments: Vec<_> = plan
         .segments()
         .map(|(area, affected_start, affected_end, flags)| {
@@ -1330,16 +1384,16 @@ fn prepared_protect_exposes_all_segments_and_drop_aborts() {
 
     // A future policy hook may reject after inspecting every segment.
     drop(plan);
-    assert_eq!(area_snapshot(&areas), before_areas);
+    assert_eq!(area_snapshot(areas.tree()), before_areas);
     assert_eq!(page_table, before_page_table);
 }
 
 #[test]
 fn prepared_protect_segments_skip_disjoint_and_touching_areas() {
-    let mut areas = MemorySet::new();
+    let mut areas = new_mock_topology();
     let mut page_table = vec![0; TEST_SPACE_SIZE];
     for (start, flags, backend) in [(0x1000, 1, 1), (0x2000, 3, 2), (0x3000, 5, 3)] {
-        map_mock_area(
+        map_mock_topology_area(
             &mut areas,
             &mut page_table,
             start,
@@ -1350,18 +1404,18 @@ fn prepared_protect_segments_skip_disjoint_and_touching_areas() {
         );
     }
 
-    let plan = PreparedAreaProtect {
-        areas: &mut areas,
-        page_table: &mut page_table,
-        start: VirtAddr::from(0x2000),
-        end: VirtAddr::from(0x3000),
-        ranges: vec![PreparedProtectRange {
+    let plan = prepare_area_protect(
+        &mut areas,
+        &mut page_table,
+        VirtAddr::from(0x2000),
+        VirtAddr::from(0x3000),
+        vec![PreparedProtectRange {
             start: VirtAddr::from(0x2000),
             end: VirtAddr::from(0x3000),
             flags: 7,
         }],
-        max_areas: usize::MAX,
-    };
+        usize::MAX,
+    );
     let segments: Vec<_> = plan
         .segments()
         .map(|(area, start, end, flags)| {
@@ -1379,7 +1433,7 @@ fn prepared_protect_segments_skip_disjoint_and_touching_areas() {
 
 #[test]
 fn prepared_protect_commit_splits_and_remerges_areas() {
-    let mut areas = MemorySet::new();
+    let mut areas = new_mock_topology();
     let mut page_table = vec![0; TEST_SPACE_SIZE];
     areas
         .map(
@@ -1402,29 +1456,29 @@ fn prepared_protect_commit_splits_and_remerges_areas() {
         (0x3000, 0x3000, 0x4000, 1),
     ] {
         let projected =
-            AddrSpace::projected_protect_run_at(&areas, protect, 3, VirtAddr::from(address))
+            AddrSpace::projected_protect_run_at(areas.tree(), protect, 3, VirtAddr::from(address))
                 .unwrap();
         assert_eq!(projected.start.as_usize(), expected_start);
         assert_eq!(projected.end.as_usize(), expected_end);
         assert_eq!(projected.flags, expected_flags);
     }
 
-    PreparedAreaProtect {
-        areas: &mut areas,
-        page_table: &mut page_table,
-        start: VirtAddr::from(0x2000),
-        end: VirtAddr::from(0x3000),
-        ranges: vec![PreparedProtectRange {
+    prepare_area_protect(
+        &mut areas,
+        &mut page_table,
+        VirtAddr::from(0x2000),
+        VirtAddr::from(0x3000),
+        vec![PreparedProtectRange {
             start: VirtAddr::from(0x2000),
             end: VirtAddr::from(0x3000),
             flags: 3,
         }],
-        max_areas: usize::MAX,
-    }
+        usize::MAX,
+    )
     .commit()
     .unwrap();
     assert_eq!(
-        area_snapshot(&areas),
+        area_snapshot(areas.tree()),
         vec![
             (0x1000, 0x2000, 1, 1),
             (0x2000, 0x3000, 3, 1),
@@ -1437,28 +1491,28 @@ fn prepared_protect_commit_splits_and_remerges_areas() {
 
     for address in [0x1000, 0x2000, 0x3000] {
         let projected =
-            AddrSpace::projected_protect_run_at(&areas, protect, 1, VirtAddr::from(address))
+            AddrSpace::projected_protect_run_at(areas.tree(), protect, 1, VirtAddr::from(address))
                 .unwrap();
         assert_eq!(projected.start.as_usize(), 0x1000);
         assert_eq!(projected.end.as_usize(), 0x4000);
         assert_eq!(projected.flags, 1);
     }
 
-    PreparedAreaProtect {
-        areas: &mut areas,
-        page_table: &mut page_table,
-        start: VirtAddr::from(0x2000),
-        end: VirtAddr::from(0x3000),
-        ranges: vec![PreparedProtectRange {
+    prepare_area_protect(
+        &mut areas,
+        &mut page_table,
+        VirtAddr::from(0x2000),
+        VirtAddr::from(0x3000),
+        vec![PreparedProtectRange {
             start: VirtAddr::from(0x2000),
             end: VirtAddr::from(0x3000),
             flags: 1,
         }],
-        max_areas: usize::MAX,
-    }
+        usize::MAX,
+    )
     .commit()
     .unwrap();
-    assert_eq!(area_snapshot(&areas), vec![(0x1000, 0x4000, 1, 1)]);
+    assert_eq!(area_snapshot(areas.tree()), vec![(0x1000, 0x4000, 1, 1)]);
     assert!(page_table[0x1000..0x4000].iter().all(|entry| *entry == 1));
 }
 
@@ -1537,10 +1591,10 @@ fn projected_protect_run_respects_holes_and_flag_barriers() {
 
 #[test]
 fn projected_protect_run_keeps_memory_set_left_backend_across_right_merges() {
-    let mut areas = MemorySet::new();
+    let mut areas = new_mock_topology();
     let mut page_table = vec![0; TEST_SPACE_SIZE];
     for (start, flags, backend) in [(0x1000, 1, 10), (0x2000, 2, 11), (0x3000, 3, 12)] {
-        map_mock_area(
+        map_mock_topology_area(
             &mut areas,
             &mut page_table,
             start,
@@ -1558,29 +1612,29 @@ fn projected_protect_run_keeps_memory_set_left_backend_across_right_merges() {
         (0x3000, 0x3000, 0x4000, 12),
     ] {
         let projected =
-            AddrSpace::projected_protect_run_at(&areas, protect, 9, VirtAddr::from(address))
+            AddrSpace::projected_protect_run_at(areas.tree(), protect, 9, VirtAddr::from(address))
                 .unwrap();
         assert_eq!(projected.start.as_usize(), start);
         assert_eq!(projected.end.as_usize(), end);
         assert_eq!(projected.left_area.backend().0, backend);
     }
 
-    PreparedAreaProtect {
-        areas: &mut areas,
-        page_table: &mut page_table,
-        start: VirtAddr::from(0x1000),
-        end: VirtAddr::from(0x4000),
-        ranges: vec![PreparedProtectRange {
+    prepare_area_protect(
+        &mut areas,
+        &mut page_table,
+        VirtAddr::from(0x1000),
+        VirtAddr::from(0x4000),
+        vec![PreparedProtectRange {
             start: VirtAddr::from(0x1000),
             end: VirtAddr::from(0x4000),
             flags: 9,
         }],
-        max_areas: usize::MAX,
-    }
+        usize::MAX,
+    )
     .commit()
     .unwrap();
     assert_eq!(
-        area_snapshot(&areas),
+        area_snapshot(areas.tree()),
         vec![(0x1000, 0x3000, 9, 10), (0x3000, 0x4000, 9, 12)]
     );
 }
@@ -1594,14 +1648,14 @@ fn projected_protect_run_matches_memory_set_for_nontransitive_backends() {
                 for protect_start in 0..3 {
                     for protect_end in (protect_start + 1)..=3 {
                         for new_flags in 1..=3 {
-                            let mut areas = MemorySet::new();
+                            let mut areas = new_mock_topology();
                             let mut page_table = vec![0; TEST_SPACE_SIZE];
                             for (start, flags, backend) in [
                                 (0x1000, left_flags, 10),
                                 (0x2000, middle_flags, 11),
                                 (0x3000, right_flags, 12),
                             ] {
-                                map_mock_area(
+                                map_mock_topology_area(
                                     &mut areas,
                                     &mut page_table,
                                     start,
@@ -1618,7 +1672,7 @@ fn projected_protect_run_matches_memory_set_for_nontransitive_backends() {
                             );
                             let projected = [0x1000, 0x2000, 0x3000].map(|address| {
                                 let run = AddrSpace::projected_protect_run_at(
-                                    &areas,
+                                    areas.tree(),
                                     protect,
                                     new_flags,
                                     VirtAddr::from(address),
@@ -1632,23 +1686,23 @@ fn projected_protect_run_matches_memory_set_for_nontransitive_backends() {
                                 )
                             });
 
-                            PreparedAreaProtect {
-                                areas: &mut areas,
-                                page_table: &mut page_table,
-                                start: protect.start,
-                                end: protect.end,
-                                ranges: vec![PreparedProtectRange {
+                            prepare_area_protect(
+                                &mut areas,
+                                &mut page_table,
+                                protect.start,
+                                protect.end,
+                                vec![PreparedProtectRange {
                                     start: protect.start,
                                     end: protect.end,
                                     flags: new_flags,
                                 }],
-                                max_areas: usize::MAX,
-                            }
+                                usize::MAX,
+                            )
                             .commit()
                             .unwrap();
                             for (index, address) in [0x1000, 0x2000, 0x3000].into_iter().enumerate()
                             {
-                                let area = areas.find(VirtAddr::from(address)).unwrap();
+                                let area = areas.tree().find(VirtAddr::from(address)).unwrap();
                                 assert_eq!(
                                     projected[index],
                                     (
@@ -1974,7 +2028,7 @@ fn cet_initial_restore_token_uses_the_exact_slot_without_granting_write_access()
     mm.read(stack, &mut bytes).unwrap();
     assert_eq!(bytes, expected);
     let (frame, leaf, _) = mm.page_table().query(stack).unwrap();
-    let (slot, _, _) = mm.page_table().query(stack + 8).unwrap();
+    let (slot, ..) = mm.page_table().query(stack + 8).unwrap();
     assert_eq!(slot, frame + 8);
     assert!(leaf.contains(MappingFlags::SHADOW_STACK));
     assert!(!leaf.contains(MappingFlags::WRITE));

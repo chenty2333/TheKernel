@@ -601,10 +601,13 @@ mod tests {
     use axhal::paging::MappingFlags;
     use axpoll::{IoEvents, Pollable};
     use memory_addr::{MemoryAddr, VirtAddr};
-    use memory_set::{MappingBackend, MappingLineage, MemoryArea, MemorySet};
+    use memory_set::{MappingBackend, MappingLineage, MemoryArea};
 
     use super::{
-        super::{PreparedAreaProtect, PreparedProtectRange},
+        super::{
+            PreparedProtectRange,
+            tests::{new_mock_topology, prepare_area_protect},
+        },
         *,
     };
     use crate::{
@@ -822,7 +825,7 @@ mod tests {
             mapping_id: 7,
             status: status_with(lease),
         };
-        let mut areas = MemorySet::new();
+        let mut areas = new_mock_topology();
         let mut page_table = vec![0; 0x6000];
         areas
             .map(
@@ -838,21 +841,21 @@ mod tests {
             )
             .unwrap();
 
-        PreparedAreaProtect {
-            areas: &mut areas,
-            page_table: &mut page_table,
-            start: base + 0x1000,
-            end: base + 0x2000,
-            ranges: vec![PreparedProtectRange {
+        prepare_area_protect(
+            &mut areas,
+            &mut page_table,
+            base + 0x1000,
+            base + 0x2000,
+            vec![PreparedProtectRange {
                 start: base + 0x1000,
                 end: base + 0x2000,
                 flags: 3,
             }],
-            max_areas: usize::MAX,
-        }
+            usize::MAX,
+        )
         .commit()
         .unwrap();
-        let split: Vec<_> = areas.iter().collect();
+        let split: Vec<_> = areas.tree().iter().collect();
         assert_eq!(split.len(), 3);
         for area in split {
             let lease = area.backend().status.file_mapping().unwrap();
@@ -863,21 +866,21 @@ mod tests {
             );
         }
 
-        PreparedAreaProtect {
-            areas: &mut areas,
-            page_table: &mut page_table,
-            start: base + 0x1000,
-            end: base + 0x2000,
-            ranges: vec![PreparedProtectRange {
+        prepare_area_protect(
+            &mut areas,
+            &mut page_table,
+            base + 0x1000,
+            base + 0x2000,
+            vec![PreparedProtectRange {
                 start: base + 0x1000,
                 end: base + 0x2000,
                 flags: 1,
             }],
-            max_areas: usize::MAX,
-        }
+            usize::MAX,
+        )
         .commit()
         .unwrap();
-        let merged: Vec<_> = areas.iter().collect();
+        let merged: Vec<_> = areas.tree().iter().collect();
         assert_eq!(merged.len(), 1);
         assert_eq!(
             merged[0].backend().status.file_mapping().unwrap().ofd_key(),

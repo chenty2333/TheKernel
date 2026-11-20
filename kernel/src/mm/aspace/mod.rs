@@ -21,7 +21,6 @@ use axhal::{
     trap::PageFaultFlags,
 };
 use axsync::Mutex;
-use hashbrown::{HashMap, hash_map::Entry};
 use kernel_guard::NoPreemptIrqSave;
 use kspin::SpinNoIrq;
 use linux_raw_sys::general::{RLIM_INFINITY, RLIMIT_STACK};
@@ -35,6 +34,7 @@ use tk_linux_mm::{
     InvalidationReason, MappingAccess, MappingGeneration, MappingId, MappingKind, MappingSnapshot,
     MmError, PageRange, PinBudget, PinBudgetCharge, PinOwner, PinQuota, PinRegistry, PinRequest,
     PinReservation, PinToken, PolicyRangeSet, UffdRegisterMode, UffdRegistration, UserRange,
+    topology::{MappingTopology, PreparedProtectRange, PreparedTopologyProtect},
 };
 
 use super::{
@@ -75,11 +75,11 @@ pub(crate) use self::fault::SharedMmapFaultPlan;
 mod fault_types;
 mod identity;
 mod map;
+mod observations;
 mod policy;
 mod populate;
 mod protect_types;
 mod query;
-mod observations;
 pub(crate) use self::observations::ProcVmaObservations;
 mod setup;
 mod shared_alias;

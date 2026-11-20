@@ -1,8 +1,8 @@
 # tk-linux-mm
 
 `tk-linux-mm` is a `no_std`, `forbid(unsafe_code)` Linux-visible memory
-management policy core. It provides checked values and bounded lifecycle
-sidecars that a kernel adapter can consume without importing a page table,
+management core. It owns VMA topology, checked values and bounded lifecycle
+state that a kernel adapter can consume without importing a concrete page table,
 frame allocator, VFS object, task, implicit current address space, usercopy
 implementation, raw pointer, HAL address type, or lock.
 
@@ -45,13 +45,15 @@ Version 0.1.0 provides:
 
 ## Layer boundary
 
-The generic VM/ax layer owns mapping identity storage, frame/page-cache pin
+The generic VM/ax layer owns range-tree mechanics, frame/page-cache pin
 counters, range leases, page-table cursors, TLB invalidation, physical scatter
 segments, observer registration, and the concrete bounded fault broker. This
-crate consumes immutable identities and mechanism facts; it does not allocate
-those identities or implement those mechanisms.
+crate consumes explicit identity values and mechanism facts; global identity
+allocation and these platform mechanisms remain with the embedding kernel.
 
-The kernel adapter owns VMA indexing and locks, COW/file fault execution, frame
+`MappingTopology<B>` owns the VMA tree and Linux mapping identity ledger,
+reusing `tk-memory-set` as its range-tree mechanism. The kernel adapter owns
+serialization, COW/file fault execution, frame
 and page-cache pins, dirty-on-unpin work, filesystem invalidation, security
 hooks, signals, errno mapping, and publication into page tables. Syscall code
 owns raw ABI decoding and all userspace copyin/copyout.
@@ -64,6 +66,33 @@ MM/file/syscall adapters to expose a bounded anonymous-private 4-KiB MISSING
 profile. That consumer integration is not part of this crate, does not make it
 available to every embedding kernel, and is not a claim of complete
 `userfaultfd(2)` coverage.
+
+## Address-space topology ownership
+
+`topology::MappingTopology<B>` privately owns the `MemorySet<B>`, logical
+lineage index, and topology identity/generation. The kernel has one such owner,
+not parallel mutable trees and identity maps. Read-only views support fault,
+proc and UFFD snapshots. Named mutation methods retain the original generic
+backend preflight, fragment quotas, prepared PTE retirement and rollback rules.
+There is no mutable tree or ledger accessor.
+
+A mapped fragment must have a reserved identity before publication. An unused
+reservation can be aborted, but cannot retire an identity still referenced by
+a VMA. Protect admission returns one linear guard holding the whole owner;
+failed or abandoned protection leaves its ledger unchanged. Successful PTE
+mutation invokes the adapter's synchronization and sidecar publication before
+committing the prepared lineage and topology generations. Metadata and fixed
+replacement tokens retain the existing exact-tree rollback owners and are
+bound to their originating topology. Deferred unmap/remap keeps identity state
+until the embedding transaction settles; its opaque `PreparedMappingChanges`
+selects advance versus retirement across all fragments, including survivors
+outside the changed ranges.
+
+The component does not own a page table, backend implementation, TLB fence,
+file, UFFD object, or implicit current task. The embedding kernel passes those
+mechanisms and keeps their serialization/retirement order. Allocation and
+error behavior are unchanged: temporary vectors and the identity hash index
+are fallibly reserved; range-tree nodes retain `alloc`'s allocation contract.
 
 ## Address-space policy interval ownership
 

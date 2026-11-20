@@ -1,6 +1,91 @@
 //! User I/O pin budgets, mapping identities and lineage range helpers.
 
+// The component owns both the ledger implementation and its preparation
+// algorithms. This adapter only translates component errors to kernel errno.
+pub(super) use tk_linux_mm::topology::{
+    MappingIdentityIndex, MappingIdentityMutation, MappingIdentityState,
+    commit_mapping_identity_mutations, lineage_exactly_covers_range,
+    lineage_is_contained_in_range, range_is_empty, range_is_fully_mapped,
+    range_is_owned_by_lineage,
+};
+
 use super::*;
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct MappingIdentityEntry {
+    pub(super) lineage: MappingLineage,
+    pub(super) state: MappingIdentityState,
+}
+pub(super) fn topology_error(error: tk_linux_mm::topology::TopologyError) -> AxError {
+    use tk_linux_mm::topology::TopologyError;
+    match error {
+        TopologyError::NoMemory => AxError::NoMemory,
+        TopologyError::InvalidInput => AxError::InvalidInput,
+        TopologyError::BadState => AxError::BadState,
+        TopologyError::Policy(error) => mm_error(error),
+    }
+}
+pub(super) fn mapping_identity(
+    index: &MappingIdentityIndex,
+    lineage: MappingLineage,
+) -> AxResult<MappingIdentityState> {
+    tk_linux_mm::topology::mapping_identity(index, lineage).map_err(topology_error)
+}
+pub(super) fn normalize_ranges(ranges: &[VirtAddrRange]) -> AxResult<Vec<VirtAddrRange>> {
+    tk_linux_mm::topology::normalize_ranges(ranges).map_err(topology_error)
+}
+pub(super) fn projected_fragment_count_after_unmaps<
+    B: memory_set::MappingBackend<Addr = VirtAddr>,
+>(
+    areas: &MemorySet<B>,
+    ranges: &[VirtAddrRange],
+) -> AxResult<usize> {
+    tk_linux_mm::topology::projected_fragment_count_after_unmaps(areas, ranges)
+        .map_err(topology_error)
+}
+pub(super) fn admit_staged_fragments_after_unmaps<
+    B: memory_set::MappingBackend<Addr = VirtAddr>,
+>(
+    areas: &MemorySet<B>,
+    ranges: &[VirtAddrRange],
+    staged: usize,
+    limit: usize,
+) -> AxResult {
+    tk_linux_mm::topology::admit_staged_fragments_after_unmaps(areas, ranges, staged, limit)
+        .map_err(topology_error)
+}
+pub(super) fn prepare_mapping_generation_advances_for_range<
+    B: memory_set::MappingBackend<Addr = VirtAddr>,
+>(
+    areas: &MemorySet<B>,
+    identities: &MappingIdentityIndex,
+    start: VirtAddr,
+    size: usize,
+) -> AxResult<Vec<MappingIdentityMutation>> {
+    tk_linux_mm::topology::prepare_mapping_generation_advances_for_range(
+        areas, identities, start, size,
+    )
+    .map_err(topology_error)
+}
+pub(super) fn prepare_unmap_mapping_mutations<B: memory_set::MappingBackend<Addr = VirtAddr>>(
+    areas: &MemorySet<B>,
+    identities: &MappingIdentityIndex,
+    start: VirtAddr,
+    size: usize,
+) -> AxResult<Vec<MappingIdentityMutation>> {
+    tk_linux_mm::topology::prepare_unmap_mapping_mutations(areas, identities, start, size)
+        .map_err(topology_error)
+}
+pub(super) fn prepare_unmap_mapping_mutations_for_ranges<
+    B: memory_set::MappingBackend<Addr = VirtAddr>,
+>(
+    areas: &MemorySet<B>,
+    identities: &MappingIdentityIndex,
+    ranges: &[VirtAddrRange],
+) -> AxResult<Vec<MappingIdentityMutation>> {
+    tk_linux_mm::topology::prepare_unmap_mapping_mutations_for_ranges(areas, identities, ranges)
+        .map_err(topology_error)
+}
 
 pub(super) const USER_IO_PIN_MAX_TOKENS: u64 = 64;
 pub(super) const USER_IO_PIN_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -176,113 +261,6 @@ pub(super) fn new_user_io_policy() -> AxResult<UserIoPolicy> {
     ))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct MappingIdentityState {
-    pub(super) id: MappingId,
-    pub(super) generation: MappingGeneration,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct MappingIdentityEntry {
-    pub(super) lineage: MappingLineage,
-    pub(super) state: MappingIdentityState,
-}
-
-/// Bounded, fallibly-grown sidecar for logical mapping identities.
-///
-/// Mapping lineages are kernel-allocated monotonic values, so they are not an
-/// attacker-chosen hash input. Keeping them in a hash index avoids the linear
-/// compaction that the old ordered `Vec` paid whenever a mapping was retired,
-/// while `reserve_slot` preserves the pre-publication allocation boundary.
-#[derive(Debug, Default)]
-pub(super) struct MappingIdentityIndex {
-    pub(super) states: HashMap<MappingLineage, MappingIdentityState>,
-}
-
-impl MappingIdentityIndex {
-    pub(super) fn new() -> Self {
-        Self {
-            states: HashMap::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.states.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.states.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(super) fn capacity(&self) -> usize {
-        self.states.capacity()
-    }
-
-    pub(super) fn reserve_slot(&mut self, limit: usize) -> AxResult {
-        if self.states.len() >= limit {
-            return Err(AxError::NoMemory);
-        }
-        self.states.try_reserve(1).map_err(|_| AxError::NoMemory)
-    }
-
-    /// Publishes one identity after `reserve_slot` has admitted its storage.
-    pub(super) fn insert_reserved(
-        &mut self,
-        lineage: MappingLineage,
-        state: MappingIdentityState,
-    ) -> AxResult {
-        match self.states.entry(lineage) {
-            Entry::Vacant(entry) => {
-                entry.insert(state);
-                Ok(())
-            }
-            Entry::Occupied(_) => Err(AxError::BadState),
-        }
-    }
-
-    pub(super) fn get(&self, lineage: MappingLineage) -> Option<MappingIdentityState> {
-        self.states.get(&lineage).copied()
-    }
-
-    pub(super) fn get_mut(&mut self, lineage: MappingLineage) -> Option<&mut MappingIdentityState> {
-        self.states.get_mut(&lineage)
-    }
-
-    pub(super) fn remove(&mut self, lineage: MappingLineage) -> Option<MappingIdentityState> {
-        self.states.remove(&lineage)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum MappingIdentityMutation {
-    Advance {
-        lineage: MappingLineage,
-        generation: MappingGeneration,
-    },
-    Retire {
-        lineage: MappingLineage,
-    },
-}
-
-impl MappingIdentityMutation {
-    pub(super) const fn lineage(self) -> MappingLineage {
-        match self {
-            Self::Advance { lineage, .. } | Self::Retire { lineage } => lineage,
-        }
-    }
-}
-
-pub(super) fn mapping_identity(
-    identities: &MappingIdentityIndex,
-    lineage: MappingLineage,
-) -> AxResult<MappingIdentityState> {
-    identities.get(lineage).ok_or(AxError::BadState)
-}
-
 /// Derives long-term user-I/O admission from the concrete lower owner that
 /// keeps the mapping's pages stable. Device/linear mappings have no such
 /// owner. A writable file-backed shared mapping additionally needs an owner
@@ -303,60 +281,7 @@ pub(super) fn reserve_mapping_identity_slot(
     identities: &mut MappingIdentityIndex,
     limit: usize,
 ) -> AxResult {
-    identities.reserve_slot(limit)
-}
-
-pub(super) fn lineage_covers_range<B>(
-    areas: &MemorySet<B>,
-    lineage: MappingLineage,
-    mut start: VirtAddr,
-    size: usize,
-) -> bool
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    if size == 0 {
-        return false;
-    }
-    let Some(end) = start.checked_add(size) else {
-        return false;
-    };
-    while start < end {
-        let Some(area) = areas.find(start) else {
-            return false;
-        };
-        if area.start() > start || area.lineage() != lineage {
-            return false;
-        }
-        start = area.end().min(end);
-    }
-    true
-}
-
-pub(super) fn range_is_fully_mapped<B>(
-    areas: &MemorySet<B>,
-    mut start: VirtAddr,
-    size: usize,
-) -> bool
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    if size == 0 {
-        return false;
-    }
-    let Some(end) = start.checked_add(size) else {
-        return false;
-    };
-    while start < end {
-        let Some(area) = areas.find(start) else {
-            return false;
-        };
-        if area.start() > start {
-            return false;
-        }
-        start = area.end().min(end);
-    }
-    true
+    identities.reserve_slot(limit).map_err(topology_error)
 }
 
 /// Recognises the process heap VMA that `brk` owns.
@@ -402,335 +327,6 @@ pub(super) fn is_data_mapping_area(
         shared,
         growdown_starts.contains(&start),
     )
-}
-
-pub(super) fn lineage_is_contained_in_range<B>(
-    areas: &MemorySet<B>,
-    lineage: MappingLineage,
-    start: VirtAddr,
-    size: usize,
-) -> bool
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    if size == 0 {
-        return false;
-    }
-    let Some(end) = start.checked_add(size) else {
-        return false;
-    };
-    areas
-        .iter()
-        .all(|area| area.lineage() != lineage || (area.start() >= start && area.end() <= end))
-}
-
-pub(super) fn lineage_exactly_covers_range<B>(
-    areas: &MemorySet<B>,
-    lineage: MappingLineage,
-    start: VirtAddr,
-    size: usize,
-) -> bool
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    lineage_covers_range(areas, lineage, start, size)
-        && lineage_is_contained_in_range(areas, lineage, start, size)
-}
-
-pub(super) fn range_is_empty<B>(areas: &MemorySet<B>, start: VirtAddr, size: usize) -> bool
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    let Some(range) = VirtAddrRange::try_from_start_size(start, size) else {
-        return false;
-    };
-    !range.is_empty() && !areas.overlaps(range)
-}
-
-pub(super) fn range_is_owned_by_lineage<B>(
-    areas: &MemorySet<B>,
-    lineage: MappingLineage,
-    start: VirtAddr,
-    size: usize,
-) -> bool
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    let Some(end) = start.checked_add(size) else {
-        return false;
-    };
-    size != 0
-        && lineage_is_contained_in_range(areas, lineage, start, size)
-        && areas
-            .iter()
-            .all(|area| area.end() <= start || area.start() >= end || area.lineage() == lineage)
-}
-
-pub(super) fn normalize_ranges(ranges: &[VirtAddrRange]) -> AxResult<Vec<VirtAddrRange>> {
-    let mut sorted_ranges = Vec::new();
-    sorted_ranges
-        .try_reserve(ranges.len())
-        .map_err(|_| AxError::NoMemory)?;
-    sorted_ranges.extend(ranges.iter().copied().filter(|range| !range.is_empty()));
-    sorted_ranges.sort_unstable_by_key(|range| range.start);
-
-    let mut normalized_len = 0usize;
-    for index in 0..sorted_ranges.len() {
-        let range = sorted_ranges[index];
-        if normalized_len != 0 {
-            let previous = &mut sorted_ranges[normalized_len - 1];
-            if range.start <= previous.end {
-                if range.end > previous.end {
-                    previous.end = range.end;
-                }
-                continue;
-            }
-        }
-        sorted_ranges[normalized_len] = range;
-        normalized_len += 1;
-    }
-    sorted_ranges.truncate(normalized_len);
-    Ok(sorted_ranges)
-}
-
-pub(super) fn projected_fragment_count_after_unmaps<B>(
-    areas: &MemorySet<B>,
-    ranges: &[VirtAddrRange],
-) -> AxResult<usize>
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    let ranges = normalize_ranges(ranges)?;
-
-    let mut count = 0usize;
-    let mut range_index = 0usize;
-    for area in areas.iter() {
-        while range_index < ranges.len() && ranges[range_index].end <= area.start() {
-            range_index += 1;
-        }
-        let mut cursor = area.start();
-        let mut current_range = range_index;
-        while let Some(range) = ranges.get(current_range) {
-            if range.end <= cursor {
-                current_range += 1;
-                continue;
-            }
-            if range.start >= area.end() {
-                break;
-            }
-            if cursor < range.start {
-                count = count.checked_add(1).ok_or(AxError::NoMemory)?;
-            }
-            cursor = cursor.max(range.end);
-            if cursor >= area.end() {
-                break;
-            }
-            current_range += 1;
-        }
-        if cursor < area.end() {
-            count = count.checked_add(1).ok_or(AxError::NoMemory)?;
-        }
-    }
-    Ok(count)
-}
-
-pub(super) fn admit_staged_fragments_after_unmaps<B>(
-    areas: &MemorySet<B>,
-    ranges: &[VirtAddrRange],
-    staged_fragments: usize,
-    limit: usize,
-) -> AxResult
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    let remaining = projected_fragment_count_after_unmaps(areas, ranges)?;
-    let projected = remaining
-        .checked_add(staged_fragments)
-        .ok_or(AxError::NoMemory)?;
-    if areas.len().max(projected) > limit {
-        return Err(AxError::NoMemory);
-    }
-    Ok(())
-}
-
-pub(super) fn prepare_mapping_generation_advances_for_range<B>(
-    areas: &MemorySet<B>,
-    identities: &MappingIdentityIndex,
-    start: VirtAddr,
-    size: usize,
-) -> AxResult<Vec<MappingIdentityMutation>>
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    if size == 0 {
-        return Ok(Vec::new());
-    }
-    let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
-    let mut lineages = Vec::new();
-    lineages
-        .try_reserve(areas.len())
-        .map_err(|_| AxError::NoMemory)?;
-    for area in areas.iter_overlapping(VirtAddrRange::new(start, end)) {
-        lineages.push(area.lineage());
-    }
-    lineages.sort_unstable();
-    lineages.dedup();
-
-    let mut mutations = Vec::new();
-    mutations
-        .try_reserve(lineages.len())
-        .map_err(|_| AxError::NoMemory)?;
-    for lineage in lineages {
-        let generation = mapping_identity(identities, lineage)?
-            .generation
-            .next()
-            .map_err(mm_error)?;
-        mutations.push(MappingIdentityMutation::Advance {
-            lineage,
-            generation,
-        });
-    }
-    Ok(mutations)
-}
-
-pub(super) fn area_is_fully_covered_by_ranges(
-    start: VirtAddr,
-    end: VirtAddr,
-    ranges: &[VirtAddrRange],
-    range_index: &mut usize,
-) -> (bool, bool) {
-    while *range_index < ranges.len() && ranges[*range_index].end <= start {
-        *range_index += 1;
-    }
-
-    let mut cursor = start;
-    let mut affected = false;
-    let mut current_range = *range_index;
-    while let Some(range) = ranges.get(current_range) {
-        if range.end <= cursor {
-            current_range += 1;
-            continue;
-        }
-        if range.start >= end {
-            break;
-        }
-        affected = true;
-        if range.start > cursor {
-            break;
-        }
-        cursor = cursor.max(range.end.min(end));
-        if cursor >= end {
-            break;
-        }
-        current_range += 1;
-    }
-    (affected, affected && cursor >= end)
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct UnmapLineageCoverage {
-    pub(super) survives: bool,
-}
-
-pub(super) fn prepare_unmap_mapping_mutations<B>(
-    areas: &MemorySet<B>,
-    identities: &MappingIdentityIndex,
-    start: VirtAddr,
-    size: usize,
-) -> AxResult<Vec<MappingIdentityMutation>>
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    if size == 0 {
-        return Ok(Vec::new());
-    }
-    let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
-    prepare_unmap_mapping_mutations_for_ranges(areas, identities, &[VirtAddrRange::new(start, end)])
-}
-
-pub(super) fn prepare_unmap_mapping_mutations_for_ranges<B>(
-    areas: &MemorySet<B>,
-    identities: &MappingIdentityIndex,
-    ranges: &[VirtAddrRange],
-) -> AxResult<Vec<MappingIdentityMutation>>
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    let ranges = normalize_ranges(ranges)?;
-    if ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut coverage = HashMap::<MappingLineage, UnmapLineageCoverage>::new();
-    coverage
-        .try_reserve(ranges.len().min(areas.len()))
-        .map_err(|_| AxError::NoMemory)?;
-    let mut range_index = 0usize;
-    for area in areas.iter() {
-        let (affected, _) =
-            area_is_fully_covered_by_ranges(area.start(), area.end(), &ranges, &mut range_index);
-        if affected && !coverage.contains_key(&area.lineage()) {
-            coverage.try_reserve(1).map_err(|_| AxError::NoMemory)?;
-            coverage.insert(area.lineage(), UnmapLineageCoverage::default());
-        }
-    }
-
-    // The first sweep discovers only affected lineages. A second linear sweep
-    // determines whether any fragment of those lineages survives, including a
-    // fragment outside the first/last invalidation range. This replaces the
-    // old full-VMA coverage allocation and lineage sort without reintroducing
-    // a VMA-by-range nested scan.
-    range_index = 0;
-    for area in areas.iter() {
-        let (_, fully_covered) =
-            area_is_fully_covered_by_ranges(area.start(), area.end(), &ranges, &mut range_index);
-        if let Some(entry) = coverage.get_mut(&area.lineage()) {
-            entry.survives |= !fully_covered;
-        }
-    }
-
-    let mut mutations = Vec::new();
-    mutations
-        .try_reserve(coverage.len())
-        .map_err(|_| AxError::NoMemory)?;
-    for (lineage, entry) in coverage {
-        let identity = mapping_identity(identities, lineage)?;
-        if entry.survives {
-            let generation = identity.generation.next().map_err(mm_error)?;
-            mutations.push(MappingIdentityMutation::Advance {
-                lineage,
-                generation,
-            });
-        } else {
-            mutations.push(MappingIdentityMutation::Retire { lineage });
-        }
-    }
-    mutations.sort_unstable_by_key(|mutation| mutation.lineage());
-    Ok(mutations)
-}
-
-pub(super) fn commit_mapping_identity_mutations(
-    identities: &mut MappingIdentityIndex,
-    mutations: &[MappingIdentityMutation],
-) {
-    for mutation in mutations.iter().copied() {
-        match mutation {
-            MappingIdentityMutation::Advance {
-                lineage,
-                generation,
-            } => {
-                identities
-                    .get_mut(lineage)
-                    .expect("prepared mapping lineage disappeared before commit")
-                    .generation = generation;
-            }
-            MappingIdentityMutation::Retire { lineage } => {
-                identities
-                    .remove(lineage)
-                    .expect("prepared mapping lineage disappeared before commit");
-            }
-        }
-    }
 }
 
 pub(super) fn allocate_mapping_identity() -> AxResult<(MappingLineage, MappingIdentityState)> {

@@ -4018,7 +4018,10 @@ name = "tk-linux-mm"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "hashbrown 0.16.1",
  "linux-raw-sys",
+ "memory_addr",
+ "tk-memory-set",
 ]
 
 [[package]]

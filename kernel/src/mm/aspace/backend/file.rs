@@ -557,7 +557,8 @@ impl FileBackendInner {
         let candidate_count = {
             let guard = aspace.lock();
             guard
-                .areas
+                .mappings
+                .tree()
                 .iter()
                 .filter(|area| match area.backend() {
                     Backend::File(file) => file.0.cache.identity() == eviction.identity,
@@ -575,7 +576,7 @@ impl FileBackendInner {
             .map_err(|_| VfsError::NoMemory)?;
 
         let mut guard = aspace.lock();
-        for area in guard.areas.iter() {
+        for area in guard.mappings.tree().iter() {
             let Backend::File(file) = area.backend() else {
                 continue;
             };
@@ -733,7 +734,8 @@ impl FileBackendInner {
         let mut detached = true;
         loop {
             let next = aspace
-                .areas
+                .mappings
+                .tree()
                 .iter()
                 .find(|area| area.end() > cursor)
                 .map(|area| {

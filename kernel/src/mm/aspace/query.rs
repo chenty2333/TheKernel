@@ -90,7 +90,11 @@ impl AddrSpace {
             {
                 return Err(AxError::BadState);
             }
-            let area = self.areas.find(cursor).ok_or(AxError::BadAddress)?;
+            let area = self
+                .mappings
+                .tree()
+                .find(cursor)
+                .ok_or(AxError::BadAddress)?;
             let current = self.mapping_snapshot(area)?;
             self.user_io_pins
                 .revalidate_next(
@@ -224,7 +228,11 @@ impl AddrSpace {
         let mut cursor = start;
         let end = start + size;
         while cursor < end {
-            let area = self.areas.find(cursor).ok_or(AxError::BadAddress)?;
+            let area = self
+                .mappings
+                .tree()
+                .find(cursor)
+                .ok_or(AxError::BadAddress)?;
             if area.start() > cursor || !area.flags().contains(access_flags) {
                 return Err(AxError::BadAddress);
             }
@@ -246,7 +254,7 @@ impl AddrSpace {
     }
 
     pub(super) fn mapping_snapshot(&self, area: &MemoryArea<Backend>) -> AxResult<MappingSnapshot> {
-        Self::mapping_snapshot_from_parts(self.address_space_id, &self.mapping_identities, area)
+        Self::mapping_snapshot_from_parts(self.address_space_id, self.mappings.identities(), area)
     }
 
     pub(super) fn uffd_resolver_area_in(
@@ -281,7 +289,7 @@ impl AddrSpace {
         destination: PageRange,
     ) -> AxResult<UffdResolverLease> {
         self.ensure_4k_granularity(VirtAddr::from(destination.start()), destination.len())?;
-        let area = Self::uffd_resolver_area_in(&self.areas, destination)?;
+        let area = Self::uffd_resolver_area_in(self.mappings.tree(), destination)?;
         let mapping = self.mapping_snapshot(area)?;
         self.uffd
             .as_ref()
@@ -311,12 +319,12 @@ impl AddrSpace {
 
         let Self {
             address_space_id,
-            areas,
-            mapping_identities,
+            mappings,
             uffd,
             pt,
             ..
         } = self;
+        let (areas, mapping_identities) = (mappings.tree(), mappings.identities());
         let area = Self::uffd_resolver_area_in(areas, lease.destination())?;
         let mapping =
             Self::mapping_snapshot_from_parts(*address_space_id, mapping_identities, area)?;
@@ -368,7 +376,7 @@ impl AddrSpace {
         if !self.va_range.contains(address) {
             return Ok(None);
         }
-        let Some(area) = self.areas.find(address) else {
+        let Some(area) = self.mappings.tree().find(address) else {
             return Ok(None);
         };
         let page = address.align_down(PAGE_SIZE_4K);
@@ -619,7 +627,7 @@ impl AddrSpace {
         snapshots: &mut Vec<MappingSnapshot>,
     ) -> AxResult {
         let scan_range = uffd_vma_scan_range(range, self.base(), self.end())?;
-        for area in self.areas.iter_overlapping(scan_range) {
+        for area in self.mappings.tree().iter_overlapping(scan_range) {
             // Linux's ioctl loops test `vma_can_userfault()` on every VMA they
             // walk and answer `-EINVAL` for the first refusal, before any
             // registration state is touched (`mm/userfaultfd.c:3659-3661`
@@ -648,8 +656,8 @@ impl AddrSpace {
             PageRange::new(self.base().as_usize(), self.size(), PAGE_SIZE_4K).map_err(mm_error)?;
         Ok(MappingSnapshot::new(
             self.address_space_id,
-            self.topology_mapping_id,
-            self.topology_generation,
+            self.mappings.id(),
+            self.mappings.generation(),
             range,
             MappingAccess::new(true, true, true),
             MappingKind::Special,
@@ -669,15 +677,15 @@ impl AddrSpace {
     }
 
     pub(super) fn next_topology_generation(&self) -> AxResult<MappingGeneration> {
-        self.topology_generation.next().map_err(mm_error)
+        self.mappings.generation().next().map_err(mm_error)
     }
 
     pub(super) fn commit_topology_generation(&mut self, next: MappingGeneration) {
-        self.topology_generation = next;
+        self.mappings.commit_generation(next);
     }
 
     pub fn current_mapping_bytes(&self) -> usize {
-        self.areas.iter().map(MemoryArea::size).sum()
+        self.mappings.tree().iter().map(MemoryArea::size).sum()
     }
 
     /// Returns the bytes Linux accounts in `mm->data_vm`: the private,
@@ -699,7 +707,8 @@ impl AddrSpace {
     /// incremental counter, so the cost is one walk of the area list and only
     /// a caller with a finite `RLIMIT_DATA` pays it.
     pub fn current_data_mapping_bytes(&self) -> usize {
-        self.areas
+        self.mappings
+            .tree()
             .iter()
             .filter(|area| {
                 is_data_mapping_area(
@@ -716,7 +725,9 @@ impl AddrSpace {
     /// Size of the VMAs carrying the actual grow-down stack policy, rather
     /// than an address guessed from mutable PR_SET_MM metadata.
     pub(crate) fn current_stack_mapping_bytes(&self) -> usize {
-        self.areas.iter()
+        self.mappings
+            .tree()
+            .iter()
             .filter(|area| self.growdown_starts.contains(&area.start()))
             .map(MemoryArea::size)
             .sum()
@@ -730,7 +741,8 @@ impl AddrSpace {
             return Ok(0);
         }
         let range = VirtAddrRange::try_from_start_size(start, size).ok_or(AxError::NoMemory)?;
-        self.areas
+        self.mappings
+            .tree()
             .iter_overlapping(range)
             .try_fold(0usize, |total, area| {
                 let overlap_start = area.start().max(range.start);
@@ -751,7 +763,8 @@ impl AddrSpace {
             return Ok(0);
         }
         let range = VirtAddrRange::try_from_start_size(start, size).ok_or(AxError::NoMemory)?;
-        self.areas
+        self.mappings
+            .tree()
             .iter_overlapping(range)
             .filter(|area| {
                 is_data_mapping_area(
@@ -771,7 +784,8 @@ impl AddrSpace {
     }
 
     pub fn resident_user_bytes(&self) -> usize {
-        self.areas
+        self.mappings
+            .tree()
             .iter()
             .filter(|area| area.flags().contains(MappingFlags::USER))
             // Walk populated page-table branches instead of probing every page
@@ -845,7 +859,8 @@ impl AddrSpace {
 
     pub fn lock_current_mappings(&mut self) {
         let ranges: Vec<_> = self
-            .areas
+            .mappings
+            .tree()
             .iter()
             .map(|area| (area.start(), area.end()))
             .collect();
@@ -914,7 +929,9 @@ impl AddrSpace {
         limit: VirtAddrRange,
         align: usize,
     ) -> Option<VirtAddr> {
-        self.areas.find_free_area(hint, size, limit, align)
+        self.mappings
+            .tree()
+            .find_free_area(hint, size, limit, align)
     }
 
     /// Finds a free interval while treating the page immediately below every
@@ -978,13 +995,21 @@ impl AddrSpace {
                     )
                 })
         } else {
-            self.areas.find_append_area(size, limit, align).or_else(|| {
-                self.find_free_area_avoiding_shadow_stack_guards(limit.start, size, limit, align)
-            })
+            self.mappings
+                .tree()
+                .find_append_area(size, limit, align)
+                .or_else(|| {
+                    self.find_free_area_avoiding_shadow_stack_guards(
+                        limit.start,
+                        size,
+                        limit,
+                        align,
+                    )
+                })
         }
     }
 
     pub fn find_area(&self, vaddr: VirtAddr) -> Option<&MemoryArea<Backend>> {
-        self.areas.find(vaddr)
+        self.mappings.tree().find(vaddr)
     }
 }

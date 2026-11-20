@@ -131,7 +131,7 @@ impl AddrSpace {
         };
         // Commit is one allocation-free tree swap.  The guard retains the
         // exact old fragments and rolls them back if PDE publication fails.
-        let metadata = match metadata_plan.commit(&mut self.areas) {
+        let metadata = match metadata_plan.commit(&mut self.mappings) {
             Ok(metadata) => metadata,
             Err(error) => {
                 {
@@ -283,9 +283,9 @@ impl AddrSpace {
             .ok_or(AxError::InvalidInput)?;
         let mut ranges = Vec::new();
         ranges
-            .try_reserve_exact(self.areas.len())
+            .try_reserve_exact(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             let Backend::Shared(shared) = area.backend() else {
                 continue;
             };
@@ -331,7 +331,11 @@ impl AddrSpace {
 
     pub(super) fn preflight_shared_backing_detach(&self, ranges: &[VirtAddrRange]) -> AxResult<()> {
         for range in ranges {
-            let area = self.areas.find(range.start).ok_or(AxError::BadState)?;
+            let area = self
+                .mappings
+                .tree()
+                .find(range.start)
+                .ok_or(AxError::BadState)?;
             BackendOps::preflight_unmap(area.backend(), *range, &self.pt)?;
         }
         Ok(())
@@ -852,7 +856,7 @@ impl AddrSpace {
         &self,
         start: VirtAddr,
         target: PageSize,
-    ) -> AxResult<memory_set::PreparedMetadataUpdate<Backend>> {
+    ) -> AxResult<tk_linux_mm::topology::PreparedTopologyMetadata<Backend>> {
         let source = match target {
             PageSize::Size4K => PageSize::Size2M,
             PageSize::Size2M => PageSize::Size4K,
@@ -862,7 +866,7 @@ impl AddrSpace {
             return Err(AxError::InvalidInput);
         }
 
-        self.areas
+        self.mappings
             .prepare_metadata_update_with_limit(
                 start,
                 COLLAPSE_2M_SIZE,
@@ -975,7 +979,7 @@ impl AddrSpace {
         // All metadata allocation/splitting was admitted before write
         // revocation. Commit now is an allocation-free tree swap and retains
         // the exact huge-backend tree for failure rollback.
-        let metadata = match metadata_plan.commit(&mut self.areas) {
+        let metadata = match metadata_plan.commit(&mut self.mappings) {
             Ok(metadata) => metadata,
             Err(error) => {
                 let restored = self.pt.cursor().protect(start, source_flags);
@@ -1208,7 +1212,7 @@ impl AddrSpace {
         let end = start + size;
         let mut candidate = VirtAddr::from(start.as_usize() & !(COLLAPSE_2M_SIZE - 1));
         while candidate < end {
-            let demote_private = self.areas.find(candidate).is_some_and(|area| {
+            let demote_private = self.mappings.tree().find(candidate).is_some_and(|area| {
                 area.start() <= candidate
                     && area.end() > candidate
                     && area.backend().is_private_cow()
@@ -1220,7 +1224,7 @@ impl AddrSpace {
             if demote_private {
                 self.demote_private_cow_2m(candidate)?;
             } else {
-                let demote_alias = self.areas.find(candidate).is_some_and(|area| {
+                let demote_alias = self.mappings.tree().find(candidate).is_some_and(|area| {
                     area.start() <= candidate
                         && area.end() >= candidate + COLLAPSE_2M_SIZE
                         && match area.backend() {

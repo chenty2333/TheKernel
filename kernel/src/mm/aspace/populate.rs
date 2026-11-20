@@ -106,7 +106,7 @@ impl AddrSpace {
         self.ensure_population_granularity(start, size)?;
         let end = start + size;
 
-        while let Some(area) = self.areas.find(start) {
+        while let Some(area) = self.mappings.tree().find(start) {
             let area_end = area.end();
             let mut requested_range = VirtAddrRange::new(start, area_end.min(end));
             let mut range = requested_range;
@@ -191,7 +191,8 @@ impl AddrSpace {
         let mut cursor = self.pt.cursor();
         loop {
             let next = self
-                .areas
+                .mappings
+                .tree()
                 .iter()
                 .find(|area| area.end() > cursor_addr)
                 .map(|area| {
@@ -263,7 +264,8 @@ impl AddrSpace {
         let end = start + size;
 
         let retirement_capacity = self
-            .areas
+            .mappings
+            .tree()
             .iter_overlapping(VirtAddrRange::new(start, end))
             .count();
         let mut retired = Vec::new();
@@ -273,7 +275,7 @@ impl AddrSpace {
         let result = {
             let mut modify = self.pt.cursor();
             (|| {
-                while let Some(area) = self.areas.find(start) {
+                while let Some(area) = self.mappings.tree().find(start) {
                     if area.start() > start {
                         break;
                     }
@@ -385,7 +387,7 @@ impl AddrSpace {
             .map_err(|_| AxError::NoMemory)?;
         let mut page = start;
         while page < end {
-            let area = self.areas.find(page).ok_or(AxError::NoMemory)?;
+            let area = self.mappings.tree().find(page).ok_or(AxError::NoMemory)?;
             if area.start() > page || !area.backend().is_private_anonymous() {
                 return Err(AxError::InvalidInput);
             }
@@ -461,7 +463,8 @@ impl AddrSpace {
         if let Ok((paddr, _flags, PageSize::Size4K)) = self.pt.query(page)
             && paddr == record.paddr
             && self
-                .areas
+                .mappings
+                .tree()
                 .find(page)
                 .is_some_and(|area| area.backend().swap_reclaimable(paddr))
         {
@@ -493,7 +496,8 @@ impl AddrSpace {
     /// Drops resident private anonymous pages while keeping the VMA layout.
     pub fn discard_private_anonymous_pages(&mut self) {
         let ranges = self
-            .areas
+            .mappings
+            .tree()
             .iter()
             .filter(|area| area.backend().is_private_anonymous())
             .map(|area| (area.start(), area.size()))
@@ -526,7 +530,8 @@ impl AddrSpace {
         let _ = self.reclaim_madvise_free_pages();
 
         let ranges = self
-            .areas
+            .mappings
+            .tree()
             .iter()
             .filter(|area| area.backend().is_oom_reapable_private())
             .map(|area| (area.start(), area.size()))
@@ -557,7 +562,8 @@ impl AddrSpace {
                 size == PageSize::Size4K
                     && paddr == record.paddr
                     && self
-                        .areas
+                        .mappings
+                        .tree()
                         .find(page)
                         .is_some_and(|area| area.backend().swap_reclaimable(paddr))
             });
@@ -618,17 +624,19 @@ impl AddrSpace {
         crate::uprobe::invalidate_xol_range_locked(self, start, size);
         self.ensure_4k_granularity(start, size)?;
         let next_generation = self.next_topology_generation()?;
-        let mapping_mutations =
-            prepare_unmap_mapping_mutations(&self.areas, &self.mapping_identities, start, size)?;
+        let mapping_mutations = self
+            .mappings
+            .prepare_unmap(start, size)
+            .map_err(topology_error)?;
         let unmap_range = PageRange::new(start.as_usize(), size, PAGE_SIZE_4K).map_err(mm_error)?;
         let uffd_plan = {
             let AddrSpace {
                 address_space_id,
-                areas,
-                mapping_identities,
+                mappings,
                 uffd,
                 ..
             } = self;
+            let (areas, mapping_identities) = (mappings.tree(), mappings.identities());
             let address_space_id = *address_space_id;
             if let Some(state) = uffd.as_deref_mut() {
                 match state.preflight_unmap(0, unmap_range, |registration| {
@@ -682,7 +690,9 @@ impl AddrSpace {
         } else {
             DeferredUffdWake::empty()
         };
-        commit_mapping_identity_mutations(&mut self.mapping_identities, &mapping_mutations);
+        self.mappings
+            .commit_identity_mutations(&mapping_mutations)
+            .expect("mapping transaction retains its originating topology");
         self.commit_topology_generation(next_generation);
         Ok(wake)
     }
@@ -760,7 +770,11 @@ impl AddrSpace {
         // by breaking COW, but has no effect on shared mappings (Linux can_follow_write_common).
         let mut cursor = start;
         while cursor < end {
-            let area = self.areas.find(cursor).ok_or(AxError::BadAddress)?;
+            let area = self
+                .mappings
+                .tree()
+                .find(cursor)
+                .ok_or(AxError::BadAddress)?;
             if !area.flags().contains(MappingFlags::WRITE) && !area.backend().is_private_cow() {
                 return Err(AxError::PermissionDenied);
             }
@@ -782,7 +796,7 @@ impl AddrSpace {
     /// is explicitly intended.
     pub fn write_bypassing_cow(&self, start: VirtAddr, buf: &[u8]) -> AxResult {
         let synchronize_instruction_stream = start.checked_add(buf.len()).is_some_and(|end| {
-            self.areas.iter().any(|area| {
+            self.mappings.tree().iter().any(|area| {
                 area.start() < end
                     && start < area.end()
                     && area.flags().contains(MappingFlags::EXECUTE)
@@ -810,8 +824,16 @@ impl AddrSpace {
     /// policy.  Shared mappings are rejected, so an INT3 cannot escape into
     /// another process or the inode page cache.
     pub(crate) fn uprobe_cow_patch_byte(&mut self, address: VirtAddr, byte: u8) -> AxResult<u8> {
-        let area = self.areas.find(address).ok_or(AxError::BadAddress)?;
-        if !area.backend().file_mapping().is_some_and(|mapping| mapping.sharing() == FileMappingSharing::Private) {
+        let area = self
+            .mappings
+            .tree()
+            .find(address)
+            .ok_or(AxError::BadAddress)?;
+        if !area
+            .backend()
+            .file_mapping()
+            .is_some_and(|mapping| mapping.sharing() == FileMappingSharing::Private)
+        {
             return Err(AxError::PermissionDenied);
         }
         self.private_executable_cow_patch_byte(address, byte)
@@ -823,7 +845,11 @@ impl AddrSpace {
     pub(crate) fn private_executable_cow_patch_byte(&mut self, address: VirtAddr, byte: u8) -> AxResult<u8> {
         let page = address.align_down(PAGE_SIZE_4K);
         let (flags, private_cow) = {
-            let area = self.areas.find(address).ok_or(AxError::BadAddress)?;
+            let area = self
+                .mappings
+                .tree()
+                .find(address)
+                .ok_or(AxError::BadAddress)?;
             (
                 area.flags(),
                 area.flags().contains(MappingFlags::EXECUTE)
@@ -874,7 +900,11 @@ impl AddrSpace {
     ) -> AxResult<u8> {
         let page = address.align_down(PAGE_SIZE_4K);
         let flags = {
-            let area = self.areas.find(address).ok_or(AxError::BadAddress)?;
+            let area = self
+                .mappings
+                .tree()
+                .find(address)
+                .ok_or(AxError::BadAddress)?;
             let private_file_cow = area.flags().contains(MappingFlags::EXECUTE)
                 && area.backend().is_private_cow()
                 && area
@@ -930,7 +960,11 @@ impl AddrSpace {
         let mut copied = 0;
         while cursor < end {
             let (area_end, area_flags, backend) = {
-                let area = self.areas.find(cursor).ok_or(AxError::BadAddress)?;
+                let area = self
+                    .mappings
+                    .tree()
+                    .find(cursor)
+                    .ok_or(AxError::BadAddress)?;
                 if area.start() > cursor || !area.flags().contains(MappingFlags::WRITE) {
                     return Err(AxError::PermissionDenied);
                 }
@@ -976,7 +1010,11 @@ impl AddrSpace {
         let mut copied = 0;
         while cursor < end {
             let (area_end, backend) = {
-                let area = self.areas.find(cursor).ok_or(AxError::BadAddress)?;
+                let area = self
+                    .mappings
+                    .tree()
+                    .find(cursor)
+                    .ok_or(AxError::BadAddress)?;
                 if area.start() > cursor || !area.flags().contains(access_flags) {
                     return Err(AxError::PermissionDenied);
                 }
@@ -1009,7 +1047,7 @@ impl AddrSpace {
     pub(crate) fn has_secret_mapping(&self, start: VirtAddr, len: usize) -> bool {
         len != 0
             && start.checked_add(len).is_some_and(|end| {
-                self.areas.iter().any(|area| {
+                self.mappings.tree().iter().any(|area| {
                     area.start() < end && start < area.end() && area.backend().is_secret()
                 })
             })
@@ -1048,7 +1086,7 @@ impl AddrSpace {
         let mut ranges = Vec::new();
         let mut cursor = start;
         while cursor < end {
-            let Some(area) = self.areas.find(cursor) else {
+            let Some(area) = self.mappings.tree().find(cursor) else {
                 return Err(AxError::NoMemory);
             };
             if area.start() > cursor {

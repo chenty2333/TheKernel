@@ -56,7 +56,7 @@ impl AddrSpace {
     ) -> Option<FileEvictionRetry> {
         let end = start.checked_add(size)?;
         for key in &self.file_eviction_fences {
-            for area in self.areas.iter() {
+            for area in self.mappings.tree().iter() {
                 let Backend::File(file) = area.backend() else {
                     continue;
                 };
@@ -107,7 +107,7 @@ impl AddrSpace {
         // MemorySet's protected-range transaction splits boundary VMAs before
         // publishing the replacement flags, so later demand faults, COW and
         // fork cloning receive the same key through `MappingFlags`.
-        self.areas
+        self.mappings
             .protect_with_limit(
                 start,
                 size,
@@ -186,7 +186,7 @@ impl AddrSpace {
                 paddr,
                 size: page_size,
                 cow_backing: matches!(
-                    self.areas.find(vaddr).map(|area| area.backend()),
+                    self.mappings.tree().find(vaddr).map(|area| area.backend()),
                     Some(Backend::Cow(_))
                 ),
                 tables: PreparedPageTableFrames::try_new(frames)
@@ -317,10 +317,7 @@ impl AddrSpace {
             oom_reap_state: AtomicU8::new(0),
             thp_disable_mode: ThpDisableMode::Enabled,
             tlb: Arc::try_new(TlbState::new()).map_err(|_| AxError::NoMemory)?,
-            topology_mapping_id,
-            topology_generation,
-            areas: MemorySet::new(),
-            mapping_identities: MappingIdentityIndex::new(),
+            mappings: MappingTopology::new(topology_mapping_id, topology_generation),
             growdown_starts: BTreeSet::new(),
             madvise_guard_ranges: PolicyRangeSet::new(),
             madvise_hwpoison_ranges: PolicyRangeSet::new(),
@@ -361,19 +358,20 @@ impl AddrSpace {
     }
 
     pub(super) fn prepare_fresh_mapping_lineage(&mut self) -> AxResult<MappingLineage> {
-        reserve_mapping_identity_slot(&mut self.mapping_identities, MAX_MAPPING_LINEAGES)?;
+        self.mappings
+            .reserve_identity_slot(MAX_MAPPING_LINEAGES)
+            .map_err(topology_error)?;
         let (lineage, identity) = allocate_mapping_identity()?;
         debug_assert_eq!(lineage.get(), identity.id.get());
-        debug_assert_ne!(identity.id, self.topology_mapping_id);
-        self.mapping_identities.insert_reserved(lineage, identity)?;
+        debug_assert_ne!(identity.id, self.mappings.id());
+        self.mappings
+            .insert_reserved_identity(lineage, identity)
+            .map_err(topology_error)?;
         Ok(lineage)
     }
 
     pub(super) fn remove_mapping_lineage_if_unused(&mut self, lineage: MappingLineage) -> bool {
-        if self.areas.iter().any(|area| area.lineage() == lineage) {
-            return false;
-        }
-        self.mapping_identities.remove(lineage).is_some()
+        self.mappings.remove_identity_if_unused(lineage)
     }
 
     /// Synchronizes this mm's reverse-map leases after a shared mapping
@@ -384,9 +382,9 @@ impl AddrSpace {
         aspace: &Arc<Mutex<AddrSpace>>,
     ) -> AxResult {
         let mut keys = Vec::new();
-        keys.try_reserve(self.areas.len())
+        keys.try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if let Some(key) = area.backend().shared_backing_key() {
                 keys.push(key);
             }
@@ -447,7 +445,8 @@ impl AddrSpace {
 
     pub(super) fn prune_shared_alias_bindings(&mut self) {
         self.alias_bindings.retain(|key, _| {
-            self.areas
+            self.mappings
+                .tree()
                 .iter()
                 .any(|area| area.backend().shared_backing_key() == Some(*key))
         });
@@ -463,7 +462,7 @@ impl AddrSpace {
         &self,
         lineage: MappingLineage,
     ) -> AxResult<MappingIdentityState> {
-        mapping_identity(&self.mapping_identities, lineage)
+        mapping_identity(self.mappings.identities(), lineage)
     }
 
     pub(super) fn commit_mapping_generation(
@@ -471,14 +470,11 @@ impl AddrSpace {
         lineage: MappingLineage,
         generation: MappingGeneration,
     ) {
-        self.mapping_identities
-            .get_mut(lineage)
-            .expect("existing mapping lineage disappeared")
-            .generation = generation;
+        self.mappings.commit_mapping_generation(lineage, generation);
     }
 
     pub(super) fn refresh_growdown_starts(&mut self) {
-        PreparedProtect::refresh_growdown_starts(&self.areas, &mut self.growdown_starts);
+        PreparedProtect::refresh_growdown_starts(self.mappings.tree(), &mut self.growdown_starts);
     }
 
     pub fn mark_growdown(&mut self, start: VirtAddr) {
@@ -497,7 +493,7 @@ impl AddrSpace {
         let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
         let mut cursor = start;
         while cursor < end {
-            let area = self.areas.find(cursor).ok_or(AxError::NoMemory)?;
+            let area = self.mappings.tree().find(cursor).ok_or(AxError::NoMemory)?;
             if area.start() > cursor || !area.backend().is_private_anonymous() {
                 return Err(AxError::InvalidInput);
             }
@@ -554,14 +550,12 @@ impl AddrSpace {
         new_size: usize,
         dont_unmap: bool,
     ) -> PreparedMadviseSidecarRemap {
-        let remap = |ranges: &PolicyRangeSet| {
-            match (
-                UserRange::new(source.as_usize(), old_size),
-                UserRange::new(destination.as_usize(), new_size),
-            ) {
-                (Ok(source), Ok(destination)) => ranges.remapped(source, destination, dont_unmap),
-                _ => ranges.clone(),
-            }
+        let remap = |ranges: &PolicyRangeSet| match (
+            UserRange::new(source.as_usize(), old_size),
+            UserRange::new(destination.as_usize(), new_size),
+        ) {
+            (Ok(source), Ok(destination)) => ranges.remapped(source, destination, dont_unmap),
+            _ => ranges.clone(),
         };
         let guard_ranges = remap(&self.madvise_guard_ranges);
         let hwpoison_ranges = remap(&self.madvise_hwpoison_ranges);

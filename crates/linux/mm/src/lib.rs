@@ -1,12 +1,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Pure Linux-visible memory-management policy contracts.
+//! Linux-visible memory-management policy and address-space topology owners.
 //!
 //! This crate owns checked address ranges, mapping generations, bounded pin
 //! and fault lifecycles, canonical policy interval ownership, and mapping
 //! planners. It deliberately
-//! does not own page tables, frames, files, tasks, locks, raw user memory, or
+//! owns VMA topology through explicit generic backend operations, but does not
+//! own page tables, frames, files, tasks, locks, raw user memory, or
 //! architecture-specific addresses. Consumers freeze those mechanism facts,
 //! call this crate, and execute the resulting plan in their own transaction.
 
@@ -30,13 +31,14 @@ mod plan;
 mod policy_ranges;
 mod range;
 mod release;
+pub mod topology;
 mod uapi;
 mod userfaultfd;
 
 pub use brk::{
     BrkAdmission, STACK_GUARD_GAP_DEFAULT, StartGap, align_up, check_data_rlimit, classify_brk,
-    data_segment_size, growth_crosses_next_guard_gap, growth_fits_task_size,
-    growth_start_in_range, vm_start_gap,
+    data_segment_size, growth_crosses_next_guard_gap, growth_fits_task_size, growth_start_in_range,
+    vm_start_gap,
 };
 pub use charge::{
     ReservePlan, ReserveRequest, derive_accountable, derive_noreserve, mapping_kind_is_shared,
@@ -72,11 +74,11 @@ pub use memfd::{
     write_seal_needs_quiescence,
 };
 pub use mempolicy::{
-    ALLOWED_NODEMASK, GetMempolicyError, MAX_NODEMASK_BITS, MPOL_BIND, MPOL_DEFAULT, MPOL_F_ADDR,
-    MPOL_F_MEMS_ALLOWED, MPOL_F_NODE, MPOL_F_NUMA_BALANCING, MPOL_F_RELATIVE_NODES,
-    MPOL_F_STATIC_NODES, MPOL_INTERLEAVE, MPOL_LOCAL, MPOL_MAX, MPOL_MF_MOVE, MPOL_MF_MOVE_ALL,
-    MPOL_MF_STRICT, MPOL_MF_VALID, MPOL_MODE_FLAGS, MPOL_PREFERRED, MPOL_PREFERRED_MANY,
-    MPOL_USER_NODEMASK_FLAGS, MPOL_WEIGHTED_INTERLEAVE, EffectiveMempolicy, MbindPlan,
+    ALLOWED_NODEMASK, EffectiveMempolicy, GetMempolicyError, MAX_NODEMASK_BITS, MPOL_BIND,
+    MPOL_DEFAULT, MPOL_F_ADDR, MPOL_F_MEMS_ALLOWED, MPOL_F_NODE, MPOL_F_NUMA_BALANCING,
+    MPOL_F_RELATIVE_NODES, MPOL_F_STATIC_NODES, MPOL_INTERLEAVE, MPOL_LOCAL, MPOL_MAX,
+    MPOL_MF_MOVE, MPOL_MF_MOVE_ALL, MPOL_MF_STRICT, MPOL_MF_VALID, MPOL_MODE_FLAGS, MPOL_PREFERRED,
+    MPOL_PREFERRED_MANY, MPOL_USER_NODEMASK_FLAGS, MPOL_WEIGHTED_INTERLEAVE, MbindPlan,
     MempolicyError, MempolicyRequest, NR_NODE_IDS, effective_policy, next_interleave_node,
     parse_node_mask, plan_mbind, rejects_scanned_word, reported_policy, sanitize_mode_flags,
     scanned_words, stores_user_nodemask, validate, validate_get,

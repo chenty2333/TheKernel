@@ -26,9 +26,9 @@ impl AddrSpace {
     ) -> AxResult<Vec<VirtAddrRange>> {
         let mut ranges = Vec::new();
         ranges
-            .try_reserve(self.areas.len())
+            .try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if area
                 .backend()
                 .mapping_finalizer()
@@ -46,9 +46,9 @@ impl AddrSpace {
     pub(crate) fn mapping_finalizer_identities(&self) -> AxResult<Vec<usize>> {
         let mut identities = Vec::new();
         identities
-            .try_reserve(self.areas.len())
+            .try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if let Some(finalizer) = area.backend().mapping_finalizer() {
                 let identity = finalizer.identity();
                 if !identities.contains(&identity) {
@@ -76,9 +76,9 @@ impl AddrSpace {
         let range = VirtAddrRange::new(start, end);
         let mut finalizers = Vec::new();
         finalizers
-            .try_reserve(self.areas.len())
+            .try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if !area.va_range().overlaps(range) {
                 continue;
             }
@@ -99,7 +99,7 @@ impl AddrSpace {
     }
 
     pub(crate) fn has_mapping_finalizer_identity(&self, identity: usize) -> bool {
-        self.areas.iter().any(|area| {
+        self.mappings.tree().iter().any(|area| {
             area.backend()
                 .mapping_finalizer()
                 .is_some_and(|finalizer| finalizer.identity() == identity)
@@ -120,9 +120,9 @@ impl AddrSpace {
     ) -> AxResult<Vec<usize>> {
         let mut candidates = Vec::new();
         candidates
-            .try_reserve(self.areas.len())
+            .try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if area.end() <= address || area.start() < address {
                 continue;
             }
@@ -157,10 +157,10 @@ impl AddrSpace {
             .ok_or(AxError::InvalidInput)?;
         let mut ranges = Vec::new();
         ranges
-            .try_reserve(self.areas.len())
+            .try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
         let mut found_initial = false;
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if area.end() <= address || area.start() < address {
                 continue;
             }
@@ -199,7 +199,8 @@ impl AddrSpace {
         replacement: DeferredMappingFinalizer,
     ) -> AxResult<usize> {
         let matching = self
-            .areas
+            .mappings
+            .tree()
             .iter()
             .filter(|area| {
                 area.backend()
@@ -213,7 +214,7 @@ impl AddrSpace {
 
         let next_topology_generation = self.next_topology_generation()?;
         let prepared = self
-            .areas
+            .mappings
             .prepare_matching_metadata_update_with_limit(
                 |backend| {
                     backend
@@ -228,7 +229,7 @@ impl AddrSpace {
             return Err(AxError::BadState);
         }
         prepared
-            .commit(&mut self.areas)
+            .commit(&mut self.mappings)
             .map_err(AxError::from)?
             .finish();
         self.commit_topology_generation(next_topology_generation);
@@ -288,11 +289,11 @@ impl AddrSpace {
         // range. This is still preparation: no VMA or PTE has been removed.
         let mut selected_starts = Vec::new();
         selected_starts
-            .try_reserve(self.areas.len())
+            .try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
         for range in ranges {
             let mut cursor = range.start;
-            for area in self.areas.iter_overlapping(*range) {
+            for area in self.mappings.tree().iter_overlapping(*range) {
                 if area.start() != cursor || area.end() > range.end {
                     return Err(AxError::BadState);
                 }
@@ -312,11 +313,10 @@ impl AddrSpace {
         }
 
         let next_generation = self.next_topology_generation()?;
-        let mapping_mutations = prepare_unmap_mapping_mutations_for_ranges(
-            &self.areas,
-            &self.mapping_identities,
-            ranges,
-        )?;
+        let mapping_mutations = self
+            .mappings
+            .prepare_unmap_ranges(ranges)
+            .map_err(topology_error)?;
 
         let mut page_ranges = Vec::new();
         page_ranges
@@ -335,11 +335,11 @@ impl AddrSpace {
         let uffd_plan = {
             let AddrSpace {
                 address_space_id,
-                areas,
-                mapping_identities,
+                mappings,
                 uffd,
                 ..
             } = self;
+            let (areas, mapping_identities) = (mappings.tree(), mappings.identities());
             let address_space_id = *address_space_id;
             if let Some(state) = uffd.as_deref_mut() {
                 match state.preflight_unmap_range_slice(0, &page_ranges, |registration| {
@@ -359,7 +359,7 @@ impl AddrSpace {
         };
 
         self.publish_resident_highwater();
-        let retirement = match self.areas.unmap_selected_deferred_with_limit(
+        let retirement = match self.mappings.unmap_selected_deferred_with_limit(
             &selected_starts,
             |backend| {
                 backend
@@ -410,7 +410,9 @@ impl AddrSpace {
         } else {
             DeferredUffdWake::empty()
         };
-        commit_mapping_identity_mutations(&mut self.mapping_identities, &mapping_mutations);
+        self.mappings
+            .commit_identity_mutations(&mapping_mutations)
+            .expect("mapping transaction retains its originating topology");
         self.commit_topology_generation(next_generation);
         Ok(wake)
     }
@@ -448,7 +450,7 @@ impl AddrSpace {
             return false;
         }
 
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if area.end() <= start {
                 continue;
             }
@@ -504,7 +506,7 @@ impl AddrSpace {
         else {
             return true;
         };
-        let Some(next) = self.areas.iter().find(|area| {
+        let Some(next) = self.mappings.tree().iter().find(|area| {
             area.start() >= expand_start
                 && area.start().as_usize() < window_end
                 && !is_brk_heap_area(area, heap_base)
@@ -558,9 +560,9 @@ impl AddrSpace {
             Backend::new_linear(start_vaddr, start_paddr, size),
             lineage,
         );
-        if let Err(error) = self
-            .areas
-            .map_with_limit(area, &mut self.pt, false, MAX_VMA_FRAGMENTS)
+        if let Err(error) =
+            self.mappings
+                .map_with_limit(area, &mut self.pt, false, MAX_VMA_FRAGMENTS)
         {
             let removed = self.remove_mapping_lineage_if_unused(lineage);
             debug_assert!(removed);
@@ -691,12 +693,10 @@ impl AddrSpace {
                 VirtAddrRange::try_from_start_size(start, size).ok_or(AxError::InvalidInput)?;
             self.check_no_seal_overlap(start, size)?;
             self.check_no_user_io_pin_overlap(start, size, InvalidationReason::Unmap)?;
-            let source_mutations = prepare_unmap_mapping_mutations(
-                &self.areas,
-                &self.mapping_identities,
-                start,
-                size,
-            )?;
+            let source_mutations = self
+                .mappings
+                .prepare_unmap(start, size)
+                .map_err(topology_error)?;
             let next_topology_generation = self.next_topology_generation()?;
             let policy = self.prepare_remap_policy(start, size, size)?;
             // `mlock` can cover only a prefix, suffix, or interior pages of a
@@ -777,19 +777,15 @@ impl AddrSpace {
                     replacement.clone(),
                     false,
                 ) {
-                    let replacement_mutations = prepare_unmap_mapping_mutations(
-                        &self.areas,
-                        &self.mapping_identities,
-                        start,
-                        size,
-                    )
-                    .ok();
+                    let replacement_mutations = self
+                        .mappings
+                        .prepare_unmap(start, size)
+                        .map_err(topology_error)
+                        .ok();
                     let restored = self.unmap_areas_with_tlb_grace(start, size).is_ok();
                     if restored && let Some(replacement_mutations) = replacement_mutations {
-                        commit_mapping_identity_mutations(
-                            &mut self.mapping_identities,
-                            &replacement_mutations,
-                        );
+                        self.mappings
+                            .commit_identity_mutations(&replacement_mutations);
                     }
                     for (address, length, flags, lineage, rollback, _) in fragments.into_iter() {
                         if self
@@ -820,7 +816,9 @@ impl AddrSpace {
                 }
             }
             self.apply_remap_policy(start, &policy);
-            commit_mapping_identity_mutations(&mut self.mapping_identities, &source_mutations);
+            self.mappings
+                .commit_identity_mutations(&source_mutations)
+                .expect("mapping transaction retains its originating topology");
             self.commit_topology_generation(next_topology_generation);
             deferred_wake.merge(self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::Committed));
             Ok(())
@@ -842,9 +840,9 @@ impl AddrSpace {
         let lineage = self.prepare_fresh_mapping_lineage()?;
 
         let area = MemoryArea::new_with_lineage(start, size, flags, backend, lineage);
-        if let Err(error) = self
-            .areas
-            .map_with_limit(area, &mut self.pt, false, MAX_VMA_FRAGMENTS)
+        if let Err(error) =
+            self.mappings
+                .map_with_limit(area, &mut self.pt, false, MAX_VMA_FRAGMENTS)
         {
             let removed = self.remove_mapping_lineage_if_unused(lineage);
             debug_assert!(removed);

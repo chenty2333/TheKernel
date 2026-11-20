@@ -27,10 +27,7 @@ pub struct AddrSpace {
     /// The state is shared with scheduler hooks so they can publish residency
     /// without taking the address-space mutex.
     pub(super) tlb: Arc<TlbState>,
-    pub(super) topology_mapping_id: MappingId,
-    pub(super) topology_generation: MappingGeneration,
-    pub(super) areas: MemorySet<Backend>,
-    pub(super) mapping_identities: MappingIdentityIndex,
+    pub(super) mappings: MappingTopology<Backend>,
     pub(super) growdown_starts: BTreeSet<VirtAddr>,
     /// MADV_GUARD_INSTALL overlays anonymous VMAs with faulting guard ranges
     /// without splitting their ownership/lineage.  PTEs are discarded at
@@ -91,7 +88,7 @@ impl fmt::Debug for AddrSpace {
             .field("page_table_root", &self.pt.root_paddr())
             .field("hardware_asid", &self.hardware_asid.asid())
             .field("hardware_asid_generation", &self.hardware_asid.generation())
-            .field("areas", &self.areas)
+            .field("areas", self.mappings.tree())
             .finish()
     }
 }

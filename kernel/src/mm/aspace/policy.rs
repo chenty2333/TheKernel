@@ -10,18 +10,19 @@ impl AddrSpace {
         if size == 0 {
             return Ok(());
         }
-        if !range_is_fully_mapped(&self.areas, start, size) {
+        if !range_is_fully_mapped(self.mappings.tree(), start, size) {
             return Err(AxError::NoMemory);
         }
         if self
-            .areas
+            .mappings
+            .tree()
             .iter_overlapping(VirtAddrRange::new(start, start + size))
             .all(|area| area.backend().is_sealed())
         {
             return Ok(());
         }
         let next_topology_generation = self.next_topology_generation()?;
-        let updated = self.areas.update_metadata_with_limit(
+        let updated = self.mappings.update_metadata_with_limit(
             start,
             size,
             |backend| !backend.is_sealed(),
@@ -57,12 +58,13 @@ impl AddrSpace {
         if size == 0 {
             return Ok(());
         }
-        if !range_is_fully_mapped(&self.areas, start, size) {
+        if !range_is_fully_mapped(self.mappings.tree(), start, size) {
             return Err(AxError::NoMemory);
         }
         let range = VirtAddrRange::new(start, start + size);
         if self
-            .areas
+            .mappings
+            .tree()
             .iter_overlapping(range)
             .all(|area| area.backend().madvise_readahead() == policy)
         {
@@ -70,7 +72,7 @@ impl AddrSpace {
         }
 
         let next_topology_generation = self.next_topology_generation()?;
-        let updated = self.areas.update_metadata_with_limit(
+        let updated = self.mappings.update_metadata_with_limit(
             start,
             size,
             |backend| backend.madvise_readahead() != policy,
@@ -105,12 +107,13 @@ impl AddrSpace {
         if size == 0 {
             return Ok(());
         }
-        if !range_is_fully_mapped(&self.areas, start, size) {
+        if !range_is_fully_mapped(self.mappings.tree(), start, size) {
             return Err(AxError::NoMemory);
         }
         let range = VirtAddrRange::new(start, start + size);
         if self
-            .areas
+            .mappings
+            .tree()
             .iter_overlapping(range)
             .all(|area| area.backend().madvise_thp() == policy)
         {
@@ -118,7 +121,7 @@ impl AddrSpace {
         }
 
         let next_topology_generation = self.next_topology_generation()?;
-        let updated = self.areas.update_metadata_with_limit(
+        let updated = self.mappings.update_metadata_with_limit(
             start,
             size,
             |backend| backend.madvise_thp() != policy,
@@ -151,7 +154,8 @@ impl AddrSpace {
     pub(crate) fn check_no_seal_overlap(&self, start: VirtAddr, size: usize) -> AxResult {
         let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
         if self
-            .areas
+            .mappings
+            .tree()
             .iter_overlapping(VirtAddrRange::new(start, end))
             .any(|area| area.backend().is_sealed())
         {
@@ -179,7 +183,8 @@ impl AddrSpace {
         let Some(end) = start.checked_add(size) else {
             return false;
         };
-        self.areas
+        self.mappings
+            .tree()
             .iter_overlapping(VirtAddrRange::new(start, end))
             .any(|area| {
                 area.backend().is_sealed()
@@ -190,7 +195,7 @@ impl AddrSpace {
 
     pub(super) fn fork_fragment_count(&self) -> AxResult<usize> {
         let mut count = 0usize;
-        for area in self.areas.iter() {
+        for area in self.mappings.tree().iter() {
             if area
                 .backend()
                 .file_like_mapping()
@@ -438,9 +443,9 @@ impl AddrSpace {
     pub(crate) fn coredump_segments(&self) -> AxResult<Vec<(VirtAddr, usize, MappingFlags)>> {
         let mut segments = Vec::new();
         segments
-            .try_reserve(self.areas.len())
+            .try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
-        for area in self.areas.iter().filter(|area| {
+        for area in self.mappings.tree().iter().filter(|area| {
             area.flags().contains(MappingFlags::USER)
                 && !area.backend().is_secret()
                 && !area.backend().is_droppable()
@@ -579,7 +584,7 @@ impl AddrSpace {
         // policy here even though no sidecar range records it.
         let has_fork_policy = Self::interval_overlaps(&self.wipe_on_fork_ranges, start, end)
             || Self::interval_overlaps(&self.dontfork_ranges, start, end)
-            || self.areas.iter().any(|area| {
+            || self.mappings.tree().iter().any(|area| {
                 area.backend().is_droppable() && area.start() < end && area.end() > start
             });
         collapse_2m_candidate_eligible(Collapse2MCandidateFacts {

@@ -70,7 +70,7 @@ impl AddrSpace {
             }
         };
         let replacement = MemoryArea::new_with_lineage(start, size, flags, backend, lineage);
-        let prepared = match self.areas.prepare_fixed_replacement_with_limit(
+        let prepared = match self.mappings.prepare_fixed_replacement_with_limit(
             replacement,
             &self.pt,
             MAX_VMA_FRAGMENTS,
@@ -82,12 +82,11 @@ impl AddrSpace {
                 return Err(self.rollback_fixed_replacement_participant(participant, error.into()));
             }
         };
-        let mapping_mutations = match prepare_unmap_mapping_mutations(
-            &self.areas,
-            &self.mapping_identities,
-            start,
-            size,
-        ) {
+        let mapping_mutations = match self
+            .mappings
+            .prepare_unmap(start, size)
+            .map_err(topology_error)
+        {
             Ok(mutations) => mutations,
             Err(error) => {
                 let removed = self.remove_mapping_lineage_if_unused(lineage);
@@ -108,11 +107,11 @@ impl AddrSpace {
         let uffd_plan = {
             let AddrSpace {
                 address_space_id,
-                areas,
-                mapping_identities,
+                mappings,
                 uffd,
                 ..
             } = self;
+            let (areas, mapping_identities) = (mappings.tree(), mappings.identities());
             let address_space_id = *address_space_id;
             if let Some(state) = uffd.as_deref_mut() {
                 match state.preflight_unmap(0, unmap_range, |registration| {
@@ -158,7 +157,7 @@ impl AddrSpace {
         }
         self.publish_resident_highwater();
         let mut committed = match self
-            .areas
+            .mappings
             .commit_prepared_fixed_replacement(prepared, &mut self.pt)
         {
             Ok(committed) => committed,
@@ -180,10 +179,14 @@ impl AddrSpace {
         // The sibling guard has admitted incoming mapping resources and all
         // exact old-leaf restore capacity. Any failure here is therefore a
         // fail-stop backend contract violation, not a recoverable partial map.
-        committed.install(&mut self.areas, &mut self.pt);
+        committed
+            .install(&mut self.mappings, &mut self.pt)
+            .expect("fixed replacement retains its originating topology");
         if let Err(error) = participant.commit(self) {
             let participant_rollback = participant.rollback(self).err();
-            let rollback_retirement = committed.rollback(&mut self.areas, &mut self.pt);
+            let rollback_retirement = committed
+                .rollback(&mut self.mappings, &mut self.pt)
+                .unwrap_or_else(|_| panic!("fixed replacement retains its originating topology"));
             // Restoring the old leaves invalidates translations cached for
             // the provisional incoming mapping.  Keep its exact VMA/backend
             // ownership alive until every CPU has crossed that invalidation
@@ -217,7 +220,9 @@ impl AddrSpace {
         self.commit_prepared_fixed_replacement_sidecars(sidecars);
         #[cfg(target_arch = "x86_64")]
         self.remove_cet_default_shadow_stack_extents_for_unmap(start, size);
-        commit_mapping_identity_mutations(&mut self.mapping_identities, &mapping_mutations);
+        self.mappings
+            .commit_identity_mutations(&mapping_mutations)
+            .expect("mapping transaction retains its originating topology");
         self.commit_topology_generation(next_topology_generation);
         let wake = if let Some(plan) = uffd_plan {
             self.uffd
@@ -392,9 +397,9 @@ impl AddrSpace {
         };
 
         let area = MemoryArea::new_with_lineage(start, size, flags, backend, lineage);
-        if let Err(error) = self
-            .areas
-            .map_with_limit(area, &mut self.pt, false, MAX_VMA_FRAGMENTS)
+        if let Err(error) =
+            self.mappings
+                .map_with_limit(area, &mut self.pt, false, MAX_VMA_FRAGMENTS)
         {
             self.resolve_existing_lineage_uffd(uffd_plan, false);
             return Err(ExistingLineageMapError::Preserved(error.into()));
@@ -499,7 +504,7 @@ impl AddrSpace {
         self.validate_region(start, size)?;
         self.mapping_identity(lineage)?;
         let area = MemoryArea::new_with_lineage(start, size, flags, backend, lineage);
-        self.areas
+        self.mappings
             .map_with_limit(area, &mut self.pt, false, MAX_VMA_FRAGMENTS)?;
         if locked {
             self.insert_locked_range(start, start + size);
@@ -517,7 +522,7 @@ impl AddrSpace {
         self.dontdump_ranges
             .try_reserve(1)
             .map_err(|_| AxError::NoMemory)?;
-        self.areas
+        self.mappings
             .preflight_unmap(start, size, &self.pt)
             .map_err(Into::into)
     }
@@ -528,9 +533,12 @@ impl AddrSpace {
         size: usize,
     ) -> MappingResult {
         self.publish_resident_highwater();
-        let retirement =
-            self.areas
-                .unmap_deferred_with_limit(start, size, &mut self.pt, MAX_VMA_FRAGMENTS)?;
+        let retirement = self.mappings.unmap_deferred_with_limit(
+            start,
+            size,
+            &mut self.pt,
+            MAX_VMA_FRAGMENTS,
+        )?;
         self.release_swapped_range(start, size);
         let grace = self.synchronize_tlb_after_mutation();
         retirement.release();
@@ -540,7 +548,7 @@ impl AddrSpace {
 
     pub(super) fn clear_areas_with_tlb_grace(&mut self) -> MappingResult {
         self.publish_resident_highwater();
-        let retirement = self.areas.clear_deferred(&mut self.pt)?;
+        let retirement = self.mappings.clear_deferred(&mut self.pt)?;
         let swapped: Vec<_> = self.swapped.keys().copied().collect();
         for page in swapped {
             if let Some(entry) = self.swapped.remove(&page) {
@@ -559,7 +567,7 @@ impl AddrSpace {
         size: usize,
         lineage: MappingLineage,
     ) -> AxResult {
-        if !range_is_owned_by_lineage(&self.areas, lineage, start, size) {
+        if !range_is_owned_by_lineage(self.mappings.tree(), lineage, start, size) {
             // Do not retire a sidecar while an out-of-transaction fragment is
             // visible, or unmap a pre-existing mapping that the transaction
             // never owned. The enclosing transaction publishes its prepared
@@ -621,11 +629,11 @@ impl AddrSpace {
                 .map_err(mm_error)?;
         let AddrSpace {
             address_space_id,
-            areas,
-            mapping_identities,
+            mappings,
             uffd,
             ..
         } = self;
+        let (areas, mapping_identities) = (mappings.tree(), mappings.identities());
         let Some(state) = uffd.as_deref_mut() else {
             return Ok(PreparedRemapUffd::None);
         };
@@ -662,7 +670,7 @@ impl AddrSpace {
         destination_start: VirtAddr,
         destination_size: usize,
         destination_lineage: MappingLineage,
-        destination_mutations: &[MappingIdentityMutation],
+        destination_mutations: &tk_linux_mm::topology::PreparedMappingChanges,
         destination_changed: bool,
         next_topology_generation: MappingGeneration,
         uffd_plan: PreparedRemapUffd,
@@ -680,7 +688,8 @@ impl AddrSpace {
             },
         ));
         if destination_changed {
-            commit_mapping_identity_mutations(&mut self.mapping_identities, destination_mutations);
+            self.mappings
+                .commit_identity_mutations(destination_mutations);
         }
         if effect == RemapTransactionEffect::Destructive {
             self.commit_topology_generation(next_topology_generation);
@@ -717,14 +726,16 @@ impl AddrSpace {
             if source_range.overlaps(destination_range) {
                 return Err(MappingTransactionFailure::preserved(AxError::InvalidInput));
             }
-            if !range_is_fully_mapped(&self.areas, source_start, source_size) {
+            if !range_is_fully_mapped(self.mappings.tree(), source_start, source_size) {
                 return Err(MappingTransactionFailure::preserved(AxError::BadAddress));
             }
             self.check_no_seal_overlap(source_start, source_size)
                 .map_err(MappingTransactionFailure::preserved)?;
 
             let replacing = matches!(destination, RemapDestination::Replace);
-            if !replacing && !range_is_empty(&self.areas, destination_start, destination_size) {
+            if !replacing
+                && !range_is_empty(self.mappings.tree(), destination_start, destination_size)
+            {
                 return Err(MappingTransactionFailure::preserved(AxError::InvalidInput));
             }
             if replacing {
@@ -739,15 +750,12 @@ impl AddrSpace {
             }
 
             let destination_mutations = if replacing {
-                prepare_unmap_mapping_mutations(
-                    &self.areas,
-                    &self.mapping_identities,
-                    destination_start,
-                    destination_size,
-                )
-                .map_err(MappingTransactionFailure::preserved)?
+                self.mappings
+                    .prepare_unmap(destination_start, destination_size)
+                    .map_err(topology_error)
+                    .map_err(MappingTransactionFailure::preserved)?
             } else {
-                Vec::new()
+                self.mappings.empty_changes()
             };
             let policy = self
                 .prepare_remap_policy(source_start, source_size, destination_size)
@@ -759,7 +767,7 @@ impl AddrSpace {
                 &[]
             };
             admit_staged_fragments_after_unmaps(
-                &self.areas,
+                self.mappings.tree(),
                 unmaps,
                 staged_fragments,
                 fragment_limit,
@@ -806,7 +814,7 @@ impl AddrSpace {
             match staged {
                 Ok(value)
                     if lineage_exactly_covers_range(
-                        &self.areas,
+                        self.mappings.tree(),
                         destination_lineage,
                         destination_start,
                         destination_size,
@@ -814,10 +822,8 @@ impl AddrSpace {
                 {
                     self.apply_remap_policy(destination_start, &policy);
                     wake.merge(self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::Committed));
-                    commit_mapping_identity_mutations(
-                        &mut self.mapping_identities,
-                        &destination_mutations,
-                    );
+                    self.mappings
+                        .commit_identity_mutations(&destination_mutations);
                     self.commit_topology_generation(next_topology_generation);
                     Ok(value)
                 }
@@ -880,7 +886,9 @@ impl AddrSpace {
             }
 
             let replacing = matches!(destination, RemapDestination::Replace);
-            if !replacing && !range_is_empty(&self.areas, destination_start, destination_size) {
+            if !replacing
+                && !range_is_empty(self.mappings.tree(), destination_start, destination_size)
+            {
                 return Err(MappingTransactionFailure::preserved(AxError::InvalidInput));
             }
             if replacing {
@@ -894,19 +902,16 @@ impl AddrSpace {
                 .map_err(MappingTransactionFailure::preserved)?;
             }
 
-            if !range_is_fully_mapped(&self.areas, source_start, source_size) {
+            if !range_is_fully_mapped(self.mappings.tree(), source_start, source_size) {
                 return Err(MappingTransactionFailure::preserved(AxError::BadAddress));
             }
             let destination_mutations = if replacing {
-                prepare_unmap_mapping_mutations(
-                    &self.areas,
-                    &self.mapping_identities,
-                    destination_start,
-                    destination_size,
-                )
-                .map_err(MappingTransactionFailure::preserved)?
+                self.mappings
+                    .prepare_unmap(destination_start, destination_size)
+                    .map_err(topology_error)
+                    .map_err(MappingTransactionFailure::preserved)?
             } else {
-                Vec::new()
+                self.mappings.empty_changes()
             };
             let replacement_success_ranges = [destination_range, source_range];
             let source_success_ranges = [source_range];
@@ -915,12 +920,11 @@ impl AddrSpace {
             } else {
                 source_success_ranges.as_slice()
             };
-            let success_mutations = prepare_unmap_mapping_mutations_for_ranges(
-                &self.areas,
-                &self.mapping_identities,
-                success_ranges,
-            )
-            .map_err(MappingTransactionFailure::preserved)?;
+            let success_mutations = self
+                .mappings
+                .prepare_unmap_ranges(success_ranges)
+                .map_err(topology_error)
+                .map_err(MappingTransactionFailure::preserved)?;
             if success_mutations.is_empty() {
                 return Err(MappingTransactionFailure::preserved(AxError::BadAddress));
             }
@@ -935,14 +939,14 @@ impl AddrSpace {
                 &[]
             };
             admit_staged_fragments_after_unmaps(
-                &self.areas,
+                self.mappings.tree(),
                 destination_unmaps,
                 staged_fragments,
                 fragment_limit,
             )
             .map_err(MappingTransactionFailure::preserved)?;
             admit_staged_fragments_after_unmaps(
-                &self.areas,
+                self.mappings.tree(),
                 success_ranges,
                 staged_fragments,
                 fragment_limit,
@@ -991,7 +995,7 @@ impl AddrSpace {
             let operation: AxResult<T> = match staged {
                 Ok(value)
                     if lineage_exactly_covers_range(
-                        &self.areas,
+                        self.mappings.tree(),
                         destination_lineage,
                         destination_start,
                         destination_size,
@@ -1021,10 +1025,9 @@ impl AddrSpace {
                             wake.merge(
                                 self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::Committed),
                             );
-                            commit_mapping_identity_mutations(
-                                &mut self.mapping_identities,
-                                &success_mutations,
-                            );
+                            self.mappings
+                                .commit_identity_mutations(&success_mutations)
+                                .expect("mapping transaction retains its originating topology");
                             self.commit_topology_generation(next_topology_generation);
                             return Ok(value);
                         }

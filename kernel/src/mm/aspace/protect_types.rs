@@ -78,105 +78,24 @@ pub(crate) enum CetDefaultShadowStackOwnership {
 // sidecars cannot silently turn those call chains into large stack frames.
 const _: () = assert!(core::mem::size_of::<AddrSpace>() <= PAGE_SIZE_4K);
 
-/// The generic, testable core of one linear protection transaction.
-///
-/// This value owns the only mutable access to both the area tree and its page
-/// table until it is either committed or dropped.
-pub(super) struct PreparedAreaProtect<'a, B: memory_set::MappingBackend> {
-    pub(super) areas: &'a mut MemorySet<B>,
-    pub(super) page_table: &'a mut B::PageTable,
-    pub(super) start: B::Addr,
-    pub(super) end: B::Addr,
-    pub(super) ranges: Vec<PreparedProtectRange<B::Addr, B::Flags>>,
-    pub(super) max_areas: usize,
-}
-
-/// One already-admitted portion of a protection transaction. Ranges are
-/// disjoint and cover the complete transaction interval.
-#[derive(Clone, Copy)]
-pub(super) struct PreparedProtectRange<A, F> {
-    pub(super) start: A,
-    pub(super) end: A,
-    pub(super) flags: F,
-}
-
-impl<'a, B: memory_set::MappingBackend> PreparedAreaProtect<'a, B> {
-    pub(super) fn flags_at(&self, address: B::Addr) -> B::Flags {
-        self.ranges
-            .iter()
-            .find(|range| range.start <= address && address < range.end)
-            .expect("prepared protection ranges cover every affected VMA")
-            .flags
-    }
-
-    pub(super) fn segments(
-        &self,
-    ) -> impl Iterator<Item = (&MemoryArea<B>, B::Addr, B::Addr, B::Flags)> + '_ {
-        let start = self.start;
-        let end = self.end;
-        self.areas.iter().filter_map(move |area| {
-            let affected_start = area.start().max(start);
-            let affected_end = area.end().min(end);
-            (affected_start < affected_end).then(|| {
-                (
-                    area,
-                    affected_start,
-                    affected_end,
-                    self.flags_at(affected_start),
-                )
-            })
-        })
-    }
-
-    pub(super) fn commit(self) -> MappingResult<&'a mut MemorySet<B>> {
-        let Self {
-            areas,
-            page_table,
-            start,
-            end,
-            ranges,
-            max_areas,
-        } = self;
-        areas.protect_with_limit(
-            start,
-            end.sub_addr(start),
-            |affected_start, _| {
-                Some(
-                    ranges
-                        .iter()
-                        .find(|range| range.start <= affected_start && affected_start < range.end)
-                        .expect("prepared protection ranges cover every affected VMA")
-                        .flags,
-                )
-            },
-            page_table,
-            max_areas,
-        )?;
-        Ok(areas)
-    }
-}
-
-/// Commits the main area transaction before handing a prepared sidecar back
-/// to its caller for publication.
-///
-/// The synchronization callback runs after the page-table attempt on both the
-/// success and failure paths. If the main transaction fails, `?` drops the
-/// sidecar in this function; an RAII sidecar can therefore abort its own
-/// preflight authority before the error escapes. On success, the caller gets
-/// the still-armed sidecar back and may publish it only after any infallible
-/// main-MM bookkeeping that must precede sidecar visibility.
+/// Preserve the adapter's sidecar publication boundary while the component
+/// owns both the tree mutation and identity-generation commit.
+#[cfg(test)]
 pub(super) fn commit_area_before_sidecar<'a, B, S>(
-    transaction: PreparedAreaProtect<'a, B>,
+    transaction: PreparedTopologyProtect<'a, B>,
     sidecar: S,
     synchronize: impl FnOnce(),
-) -> MappingResult<(&'a mut MemorySet<B>, S)>
+) -> MappingResult<(&'a MemorySet<B>, S)>
 where
-    B: memory_set::MappingBackend,
+    B: memory_set::MappingBackend<Addr = VirtAddr>,
 {
-    let areas = transaction.commit();
-    synchronize();
-    let areas = areas?;
-    Ok((areas, sidecar))
+    let mut returned = None;
+    let areas =
+        transaction.commit_after(sidecar, synchronize, |_, sidecar| returned = Some(sidecar))?;
+    Ok((
+        areas,
+        returned.expect("successful tree publication returns its sidecar"),
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -282,13 +201,9 @@ impl<'a> PreparedProtectSegment<'a> {
 pub(crate) struct PreparedProtect<'a> {
     /// Core address-space identity whose MMU notifiers bracket the commit.
     pub(super) address_space_id: u64,
-    pub(super) transaction: PreparedAreaProtect<'a, Backend>,
+    pub(super) transaction: PreparedTopologyProtect<'a, Backend>,
     pub(super) growdown_starts: &'a mut BTreeSet<VirtAddr>,
-    pub(super) topology_generation: &'a mut MappingGeneration,
-    pub(super) next_topology_generation: MappingGeneration,
     pub(super) tlb: &'a TlbState,
-    pub(super) mapping_identities: &'a mut MappingIdentityIndex,
-    pub(super) mapping_mutations: Vec<MappingIdentityMutation>,
     pub(super) uffd_mutation: Option<PreparedUffdMutation<'a>>,
     pub(super) synchronize_instruction_stream: bool,
 }
@@ -502,34 +417,34 @@ impl PreparedProtect<'_> {
         // before the VMA's PTE protections change.
         let _mmu_scope = mmu_notifier::invalidate_range_start(
             self.address_space_id,
-            self.transaction.start.as_usize(),
-            self.transaction.end.as_usize(),
+            self.transaction.range().start.as_usize(),
+            self.transaction.range().end.as_usize(),
             mmu_notifier::Event::ProtectionVma,
         );
         let Self {
             address_space_id: _,
             transaction,
             growdown_starts,
-            topology_generation,
-            next_topology_generation,
             tlb,
-            mapping_identities,
-            mapping_mutations,
             uffd_mutation,
             synchronize_instruction_stream,
         } = self;
-        let (areas, uffd_mutation) =
-            commit_area_before_sidecar(transaction, uffd_mutation, || {
+        let mut wake = DeferredUffdWake::empty();
+        transaction.commit_after(
+            uffd_mutation,
+            || {
                 if synchronize_instruction_stream {
                     let _ = super::super::synchronize_tlb_and_icache();
                 } else {
                     let _ = tlb.synchronize_after_mutation();
                 }
-            })?;
-        Self::refresh_growdown_starts(areas, growdown_starts);
-        let wake = uffd_mutation.map_or_else(DeferredUffdWake::empty, |mutation| mutation.commit());
-        commit_mapping_identity_mutations(mapping_identities, &mapping_mutations);
-        *topology_generation = next_topology_generation;
+            },
+            |areas, uffd_mutation| {
+                Self::refresh_growdown_starts(areas, growdown_starts);
+                wake = uffd_mutation
+                    .map_or_else(DeferredUffdWake::empty, |mutation| mutation.commit());
+            },
+        )?;
         Ok(wake)
     }
 
@@ -538,12 +453,12 @@ impl PreparedProtect<'_> {
     /// now-preflighted PTE protection pass, and no allocation occurs in the
     /// interval.
     pub(crate) fn commit_with_pkey_demotion(
-        self,
+        mut self,
         demotion: &mut PreparedPkeyDemotion,
         key: Pkey,
     ) -> AxResult<DeferredUffdWake> {
-        demotion.commit(self.transaction.page_table)?;
-        demotion.apply_key(self.transaction.page_table, key)?;
+        demotion.commit(self.transaction.page_table())?;
+        demotion.apply_key(self.transaction.page_table(), key)?;
         self.commit()
     }
 
