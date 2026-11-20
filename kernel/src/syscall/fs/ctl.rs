@@ -34,7 +34,6 @@ use crate::{
     file::{
         Directory, File, FileDescription, FileLike, IoctlContext, executable,
         filesystem_type_catalog, get_file_description, get_file_like, inode_flags,
-        inotify::location_for_fd,
         namespace_mutation,
         permission::{
             ChmodSetattrPolicy, ChownSetattrPolicy, NamedCreateTerminalType, SecurityFsContextExt,
@@ -142,6 +141,21 @@ fn load_user_path<M: UserMemory + ?Sized>(
     Ok(FsPathBuf::from_vec(
         vm_load_until_nul(memory, path.cast::<u8>()).map_err(map_usercopy_error)?,
     ))
+}
+
+/// The getname boundary validates the complete string's byte budget and
+/// empty-name policy. Per-component limits instead belong to pathwalk.
+fn load_filename<M: UserMemory + ?Sized>(
+    memory: &mut UserMemoryContext<'_, M>,
+    path: *const c_char,
+    allow_empty: bool,
+) -> AxResult<FsPathBuf> {
+    let name = vm_load_until_nul_bounded(memory, path.cast::<u8>(), PATH_MAX as usize)
+        .map_err(map_usercopy_error)?;
+    if name.is_empty() && !allow_empty {
+        return Err(AxError::NotFound);
+    }
+    Ok(FsPathBuf::from_vec(name))
 }
 
 fn warn_notification(context: &str, result: AxResult<()>) {
@@ -1360,28 +1374,24 @@ pub fn sys_linkat<M: UserMemory + ?Sized>(
     new_path: *const c_char,
     flags: u32,
 ) -> AxResult<isize> {
-    let old_path = load_user_path(memory, old_path)?;
-    let new_path = load_user_path(memory, new_path)?;
+    // fs/namei.c:5825-5847,5880-5892 imports both names in the wrapper
+    // but consumes each import result only at its own lookup stage.
+    let old_filename = load_filename(memory, old_path, flags & AT_EMPTY_PATH != 0);
+    let new_filename = load_filename(memory, new_path, false);
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_FOLLOW) != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let old_path = old_filename?;
+
+    let curr = current();
+    let security = VfsSecurityContext::new(curr.as_thread().current_cred());
+    let source = resolve_linkat_source(old_dirfd, &old_path, flags, &security)?;
+    let new_path = new_filename?;
+
     debug!(
         "sys_linkat <= old_dirfd: {old_dirfd}, old_path: {old_path:?}, new_dirfd: {new_dirfd}, \
          new_path: {new_path:?}, flags: {flags}"
     );
-
-    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_FOLLOW) != 0 {
-        return Err(AxError::InvalidInput);
-    }
-
-    let curr = current();
-    let security = VfsSecurityContext::new(curr.as_thread().current_cred());
-    if !old_path.as_bytes().is_empty() {
-        validate_pathname(&old_path)?;
-    }
-    let source = resolve_linkat_source(old_dirfd, &old_path, flags, &security)?;
-
-    if new_path.as_bytes().is_empty() {
-        return Err(AxError::NotFound);
-    }
-    validate_pathname(&new_path)?;
 
     let mount_operation = mounts::namespace_operation();
     let new_path_ref = &*new_path;
@@ -1508,13 +1518,6 @@ fn resolve_unlink_target_in_fs(
     check_writable_mount(&parent)?;
     let name = try_name(final_name.name)?;
     let target = parent.lookup_no_follow_in_mount(&name)?;
-    // Immutable directories reject namespace changes and immutable targets
-    // cannot lose a name.  Do this after lookup, matching vfs_unlink's inode
-    // admission placement rather than turning a missing name into EPERM.
-    // Removing a name is forbidden from an append-only directory, and an
-    // append-only inode may not lose one of its names.
-    inode_flags::check_nonappend_content_mutable(&parent)?;
-    inode_flags::check_nonappend_content_mutable(&target)?;
     if final_name.requires_directory && !remove_dir {
         // filename_unlinkat handles trailing slashes immediately after final
         // lookup, before security_path_unlink or vfs_unlink/may_delete.
@@ -1524,6 +1527,11 @@ fn resolve_unlink_target_in_fs(
             AxError::NotADirectory
         });
     }
+    // Removing a name from an immutable or append-only directory, or of an
+    // immutable or append-only inode, is prohibited only after trailing slash
+    // classification (fs/namei.c:5571-5586).
+    inode_flags::check_nonappend_content_mutable(&parent)?;
+    inode_flags::check_nonappend_content_mutable(&target)?;
     Ok((parent, name, target))
 }
 
@@ -1534,12 +1542,8 @@ pub fn sys_unlinkat<M: UserMemory + ?Sized>(
     flags: usize,
 ) -> AxResult<isize> {
     let remove_dir = unlinkat_remove_dir(flags)?;
-    let path = load_user_path(memory, path)?;
+    let path = load_filename(memory, path, false)?;
     let path_ref = &*path;
-    if path.as_bytes().is_empty() {
-        return Err(AxError::NotFound);
-    }
-    validate_pathname(path_ref)?;
     let mount_operation = mounts::namespace_operation();
 
     debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
@@ -1710,7 +1714,7 @@ pub fn sys_readlink<M: UserMemory + ?Sized>(
     memory: &mut UserMemoryContext<'_, M>,
     path: *const c_char,
     buf: *mut u8,
-    size: usize,
+    size: c_int,
 ) -> AxResult<isize> {
     sys_readlinkat(memory, AT_FDCWD, path, buf, size)
 }
@@ -1720,7 +1724,7 @@ pub fn sys_readlinkat<M: UserMemory + ?Sized>(
     dirfd: i32,
     path: *const c_char,
     buf: *mut u8,
-    size: usize,
+    size: c_int,
 ) -> AxResult<isize> {
     fn write_readlink_result<M: UserMemory + ?Sized>(
         memory: &mut UserMemoryContext<'_, M>,
@@ -1734,23 +1738,25 @@ pub fn sys_readlinkat<M: UserMemory + ?Sized>(
         Ok(read as isize)
     }
 
-    let path = load_user_path(memory, path)?;
-
-    debug!("sys_readlinkat <= dirfd: {dirfd}, path: {path:?}");
-    if size == 0 {
+    // fs/stat.c:559-569 checks a signed int before obtaining the filename.
+    if size <= 0 {
         return Err(AxError::InvalidInput);
     }
+    let size = size as usize;
+    let path = load_filename(memory, path, true)?;
+    debug!("sys_readlinkat <= dirfd: {dirfd}, path: {path:?}");
+
     if path.as_bytes().is_empty() {
         if dirfd == AT_FDCWD {
             return Err(AxError::NotFound);
         }
-        let loc = location_for_fd(dirfd).ok_or(AxError::BadFileDescriptor)?;
+        let description = get_file_description(dirfd)?;
+        let loc = description.inner.vfs_location().ok_or(AxError::NotFound)?;
         if loc.node_type() != NodeType::Symlink {
             return Err(AxError::NotFound);
         }
-        return write_readlink_result(memory, &loc, buf, size);
+        return write_readlink_result(memory, loc, buf, size);
     }
-    validate_pathname(&path)?;
 
     let curr = current();
     let security = VfsSecurityContext::new(curr.as_thread().current_cred());
@@ -2395,38 +2401,31 @@ pub fn sys_renameat2<M: UserMemory + ?Sized>(
     new_path: *const c_char,
     flags: u32,
 ) -> AxResult<isize> {
-    let old_path = load_user_path(memory, old_path)?;
-    let new_path = load_user_path(memory, new_path)?;
-    let old_path_ref = &*old_path;
-    let new_path_ref = &*new_path;
-    debug!(
-        "sys_renameat2 <= old_dirfd: {old_dirfd}, old_path: {old_path:?}, new_dirfd: {new_dirfd}, \
-         new_path: {new_path:?}, flags: {flags}"
-    );
-
+    // fs/namei.c:6216-6236 imports both names, then :6125-6141 validates
+    // flags and resolves each parent before advancing to the next name.
+    let old_filename = load_filename(memory, old_path, false);
+    let new_filename = load_filename(memory, new_path, false);
     if flags & !SUPPORTED_RENAMEAT2_FLAGS != 0 {
         return Err(AxError::InvalidInput);
     }
     if flags & RENAME_EXCHANGE != 0 && flags & (RENAME_NOREPLACE | RENAME_WHITEOUT) != 0 {
         return Err(AxError::InvalidInput);
     }
-    if flags & RENAME_WHITEOUT != 0 && flags & RENAME_NOREPLACE != 0 {
-        return Err(AxError::InvalidInput);
-    }
-    if old_path.as_bytes().is_empty() || new_path.as_bytes().is_empty() {
-        return Err(AxError::NotFound);
-    }
-    validate_pathname(old_path_ref)?;
-    validate_pathname(new_path_ref)?;
+    let old_path = old_filename?;
     let mount_operation = mounts::namespace_operation();
 
     let curr = current();
     let security = VfsSecurityContext::new(curr.as_thread().current_cred());
-    let (old_dir, old_final) = with_path_fs(old_dirfd, old_path_ref, |fs| {
-        fs.resolve_parent_preserving_final_security(old_path_ref, &security)
+    let (old_dir, old_final) = with_path_fs(old_dirfd, &old_path, |fs| {
+        fs.resolve_parent_preserving_final_security(&old_path, &security)
     })?;
-    let (new_dir, new_final) = with_path_fs(new_dirfd, new_path_ref, |fs| {
-        fs.resolve_parent_preserving_final_security(new_path_ref, &security)
+    let new_path = new_filename?;
+    debug!(
+        "sys_renameat2 <= old_dirfd: {old_dirfd}, old_path: {old_path:?}, new_dirfd: {new_dirfd}, \
+         new_path: {new_path:?}, flags: {flags}"
+    );
+    let (new_dir, new_final) = with_path_fs(new_dirfd, &new_path, |fs| {
+        fs.resolve_parent_preserving_final_security(&new_path, &security)
     })?;
 
     // filename_renameat2 rejects distinct mounts before LAST_* classification

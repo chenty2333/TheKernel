@@ -84,6 +84,9 @@
 #define FITHAW 0xC0045878UL     /* _IOWR('X', 120, int) */
 #define FS_IOC_GETFSUUID 0x80111500UL /* _IOR(0x15, 0, struct fsuuid2) */
 #define FS_IOC_GETFSSYSFSPATH 0x80811501UL /* _IOR(0x15, 1, struct fs_sysfs_path) */
+#define LINUX_FS_IOC_GETFLAGS 0x80086601UL
+#define LINUX_FS_IOC_SETFLAGS 0x40086602UL
+#define LINUX_FS_IMMUTABLE_FL 0x10U
 
 #define MS_RDONLY 1UL
 #define MS_SYNCHRONOUS 16UL
@@ -2404,6 +2407,8 @@ int main(void) {
         check(pipe(fds) == 0, "pipe");
         check(write(fds[1], "p", 1) == 1 && read(fds[0], buf, 1) == 1, "pipe-io");
         ERROR(lseek(fds[0], 0, SEEK_SET), ESPIPE, "pipe-ESPIPE");
+        ERROR(syscall(SYS_readlinkat, fds[0], "", target, sizeof(target)), ENOENT,
+              "readlink-empty-anonymous-fd");
         check(close(fds[0]) == 0 && close(fds[1]) == 0, "pipe-close");
         mark("PIPE_PAIR");
 
@@ -2417,6 +2422,25 @@ int main(void) {
               memcmp(target, "pfile", 5) == 0, "readlinkat");
         ERROR(readlinkat(pdir, "pfile", target, sizeof(target)), EINVAL, "readlink-not-link");
         ERROR(readlinkat(pdir, "pmissing", target, sizeof(target)), ENOENT, "readlink-absent");
+        /* fs/stat.c: signed low-32-bit size is checked before usercopy. */
+        ERROR(syscall(SYS_readlinkat, pdir, BAD, target, 0UL), EINVAL, "readlink-size-before-path");
+        ERROR(syscall(SYS_readlinkat, pdir, "plink", target, UINT64_C(0x80000000)),
+              EINVAL, "readlink-negative-size");
+        ERROR(syscall(SYS_readlinkat, -1, "", target, sizeof(target)), EBADF,
+              "readlink-empty-invalid-fd");
+        memset(target, '!', sizeof(target));
+        check(syscall(SYS_readlinkat, pdir, "plink", target, UINT64_C(0x100000002)) == 2 &&
+              memcmp(target, "pf!", 3) == 0, "readlink-wide-size-truncates-and-no-nul");
+
+        /* fs/namei.c filename_linkat(): validate flags before consuming the
+         * two getname results, and resolve the source before consuming the
+         * destination getname result. */
+        ERROR(syscall(SYS_linkat, pdir, BAD, pdir, BAD, 0x80000000UL),
+              EINVAL, "linkat-flags-before-path");
+        ERROR(syscall(SYS_linkat, pdir, "pmissing", pdir, BAD, 0),
+              ENOENT, "linkat-source-lookup-before-destination-copy-error");
+        ERROR(syscall(SYS_linkat, pdir, "pfile", pdir, BAD, 0),
+              EFAULT, "linkat-existing-source-reports-destination-copy-error");
         mark("LINK_AND_SYMLINK");
 
         /* fs/namei.c: RENAME_NOREPLACE refuses an existing destination, the
@@ -2429,6 +2453,21 @@ int main(void) {
               "renameat2-move");
         ERROR(unlinkat(pdir, "pren2", AT_REMOVEDIR), ENOTDIR, "unlinkat-dir-as-file");
         ERROR(renameat2(pdir, "pren2", pdir, "pren", 0x8), EINVAL, "renameat2-bad-flag");
+        ERROR(syscall(SYS_renameat2, pdir, BAD, pdir, BAD, 0x8), EINVAL,
+              "renameat2-unknown-flags-before-filename-errors");
+        ERROR(syscall(SYS_renameat2, pdir, BAD, pdir, BAD, RENAME_EXCHANGE | RENAME_NOREPLACE),
+              EINVAL, "renameat2-conflicting-flags-before-filename-errors");
+        ERROR(syscall(SYS_renameat2, pdir, BAD, pdir, "pfile", RENAME_WHITEOUT | RENAME_NOREPLACE),
+              EFAULT, "renameat2-whiteout-noreplace-not-a-flag-conflict");
+        ERROR(syscall(SYS_renameat2, pdir, "pren2", pdir, "pfile", RENAME_WHITEOUT | RENAME_NOREPLACE),
+              EEXIST, "renameat2-whiteout-noreplace-preserves-existing-destination");
+        ERROR(syscall(SYS_renameat, pdir, "pmissing/leaf", pdir, BAD),
+              ENOENT, "renameat-old-parent-before-new-copy-error");
+        ERROR(syscall(SYS_renameat, -1, "pren2", pdir, ""),
+              EBADF, "renameat-old-dirfd-before-new-empty-name");
+        ERROR(syscall(SYS_renameat, pdir, "", pdir, BAD), ENOENT, "renameat-old-empty-name-first");
+        ERROR(syscall(SYS_renameat2, pdir, "pmissing", pdir, BAD, 0),
+              EFAULT, "renameat2-new-copy-error-before-final-source-lookup");
         /* A rename moves the link, even if its target never existed. */
         check(symlinkat("../absent-target", pdir, "move-link") == 0, "rename-symlink-create");
         check(renameat(pdir, "move-link", pdir, "moved-link") == 0, "rename-dangling-symlink");
@@ -2437,6 +2476,17 @@ int main(void) {
               memcmp(moved_target, "../absent-target", 16) == 0, "rename-symlink-target");
         ERROR(fstatat(pdir, "move-link", &st, AT_SYMLINK_NOFOLLOW), ENOENT, "rename-symlink-removed");
         check(unlinkat(pdir, "moved-link", 0) == 0, "rename-symlink-cleanup");
+
+        /* filename_unlinkat() classifies a trailing slash before the
+         * immutable bit can prohibit mutation of a regular file. */
+        unsigned original_flags, immutable_flags;
+        check(ioctl(pf, LINUX_FS_IOC_GETFLAGS, &original_flags) == 0, "unlink-flags-get");
+        immutable_flags = original_flags | LINUX_FS_IMMUTABLE_FL;
+        check(ioctl(pf, LINUX_FS_IOC_SETFLAGS, &immutable_flags) == 0, "unlink-flags-set");
+        ERROR(syscall(SYS_unlinkat, pdir, BAD, 0x8), EINVAL, "unlinkat-flags-before-path");
+        ERROR(unlinkat(pdir, "pfile/", 0), ENOTDIR, "unlinkat-trailing-slash-before-immutable");
+        ERROR(unlinkat(pdir, "pfile", 0), EPERM, "unlinkat-immutable-negative-control");
+        check(ioctl(pf, LINUX_FS_IOC_SETFLAGS, &original_flags) == 0, "unlink-flags-restore");
         mark("RENAME_RULES");
 
         /* fs/open.c chmod_common()/chown_common(): the mode and owner
@@ -2626,6 +2676,9 @@ int main(void) {
             check(chown(pa, 0, 0) == 0, "chown-path");
             check(lchown(pa, 0, 0) == 0, "lchown-path");
             ERROR(readlink(pa, target, sizeof(target)), EINVAL, "readlink-path-not-link");
+            ERROR(syscall(SYS_readlink, BAD, target, 0UL), EINVAL, "readlink-path-size-before-copy");
+            ERROR(syscall(SYS_rename, "pdir/pmissing/leaf", BAD), ENOENT, "rename-path-parent-before-copy-error");
+            ERROR(syscall(SYS_link, "pdir/pmissing", BAD), ENOENT, "link-path-source-before-copy-error");
             check(rename(pa, pb) == 0, "rename-path");
             check(link(pb, pc) == 0, "link-path");
             check(symlink(pb, pa) == 0, "symlink-path");
