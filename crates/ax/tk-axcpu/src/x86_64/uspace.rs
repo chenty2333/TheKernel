@@ -349,9 +349,12 @@ impl UserContext {
             _ => {
                 // Syscalls and IRQs do not consume CR2 or page-fault flags.
                 let cr2 = Cr2::read().unwrap().as_u64() as usize;
-                if vector == PAGE_FAULT_VECTOR
-                    && let Ok(flags) = err_code_to_flags(self.error_code)
-                {
+                let page_fault = if vector == PAGE_FAULT_VECTOR {
+                    err_code_to_flags(self.error_code).ok()
+                } else {
+                    None
+                };
+                if let Some(flags) = page_fault {
                     ReturnReason::PageFault(va!(cr2), flags)
                 } else {
                     let error_code = if vector == 1 {
