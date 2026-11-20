@@ -132,3 +132,25 @@ The embedding owns namespace hierarchy, the child reaper, permission
 preflight, serialization and the active-owner cascade. Lowering the ceiling
 does not invalidate existing translations, and an exhausted first pass
 wraps only across the post-reserved range before returning an error.
+
+## Exact task-parent topology
+
+`TaskParentDomain` owns Linux's task-level `real_parent` relations, separately
+from the process parent and subreaper selection in `ProcessDomain`. The
+embedding supplies one exclusive publication lock, a retained-identity
+ceiling, and opaque bindings such as weak runtime and credential references.
+Each `TaskParentNode` is an exact allocation identity; a recycled TID cannot
+substitute for a retained dead parent. Nodes are charged until their last
+strong reference is released, and attached nodes must be kept alive through
+their explicit retirement.
+
+A publication guard links a private child, revalidates parent snapshots, or
+rebinds children during exit. For process exit, the adapter supplies the
+process core's authoritative reaper and selects children in successive
+batches. For ordinary task exit, the graph follows retained primary/fallback
+identities and adopts every attached child. A dead task retains its live
+reaper hop so wait and ptrace readers can resolve old identities without a
+PID lookup. The graph samples each child's parent-death signal at the link
+change; runtime filtering, credential checks and signal delivery stay with
+the embedding and run outside the topology spinlock. Callers release the
+outer publication guard before taking it again.

@@ -1903,7 +1903,7 @@ fn publish_final_process_exit(
     proc_data: &ProcessData,
     process: &Arc<Process>,
     departing: &Thread,
-    task_parent_publication: &super::TaskParentPublicationGuard<'_>,
+    task_parent_publication: &mut super::TaskParentPublicationGuard<'_>,
     exit: super::process::PreparedZombieExit,
     self_usage: TaskUsage,
     child_usage: TaskUsage,
@@ -2047,7 +2047,7 @@ fn exact_parent_init_reaper(departing_kernel_tid: Option<Pid>) -> Option<Arc<Tas
 
 fn reparent_exact_children_from_core_batch(
     departing: &Thread,
-    publication: &super::TaskParentPublicationGuard<'_>,
+    publication: &mut super::TaskParentPublicationGuard<'_>,
     batch: &ProcessReparentBatch,
 ) -> Option<Arc<TaskParentNode>> {
     let reaper = exact_parent_thread_in_process(batch.reaper(), Some(departing.kernel_tid()))
@@ -2069,7 +2069,7 @@ fn reparent_exact_children_from_core_batch(
         publication,
         &reaper,
         |child| {
-            let Some(child_data) = child.process_data() else {
+            let Some(child_data) = child.binding().process_data() else {
                 return false;
             };
             batch
@@ -2088,7 +2088,7 @@ fn deliver_exact_parent_death(child: Arc<TaskParentNode>, raw_signo: u32) {
     let Some(signo) = Signo::from_repr(raw_signo) else {
         return;
     };
-    let Some(proc_data) = child.process_data() else {
+    let Some(proc_data) = child.binding().process_data() else {
         return;
     };
     // Linux v6.6 `forget_original_parent()` reads the task-local
@@ -2343,7 +2343,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> AxResult<()> {
         let init_reaper = exact_parent_init_reaper(Some(thr.kernel_tid()));
         thr.exit_task_parent(
             task_parent_publication
-                .as_ref()
+                .as_mut()
                 .expect("task-parent publication guard is retained through exact exit"),
             sibling_reaper,
             init_reaper,
@@ -2466,7 +2466,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> AxResult<()> {
         ptrace_retirements.process = Some(detach_ptrace_links_on_process_exit(thr));
         task_parent_publication = Some(lock_task_parent_publication());
         let task_parent_guard = task_parent_publication
-            .as_ref()
+            .as_mut()
             .expect("final exit retains the task-parent publication guard");
         assert!(
             !thr.seccomp_active(),

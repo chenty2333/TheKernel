@@ -1627,9 +1627,9 @@ impl CloneArgs {
         // global identity publication.
         let child_rseq = rseq_fork.commit();
         task.as_thread().install_rseq_state(child_rseq);
-        let task_parent_publication = lock_task_parent_publication();
+        let mut task_parent_publication = lock_task_parent_publication();
         task.as_thread().publish_task_parent(
-            &task_parent_publication,
+            &mut task_parent_publication,
             clone_task_parent_choice(flags, calling_thread),
         );
 

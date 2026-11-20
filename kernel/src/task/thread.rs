@@ -32,7 +32,7 @@ use tk_linux_signal::{
 
 use self::parent::{
     TaskParentChoice, TaskParentCredentialPin, TaskParentNode, TaskParentPublicationGuard,
-    TaskParentSnapshot, lock_task_parent_publication,
+    TaskParentSnapshot, lock_task_parent_publication, try_new_task_parent,
 };
 use super::{
     NamespaceProxy, ProcessData,
@@ -1068,7 +1068,7 @@ impl Thread {
             Arc::try_new(DeferredWorkAccount::new()).map_err(|_| AxError::NoMemory)?;
         let restart = RestartTracker::try_new().map_err(|_| AxError::NoMemory)?;
         let task_parent =
-            TaskParentNode::try_new(tid, Arc::downgrade(&proc_data), Arc::downgrade(&credential))?;
+            try_new_task_parent(tid, Arc::downgrade(&proc_data), Arc::downgrade(&credential))?;
         let time = TimeManager::new(&proc_data);
         let (seccomp, seccomp_terminal_disabled) = super::seccomp::new_thread_seccomp(seccomp)?;
         let resource_admission = TaskResourceAdmission::new(fs_context.clone(), fd_table.clone());
@@ -1844,7 +1844,7 @@ impl Thread {
     }
 
     pub(in crate::task) fn pdeath_signal_state(&self) -> &AtomicU32 {
-        self.task_parent.pdeath_signal_state()
+        self.task_parent.parent_death_signal()
     }
 
     pub(crate) fn task_parent_node(&self) -> &Arc<TaskParentNode> {
@@ -1857,10 +1857,12 @@ impl Thread {
     /// links and cannot fail or allocate.
     pub(crate) fn publish_task_parent(
         &self,
-        publication: &TaskParentPublicationGuard<'_>,
+        publication: &mut TaskParentPublicationGuard<'_>,
         choice: TaskParentChoice,
     ) {
-        parent::publish_task_parent_relation(publication, &self.task_parent, choice)
+        publication
+            .publish(&self.task_parent, choice)
+            .expect("private task-parent publication received invalid inputs");
     }
 
     pub(crate) fn task_parent_snapshot(&self) -> Option<TaskParentSnapshot> {
@@ -1899,18 +1901,14 @@ impl Thread {
 
     pub(crate) fn reparent_task_parent_children_matching(
         &self,
-        publication: &TaskParentPublicationGuard<'_>,
+        publication: &mut TaskParentPublicationGuard<'_>,
         replacement: &Arc<TaskParentNode>,
         matches: impl FnMut(&Arc<TaskParentNode>) -> bool,
         deliver: impl FnMut(Arc<TaskParentNode>, u32),
     ) {
-        parent::reparent_task_parent_children_matching(
-            publication,
-            &self.task_parent,
-            replacement,
-            matches,
-            deliver,
-        )
+        publication
+            .reparent_children_matching(&self.task_parent, replacement, matches, deliver)
+            .expect("authoritative process reparent handoff contained an invalid task relation");
     }
 
     /// Marks a final process task dead only after authoritative core batches
@@ -1918,26 +1916,24 @@ impl Thread {
     /// failure; this method never invents a fallback reaper.
     pub(crate) fn finish_task_parent_exit(
         &self,
-        publication: &TaskParentPublicationGuard<'_>,
+        publication: &mut TaskParentPublicationGuard<'_>,
         reaper: Option<Arc<TaskParentNode>>,
     ) -> bool {
-        parent::finish_task_parent_exit(publication, &self.task_parent, reaper)
+        publication
+            .finish_exit(&self.task_parent, reaper)
+            .expect("task-parent retirement received an invalid reaper")
     }
 
     pub(crate) fn exit_task_parent(
         &self,
-        publication: &TaskParentPublicationGuard<'_>,
+        publication: &mut TaskParentPublicationGuard<'_>,
         primary_reaper: Option<Arc<TaskParentNode>>,
         fallback_reaper: Option<Arc<TaskParentNode>>,
         deliver: impl FnMut(Arc<TaskParentNode>, u32),
     ) {
-        parent::exit_task_parent_relation(
-            publication,
-            &self.task_parent,
-            primary_reaper,
-            fallback_reaper,
-            deliver,
-        )
+        publication
+            .exit(&self.task_parent, primary_reaper, fallback_reaper, deliver)
+            .expect("exact task-parent exit crossed graph domains");
     }
 
     /// Temporarily releases the active-scope read lock so the current thread

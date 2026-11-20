@@ -268,9 +268,9 @@ pub(crate) fn spawn_usermode_helper(spec: UsermodeHelperSpec) -> AxResult<Usermo
     // No fallible work remains after this point. Publish the normal task
     // parent, signal endpoint, process/thread core identity and PID binding
     // in the same order used by clone, then make it scheduler-runnable.
-    let task_parent_publication = lock_task_parent_publication();
+    let mut task_parent_publication = lock_task_parent_publication();
     task.as_thread().publish_task_parent(
-        &task_parent_publication,
+        &mut task_parent_publication,
         TaskParentChoice::Caller(caller_thread.task_parent_node().clone()),
     );
     signal_registration

@@ -18,6 +18,7 @@ mod process;
 mod process_group;
 mod runtime_registry;
 mod session;
+mod task_parent;
 mod wait;
 
 /// A process ID, also used as session ID, process group ID, and thread ID.
@@ -47,6 +48,10 @@ pub use process::{
 pub use process_group::ProcessGroup;
 pub use runtime_registry::{RuntimeRegistry, RuntimeRegistryError, RuntimeWeak};
 pub use session::Session;
+pub use task_parent::{
+    TaskParentChoice, TaskParentDomain, TaskParentError, TaskParentNode, TaskParentPublication,
+    TaskParentPublicationLock,
+};
 pub use wait::{
     WAIT4_OPTIONS_ALLOWED, WAITID_EVENT_FLAGS, WAITID_OPTIONS_ALLOWED, WaitEventKind,
     WaitEventSelection, WaitEventState, WaitIdError, WaitIdType, select_child_event,
