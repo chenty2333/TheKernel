@@ -80,11 +80,32 @@ impl OpenFdSnapshot {
             nofile_limit: nofile_limit.min(AX_FILE_LIMIT),
         }
     }
-    fn reserve(&self, cloexec: bool) -> AxResult<crate::file::ReservedFd> {
-        reserve_fd_in(self.files.clone(), self.nofile_limit, cloexec)
+    fn reserve_for_open(&self, flags: i32) -> AxResult<ReservedFd> {
+        reserve_fd_in(
+            self.files.clone(),
+            self.nofile_limit,
+            flags as u32 & O_CLOEXEC != 0,
+        )
     }
     pub(crate) const fn files(&self) -> &Arc<crate::file::FdTable> {
         &self.files
+    }
+}
+
+/// A pathname syscall already owns its slot before lookup. Other entry
+/// points sharing the OFD construction path retain their own reservation
+/// point.
+enum OpenFdAllocation<'a> {
+    Reserved(ReservedFd),
+    Deferred(&'a OpenFdSnapshot),
+}
+
+impl OpenFdAllocation<'_> {
+    fn into_reservation(self, flags: i32) -> AxResult<ReservedFd> {
+        match self {
+            Self::Reserved(reservation) => Ok(reservation),
+            Self::Deferred(snapshot) => snapshot.reserve_for_open(flags),
+        }
     }
 }
 
@@ -659,7 +680,6 @@ struct OpenPathSecurityContext {
     umask: u32,
     fanotify_actor: crate::file::fanotify::FanotifyEventActor,
     controlling_terminal: Option<Arc<dyn Any + Send + Sync>>,
-    retained_dirfd: Option<Arc<FileDescription>>,
 }
 
 impl OpenPathSecurityContext {
@@ -692,7 +712,6 @@ impl OpenPathSecurityContext {
             umask,
             fanotify_actor,
             controlling_terminal,
-            retained_dirfd: None,
         }
     }
 
@@ -1124,6 +1143,32 @@ fn load_user_path(capability: &UserMemoryCapability, path: *const c_char) -> AxR
     ))
 }
 
+fn load_open_filename(
+    capability: &UserMemoryCapability,
+    path: *const c_char,
+    flags: i32,
+) -> AxResult<FsPathBuf> {
+    let name = capability
+        .load_until_nul_bounded(path.cast::<u8>(), PATH_MAX as usize)
+        .map_err(map_usercopy_error)?;
+    if name.is_empty() && flags as u32 & O_EMPTYPATH == 0 {
+        return Err(AxError::NotFound);
+    }
+    Ok(FsPathBuf::from_vec(name))
+}
+
+fn reserve_open_filename(
+    snapshot: &OpenFdSnapshot,
+    filename: AxResult<FsPathBuf>,
+    flags: i32,
+) -> AxResult<(FsPathBuf, ReservedFd)> {
+    // Linux copies the filename first (fs/open.c:1359-1368), but FD_ADD
+    // reserves the slot before do_file_open can report a getname error
+    // (include/linux/file.h:195-202 and fs/namei.c:4882-4890).
+    let reservation = snapshot.reserve_for_open(flags)?;
+    Ok((filename?, reservation))
+}
+
 pub fn sys_name_to_handle_at(
     capability: UserMemoryCapability,
     dirfd: c_int,
@@ -1376,7 +1421,7 @@ pub fn sys_open_by_handle_at(
             flags,
             0,
             &security,
-            &current_open_fd_snapshot(),
+            OpenFdAllocation::Deferred(&current_open_fd_snapshot()),
             &mut policy,
         );
     }
@@ -1387,7 +1432,7 @@ pub fn sys_open_by_handle_at(
         flags,
         0,
         &security,
-        &current_open_fd_snapshot(),
+        OpenFdAllocation::Deferred(&current_open_fd_snapshot()),
     )
 }
 
@@ -1399,32 +1444,13 @@ fn map_decode_export_handle_error(error: AxError) -> AxError {
     }
 }
 
-fn open_in_fs(
-    fs: &mut FsContext,
-    path: &FsPath,
-    flags: i32,
-    mode: __kernel_mode_t,
-    security: &OpenPathSecurityContext,
-) -> AxResult<isize> {
-    let mut policy = Openat2PathwalkPolicy::legacy()?;
-    open_in_fs_with_policy(
-        fs,
-        path,
-        flags,
-        mode,
-        security,
-        &current_open_fd_snapshot(),
-        &mut policy,
-    )
-}
-
 fn open_in_fs_with_policy<P: PathwalkPolicy + ?Sized>(
     fs: &mut FsContext,
     path: &FsPath,
     flags: i32,
     mode: __kernel_mode_t,
     security: &OpenPathSecurityContext,
-    fd_snapshot: &OpenFdSnapshot,
+    fd_allocation: OpenFdAllocation<'_>,
     policy: &mut P,
 ) -> AxResult<isize> {
     validate_pathname(path)?;
@@ -1482,14 +1508,14 @@ fn open_in_fs_with_policy<P: PathwalkPolicy + ?Sized>(
         policy,
     )?;
 
-    open_resolved_location_with_policy(path, loc, created, flags, mode, security, fd_snapshot)
+    open_resolved_location_with_policy(path, loc, created, flags, mode, security, fd_allocation)
 }
 
 /// Complete the post-lookup open transaction for an already-resolved inode.
 ///
 /// Keeping this separate from pathname resolution is required by
 /// `open_by_handle_at`: handle lookup must receive precisely the same FD
-/// reservation, LSM/fanotify/lease admission, executable-write accounting,
+/// publication, LSM/fanotify/lease admission, executable-write accounting,
 /// truncate, and notification ordering as a pathname open.
 fn open_resolved_location_with_policy(
     path: &FsPath,
@@ -1498,7 +1524,7 @@ fn open_resolved_location_with_policy(
     flags: i32,
     mode: __kernel_mode_t,
     security: &OpenPathSecurityContext,
-    fd_snapshot: &OpenFdSnapshot,
+    fd_allocation: OpenFdAllocation<'_>,
 ) -> AxResult<isize> {
     open_resolved_location_with_policy_inner(
         path,
@@ -1507,7 +1533,7 @@ fn open_resolved_location_with_policy(
         flags,
         mode,
         security,
-        fd_snapshot,
+        fd_allocation,
         true,
     )
 }
@@ -1519,7 +1545,7 @@ fn open_resolved_location_with_policy_inner(
     flags: i32,
     mode: __kernel_mode_t,
     security: &OpenPathSecurityContext,
-    fd_snapshot: &OpenFdSnapshot,
+    fd_allocation: OpenFdAllocation<'_>,
     check_dac: bool,
 ) -> AxResult<isize> {
     let credentials = security.credentials();
@@ -1530,7 +1556,7 @@ fn open_resolved_location_with_policy_inner(
         NodePermission::from_bits_truncate(requested_mode.bits() & !(security.umask as u16));
     // Keep the FD unpublished until every admission and (when requested)
     // destructive side effect has succeeded.
-    let reservation = fd_snapshot.reserve((flags as u32) & O_CLOEXEC != 0)?;
+    let reservation = fd_allocation.into_reservation(flags)?;
 
     if created {
         if let Some(parent) = loc.parent() {
@@ -1731,7 +1757,7 @@ pub(crate) fn open_pty_peer(
         flags as i32,
         0,
         &security,
-        &files,
+        OpenFdAllocation::Deferred(&files),
         false,
     )
     .map(|fd| fd as usize)
@@ -1749,14 +1775,29 @@ pub(crate) fn openat_inner(
     flags: i32,
     mode: __kernel_mode_t,
 ) -> AxResult<isize> {
+    let flags = normalize_legacy_open_flags(flags)?;
+    openat_with_reservation(dirfd, path, flags, mode, None)
+}
+
+fn openat_with_reservation(
+    dirfd: c_int,
+    path: &FsPath,
+    flags: i32,
+    mode: __kernel_mode_t,
+    reservation: Option<ReservedFd>,
+) -> AxResult<isize> {
     let curr = current();
     let thread = curr.as_thread();
     let task_snapshot = thread.namespace_credential_fs_snapshot();
     let retained_dirfd = if !path.is_absolute() && dirfd != AT_FDCWD {
         get_file_description(dirfd).ok()
-    } else { None };
+    } else {
+        None
+    };
     let path_topology = if !path.is_absolute() && dirfd != AT_FDCWD {
-        retained_dirfd.as_ref().and_then(|description| description.vfs_mount_topology())
+        retained_dirfd
+            .as_ref()
+            .and_then(|description| description.vfs_mount_topology())
             .unwrap_or_else(|| task_snapshot.mount_topology.clone())
     } else {
         task_snapshot.mount_topology.clone()
@@ -1769,43 +1810,32 @@ pub(crate) fn openat_inner(
         task_snapshot.controlling_terminal,
         crate::file::fanotify::FanotifyEventActor::current(),
     );
-    security.retained_dirfd = retained_dirfd;
-    openat_inner_with_context(dirfd, path, flags, mode, security)
-}
-
-fn openat_inner_with_context(
-    dirfd: c_int,
-    path: &FsPath,
-    flags: i32,
-    mode: __kernel_mode_t,
-    mut security: OpenPathSecurityContext,
-) -> AxResult<isize> {
-    let flags = normalize_legacy_open_flags(flags)?;
-    if let Some(description) = security.retained_dirfd.as_ref() {
-        security.vfs = security.vfs.clone().with_descriptor_mount_authority(description)?;
+    if let Some(description) = retained_dirfd.as_ref() {
+        security.vfs = security
+            .vfs
+            .clone()
+            .with_descriptor_mount_authority(description)?;
     }
     // Named/anonymous creation is a specialized VFS+FD transaction: the FD
     // slot stays private until open construction succeeds, and the namespace
     // guard keeps writable-mount admission stable through inode publication.
     let _mount_namespace =
         open_requires_namespace_operation(flags as u32, 0).then(crate::mounts::namespace_operation);
-    if (flags as u32 & O_TMPFILE) == O_TMPFILE {
+    crate::file::fs::with_path_fs_at_description(dirfd, path, retained_dirfd.as_ref(), |fs| {
         let mut policy = Openat2PathwalkPolicy::legacy()?;
-        return crate::file::fs::with_path_fs_at_description(dirfd, path, security.retained_dirfd.as_ref(), |fs| {
-            open_tmpfile_in_fs(
-                fs,
-                path,
-                flags,
-                mode,
-                &security,
-                &current_open_fd_snapshot(),
-                &mut policy,
-            )
-        });
-    }
-
-    crate::file::fs::with_path_fs_at_description(dirfd, path, security.retained_dirfd.as_ref(), |fs| {
-        open_in_fs(fs, path, flags, mode, &security)
+        let snapshot;
+        let fd_allocation = match reservation {
+            Some(reservation) => OpenFdAllocation::Reserved(reservation),
+            None => {
+                snapshot = current_open_fd_snapshot();
+                OpenFdAllocation::Deferred(&snapshot)
+            }
+        };
+        if (flags as u32 & O_TMPFILE) == O_TMPFILE {
+            open_tmpfile_in_fs(fs, path, flags, mode, &security, fd_allocation, &mut policy)
+        } else {
+            open_in_fs_with_policy(fs, path, flags, mode, &security, fd_allocation, &mut policy)
+        }
     })
 }
 
@@ -1815,7 +1845,7 @@ fn open_tmpfile_in_fs<P: PathwalkPolicy + ?Sized>(
     flags: i32,
     mode: __kernel_mode_t,
     security: &OpenPathSecurityContext,
-    fd_snapshot: &OpenFdSnapshot,
+    fd_allocation: OpenFdAllocation<'_>,
     policy: &mut P,
 ) -> AxResult<isize> {
     if (flags as u32 & O_ACCMODE) == O_RDONLY {
@@ -1827,7 +1857,7 @@ fn open_tmpfile_in_fs<P: PathwalkPolicy + ?Sized>(
         return Err(AxError::NotFound);
     }
     let credentials = security.credentials();
-    let reservation = fd_snapshot.reserve((flags as u32) & O_CLOEXEC != 0)?;
+    let reservation = fd_allocation.into_reservation(flags)?;
     let dir_loc = if flags as u32 & O_NOFOLLOW != 0 {
         fs.resolve_no_follow_with_policy(
             path,
@@ -1928,8 +1958,10 @@ pub fn sys_openat(
     flags: i32,
     mode: __kernel_mode_t,
 ) -> AxResult<isize> {
-    let path = load_user_path(&capability, path)?;
-    openat_inner(dirfd, &path, flags, mode)
+    let flags = normalize_legacy_open_flags(flags)?;
+    let filename = load_open_filename(&capability, path, flags);
+    let (path, reservation) = reserve_open_filename(&current_open_fd_snapshot(), filename, flags)?;
+    openat_with_reservation(dirfd, &path, flags, mode, Some(reservation))
 }
 
 // Linux implements creat(2) as openat(AT_FDCWD, path,
@@ -1955,7 +1987,7 @@ pub fn sys_openat2(
     how_ptr: *const u8,
     size: usize,
 ) -> AxResult<isize> {
-    let (path, how, flags) = copy_openat2_input(&capability, path, how_ptr, size)?;
+    let (how, flags) = copy_openat2_how(&capability, how_ptr, size)?;
     // fs/open.c:1413-1415: O_LARGEFILE is only added for a non-O_PATH
     // openat2 and only by the syscall entry, not by do_sys_openat2 itself.
     let flags = if how.flags & O_PATH as u64 == 0 {
@@ -1963,7 +1995,21 @@ pub fn sys_openat2(
     } else {
         flags
     };
-    openat2_copied_current(dirfd, path, how, flags)
+    let filename = load_open_filename(&capability, path, flags);
+    let fd_snapshot = current_open_fd_snapshot();
+    let (path, reservation) = reserve_open_filename(&fd_snapshot, filename, flags)?;
+    let task_snapshot = current().as_thread().namespace_credential_fs_snapshot();
+    openat2_copied(
+        &fd_snapshot,
+        OpenFdAllocation::Reserved(reservation),
+        &task_snapshot,
+        dirfd,
+        None,
+        crate::file::fanotify::FanotifyEventActor::current(),
+        path,
+        how,
+        flags,
+    )
 }
 
 /// Performs the complete OPENAT2 user ABI copy/validation phase.  io_uring
@@ -1975,6 +2021,16 @@ pub(crate) fn copy_openat2_input(
     how_ptr: *const u8,
     size: usize,
 ) -> AxResult<(FsPathBuf, open_how, i32)> {
+    let (how, flags) = copy_openat2_how(capability, how_ptr, size)?;
+    let path = load_user_path(capability, path)?;
+    Ok((path, how, flags))
+}
+
+fn copy_openat2_how(
+    capability: &UserMemoryCapability,
+    how_ptr: *const u8,
+    size: usize,
+) -> AxResult<(open_how, i32)> {
     if size < OPENAT2_HOW_SIZE {
         return Err(AxError::InvalidInput);
     }
@@ -2008,31 +2064,7 @@ pub(crate) fn copy_openat2_input(
         return Err(AxError::from(LinuxError::EAGAIN));
     }
 
-    let path = load_user_path(capability, path)?;
-    Ok((path, how, flags))
-}
-
-/// Executes openat2 after the ABI boundary has copied both pathname and
-/// `open_how`.  Async submitters must call this only with their retained
-/// submitter namespace/credential view; this current-task wrapper remains
-/// solely for the synchronous syscall entry point.
-pub(crate) fn openat2_copied_current(
-    dirfd: c_int,
-    path: FsPathBuf,
-    how: open_how,
-    flags: i32,
-) -> AxResult<isize> {
-    let task_snapshot = current().as_thread().namespace_credential_fs_snapshot();
-    openat2_copied_with_snapshot(
-        &current_open_fd_snapshot(),
-        &task_snapshot,
-        dirfd,
-        None,
-        crate::file::fanotify::FanotifyEventActor::current(),
-        path,
-        how,
-        flags,
-    )
+    Ok((how, flags))
 }
 
 /// Checks pathname properties which precede dirfd resolution in Linux's
@@ -2054,6 +2086,30 @@ pub(crate) fn validate_openat2_copied_path(path: &FsPath, how: &open_how) -> AxR
 /// an io_uring worker never samples its own task state.
 pub(crate) fn openat2_copied_with_snapshot(
     fd_snapshot: &OpenFdSnapshot,
+    task_snapshot: &crate::task::NamespaceCredentialFsSnapshot,
+    dirfd: c_int,
+    retained_dirfd: Option<&Arc<FileDescription>>,
+    fanotify_actor: crate::file::fanotify::FanotifyEventActor,
+    path: FsPathBuf,
+    how: open_how,
+    flags: i32,
+) -> AxResult<isize> {
+    openat2_copied(
+        fd_snapshot,
+        OpenFdAllocation::Deferred(fd_snapshot),
+        task_snapshot,
+        dirfd,
+        retained_dirfd,
+        fanotify_actor,
+        path,
+        how,
+        flags,
+    )
+}
+
+fn openat2_copied(
+    fd_snapshot: &OpenFdSnapshot,
+    fd_allocation: OpenFdAllocation<'_>,
     task_snapshot: &crate::task::NamespaceCredentialFsSnapshot,
     dirfd: c_int,
     retained_dirfd: Option<&Arc<FileDescription>>,
@@ -2127,7 +2183,7 @@ pub(crate) fn openat2_copied_with_snapshot(
             flags,
             how.mode as __kernel_mode_t,
             context.credentials(),
-            fd_snapshot,
+            fd_allocation,
             &mut policy,
         )
     } else if how.flags & O_EMPTYPATH as u64 != 0 && path.as_bytes().is_empty() {
@@ -2140,7 +2196,7 @@ pub(crate) fn openat2_copied_with_snapshot(
             flags,
             how.mode as __kernel_mode_t,
             context.credentials(),
-            fd_snapshot,
+            fd_allocation,
         )
     } else {
         open_in_fs_with_policy(
@@ -2149,7 +2205,7 @@ pub(crate) fn openat2_copied_with_snapshot(
             flags,
             how.mode as __kernel_mode_t,
             context.credentials(),
-            fd_snapshot,
+            fd_allocation,
             &mut policy,
         )
     }
