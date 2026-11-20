@@ -2859,19 +2859,27 @@ pub fn try_user_nofault_transaction<R>(
     operation(&transaction)
 }
 
-/// IRQ-gate counterpart: verify the captured current-mm binding without
-/// waiting on a sibling's image publication or a page-table writer.
+/// IRQ-gate counterpart for an aligned scalar: verify the captured current-mm
+/// binding without waiting on an image/page-table writer or entering the
+/// secret-frame access window (which locks and remaps kernel pages).
 #[cfg(feature = "rseq-slice-extension")]
-pub(crate) fn try_current_irq_user_nofault_transaction<R>(
+pub(crate) fn try_current_irq_user_word_transaction<R>(
     aspace_handle: &Arc<Mutex<AddrSpace>>,
+    address: usize,
     operation: impl FnOnce(&UserNofaultTransaction<'_>) -> Result<R, UserNofaultError>,
 ) -> Result<R, UserNofaultError> {
+    if !address.is_multiple_of(4) {
+        return Err(UserNofaultError::BadAddress);
+    }
     match axtask::current().as_thread().proc_data.try_image_matches(aspace_handle) {
         Some(true) => {}
         Some(false) | None => return Err(UserNofaultError::Retry),
     }
     let aspace = aspace_handle.try_lock().ok_or(UserNofaultError::Retry)?;
-    operation(&UserNofaultTransaction { aspace: &aspace, allow_secret: true })
+    if aspace.find_area(VirtAddr::from(address)).is_some_and(|area| area.backend().is_secret()) {
+        return Err(UserNofaultError::Retry);
+    }
+    operation(&UserNofaultTransaction { aspace: &aspace, allow_secret: false })
 }
 
 /// Populates one bounded user span in task context for a nofault retry.

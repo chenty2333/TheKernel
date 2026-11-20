@@ -14,7 +14,7 @@ use tk_linux_rseq::{
 
 use crate::{
     mm::{
-        AddrSpace, UserMemoryCapability, UserNofaultError, try_current_irq_user_nofault_transaction,
+        AddrSpace, UserMemoryCapability, UserNofaultError, try_current_irq_user_word_transaction,
     },
     task::{Thread, force_rseq_fault_signal_current_thread, terminate_rseq_fault_current_thread},
 };
@@ -73,7 +73,7 @@ impl Thread {
                 return false;
             };
             let address = registration.area_address() as usize + RSEQ_SLICE_CONTROL_OFFSET;
-            let result = try_current_irq_user_nofault_transaction(aspace, |tx| {
+            let result = try_current_irq_user_word_transaction(aspace, address, |tx| {
                 let mut bytes = [0; 4];
                 tx.read(address, &mut bytes)?;
                 let Some(grant) =
@@ -82,14 +82,14 @@ impl Thread {
                     return Ok(false);
                 };
                 let grant = grant.to_ne_bytes();
-                tx.preflight_write(address, &grant)?;
+                let destination = tx.pin_user_write(address, grant.len())?;
                 // There is no remote writer of the current task's policy or
                 // scheduler switch while this CPU owns the IRQ-off context.
                 let mut state = self.rseq.lock();
-                tx.write(address, &grant)?;
+                tx.write_pinned(&destination, &grant);
                 // Linux starts the budget after publishing the grant.
                 if state.slice_mut().grant(monotonic_time_nanos()).is_none() {
-                    tx.write(address, &[0; 4])?;
+                    tx.write_pinned(&destination, &[0; 4]);
                     return Ok(false);
                 }
                 self.rseq_slice_work.store(true, Ordering::Relaxed);
