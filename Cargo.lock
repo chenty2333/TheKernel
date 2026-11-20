@@ -4064,6 +4064,17 @@ version = "0.1.0"
 [[package]]
 name = "tk-linux-pseudofs"
 version = "0.1.0"
+dependencies = [
+ "axerrno 0.2.2",
+ "hashbrown 0.16.1",
+ "inherit-methods-macro",
+ "lock_api",
+ "memory_addr",
+ "slab",
+ "spin 0.10.1",
+ "tk-axfs-ng-vfs",
+ "tk-axpoll",
+]
 
 [[package]]
 name = "tk-linux-random"

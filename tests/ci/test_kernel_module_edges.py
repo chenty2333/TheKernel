@@ -34,12 +34,12 @@ class KernelModuleEdgeTests(unittest.TestCase):
         self.assertIn("drm -> nfs_transport", output)
         self.assertIn("Lift the boundary instead of widening it", output)
 
-    def test_a_retired_edge_is_reported_so_the_baseline_can_shrink(self):
+    def test_a_retired_edge_must_be_removed_from_the_baseline(self):
         with mock.patch.object(edges_gate, "collect_edges", return_value=({}, {})):
             status, output = run()
-        self.assertEqual(status, 0, output)
+        self.assertEqual(status, 1, output)
         self.assertIn("bpf -> mm", output)
-        self.assertIn("may leave the list", output)
+        self.assertIn("remove retired edges", output)
 
     def test_a_baseline_entry_is_read_as_the_module_pair_it_names(self):
         """Only the `use crate::…` import counts; the crate root appears once."""

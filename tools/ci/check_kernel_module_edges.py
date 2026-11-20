@@ -176,7 +176,8 @@ def main(argv: list[str] | None = None) -> int:
                (("import", baseline_use - use), ("inline", baseline_inline - inline))
                for edge in describe(edges)]
     if retired:
-        print(f"kernel module edges: {summary}; retired edges may leave the list: {retired}")
+        print(f"kernel module edges: {summary}; remove retired edges from the list: {retired}", file=sys.stderr)
+        return 1
     else:
         print(f"kernel module edges: {summary}, exactly the committed baseline")
     return 0
