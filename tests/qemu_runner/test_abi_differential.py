@@ -105,9 +105,10 @@ class AbiDifferentialTests(unittest.TestCase):
         import tomllib
         ledger = Path(__file__).resolve().parents[2] / "config/linux-contracts.toml"
         row = next(c for c in tomllib.loads(ledger.read_text())["cell"] if c["number"] == 231)
-        for program in ("ptrace-fork", "wait-abi"):
+        for program, entry in (("ptrace-fork", "main"), ("wait-abi", "case_exit_group")):
             self.assertIn(program, PROGRAMS)
-            self.assertIn(f"tests/guest/portable/{program}-differential.c:main", row["tests"])
+            self.assertIn(f"tests/guest/portable/{program}-differential.c:{entry}", row["tests"])
+        self.assertIn("tests/guest/portable/exit-status.c:main", row["tests"])
 
     def test_io_multiplexing_syscalls_have_required_raw_cases(self):
         from tools.qemu_runner.abi_differential import SYSCALL_CASES
