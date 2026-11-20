@@ -37,3 +37,6 @@ yielded return. A task-local grant expires at a CPU-local monotonic deadline
 owned by the existing platform one-shot. An actual switch, a subsequent
 reschedule, or another syscall revokes it. The profile uses the upstream
 5 µs default; it does not expose Linux's optional debugfs tuning interface.
+The IRQ decision declines a grant when the current address-space snapshot
+cannot be acquired without waiting or when the word would require a secret
+frame mapping window. Normal scheduling and the rseq return path still apply.
