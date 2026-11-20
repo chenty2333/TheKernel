@@ -632,9 +632,35 @@ pub(crate) fn init() {
         .expect("failed to start filesystem-finalizer worker");
 }
 
+// Log producers only set a reader-notification bit; the deferred dispatcher
+// is the sole owner of waking blocked readers in scheduler context.
+static LOG_READERS: event_listener::Event = event_listener::Event::new();
+
+pub(crate) fn notify_log_readers() {
+    let _guard = kernel_guard::NoPreemptIrqSave::new();
+    LOG_READERS.notify(usize::MAX);
+}
+
+pub(crate) async fn wait_for_log_data(cursor: u64) {
+    loop {
+        if klog::available_from(cursor) != 0 {
+            return;
+        }
+        let mut slot = core::pin::pin!(axtask::event_listener::IrqSafeListenerSlot::new(
+            &LOG_READERS
+        ));
+        let listener = slot.as_mut().listen();
+        // Publication between the empty check and registration cannot be lost.
+        if klog::available_from(cursor) != 0 {
+            return;
+        }
+        listener.await;
+    }
+}
+
 fn dispatch() {
     if klog::take_reader_notification() {
-        crate::syscall::notify_syslog_readers();
+        notify_log_readers();
     }
     // Each console is woken by the records it would itself print, so a machine
     // with no serial port does not have its screen worker chasing work the

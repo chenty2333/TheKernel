@@ -746,30 +746,6 @@ static SYSLOG_CURSORS: Mutex<SyslogCursors> = Mutex::new(SyslogCursors { read: 0
 /// stashes away is only ever read back by ON, which is a `syslog(2)` fact.
 static SYSLOG_CONSOLE_SAVED: AtomicU8 = AtomicU8::new(linux_syslog::Console::NONE);
 
-static SYSLOG_READERS: event_listener::Event = event_listener::Event::new();
-
-pub(crate) fn notify_syslog_readers() {
-    let _guard = kernel_guard::NoPreemptIrqSave::new();
-    SYSLOG_READERS.notify(usize::MAX);
-}
-
-async fn wait_for_syslog_data(cursor: u64) {
-    loop {
-        if axruntime::klog::available_from(cursor) != 0 {
-            return;
-        }
-        let mut slot = core::pin::pin!(axtask::event_listener::IrqSafeListenerSlot::new(
-            &SYSLOG_READERS
-        ));
-        let listener = slot.as_mut().listen();
-        // Publication between the empty check and registration cannot be lost.
-        if axruntime::klog::available_from(cursor) != 0 {
-            return;
-        }
-        listener.await;
-    }
-}
-
 /// The privilege every `syslog(2)` action except the two unrestricted reads
 /// requires.
 ///
@@ -818,7 +794,9 @@ fn syslog_copy<M: UserMemory + ?Sized>(
             return Err(AxError::Interrupted);
         }
         with_proc_state_hint(ProcStateHint::Interruptible, || {
-            axtask::future::block_on(axtask::future::interruptible(wait_for_syslog_data(cursor)))
+            axtask::future::block_on(axtask::future::interruptible(
+                crate::deferred_work::wait_for_log_data(cursor),
+            ))
         })
         .map_err(AxError::from)?
         .map_err(|_| AxError::Interrupted)?;
@@ -1095,14 +1073,14 @@ mod tests {
         let (_, cursor) = axruntime::klog::snapshot_into(0, &mut [], true);
         let _ = axruntime::klog::take_reader_notification();
         {
-            let mut wait = core::pin::pin!(wait_for_syslog_data(cursor));
+            let mut wait = core::pin::pin!(crate::deferred_work::wait_for_log_data(cursor));
             assert!(wait.as_mut().poll(&mut cx).is_pending());
             assert_eq!(
                 count.0.load(Ordering::Relaxed),
                 0,
                 "empty reads must not self-wake"
             );
-            notify_syslog_readers();
+            crate::deferred_work::notify_log_readers();
             assert!(
                 wait.as_mut().poll(&mut cx).is_pending(),
                 "a spurious wake is not data"
@@ -1115,20 +1093,21 @@ mod tests {
                 "producers defer wakeups"
             );
             assert!(axruntime::klog::take_reader_notification());
-            notify_syslog_readers();
+            crate::deferred_work::notify_log_readers();
             assert!(count.0.load(Ordering::Relaxed) > before);
             assert!(wait.as_mut().poll(&mut cx).is_ready());
         }
         let (_, cursor) = axruntime::klog::snapshot_into(0, &mut [], true);
         {
-            let mut wait =
-                core::pin::pin!(axtask::future::interruptible(wait_for_syslog_data(cursor)));
+            let mut wait = core::pin::pin!(axtask::future::interruptible(
+                crate::deferred_work::wait_for_log_data(cursor),
+            ));
             assert!(wait.as_mut().poll(&mut cx).is_pending());
             axtask::current().interrupt();
             assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
         }
         let before = count.0.load(Ordering::Relaxed);
-        notify_syslog_readers();
+        crate::deferred_work::notify_log_readers();
         assert_eq!(
             count.0.load(Ordering::Relaxed),
             before,

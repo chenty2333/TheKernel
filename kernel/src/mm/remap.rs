@@ -12,15 +12,15 @@ use tk_linux_mm::{
     PageRange as LinuxPageRange, RemapGeometry,
 };
 
+use super::mapping_finalizer::{
+    DeferredMappingFinalizer, MappingDuplicateRequest, PreparedMappingDuplicate,
+};
+
 use crate::{
     mm::{
         AddrSpace, Backend, BackendOps, DeferredUffdWake, ExistingLineageMapError,
         LockExternalUffdOutcome, check_rlimit_as_growth, check_rlimit_as_replacement,
         ensure_4k_granularity_across_aliases,
-    },
-    syscall::ipc::{
-        SysvMremapDuplicateAdmission, prepare_sysv_mremap_duplicate_admission,
-        shm_attachment_record_by_finalizer_identity_in_namespace,
     },
     task::ProcessData,
 };
@@ -34,20 +34,20 @@ struct RemapSegment {
     lineage: MappingLineage,
 }
 
-#[derive(Clone, Copy)]
-struct SysvDuplicateSource {
-    finalizer_identity: usize,
+#[derive(Clone)]
+struct MappingDuplicateSource {
+    finalizer: DeferredMappingFinalizer,
     source_start: VirtAddr,
     object_offset: usize,
     destination_start: VirtAddr,
 }
 
-fn collect_sysv_duplicate_sources(
+fn collect_mapping_duplicate_sources(
     aspace: &AddrSpace,
     segments: &[RemapSegment],
     source_start: VirtAddr,
     destination: VirtAddr,
-) -> AxResult<Vec<SysvDuplicateSource>> {
+) -> AxResult<Vec<MappingDuplicateSource>> {
     let mut sources = Vec::new();
     sources
         .try_reserve_exact(segments.len())
@@ -63,8 +63,8 @@ fn collect_sysv_duplicate_sources(
         let destination_start = destination
             .checked_add(displacement)
             .ok_or(AxError::InvalidInput)?;
-        sources.push(SysvDuplicateSource {
-            finalizer_identity: finalizer.identity(),
+        sources.push(MappingDuplicateSource {
+            finalizer: finalizer.clone(),
             source_start: segment.start,
             object_offset,
             destination_start,
@@ -73,9 +73,9 @@ fn collect_sysv_duplicate_sources(
     Ok(sources)
 }
 
-fn sysv_duplicate_sources_match(aspace: &AddrSpace, sources: &[SysvDuplicateSource]) -> bool {
+fn mapping_duplicate_sources_match(aspace: &AddrSpace, sources: &[MappingDuplicateSource]) -> bool {
     sources.iter().all(|source| {
-        aspace.mapping_finalizer_identity_at(source.source_start) == Some(source.finalizer_identity)
+        aspace.mapping_finalizer_identity_at(source.source_start) == Some(source.finalizer.identity())
             && aspace.shared_backing_offset_at(source.source_start) == Some(source.object_offset)
     })
 }
@@ -345,77 +345,45 @@ struct PreparedRemapSegment {
     destination_backend: Backend,
 }
 
-fn prepare_sysv_duplicate_admissions_for_sources(
-    proc_data: &ProcessData,
-    sources: &[SysvDuplicateSource],
-) -> AxResult<Vec<SysvMremapDuplicateAdmission>> {
-    let pid = proc_data.proc.pid();
-    let namespaces = proc_data.touched_ipc_namespaces_snapshot()?;
-    let mut admissions: Vec<SysvMremapDuplicateAdmission> = Vec::new();
+fn prepare_mapping_duplicate_admissions(
+    owner_pid: tk_linux_process::Pid,
+    sources: &[MappingDuplicateSource],
+) -> AxResult<Vec<PreparedMappingDuplicate>> {
+    let mut admissions: Vec<PreparedMappingDuplicate> = Vec::new();
     admissions
         .try_reserve_exact(sources.len())
         .map_err(|_| AxError::NoMemory)?;
-
-    for source_geometry in sources {
-        let source_identity = source_geometry.finalizer_identity;
-        if admissions
-            .iter()
-            .any(|admission| admission.source_finalizer_identity() == source_identity)
-        {
+    for source in sources {
+        let identity = source.finalizer.identity();
+        if admissions.iter().any(|admission| admission.source_identity() == identity) {
             continue;
         }
-
-        let mut provenance = None;
-        for namespace in &namespaces {
-            let Some(record) = shm_attachment_record_by_finalizer_identity_in_namespace(
-                namespace,
-                pid,
-                source_identity,
-            ) else {
-                continue;
-            };
-            if provenance.is_some() {
-                return Err(AxError::BadState);
-            }
-            provenance = Some((namespace.clone(), record));
-        }
-        // Non-SysV mapping finalizers (for example a file listener) retain
-        // their ordinary duplicate semantics and do not create IPC metadata.
-        let Some((namespace, source)) = provenance else {
-            continue;
+        let request = MappingDuplicateRequest {
+            owner_pid,
+            destination_start: source.destination_start,
+            object_offset: source.object_offset,
         };
-        let detach_base = source_geometry
-            .destination_start
-            .as_usize()
-            .checked_sub(source_geometry.object_offset)
-            .map(VirtAddr::from)
-            .ok_or(AxError::BadState)?;
-        let admission = prepare_sysv_mremap_duplicate_admission(
-            namespace,
-            pid,
-            source,
-            source_identity,
-            detach_base,
-        )?;
-        admissions.push(admission);
+        if let Some(admission) = source.finalizer.prepare_duplicate(request)? {
+            admissions.push(admission);
+        }
     }
     Ok(admissions)
 }
 
-fn apply_sysv_duplicate_finalizer(
+fn apply_duplicate_finalizer(
     backend: &mut Backend,
     source_identity: usize,
-    admissions: &[SysvMremapDuplicateAdmission],
+    admissions: &[PreparedMappingDuplicate],
 ) {
     if let Some(admission) = admissions
         .iter()
-        .find(|admission| admission.source_finalizer_identity() == source_identity)
+        .find(|admission| admission.source_identity() == source_identity)
     {
-        backend.replace_mapping_finalizer(Some(admission.finalizer()));
+        backend.replace_mapping_finalizer(Some(admission.destination().clone()));
     }
 }
 
-fn commit_sysv_duplicate_admissions(admissions: &mut [SysvMremapDuplicateAdmission]) {
+fn commit_mapping_duplicate_admissions(admissions: &mut [PreparedMappingDuplicate]) {
     for admission in admissions {
         admission.commit();
     }
@@ -520,7 +488,7 @@ fn map_locked_relocated_segments(
     segments: &[RemapSegment],
     destination_lineage: MappingLineage,
     preserve_backend_identity: bool,
-    sysv_admissions: &[SysvMremapDuplicateAdmission],
+    attachment_admissions: &[PreparedMappingDuplicate],
 ) -> AxResult {
     let page_size = segments
         .first()
@@ -561,7 +529,7 @@ fn map_locked_relocated_segments(
             )?
         };
         if !preserve_backend_identity && let Some(finalizer) = segment.backend.mapping_finalizer() {
-            apply_sysv_duplicate_finalizer(&mut relocated, finalizer.identity(), sysv_admissions);
+            apply_duplicate_finalizer(&mut relocated, finalizer.identity(), attachment_admissions);
         }
         aspace.stage_mapping_fragment(
             destination_start,
@@ -762,7 +730,7 @@ enum RemapPlan {
     Duplicate {
         source_segments: Vec<RemapSegment>,
         destination: VirtAddr,
-        sysv_sources: Vec<SysvDuplicateSource>,
+        attachment_sources: Vec<MappingDuplicateSource>,
     },
     GrowInPlace {
         source_segments: Vec<RemapSegment>,
@@ -860,14 +828,14 @@ fn build_remap_plan(
         if duplicated_locked != 0 {
             check_mremap_locked_growth_limit(proc_data, has_ipc_lock, aspace, duplicated_locked)?;
         }
-        let sysv_sources =
-            collect_sysv_duplicate_sources(aspace, &source_segments, request.addr, destination)?;
+        let attachment_sources =
+            collect_mapping_duplicate_sources(aspace, &source_segments, request.addr, destination)?;
         return Ok((
             request,
             RemapPlan::Duplicate {
                 source_segments,
                 destination,
-                sysv_sources,
+                attachment_sources,
             },
         ));
     }
@@ -911,14 +879,14 @@ fn build_remap_plan(
                 &source_segments,
             )?
         };
-        let sysv_sources =
-            collect_sysv_duplicate_sources(aspace, &source_segments, request.addr, destination)?;
+        let attachment_sources =
+            collect_mapping_duplicate_sources(aspace, &source_segments, request.addr, destination)?;
         return Ok((
             request,
             RemapPlan::Duplicate {
                 source_segments,
                 destination,
-                sysv_sources,
+                attachment_sources,
             },
         ));
     }
@@ -986,8 +954,8 @@ enum PreparedRemapPlan {
         source_segments: Vec<RemapSegment>,
         destination_segments: Vec<PreparedRemapSegment>,
         destination: VirtAddr,
-        sysv_sources: Vec<SysvDuplicateSource>,
-        sysv_admissions: Vec<SysvMremapDuplicateAdmission>,
+        attachment_sources: Vec<MappingDuplicateSource>,
+        attachment_admissions: Vec<PreparedMappingDuplicate>,
     },
     GrowInPlace {
         source_segments: Vec<RemapSegment>,
@@ -1060,7 +1028,7 @@ fn prepare_remap_plan(
         RemapPlan::Duplicate {
             source_segments,
             destination,
-            sysv_sources,
+            attachment_sources,
         } => {
             let mut destination_segments = prepare_relocated_segments(
                 aspace_handle,
@@ -1071,14 +1039,14 @@ fn prepare_remap_plan(
                 &source_segments,
                 false,
             )?;
-            let sysv_admissions =
-                prepare_sysv_duplicate_admissions_for_sources(proc_data, &sysv_sources)?;
+            let attachment_admissions =
+                prepare_mapping_duplicate_admissions(proc_data.proc.pid(), &attachment_sources)?;
             for segment in &mut destination_segments {
                 if let Some(finalizer) = segment.source_backend.mapping_finalizer() {
-                    apply_sysv_duplicate_finalizer(
+                    apply_duplicate_finalizer(
                         &mut segment.destination_backend,
                         finalizer.identity(),
-                        &sysv_admissions,
+                        &attachment_admissions,
                     );
                 }
             }
@@ -1086,8 +1054,8 @@ fn prepare_remap_plan(
                 source_segments,
                 destination_segments,
                 destination,
-                sysv_sources,
-                sysv_admissions,
+                attachment_sources,
+                attachment_admissions,
             })
         }
         RemapPlan::GrowInPlace { source_segments } => {
@@ -1155,7 +1123,7 @@ impl PreparedRemapPlan {
             Self::Duplicate {
                 source_segments,
                 destination,
-                sysv_sources,
+                attachment_sources,
                 ..
             } => {
                 remap_segments_match(
@@ -1163,7 +1131,7 @@ impl PreparedRemapPlan {
                     request.addr,
                     request.shape.new_size(),
                     source_segments,
-                ) && sysv_duplicate_sources_match(aspace, sysv_sources)
+                ) && mapping_duplicate_sources_match(aspace, attachment_sources)
                     && remap_destination_is_free(
                         aspace,
                         *destination,
@@ -1252,7 +1220,7 @@ fn commit_prepared_remap(
                 source_segments,
                 destination_segments,
                 destination,
-                mut sysv_admissions,
+                mut attachment_admissions,
                 ..
             } => {
                 let duplicated_locked =
@@ -1303,7 +1271,7 @@ fn commit_prepared_remap(
                     )?;
                     return Err(error);
                 }
-                commit_sysv_duplicate_admissions(&mut sysv_admissions);
+                commit_mapping_duplicate_admissions(&mut attachment_admissions);
                 if request.shape.dont_unmap() {
                     // Linux transfers VM_LOCKED/VM_LOCKONFAULT ownership to
                     // the new VMA and clears it from the retained source, so
@@ -1422,7 +1390,7 @@ fn commit_locked_remap(
     has_ipc_lock: bool,
     request: MremapRequest,
     plan: RemapPlan,
-    sysv_admissions: &mut [SysvMremapDuplicateAdmission],
+    attachment_admissions: &mut [PreparedMappingDuplicate],
 ) -> LockExternalUffdOutcome<isize, AxError> {
     #[cfg(target_arch = "x86_64")]
     let cet_duplicate = matches!(&plan, RemapPlan::Duplicate { .. });
@@ -1513,7 +1481,7 @@ fn commit_locked_remap(
                                     &source_segments,
                                     destination_lineage,
                                     false,
-                                    sysv_admissions,
+                                    attachment_admissions,
                                 )
                             },
                         )
@@ -1544,7 +1512,7 @@ fn commit_locked_remap(
                                 &source_segments,
                                 destination_lineage,
                                 false,
-                                sysv_admissions,
+                                attachment_admissions,
                             )
                         },
                     )
@@ -1564,7 +1532,7 @@ fn commit_locked_remap(
                     )?;
                     return Err(error);
                 }
-                commit_sysv_duplicate_admissions(sysv_admissions);
+                commit_mapping_duplicate_admissions(attachment_admissions);
                 if request.shape.dont_unmap() {
                     aspace.clear_locked_range(request.addr, request.shape.new_size());
                 }
@@ -2031,19 +1999,19 @@ fn run_locked_mremap(
             }
             _ => {}
         }
-        let mut sysv_admissions = if let RemapPlan::Duplicate {
+        let mut attachment_admissions = if let RemapPlan::Duplicate {
             source_segments,
-            sysv_sources,
+            attachment_sources,
             destination,
         } = &plan
         {
-            let sources = sysv_sources.clone();
+            let sources = attachment_sources.clone();
             drop(aspace);
-            let admissions = prepare_sysv_duplicate_admissions_for_sources(proc_data, &sources)?;
+            let admissions = prepare_mapping_duplicate_admissions(proc_data.proc.pid(), &sources)?;
             aspace = aspace_handle.lock();
             if !proc_data.image_matches(&aspace_handle)
                 || !remap_segments_match(&aspace, request.addr, source_size, source_segments)
-                || !sysv_duplicate_sources_match(&aspace, &sources)
+                || !mapping_duplicate_sources_match(&aspace, &sources)
                 || (!request.shape.is_fixed()
                     && !remap_destination_is_free(
                         &aspace,
@@ -2106,7 +2074,7 @@ fn run_locked_mremap(
             has_ipc_lock,
             request,
             plan,
-            &mut sysv_admissions,
+            &mut attachment_admissions,
         );
         let (result, mut wake) = committed.into_parts();
         let commit_succeeded = result.is_ok();

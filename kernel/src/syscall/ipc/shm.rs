@@ -32,8 +32,8 @@ use super::{
 };
 use crate::{
     mm::{
-        Backend, DeferredMappingFinalizer, MappingFinalizer, SharedPages, check_rlimit_as_growth,
-        map_usercopy_error,
+        Backend, DeferredMappingFinalizer, MappingDuplicateAdmission, MappingDuplicateRequest,
+        MappingFinalizer, SharedPages, check_rlimit_as_growth, map_usercopy_error,
     },
     task::AsThread,
     time::wall_time,
@@ -936,8 +936,8 @@ impl ShmManager {
             .get(&pid)
             .filter(|attachments| attachments.is_visible())?
             .entries
-            .values()
-            .find(|attachment| attachment.is_visible() && attachment.value.id == id)
+            .get(&id)
+            .filter(|attachment| attachment.is_visible())
             .map(|attachment| attachment.value)
     }
 
@@ -1011,12 +1011,14 @@ pub(crate) fn try_new_sysv_attachment_finalizer(
     pid: Pid,
     record: ShmAttachmentRecord,
 ) -> AxResult<DeferredMappingFinalizer> {
-    DeferredMappingFinalizer::try_new(Box::new(SysvAttachmentFinalizer::new(
+    let finalizer = Box::try_new(SysvAttachmentFinalizer::new(
         namespace,
         pid,
         record.shmid,
         record.id,
-    )))
+    ))
+    .map_err(|_| AxError::NoMemory)?;
+    DeferredMappingFinalizer::try_new(finalizer)
 }
 
 /// Returns the published attachment provenance at one logical attach base.
@@ -1043,7 +1045,7 @@ pub(crate) fn shm_attachment_record_in_namespace(
 /// Resolves VMA-owned finalizer identity back to immutable SysV provenance.
 /// Unlike base-address lookup this remains useful after a logical mapping was
 /// relocated or split by MM.
-pub(crate) fn shm_attachment_record_by_finalizer_identity_in_namespace(
+fn shm_attachment_record_by_finalizer_identity_in_namespace(
     namespace: &IpcNamespace,
     pid: Pid,
     finalizer_identity: usize,
@@ -1207,6 +1209,44 @@ impl MappingFinalizer for SysvAttachmentFinalizer {
 
     fn finalize(self: Box<Self>) {
         finalize_sysv_attachment(&self.namespace, self.pid, self.shmid, self.attachment_id);
+    }
+
+    fn prepare_duplicate(
+        &self,
+        source_identity: usize,
+        request: MappingDuplicateRequest,
+    ) -> AxResult<Option<Box<dyn MappingDuplicateAdmission>>> {
+        // CLONE_VM can expose a mapping owned by a different process. Such a
+        // caller cannot manufacture per-PID metadata from our attachment.
+        if request.owner_pid != self.pid {
+            return Ok(None);
+        }
+        let admission = {
+            let _transaction = self.namespace.shm_transaction().lock();
+            let source = self
+                .namespace
+                .shm_manager()
+                .lock()
+                .attachment_by_id(self.pid, self.attachment_id);
+            // Explicit shmdt or exit may have retired the logical attachment
+            // while a VMA snapshot still holds the deferred lease alive.
+            let Some(source) = source else { return Ok(None) };
+            if source.shmid != self.shmid || source.finalizer_identity != source_identity {
+                return Err(AxError::BadState);
+            }
+            let detach_base = request
+                .destination_start
+                .as_usize()
+                .checked_sub(request.object_offset)
+                .map(VirtAddr::from)
+                .ok_or(AxError::BadState)?;
+            prepare_sysv_duplicate_locked(self.namespace.clone(), self.pid, source, detach_base)?
+        };
+        // The receipt's destructor needs shm_transaction even on allocation
+        // failure, so allocation of the erased owner must be outside it.
+        let admission: Box<dyn MappingDuplicateAdmission> =
+            Box::try_new(admission).map_err(|_| AxError::NoMemory)?;
+        Ok(Some(admission))
     }
 }
 
@@ -1553,29 +1593,22 @@ fn prepare_shmat_admission_in<'a>(
 /// than borrowing its manager, so it can survive the lock-external backend
 /// preparation performed between mremap planning and VMA publication.
 #[must_use = "dropping an mremap SysV admission rolls back hidden metadata"]
-pub(crate) struct SysvMremapDuplicateAdmission {
+struct SysvMremapDuplicateAdmission {
     namespace: Arc<IpcNamespace>,
     inner: Arc<Mutex<ShmInner>>,
     pid: Pid,
     record: ShmAttachmentRecord,
-    source_finalizer_identity: usize,
     publication: Arc<ShmForkPublication>,
     finalizer: DeferredMappingFinalizer,
     committed: bool,
 }
 
-impl SysvMremapDuplicateAdmission {
-    /// Every destination fragment belonging to this one logical attachment
-    /// must receive a clone of this same lease.
-    pub(crate) fn finalizer(&self) -> DeferredMappingFinalizer {
-        self.finalizer.clone()
+impl MappingDuplicateAdmission for SysvMremapDuplicateAdmission {
+    fn destination(&self) -> &DeferredMappingFinalizer {
+        &self.finalizer
     }
 
-    pub(crate) fn source_finalizer_identity(&self) -> usize {
-        self.source_finalizer_identity
-    }
-
-    pub(crate) fn commit(&mut self) {
+    fn commit(&mut self) {
         if self.committed {
             return;
         }
@@ -1671,12 +1704,12 @@ impl Drop for SysvMremapDuplicateAdmission {
 /// Prepares one new logical SysV attachment for `mremap` duplication.  The
 /// caller supplies a destination detach base computed from the source VMA's
 /// shared-object offset; publication is deliberately deferred until all VMA
-/// fragments have committed.
-pub(crate) fn prepare_sysv_mremap_duplicate_admission(
+/// fragments have committed. The caller verifies the source and keeps
+/// shm_transaction locked through this reservation.
+fn prepare_sysv_duplicate_locked(
     namespace: Arc<IpcNamespace>,
     pid: Pid,
     source: ShmAttachmentRecord,
-    source_finalizer_identity: usize,
     detach_base: VirtAddr,
 ) -> AxResult<SysvMremapDuplicateAdmission> {
     let range = VirtAddrRange::try_from_start_size(detach_base, source.segment_size())
@@ -1687,7 +1720,6 @@ pub(crate) fn prepare_sysv_mremap_duplicate_admission(
     record.finalizer_identity = finalizer.identity();
     let publication =
         Arc::try_new(ShmForkPublication::new(false)).map_err(|_| AxError::NoMemory)?;
-    let _transaction = namespace.shm_transaction().lock();
     let inner = namespace
         .shm_manager()
         .lock()
@@ -1755,7 +1787,6 @@ pub(crate) fn prepare_sysv_mremap_duplicate_admission(
         inner,
         pid,
         record,
-        source_finalizer_identity,
         publication,
         finalizer,
         committed: false,
@@ -3204,6 +3235,75 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn mremap_duplicate_lease_survives_source_retirement_until_rollback() {
+        let _context = crate::test_support::scheduler_test_context();
+        let inner = test_segment(IPC_PRIVATE, SHMID, 2);
+        let namespace = namespace_fixture(&inner);
+        let range = VirtAddrRange::try_from_start_size(
+            attachment_range().start,
+            2 * PAGE_SIZE_4K,
+        )
+        .unwrap();
+        let mut source = ShmAttachmentRecord::new(
+            allocate_attachment_id().unwrap(),
+            range.start,
+            range,
+            SHMID,
+        );
+        let lease = try_new_sysv_attachment_finalizer(namespace.clone(), PARENT_PID, source).unwrap();
+        source.finalizer_identity = lease.identity();
+        prepare_shmat_admission_with_finalizer_in(
+            namespace.shm_manager(),
+            inner.clone(),
+            PARENT_PID,
+            SHMID,
+            range,
+            source,
+            Some(lease.clone()),
+            false,
+        )
+        .unwrap()
+        .commit();
+
+        let detach_base = VirtAddr::from(0x80000_usize);
+        let request = MappingDuplicateRequest {
+            owner_pid: PARENT_PID,
+            destination_start: detach_base + PAGE_SIZE_4K,
+            object_offset: PAGE_SIZE_4K,
+        };
+        assert!(
+            lease
+                .prepare_duplicate(MappingDuplicateRequest {
+                    owner_pid: CHILD_PID,
+                    ..request
+                })
+                .unwrap()
+                .is_none()
+        );
+        let mut first = lease.prepare_duplicate(request).unwrap().unwrap();
+        assert_ne!(first.destination().identity(), lease.identity());
+        assert_eq!(inner.lock().attach_count(), 1);
+        first.commit();
+        assert_eq!(inner.lock().attach_count(), 2);
+        let duplicate =
+            shm_attachment_record_in_namespace(&namespace, PARENT_PID, detach_base).unwrap();
+        assert_eq!(duplicate.finalizer_identity, first.destination().identity());
+        finalize_sysv_attachment(&namespace, PARENT_PID, SHMID, duplicate.id);
+        drop(first);
+
+        let pending = lease.prepare_duplicate(request).unwrap().unwrap();
+        assert_eq!(inner.lock().attach_count(), 1);
+        assert!(shm_attachment_record_in_namespace(&namespace, PARENT_PID, detach_base).is_none());
+        inner.lock().set_removed(true);
+        finalize_sysv_attachment(&namespace, PARENT_PID, SHMID, source.id);
+        assert!(namespace.shm_manager().lock().contains_shmid(SHMID));
+        assert!(lease.prepare_duplicate(request).unwrap().is_none());
+        drop(pending);
+        assert!(!namespace.shm_manager().lock().contains_shmid(SHMID));
+        assert_eq!(namespace.shm_manager().lock().attachment_count, 0);
     }
 
     /// Builds the guest `sysv-shm` topology inside one live IPC namespace: the

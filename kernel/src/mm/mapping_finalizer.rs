@@ -14,6 +14,45 @@ use core::{
 };
 
 use axerrno::{AxError, AxResult};
+use memory_addr::VirtAddr;
+use tk_linux_process::Pid;
+
+/// Context for installing a second VMA owner. The lease provider alone knows
+/// whether aliases can reuse its lifetime or need a distinct holder.
+#[derive(Clone, Copy)]
+pub(crate) struct MappingDuplicateRequest {
+    pub(crate) owner_pid: Pid,
+    pub(crate) destination_start: VirtAddr,
+    pub(crate) object_offset: usize,
+}
+
+/// A provider's hidden attachment admission. Dropping before commit rolls it
+/// back; commit publishes the already-allocated provider metadata.
+pub(crate) trait MappingDuplicateAdmission: Send + Sync {
+    fn destination(&self) -> &DeferredMappingFinalizer;
+    fn commit(&mut self);
+}
+
+/// A prepared destination lease associated with exactly one source identity.
+#[must_use = "dropping this admission aborts unpublished mapping ownership"]
+pub(crate) struct PreparedMappingDuplicate {
+    source_identity: usize,
+    admission: Box<dyn MappingDuplicateAdmission>,
+}
+
+impl PreparedMappingDuplicate {
+    pub(crate) fn source_identity(&self) -> usize {
+        self.source_identity
+    }
+
+    pub(crate) fn destination(&self) -> &DeferredMappingFinalizer {
+        self.admission.destination()
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.admission.commit();
+    }
+}
 
 /// Task-context cleanup owned by a logical VMA lease.
 ///
@@ -23,6 +62,17 @@ use axerrno::{AxError, AxResult};
 pub(crate) trait MappingFinalizer: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn finalize(self: Box<Self>);
+
+    /// Called in task context after releasing the address-space lock. A
+    /// provider may arrange a new exact attachment, or share the existing
+    /// mapping lifetime by making no distinct admission.
+    fn prepare_duplicate(
+        &self,
+        _source_identity: usize,
+        _request: MappingDuplicateRequest,
+    ) -> AxResult<Option<Box<dyn MappingDuplicateAdmission>>> {
+        Ok(None)
+    }
 }
 
 static DEFERRED_MAPPING_FINALIZERS: AtomicPtr<DeferredMappingFinalizerInner> =
@@ -72,7 +122,8 @@ pub(crate) struct DeferredMappingFinalizer {
 }
 
 // SAFETY: the node is immutable after construction apart from its publication link
-// and reference count; the finalizer itself is only touched by its sole owner.
+// and reference count. Shared borrows require a Sync finalizer, and the final
+// release transfers unique destruction to the policy worker.
 unsafe impl Send for DeferredMappingFinalizer {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for DeferredMappingFinalizer {}
@@ -99,10 +150,27 @@ impl DeferredMappingFinalizer {
         self.inner.as_ptr() as usize
     }
 
+    /// Pins this exact source while preparing a provider-owned destination.
+    /// The caller revalidates the source VMA before publishing the admission.
+    pub(crate) fn prepare_duplicate(
+        &self,
+        request: MappingDuplicateRequest,
+    ) -> AxResult<Option<PreparedMappingDuplicate>> {
+        let source_identity = self.identity();
+        // SAFETY: this lease keeps its immutable owner alive while borrowed.
+        let finalizer = &unsafe { self.inner.as_ref() }.finalizer;
+        Ok(finalizer
+            .prepare_duplicate(source_identity, request)?
+            .map(|admission| PreparedMappingDuplicate {
+                source_identity,
+                admission,
+            }))
+    }
+
     /// Borrows the concrete task-context owner while this lease keeps its
-    /// node alive.  MM uses only the opaque identity; subsystem code may use
-    /// this after dropping the address-space lock to perform a synchronous
-    /// logical retirement whose eventual deferred finalizer becomes a no-op.
+    /// node alive. Subsystem code may use this after dropping the address-
+    /// space lock for synchronous logical retirement whose eventual deferred
+    /// finalizer becomes a no-op.
     pub(crate) fn downcast_ref<T: MappingFinalizer>(&self) -> Option<&T> {
         // SAFETY: this lease contributes one reference, so the immutable
         // finalizer allocation cannot be published or consumed concurrently.

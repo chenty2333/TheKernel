@@ -34,7 +34,8 @@ pub(crate) use self::{
     dirty_writeback::init_dirty_writeback,
     fault::{handle_user_page_fault, install_shared_mmap_providers},
     mapping_finalizer::{
-        DeferredMappingFinalizer, MappingFinalizer, drain_deferred_mapping_finalizers,
+        DeferredMappingFinalizer, MappingDuplicateAdmission, MappingDuplicateRequest, MappingFinalizer,
+        drain_deferred_mapping_finalizers,
         has_deferred_mapping_finalizer_work,
     },
     populate::populate_explicit_with_reclaim,
