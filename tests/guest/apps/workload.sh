@@ -150,7 +150,7 @@ postgresql)
     record transactions=20
     ;;
 nginx)
-    need_exec /usr/sbin/nginx
+    need_exec /usr/sbin/nginx /usr/bin/curl
     /bin/busybox ifconfig lo up
     if ! id tknginx >/dev/null 2>&1; then
         /bin/busybox addgroup -g 1002 tknginx
@@ -180,7 +180,7 @@ http {
     }
 }
 CONF
-    /usr/sbin/nginx -p "$scratch/" -c "$scratch/nginx.conf" > nginx.log 2>&1 &
+    /usr/sbin/nginx -e stderr -p "$scratch/" -c "$scratch/nginx.conf" > nginx.log 2>&1 &
     server=$!
     cleanup() {
         if [ -n "$server" ]; then
@@ -191,8 +191,8 @@ CONF
         rm -rf -- "$scratch"
     }
     tries=0
-    until /bin/busybox wget -Y off -q -S -T 2 -O response \
-              http://127.0.0.1:18080/smoke.txt 2> response-headers; do
+    until /usr/bin/curl -q --noproxy '*' --silent --show-error --max-time 2 \
+              --dump-header response-headers --output response http://127.0.0.1:18080/smoke.txt; do
         kill -0 "$server" 2>/dev/null || fail 'nginx_exited_before_response'
         tries=$((tries + 1))
         [ "$tries" -lt 10 ] || fail 'nginx_no_http_response'

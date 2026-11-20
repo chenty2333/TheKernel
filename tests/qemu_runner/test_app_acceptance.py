@@ -1,16 +1,25 @@
 """Host checks for strict application-workload results (no VM needed)."""
 
+from contextlib import contextmanager, redirect_stdout
 from http.client import HTTPConnection
+from io import StringIO
 from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from tests.support import load_script_module, repo_root, test_tmpdir
-from tools.qemu_runner.app_acceptance import RunnerError, _copy_image, parse_app_log, validate_app_scripts
+from tools import product_suites, thekernel
+from tools.product_state import ProductError
+from tools.qemu_runner import app_acceptance
+from tools.qemu_runner.app_acceptance import (
+    AppConfig, BenchmarkTarget, RunnerError, _copy_image, parse_app_log, validate_app_scripts,
+)
 
 
 GIT = (
@@ -100,6 +109,84 @@ class AppAcceptanceTests(unittest.TestCase):
             self.assertEqual(copy.read_bytes(), b"root filesystem")
             copy.write_bytes(b"guest writes")
             self.assertEqual(original.read_bytes(), b"root filesystem")
+
+    def test_app_acceleration_must_be_selected_explicitly(self):
+        args = thekernel.build_parser().parse_args(["test", "--suite", "apps", "--app", "git"])
+        with self.assertRaisesRegex(ProductError, "explicit --accel"):
+            thekernel.test_cmd(args)
+
+    def test_explicit_tcg_uses_a_separate_lane_and_reports_no_kvm_acceptance(self):
+        with test_tmpdir() as temp:
+            root = Path(temp)
+            image = root / "rootfs"
+            image.touch()
+            args = thekernel.build_parser().parse_args([
+                "test", "--suite", "apps", "--accel", "tcg", "--rootfs", str(image), "--app", "git",
+            ])
+
+            @contextmanager
+            def paired(_args, lane, requested_rootfs):
+                self.assertEqual(lane, "apps-tcg")
+                self.assertEqual(requested_rootfs, str(image))
+                yield (), image, root
+
+            output = StringIO()
+            with patch.object(product_suites, "paired_guest", paired), \
+                    patch.object(app_acceptance, "run_app_acceptance", return_value=root) as run, \
+                    redirect_stdout(output):
+                self.assertEqual(thekernel.test_cmd(args), 0)
+            self.assertEqual(run.call_args.args[0].accel, "tcg")
+            self.assertIn("TCG diagnostic only", output.getvalue())
+            self.assertIn("not KVM acceptance", output.getvalue())
+
+    def test_tcg_still_checks_both_guests_and_exact_records(self):
+        with test_tmpdir() as temp:
+            root = Path(temp)
+            image = root / "rootfs"
+            image.write_bytes(b"fixture")
+            targets = tuple(BenchmarkTarget(name, image, image) for name in ("baseline", "linux"))
+            config = AppConfig(targets, image, root, programs=("git",), accel="tcg")
+            calls = []
+
+            def run(guest):
+                calls.append((guest.workdir.name, guest.accel, guest.rootfs_mode))
+                live_root = Path(guest.rootfs)
+                self.assertNotEqual(live_root, image)
+                self.assertEqual(live_root.read_bytes(), b"fixture")
+                live_root.write_bytes(b"private guest mutation")
+                # The Linux guest is not allowed to omit its application evidence.
+                content = GIT if guest.workdir.name == "baseline" else "Linux version 7.2.3 (test)\n"
+                guest.log_path.write_text(content)
+                return SimpleNamespace(guest_clean_shutdown=True, error_message=None,
+                                       runner_termination_reason=None, log_path=guest.log_path)
+
+            with patch.object(app_acceptance, "validate_app_scripts"), \
+                    patch.object(app_acceptance, "validate_thekernel_esp_kernel"), \
+                    patch.object(app_acceptance, "validate_linux_esp_kernel"), \
+                    patch.object(app_acceptance, "run", side_effect=run), \
+                    self.assertRaisesRegex(RunnerError, "TCG diagnostic failed:\nlinux:"):
+                app_acceptance.run_app_acceptance(config)
+            self.assertEqual(calls, [("baseline", "tcg", "rw"), ("linux", "tcg", "rw")])
+            self.assertEqual(image.read_bytes(), b"fixture")
+            self.assertEqual(len(list(root.glob("apps-tcg-*"))), 1)
+
+    def test_interrupted_guest_does_not_launch_the_next_kernel(self):
+        with test_tmpdir() as temp:
+            root = Path(temp)
+            image = root / "rootfs"
+            image.write_bytes(b"fixture")
+            targets = tuple(BenchmarkTarget(name, image, image) for name in ("baseline", "linux"))
+            config = AppConfig(targets, image, root, programs=("git",))
+            interrupted = SimpleNamespace(guest_clean_shutdown=False, error_message="interrupted",
+                                          runner_termination_reason="interrupted", log_path=root / "console")
+            with patch.object(app_acceptance, "validate_app_scripts"), \
+                    patch.object(app_acceptance, "validate_thekernel_esp_kernel"), \
+                    patch.object(app_acceptance, "validate_linux_esp_kernel"), \
+                    patch.object(app_acceptance, "run", return_value=interrupted) as run, \
+                    self.assertRaises(KeyboardInterrupt):
+                app_acceptance.run_app_acceptance(config)
+            self.assertEqual(run.call_count, 1)
+            self.assertFalse(list(root.glob("apps-*/boot-*")))
 
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "requires e2fsprogs")
     def test_preflight_rejects_missing_or_stale_scripts_inside_ext4(self):

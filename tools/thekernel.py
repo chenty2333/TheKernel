@@ -194,6 +194,8 @@ def add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def test_cmd(args: argparse.Namespace) -> int:
+    if args.suite != "apps" and getattr(args, "accel", None) is None:
+        args.accel = "tcg"
     if getattr(args, "kernel_cmdline", None) is not None and args.suite != "fbcon":
         raise ProductError("test --kernel-cmdline is currently supported only for --suite fbcon")
     if getattr(args, "app", None) and args.suite != "apps":
@@ -304,7 +306,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--suite",
         choices=("host", "guest", "abi", "apps", "graphics", "cpu", "fbcon", "all"),
         required=True,
-        help="suite to run; fbcon requires --accel tcg (use graphics for KVM)",
+        help="suite to run; apps requires explicit --accel (TCG is diagnostic only)",
     )
     test.add_argument("--run-cpus", type=int)
     test.add_argument("--kernel-cmdline", help="fbcon only: append literal boot arguments")
@@ -321,7 +323,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="graphics smoke: serve workdir/gdb.sock and pause on guest shutdown/reboot/panic")
     test.add_argument("--linux-kernel", help="already built Linux 7.2.3 oracle bzImage for ABI/apps differential")
     test.add_argument("--app", action="append", help="select one application in the apps suite (repeatable)")
-    test.set_defaults(func=test_cmd)
+    # The usual TCG default must not implicitly select the apps diagnostic.
+    test.set_defaults(func=test_cmd, accel=None)
     bench = sub.add_parser("bench", help="run kernel comparison or graphics benchmark experiments")
     add_benchmark_arguments(bench)
     bench.add_argument("--no-build", action="store_true")

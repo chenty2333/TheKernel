@@ -358,8 +358,12 @@ ROOTFS_PAYLOAD_FILES = {
         "tools/nested/hello/linker.ld",
         "tools/nested/hello/multiboot.h",
     ),
-    "glibc": ("tools/build/build-glibc-payload.sh",),
-    "gcc": ("tools/build/build-glibc-payload.sh", "tools/build/build-gcc-payload.sh"),
+    "glibc": ("tools/build/build-glibc-payload.sh", "tools/build/lib/fedora44-rpm.sh"),
+    "gcc": (
+        "tools/build/build-glibc-payload.sh",
+        "tools/build/build-gcc-payload.sh",
+        "tools/build/lib/fedora44-rpm.sh",
+    ),
     "inspect": (
         "tools/build/build-inspect-payload.sh",
         "config/inspect-apks.lock",

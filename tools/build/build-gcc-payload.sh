@@ -33,6 +33,7 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
+source "$SCRIPT_DIR/lib/fedora44-rpm.sh"
 
 # --- pins ------------------------------------------------------------------
 #
@@ -46,8 +47,8 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 # compiler, and fails only when it is asked to compile something.
 GCC_RELEASE=16.2.1-2.fc44
 BINUTILS_RELEASE=2.46.1-1.fc44
-GLIBC_RELEASE=2.43-8.fc44
-KERNEL_HEADERS_RELEASE=7.2.4-200.fc44
+GLIBC_RELEASE=$FEDORA44_GLIBC_RELEASE
+KERNEL_HEADERS_RELEASE=7.3.3-200.fc44
 
 # Pinned RPMs: release and sha256 for the x86_64 package of each.
 #
@@ -59,12 +60,12 @@ RPM_PINS=(
     "cpp:${GCC_RELEASE}:a3ca10854d95dc2aefc76e36d116c0a33a305d53b2ba06d92e43aeedb179668b"
     "binutils:${BINUTILS_RELEASE}:1f522dfb8e2bf92961da0bd880a5e743207f88d259a27e67daf4c672aa07dfe3"
     "glibc-devel:${GLIBC_RELEASE}:85d017aeeb2c16254a12b86d209094b8b8df84fcca25e35e9f94dbf93e55f3d9"
-    "kernel-headers:${KERNEL_HEADERS_RELEASE}:60801d00dce8a4b6bd54d3c50b806c209af1c8389a6e3e7c15939e3b0c30987d"
+    "kernel-headers:${KERNEL_HEADERS_RELEASE}:f529e862f20bf5f3e852f59f0ef028941398575a42ee7d2822244a75c24851f0"
     "libgcc:${GCC_RELEASE}:e9ccd7564d639c85ae455693f11d7a6cd990d1efdae6889656dacbeb9e0f846d"
     # The loader and libc.so.6 live in `glibc`, not in `glibc-devel`: -devel has
     # the startup objects, the linker scripts and the headers, and none of the
     # shared objects themselves.
-    "glibc:${GLIBC_RELEASE}:84f0af455b8f541ead8ae4b74c220563babd9980dbd308226b90a22d6144ea14"
+    "glibc:${GLIBC_RELEASE}:${FEDORA44_GLIBC_SHA256}"
     "libatomic:${GCC_RELEASE}:5df3c610688ff2548a4bbfd8e9b47c525b339a45b0d01349163079a3ec82f740"
     # The following are not in gcc's own dependency set but are in the runtime
     # closure of the tools above, so they need pins of their own.
@@ -120,48 +121,12 @@ mkdir -p "$STATE_ROOT"
 log() { printf 'build-gcc-payload: %s\n' "$*" >&2; }
 die() { printf 'build-gcc-payload: %s\n' "$*" >&2; exit 1; }
 
-for command in dnf rpm2cpio cpio gcc sha256sum readelf; do
+for command in curl gpg rpmkeys rpm2cpio cpio gcc sha256sum readelf; do
     command -v "$command" >/dev/null 2>&1 || die "required command not found: $command"
 done
-
-# --- fetching --------------------------------------------------------------
-
-fetch_rpm() {
-    local package=$1 file=$2 expected=$3
-    # Declared on separate lines: `local a=X b=$a` does not see `a` yet, and
-    # under `set -u` that is a hard failure rather than an empty string.
-    local dir="$SOURCE_CACHE/rpm"
-    local path="$dir/$file"
-    local actual attempt
-    for attempt in 1 2; do
-        if [ ! -f "$path" ]; then
-            mkdir -p "$dir"
-            log "downloading $package"
-            # dnf's progress output is *not* silenced: a download that stalls is a
-            # thing worth seeing.  It does have to be kept off stdout, though,
-            # because stdout of this function is the result.
-            ( cd "$dir" && dnf download --destdir . "$package" ) >&2 || true
-            # dnf resolves the bare package name to the NVR the mirrors carry
-            # today, so once the pin has rolled off this is not a network error:
-            # the download succeeds and the pinned file is simply absent.
-            [ -f "$path" ] || die "cannot download $package into $dir
-  the pinned $file may have rolled off the mirrors; fetch it from koji or a
-  Fedora archive mirror and place it there"
-        fi
-        actual=$(sha256sum "$path" | cut -d' ' -f1)
-        [ "$actual" = "$expected" ] && break
-        # An interrupted download leaves a truncated file that passes the
-        # existence check above on every later run, so a mismatch is deleted
-        # and fetched once more before it is reported as fatal.
-        log "checksum mismatch for $file; discarding it and re-downloading"
-        rm -f "$path"
-    done
-    [ "$actual" = "$expected" ] ||
-        die "checksum mismatch for $file, which is corrupt:
-  expected $expected
-  actual   $actual"
-    printf '%s\n' "$path"
-}
+TRUST=$(mktemp -d "$STATE_ROOT/fedora44-trust.XXXXXX")
+trap 'rm -rf -- "$TRUST"' EXIT
+fedora44_init_trust "$TRUST" || die "could not establish trust in the Fedora 44 release key"
 
 # --- unpacking --------------------------------------------------------------
 #
@@ -181,22 +146,8 @@ for pin in "${RPM_PINS[@]}"; do
     rest=${pin#*:}
     release=${rest%%:*}
     expected=${rest#*:}
-    file="$package-$release.x86_64.rpm"
-
-    # Assigning the result of a function that can `die` is not enough to stop
-    # the build: a failure inside `$( )` exits only the subshell, and `set -e`
-    # does not inspect an assignment's status.  So the call is its own statement
-    # whose status is checked, and the assignment follows.  Measured while
-    # building from a fresh state directory: without this the build reported a
-    # download failure and then failed much later with "cpio: premature end of
-    # archive", which reads as a corrupt RPM rather than as a failed download.
-    rpm_path=$RPM_TREE/.path-$package
-    # Assigned, then checked.  `rpm=$(fetch_rpm ...)` would discard the failure:
-    # a `die` inside the substitution exits only the subshell, and `set -e` does
-    # not inspect an assignment's status.
-    fetch_rpm "$package" "$file" "$expected" > "$rpm_path" ||
-        die "cannot fetch $package-$release"
-    rpm=$(cat "$rpm_path")
+    rpm=$(fetch_fedora44_rpm "$package" "$release" "$expected") ||
+        die "cannot verify or fetch $package-$release"
     tree="$RPM_TREE/$package-$release"
     # The marker, not the directory, decides whether the tree is usable.  An
     # interrupted unpack leaves a directory that looks present and is missing

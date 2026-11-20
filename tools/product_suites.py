@@ -302,7 +302,8 @@ def paired_guest(args: argparse.Namespace, lane: str, requested_rootfs: str | No
         if not requested_rootfs:
             product_build.build_rootfs(artifacts)
         product_build.build_kernel(artifacts, rootfs=rootfs, rootfs_transport="drive")
-    label = {"abi": "ABI differential", "apps": "application comparison", "benchmark": "comparison"}[lane]
+    label = {"abi": "ABI differential", "apps": "application comparison",
+             "apps-tcg": "application TCG diagnostic", "benchmark": "comparison"}[lane]
     linux_kernel = Path(args.linux_kernel).expanduser().resolve() if args.linux_kernel else None
     if linux_kernel is None:
         if args.no_build:
@@ -339,8 +340,10 @@ def paired_guest(args: argparse.Namespace, lane: str, requested_rootfs: str | No
 
 
 def apps_test_cmd(args: argparse.Namespace) -> int:
-    if args.accel != "kvm" or args.platform != "q35-uefi":
-        raise ProductError("application comparison requires the q35-uefi platform and --accel kvm")
+    if args.accel not in ("kvm", "tcg"):
+        raise ProductError("application comparison requires explicit --accel kvm or --accel tcg (diagnostic only)")
+    if args.platform != "q35-uefi":
+        raise ProductError("application comparison requires the q35-uefi platform")
     if not args.rootfs or not Path(args.rootfs).expanduser().is_file():
         raise ProductError("application comparison requires a prepared shared ext4 shell rootfs (--rootfs)")
     if args.allow_skip:
@@ -351,14 +354,17 @@ def apps_test_cmd(args: argparse.Namespace) -> int:
     programs = tuple(args.app or APP_PROGRAMS)
     if len(set(programs)) != len(programs) or set(programs) - set(APP_PROGRAMS):
         raise ProductError(f"select distinct apps from {', '.join(APP_PROGRAMS)}")
-    with paired_guest(args, "apps", args.rootfs) as (targets, rootfs, output):
+    tcg = args.accel == "tcg"
+    with paired_guest(args, "apps-tcg" if tcg else "apps", args.rootfs) as (targets, rootfs, output):
         directory = run_app_acceptance(AppConfig(
             targets=targets, rootfs=rootfs, workdir=output, programs=programs,
             cpus=product_boot.resolve_run_cpus(args.smp, args.run_cpus),
-            memory=args.memory, timeout=args.timeout,
+            memory=args.memory, timeout=args.timeout, accel=args.accel,
         ))
     kind = "" if set(programs) == set(APP_PROGRAMS) else "PARTIAL "
-    print(f"application comparison: {kind}{len(programs)}/{len(APP_PROGRAMS)} passed on both guests; "
+    scope = " (TCG diagnostic only; not KVM acceptance)" if tcg else ""
+    verdict = "matched on both emulated guests" if tcg else "passed on both guests"
+    print(f"application comparison{scope}: {kind}{len(programs)}/{len(APP_PROGRAMS)} {verdict}; "
           f"programs={','.join(programs)}; logs={directory}")
     return 0
 

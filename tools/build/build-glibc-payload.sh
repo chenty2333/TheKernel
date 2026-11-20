@@ -28,6 +28,7 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
+source "$SCRIPT_DIR/lib/fedora44-rpm.sh"
 
 # --- pins ------------------------------------------------------------------
 #
@@ -35,9 +36,7 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 # loader and the shared library must come from the same build: glibc's internal
 # ABI is versioned per release, and mixing a loader from one release with a libc
 # from another fails in ways that look like a kernel fault.
-GLIBC_RPM_RELEASE=2.43-8.fc44
-GLIBC_RPM_FILE="glibc-${GLIBC_RPM_RELEASE}.x86_64.rpm"
-GLIBC_RPM_SHA256=84f0af455b8f541ead8ae4b74c220563babd9980dbd308226b90a22d6144ea14
+GLIBC_RPM_RELEASE=$FEDORA44_GLIBC_RELEASE
 
 # Where the RPM keeps the two files.  Fedora's glibc is a /usr-merged package:
 # the real files live under /usr/lib64 and /lib64 holds compatibility symlinks
@@ -89,52 +88,12 @@ mkdir -p "$STATE_ROOT"
 log() { printf 'build-glibc-payload: %s\n' "$*" >&2; }
 die() { printf 'build-glibc-payload: %s\n' "$*" >&2; exit 1; }
 
-for command in dnf rpm2cpio cpio tar gcc sha256sum readelf od; do
+for command in curl gpg rpmkeys rpm2cpio cpio gcc sha256sum readelf od; do
     command -v "$command" >/dev/null 2>&1 || die "required command not found: $command"
 done
-
-# --- fetching --------------------------------------------------------------
-#
-# The same cache and the same policy as the other payloads: a file that is not
-# already cached is downloaded once, and every use is checked against the pin.
-# Fedora RPMs come through dnf, which knows the mirror layout; the file name
-# and hash are still what decides whether the cached copy is usable.
-fetch_rpm() {
-    local package=$1 file=$2 expected=$3
-    # Declared on separate lines: `local a=X b=$a` does not see `a` yet, and
-    # under `set -u` that is a hard failure rather than an empty string.
-    local dir="$SOURCE_CACHE/rpm"
-    local path="$dir/$file"
-    local actual attempt
-    for attempt in 1 2; do
-        if [ ! -f "$path" ]; then
-            mkdir -p "$dir"
-            log "downloading $package"
-            # dnf's progress output is *not* silenced: a download that stalls is a
-            # thing worth seeing.  It does have to be kept off stdout, though,
-            # because stdout of this function is the result.
-            ( cd "$dir" && dnf download --destdir . "$package" ) >&2 || true
-            # dnf resolves the bare package name to the NVR the mirrors carry
-            # today, so once the pin has rolled off this is not a network error:
-            # the download succeeds and the pinned file is simply absent.
-            [ -f "$path" ] || die "cannot download $package into $dir
-  the pinned $file may have rolled off the mirrors; fetch it from koji or a
-  Fedora archive mirror and place it there"
-        fi
-        actual=$(sha256sum "$path" | cut -d' ' -f1)
-        [ "$actual" = "$expected" ] && break
-        # An interrupted download leaves a truncated file that passes the
-        # existence check above on every later run, so a mismatch is deleted
-        # and fetched once more before it is reported as fatal.
-        log "checksum mismatch for $file; discarding it and re-downloading"
-        rm -f "$path"
-    done
-    [ "$actual" = "$expected" ] ||
-        die "checksum mismatch for $file, which is corrupt:
-  expected $expected
-  actual   $actual"
-    printf '%s\n' "$path"
-}
+TRUST=$(mktemp -d "$STATE_ROOT/fedora44-trust.XXXXXX")
+trap 'rm -rf -- "$TRUST"' EXIT
+fedora44_init_trust "$TRUST" || die "could not establish trust in the Fedora 44 release key"
 
 # --- build tree ------------------------------------------------------------
 #
@@ -148,27 +107,16 @@ mkdir -p "$BUILD_ROOT"
 # --- 1. the pinned RPM ------------------------------------------------------
 
 log "unpacking glibc $GLIBC_RPM_RELEASE"
-# A failure inside `$( )` exits only the subshell, and `set -e` does not look
-# at an assignment's status, so the call is its own checked statement.
-glibc_rpm_path="$BUILD_ROOT/.path-glibc"
-# Assigned, then checked: see the note in build-gcc-payload.sh.
-fetch_rpm glibc "$GLIBC_RPM_FILE" "$GLIBC_RPM_SHA256" > "$glibc_rpm_path" ||
-    die "cannot fetch glibc"
-glibc_rpm=$(cat "$glibc_rpm_path")
-if [ ! -e "$RPM_TREE$RPM_LOADER_PATH" ] || [ ! -e "$RPM_TREE$RPM_LIBC_PATH" ]; then
-    rm -rf "$RPM_TREE"
-    mkdir -p "$RPM_TREE"
-    # Not a pipe: cpio stops reading at the archive trailer and exits, and
-    # rpm2cpio can still have the final padding write in flight when it does --
-    # an intermittent SIGPIPE (exit 141) with nothing actually wrong, which
-    # pipefail then reports as a failed unpack.  The detour through a file
-    # gives each step its own exit status as a bonus.
-    rpm2cpio "$glibc_rpm" > "$RPM_TREE/.payload.cpio" ||
-        die "rpm2cpio failed for glibc"
-    ( cd "$RPM_TREE" && cpio -idm --quiet < .payload.cpio ) ||
-        die "cpio could not unpack glibc"
-    rm -f "$RPM_TREE/.payload.cpio"
-fi
+glibc_rpm=$(fetch_fedora44_rpm glibc "$GLIBC_RPM_RELEASE" "$FEDORA44_GLIBC_SHA256") ||
+    die "cannot verify or fetch glibc"
+# Extract the authenticated RPM, never trust a pre-existing unpacked tree in
+# place of the signed bytes. Spool cpio so its trailer cannot SIGPIPE rpm2cpio.
+rm -rf -- "$RPM_TREE"
+mkdir -p "$RPM_TREE"
+rpm2cpio "$glibc_rpm" > "$RPM_TREE/.payload.cpio" || die "rpm2cpio failed for glibc"
+( cd "$RPM_TREE" && cpio --quiet -idmu --no-absolute-filenames < .payload.cpio ) ||
+    die "cpio could not unpack glibc"
+rm -f -- "$RPM_TREE/.payload.cpio"
 
 [ -f "$RPM_TREE$RPM_LOADER_PATH" ] || die "the RPM contains no $RPM_LOADER_PATH"
 [ -f "$RPM_TREE$RPM_LIBC_PATH" ] || die "the RPM contains no $RPM_LIBC_PATH"

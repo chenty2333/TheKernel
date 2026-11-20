@@ -47,6 +47,7 @@ class AppConfig:
     memory: str = "4G"
     timeout: float = 1800.0
     programs: tuple[str, ...] = APP_PROGRAMS
+    accel: str = "kvm"
 
 
 def _validate_programs(programs: tuple[str, ...]) -> None:
@@ -132,6 +133,8 @@ def _copy_image(source: Path, destination: Path) -> None:
 
 def run_app_acceptance(config: AppConfig) -> Path:
     _validate_programs(config.programs)
+    if config.accel not in ("kvm", "tcg"):
+        raise RunnerError("application comparison requires KVM or explicit diagnostic TCG")
     if sorted(target.name for target in config.targets) != ["baseline", "linux"]:
         raise RunnerError("application acceptance requires exactly baseline and linux targets")
     if config.cpus not in (1, 4) or not math.isfinite(config.timeout) or config.timeout <= 0:
@@ -142,7 +145,8 @@ def run_app_acceptance(config: AppConfig) -> Path:
             raise RunnerError(f"application acceptance input is missing or empty: {path}")
 
     config.workdir.mkdir(parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix="apps-", dir=config.workdir))
+    prefix = "apps-tcg-" if config.accel == "tcg" else "apps-"
+    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=config.workdir))
     observations = {}
     failures = []
     with tempfile.TemporaryDirectory(prefix="boot-", dir=directory) as boot_dir:
@@ -177,8 +181,13 @@ def run_app_acceptance(config: AppConfig) -> Path:
                         limits=RunLimits(total_timeout_secs=config.timeout),
                         interaction=Interaction(interactive=True, input_after_marker=SHELL_MARKER,
                                                 input_line_after_marker=SHELL_MARKER),
-                        memory=config.memory, cpus=config.cpus, accel="kvm", graphics_profile="headless",
+                        memory=config.memory, cpus=config.cpus, accel=config.accel, graphics_profile="headless",
                     ))
+                    if result.runner_termination_reason == "interrupted":
+                        # The shared process runner already reaped this VM.
+                        # Do not treat user cancellation like a guest failure
+                        # and start the remaining VM before returning.
+                        raise KeyboardInterrupt
                     if (not result.guest_clean_shutdown or result.error_message is not None
                             or result.runner_termination_reason is not None):
                         detail = result.error_message or result.runner_termination_reason or f"exit={result.returncode}"
@@ -189,7 +198,8 @@ def run_app_acceptance(config: AppConfig) -> Path:
                     # pass or vice versa; gather both concrete outcomes.
                     failures.append(f"{target.name}: {error}")
     if failures:
-        raise RunnerError("application acceptance failed:\n" + "\n".join(failures))
+        label = "application TCG diagnostic" if config.accel == "tcg" else "application acceptance"
+        raise RunnerError(f"{label} failed:\n" + "\n".join(failures))
     if observations["baseline"] != observations["linux"]:
         for baseline, linux in zip(observations["baseline"], observations["linux"], strict=True):
             if baseline != linux:

@@ -19,7 +19,33 @@ exit, or unclean shutdown does not pass. A subset does not give a verdict for
 the other workloads. `--no-build` requires both matching existing ESPs and the
 explicit Linux kernel path; otherwise the product builds the ESPs for you.
 
+When KVM is unavailable, explicitly choose `--accel tcg` for a correctness
+diagnostic. The two emulated guests use the same image, workload scripts,
+assertions and shutdown rules, but the result is not KVM acceptance or
+performance evidence. This choice has its own Linux ESP and run directory.
+
 ## Prepare the shared shell rootfs
+
+For the nine packaged applications other than Podman:
+
+```sh
+state=${THEKERNEL_STATE_DIR:-"$HOME/.cache/thekernel-targets"}
+export THEKERNEL_STATE_DIR="$state"
+tools/build/build-apps-rootfs.sh --output "$state/applications.ext4"
+./tools/thekernel.py test --suite apps --accel kvm --smp 4 --memory 4G \
+    --rootfs "$state/applications.ext4" --linux-kernel "$linux_bzimage" --timeout 900 \
+    --app tcc --app glibc --app gcc-make --app python --app sqlite \
+    --app postgresql --app nginx --app apk --app git
+```
+
+The builder authenticates Alpine v3.24 APKs against the pinned base release's
+keys and Fedora toolchain RPMs against the Fedora 44 release key and their
+byte pins. It builds SQLite's official `speedtest1` from checksum-verified
+3.53.4 source. The result does not include the Podman fixture; omitting
+`--app` is still a request for all ten workloads.
+
+For a manually assembled image, including when assembling the containers
+payload:
 
 Use the usual `tools/build/build-rootfs.sh` to retain the product's static
 BusyBox, shell entry point, accounts, and test helpers. It stages the checked-in
@@ -48,7 +74,7 @@ use the host's live package database or copy its login configuration.
 | `python` | `/usr/bin/python3` with its standard library and extension modules | File fsync/rename/read/unlink, child stdout and exit status, simultaneous workers, and TCP loopback round-trip |
 | `sqlite` | Official SQLite `speedtest1` and matching `sqlite3` in `/usr/bin`; build speedtest1 with verification hashes enabled | On-disk main workload, equal nonempty result hashes on both VMs, and integrity check, not speed |
 | `postgresql` | PostgreSQL 18 `initdb`, `postgres`, `pg_ctl`, `pgbench`, `psql` under `/opt/thekernel-app-assets/postgresql/bin`; preserve the distribution's share/library files and layout | Fresh non-root cluster using peer authentication on a private Unix socket, scale-1 pgbench initialization, 20 committed transactions/no failures and verified table counts |
-| `nginx` | `/usr/sbin/nginx` with its HTTP module | Real worker using a private server config, localhost TCP HTTP 200 with exact body, graceful shutdown |
+| `nginx` | `/usr/sbin/nginx` and `/usr/bin/curl` | Real worker using a private server config, localhost TCP HTTP 200 with exact body fetched by curl, graceful shutdown |
 | `apk` | `/opt/thekernel-app-assets/apk/{apk.static,keys/,alpine-baselayout-data-3.7.2-r1.apk}` | Alpine v3.24 x86_64 package and matching official public signing keys; verifies then installs in a new offline package DB and reads installed content |
 | `git` | `/usr/bin/git` with its local upload-pack/pack support | Local init, add, commit, and clone through the transfer path, verifying the checkout and its history |
 | `podman` | Existing containers payload (including `/opt/thekernel-containers-podman.sh`, Alpine OCI tar and restored `newuidmap`/`newgidmap` file caps) | Actual UID 1000 caller, delegated cgroup v2, rootless overlay OCI runtime, exact offline `hello` and clean container removal |
