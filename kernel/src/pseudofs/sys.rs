@@ -63,7 +63,7 @@ fn kernel_dir(fs: Arc<SimpleFs>) -> crate::pseudofs::DirMaker {
         SimpleFile::new_regular(fs.clone(), || -> VfsResult<String> {
             Ok(format!(
                 "{}\n",
-                u8::from(crate::syscall::normal_image_loaded())
+                u8::from(crate::power::kexec::normal_image_loaded())
             ))
         }),
     );
@@ -72,7 +72,7 @@ fn kernel_dir(fs: Arc<SimpleFs>) -> crate::pseudofs::DirMaker {
         SimpleFile::new_regular(fs.clone(), || -> VfsResult<String> {
             Ok(format!(
                 "{}\n",
-                u8::from(crate::syscall::crash_image_loaded())
+                u8::from(crate::power::kexec::crash_image_loaded())
             ))
         }),
     );

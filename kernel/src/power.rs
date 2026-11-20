@@ -6,6 +6,8 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) mod kexec;
+
 static CAD_REBOOT: AtomicBool = AtomicBool::new(true);
 
 /// Called by the physical keyboard worker, never under an input/VT lock.

@@ -55,6 +55,7 @@ use crate::{
         perf_event_max_sample_rate, perf_event_mlock_kb, perf_event_paranoid,
         set_perf_event_max_sample_rate, set_perf_event_mlock_kb, set_perf_event_paranoid,
     },
+    power::kexec::{disable_kexec_load, kexec_load_disabled},
     pseudofs::{
         ChildNames, DirMaker, DirMapping, NodeOpsMux, RwFile, SimpleDir, SimpleDirOps, SimpleFile,
         SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode,
@@ -67,7 +68,7 @@ use crate::{
         try_boxed_names,
     },
     syscall::{
-        aio_max_nr, aio_nr, disable_kexec_load, kexec_load_disabled, mq_msg_max, mq_msgsize_max,
+        aio_max_nr, aio_nr, mq_msg_max, mq_msgsize_max,
         mq_queues_max, msg_next_id, msgmni_limit, parse_sem_limits, sem_limits_string, sem_next_id,
         set_aio_max_nr, set_mq_msg_max, set_mq_msgsize_max, set_mq_queues_max, set_msg_next_id,
         set_msgmni_limit, set_sem_limits, set_sem_next_id, set_shm_next_id, set_shmall_limit,

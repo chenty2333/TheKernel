@@ -8264,7 +8264,7 @@ status = "partial"
 contract = "linux-kexec_load"
 handler = "kernel/src/syscall/task/kexec.rs:sys_kexec_load"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/task/kexec.rs:bzimage_requires_64_bit_boot_contract_and_cmdline_capacity", "kernel/src/syscall/task/kexec.rs:empty_destination_segment_is_admitted_like_linux", "kernel/src/syscall/task/kexec.rs:raw_segment_keeps_linux_sanity_check_order_and_errnos", "tests/guest/portable/sysadmin-abi-differential.c:main"]
+tests = ["kernel/src/power/kexec.rs:bzimage_requires_64_bit_boot_contract_and_cmdline_capacity", "kernel/src/power/kexec.rs:empty_destination_segment_is_admitted_like_linux", "kernel/src/power/kexec.rs:raw_segment_keeps_linux_sanity_check_order_and_errnos", "tests/guest/portable/sysadmin-abi-differential.c:main"]
 validation_gaps = ["the sysadmin-abi.kexec-load differential case pins the reserved flag bit, the unknown architecture, the segment cap, both destination address errors ahead of the buffer-size error, the overlap rule and the zero-length destination on both guests; two further probes stay diagnostics because the guests disagree there by design"]
 limitations = ["an out-of-RAM destination is -EINVAL here where Linux performs no RAM validation at load time at all (kernel/kexec_core.c:126-128, bounded only by KEXEC_DESTINATION_MEMORY_LIMIT at :130-141), and flag bits 32..63 are -EINVAL here where Linux accepts them because KEXEC_ARCH_MASK is `unsigned int` 0xffff0000 so ~KEXEC_ARCH_MASK is 0x0000ffff and `flags & ~KEXEC_ARCH_MASK` cannot see those bits (kernel/kexec.c:226-231, include/uapi/linux/kexec.h:17); TheKernel tests the whole 64-bit flag word, which is what that check's comment intends", "the crash-image entry and destinations are not checked against crashk_res because no crash-kernel region is ever reserved (kernel/kexec.c:29-36 for the entry, kernel/kexec_core.c:199-211 for the destinations), so a crash image may name an entry outside any mapped alias and destinations outside the reserved window", "the LSM and lockdown admission runs after the flag and arch validation here, where Linux runs kexec_load_permitted(), security_kernel_load_data() and security_locked_down() first (kernel/kexec.c:210-224 before :230-244), so a denying policy is answered -EINVAL instead of the policy's errno"]
 
@@ -8287,7 +8287,7 @@ status = "implemented"
 contract = "linux-kexec_file_load"
 handler = "kernel/src/syscall/task/kexec.rs:sys_kexec_file_load"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/task/kexec.rs:bzimage_requires_64_bit_boot_contract_and_cmdline_capacity", "tests/guest/portable/kexec-file-admission-differential.c:main"]
+tests = ["kernel/src/power/kexec.rs:bzimage_requires_64_bit_boot_contract_and_cmdline_capacity", "tests/guest/portable/kexec-file-admission-differential.c:main"]
 validation_gaps = ["Enabled CONFIG_KEXEC_FILE profile covers safe flag/fd/empty-image/capability failures; no valid image is loaded and no unload, crash-image mutation or reboot is attempted; the registered finite cases passed two complete matched Linux 7.2.3/TheKernel suite runs on one candidate"]
 limitations = ["explicit-none"]
 

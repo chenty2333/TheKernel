@@ -2743,7 +2743,7 @@ pub fn sys_reboot<M: UserMemory + ?Sized>(
         }
         LINUX_REBOOT_CMD_KEXEC => {
             sys_sync()?;
-            crate::syscall::task::execute_loaded()
+            crate::power::kexec::execute_loaded()
         }
         LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => {
             crate::power::set_cad_reboot(cmd as u32 == LINUX_REBOOT_CMD_CAD_ON);

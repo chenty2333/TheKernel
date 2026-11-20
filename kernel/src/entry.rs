@@ -36,7 +36,7 @@ pub fn init(args: &[String], envs: &[String]) {
     const INIT_PID: Pid = 1;
 
     axruntime::boot_progress::trace_enter("entry:init_crash_kexec_hook");
-    crate::syscall::init_crash_kexec_hook();
+    crate::power::kexec::init_crash_kexec_hook();
     axruntime::boot_progress::trace_exit("entry:init_crash_kexec_hook");
 
     axruntime::boot_progress::trace_enter("entry:init_tlb_shootdown");
