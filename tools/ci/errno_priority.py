@@ -56,10 +56,13 @@ CALLS = {
 }
 
 
-def validate(ident, model, tree=None):
+def validate(ident, model, tree=None, *, source_lengths=None):
     """Validate a model independently of whether executable fixtures exist."""
     def fail(reason):
         raise ValueError(f"{ident}: {reason}")
+
+    if source_lengths is None:
+        source_lengths = {}
 
     def location(value):
         m = LOCATION.fullmatch(value) if isinstance(value, str) else None
@@ -69,7 +72,10 @@ def validate(ident, model, tree=None):
         if end < start:
             fail(f"reversed source location {value}")
         if tree is not None:
-            if end > len((tree / m[1]).read_bytes().splitlines()):
+            path = tree / m[1]
+            if path not in source_lengths:
+                source_lengths[path] = len(path.read_bytes().splitlines())
+            if end > source_lengths[path]:
                 fail(f"source location outside Linux file {value}")
 
     if not isinstance(model, dict) or set(model) - {"result_encoding"} != {"scope", "source", "checks"}:

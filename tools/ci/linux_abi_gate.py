@@ -611,14 +611,15 @@ def contract_cells(contracts_path: Path, entries: dict[int, str], dispatch: Path
         raise GateError("contracts must reference the pinned Linux manifest")
     ratchet = load_ratchet(data)
     definitions: dict[str, dict] = {}
+    source_lengths = {}  # scoped to these exact release sources and this inventory run
+    from tools.ci.errno_priority import validate as validate_errno_model
     for item in data["contract"]:
         if not isinstance(item, dict) or set(item) != CONTRACT_FIELDS | {"errno_model"} or not isinstance(item.get("id"), str) or item["id"] in definitions:
             raise GateError("contract definition is invalid or duplicate")
         for field in CONTRACT_FIELDS - {"id"}:
             graph_field(item[field], item["id"], field)
-        from tools.ci.errno_priority import validate
         try:
-            validate(item["id"], item["errno_model"], linux_tree)
+            validate_errno_model(item["id"], item["errno_model"], linux_tree, source_lengths=source_lengths)
         except (ValueError, OSError) as error:
             raise GateError(f"invalid structured errno: {error}") from error
         definitions[item["id"]] = item
