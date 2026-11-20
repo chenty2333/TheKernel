@@ -17,6 +17,8 @@ them together.  This gate runs at the static tier instead:
   ``config/linux-contracts.toml`` must be a program the runner registers, so a
   runtime claim in the ledger cannot point at something `--suite abi` would
   never boot;
+- observed application-interface bindings must still name their report anchor,
+  production handler and registered product-system probe;
 - and in the other direction, every program the runner registers must either be
   bound by a `[[cell]]` or named by the shrink-only
   ``ratchet.unbound_programs`` baseline, so differential evidence the ledger does
@@ -47,6 +49,11 @@ from tools.qemu_runner.abi_differential import (  # noqa: E402
 
 PORTABLE = ROOT / "tests/guest/portable"
 LEDGER = ROOT / "config/linux-contracts.toml"
+APP_INTERFACES = ROOT / "config/linux-app-interfaces.toml"
+MAX_APP_INTERFACES = 64
+APP_BINDING_FIELDS = {
+    "consumer", "kind", "name", "observation", "provider", "probe", "system_case", "wire",
+}
 # A cell binds a differential program by naming a symbol in its guest source;
 # only the program part matters here, because the symbol itself is resolved by
 # tools/ci/linux_abi_gate.py against the file on disk.
@@ -73,6 +80,17 @@ def mask_c_noncode(source: str) -> str:
         r"/\*[\s\S]*?\*/|//[^\n]*|\"(?:\\.|[^\"\\])*\"|\'(?:\\.|[^\'\\])*\'"
     )
     return pattern.sub(replacer, source)
+
+
+def mask_c_comments(source: str) -> str:
+    """Keep literal tokens, but blank comments without joining adjacent tokens."""
+    pattern = re.compile(
+        r"/\*[\s\S]*?\*/|//[^\n]*|\"(?:\\.|[^\"\\])*\"|\'(?:\\.|[^\'\\])*\'"
+    )
+    return pattern.sub(
+        lambda match: "".join("\n" if char == "\n" else " " for char in match[0])
+        if match[0].startswith("/") else match[0], source,
+    )
 
 
 def _matching_brace(text: str, open_brace: int, masked: str | None = None) -> int:
@@ -282,6 +300,104 @@ def ledger_errors() -> list[str]:
     return errors
 
 
+def app_interface_errors() -> list[str]:
+    """Check selected observed app bindings without claiming runtime results."""
+    from tools.ci.linux_abi_gate import GateError, handler_route, repository_path
+
+    try:
+        with APP_INTERFACES.open("rb") as register:
+            raw = register.read(65_537)
+        if len(raw) > 65_536:
+            return ["app interfaces: register exceeds 64 KiB"]
+        manifest = tomllib.loads(raw.decode("utf-8"))
+        if set(manifest) != {"observations", "interface"}:
+            return ["app interfaces: expected observations and [[interface]]"]
+        rows = manifest["interface"]
+        if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_APP_INTERFACES:
+            return [f"app interfaces: expected 1..{MAX_APP_INTERFACES} bindings"]
+        evidence = repository_path(manifest["observations"], "application observation", "file")
+        if evidence.suffix != ".md" or evidence.parts[:len(ROOT.parts) + 1] != (*ROOT.parts, "docs"):
+            return ["app interfaces: observation report must be in docs"]
+        report = evidence.read_text(encoding="utf-8")
+        system = mask_c_comments((ROOT / "tests/guest/system-init.c").read_text(encoding="utf-8"))
+    except (GateError, OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
+        return [f"app interfaces: {error}"]
+
+    errors = []
+    seen = set()
+    system_bodies = _bodies(system)
+    for index, row in enumerate(rows, 1):
+        label = f"app interfaces: binding {index}"
+        if (
+            not isinstance(row, dict)
+            or set(row) != APP_BINDING_FIELDS
+            or not all(isinstance(v, str) and 0 < len(v) <= 256 for v in row.values())
+        ):
+            errors.append(f"{label}: invalid fields")
+            continue
+        kind, name, wire = row["kind"], row["name"], row["wire"]
+        label = f"app interfaces: {row['consumer']} {name}"
+        key = (row["consumer"], kind, name)
+        if key in seen:
+            errors.append(f"{label}: duplicate binding")
+        seen.add(key)
+
+        if kind == "ioctl":
+            valid = re.fullmatch(r"[A-Z][A-Z0-9_]+", name) is not None and wire == name
+        else:
+            prefix = {"procfs": "/proc/", "sysfs": "/sys/"}.get(kind)
+            pattern = re.escape(name).replace("<pid>", r"(?:self|[1-9][0-9]*)").replace(
+                "<bdf>", r"(?:%s|[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])"
+            )
+            valid = (
+                prefix is not None
+                and name.startswith(prefix)
+                and all(segment and segment not in {".", ".."} for segment in name[1:].split("/"))
+                and re.fullmatch(pattern, wire) is not None
+            )
+        if not valid:
+            errors.append(f"{label}: invalid interface or mismatched probe wire spelling")
+        observation = row["observation"]
+        if report.count(observation) != 1:
+            errors.append(f"{label}: observation anchor must occur exactly once in the report")
+        else:
+            observed_at = report.index(observation)
+            section = report.rfind("\n### ", 0, observed_at)
+            end = report.find("\n### ", observed_at)
+            report_section = report[max(section, 0):end if end >= 0 else len(report)]
+            if re.search(rf"\b{re.escape(row['consumer'])}\b", report_section) is None:
+                errors.append(f"{label}: observed section does not name this consumer")
+
+        try:
+            if not row["provider"].startswith("kernel/src/"):
+                raise GateError("provider must be a kernel source function")
+            handler_route(row["provider"], "")
+            relative, sep, symbol = row["probe"].rpartition(":")
+            if not sep or not relative.startswith("tests/guest/tools/"):
+                raise GateError("probe must be a product guest-test source function")
+            probe = repository_path(relative, "application probe", "file")
+            if probe.suffix != ".c":
+                raise GateError("probe must name C source")
+            body = _bodies(probe.read_text(encoding="utf-8")).get(symbol, "")
+            if kind == "ioctl":
+                found_wire = re.search(rf"\b{re.escape(wire)}\b", mask_c_noncode(body))
+            else:
+                # Keep string literals as tokens here, but not occurrences
+                # inside C comments (which mask_c_noncode would also hide).
+                tokens = re.findall(r'/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"', body)
+                found_wire = f'"{wire}"' in tokens
+            if not found_wire:
+                raise GateError("probe function does not reference the bound wire interface")
+            case = re.escape(row["system_case"])
+            registered = re.search(rf'\{{\s*"{case}"\s*,\s*(\w+)\s*,', system)
+            executable = f'"/opt/thekernel-tests/bin/thekernel-{probe.stem}"'
+            if not registered or executable not in system_bodies.get(registered.group(1), ""):
+                raise GateError("product system case does not run the bound guest probe")
+        except (GateError, OSError, UnicodeError) as error:
+            errors.append(f"{label}: {error}")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -303,6 +419,8 @@ def main(argv: list[str] | None = None) -> int:
     errors: list[str] = []
     if not args.skip_ledger:
         errors.extend(ledger_errors())
+    if not args.program:
+        errors.extend(app_interface_errors())
     for program in programs:
         errors.extend(program_errors(program))
     if errors:

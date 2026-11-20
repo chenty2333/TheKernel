@@ -1,0 +1,35 @@
+# Selected interfaces with already documented real-tool observations.
+# This is a binding index, not a new trace, runtime verdict, or complete
+# application dependency declaration. The static ABI contract gate checks
+# provenance anchors, production symbols, and registered guest probes.
+observations = "docs/design/procfs-sysfs-coverage.md"
+
+[[interface]]
+consumer = "pmap"
+kind = "procfs"
+name = "/proc/<pid>/smaps"
+wire = "/proc/self/smaps"
+observation = "Actual Alpine pmap -x exits0 but emits only totals"
+provider = "kernel/src/pseudofs/proc.rs:render_task_maps"
+probe = "tests/guest/tools/proc-smaps-swap-smoke.c:observe"
+system_case = "proc-smaps-swap"
+
+[[interface]]
+consumer = "lspci"
+kind = "sysfs"
+name = "/sys/bus/pci/devices/<bdf>/resource"
+wire = "/sys/bus/pci/devices/%s/resource"
+observation = "prints `pcilib: Cannot open .../resource`"
+provider = "kernel/src/pseudofs/pci_resources.rs:snapshot"
+probe = "tests/guest/tools/pci-sysfs-smoke.c:main"
+system_case = "pci-sysfs"
+
+[[interface]]
+consumer = "lsns"
+kind = "ioctl"
+name = "NS_GET_NSTYPE"
+wire = "NS_GET_NSTYPE"
+observation = "Unsupported ioctl NS_GET_NSTYPE warnings."
+provider = "kernel/src/syscall/fs/ctl.rs:proc_namespace_ioctl"
+probe = "tests/guest/tools/namespace-relationships-smoke.c:parent_matches"
+system_case = "namespace-relationships"

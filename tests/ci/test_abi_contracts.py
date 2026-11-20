@@ -1,5 +1,6 @@
 """The static ABI contract cross-check must hold on the real sources, and
 must reject each direction of drift when it is injected."""
+from io import BytesIO
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -77,6 +78,30 @@ class AbiContractsTests(unittest.TestCase):
         with mock.patch.object(Path, "read_text", patched):
             self.assertEqual(gate.main(["--program", "tty-job-control"]), 1)
 
+    def test_application_binding_rejects_observation_wire_and_producer_drift(self):
+        original = gate.APP_INTERFACES.read_bytes()
+        real_open = Path.open
+        cases = (
+            (b'consumer = "pmap"', b'consumer = "guessed-app"', "does not name this consumer"),
+            (
+                b'Actual Alpine pmap -x exits0 but emits only totals',
+                b'An unobserved execution was claimed',
+                "observation anchor must occur exactly once",
+            ),
+            (b'/proc/self/smaps', b'/proc/self/maps', "mismatched probe wire spelling"),
+            (b'render_task_maps', b'unknown_render_function', "not a Rust function definition"),
+            (b'system_case = "pci-sysfs"', b'system_case = "proc-smaps-swap"', "does not run"),
+        )
+        for old, new, expected in cases:
+            with self.subTest(expected=expected):
+                def patched(path, *args, **kwargs):
+                    if path == gate.APP_INTERFACES:
+                        return BytesIO(original.replace(old, new))
+                    return real_open(path, *args, **kwargs)
+
+                with mock.patch.object(Path, "open", patched):
+                    self.assertIn(expected, "\n".join(gate.app_interface_errors()))
+
     def test_matching_brace_masks_comments_and_strings(self):
         code = """int foo() {
             /* { in comment } */
@@ -88,6 +113,35 @@ class AbiContractsTests(unittest.TestCase):
         open_brace = code.index("{")
         close_brace = code.rindex("}")
         self.assertEqual(gate._matching_brace(code, open_brace), close_brace)
+
+    def test_application_binding_rejects_commented_system_registration_or_executable(self):
+        source = gate.ROOT / "tests/guest/system-init.c"
+        original = source.read_text()
+        entry = '{ "proc-smaps-swap", test_proc_smaps_swap, 30 },'
+        executable = '"/opt/thekernel-tests/bin/thekernel-proc-smaps-swap-smoke"'
+        self.assertIn(entry, original)
+        self.assertIn(executable, original)
+        real_read = Path.read_text
+        mutations = (
+            original.replace(entry, "/* " + entry + " */", 1),
+            original.replace(executable, '"/wrong-program" /* ' + executable + " */", 1),
+        )
+        for changed in mutations:
+            def read(path, *args, **kwargs):
+                return changed if path == source else real_read(path, *args, **kwargs)
+            with mock.patch.object(Path, "read_text", read):
+                self.assertIn("does not run", "\n".join(gate.app_interface_errors()))
+
+    def test_application_binding_allows_comments_between_real_registration_tokens(self):
+        source = gate.ROOT / "tests/guest/system-init.c"
+        original = source.read_text()
+        changed = original.replace('{ "proc-smaps-swap", test_proc_smaps_swap,',
+                                   '{ /* fixture */ "proc-smaps-swap",\n /* wrapper */ test_proc_smaps_swap,', 1)
+        real_read = Path.read_text
+        def read(path, *args, **kwargs):
+            return changed if path == source else real_read(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", read):
+            self.assertEqual(gate.app_interface_errors(), [])
 
 
 if __name__ == "__main__":
