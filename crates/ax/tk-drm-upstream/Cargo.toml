@@ -29,6 +29,9 @@ default = []
 spin = "0.9"
 tk-linux-kapi = { path = "../tk-linux-kapi" }
 
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+tk-linux-kapi = { path = "../tk-linux-kapi", features = ["host-test-clock"] }
+
 [dev-dependencies.axhal]
 package = "tk-axhal"
 path = "../tk-axhal"

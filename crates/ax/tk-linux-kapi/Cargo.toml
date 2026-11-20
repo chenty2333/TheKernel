@@ -25,6 +25,7 @@ workspace = true
 
 [features]
 default = []
+host-test-clock = []
 
 [dependencies]
 axerrno = "0.2"
