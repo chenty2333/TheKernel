@@ -8,11 +8,11 @@ linux_manifest = "linux-abi.toml"
 
 [progress]
 reviewed = 385
-resolved = 240
-implemented = 222
+resolved = 238
+implemented = 220
 explicit_enosys = 18
 fallback = 0
-partial = 145
+partial = 147
 unknown = 0
 
 [[contract]]
@@ -7120,9 +7120,9 @@ status = "partial"
 contract = "linux-open"
 handler = "kernel/src/syscall/fs/fd_ops.rs:sys_open"
 conditional = "explicit-none"
-tests = ["tests/guest/portable/errno-priority-differential.c:main", "kernel/src/syscall/fs/fd_ops.rs:creat_is_the_x86_64_openat_alias", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/pseudofs/cgroup.rs:cgroup_inode_errseq_is_shared_across_lookups_not_with_other_inodes"]
-validation_gaps = ["Entry/admission ordering was compared with Linux v7.2.3 source; existing finite probes do not exhaust combined-invalid arguments, provider failures, shared-fd races or fault-prefix behavior; no new paired guest run was performed for this review"]
-limitations = ["Focused Linux 7.2.3/TheKernel kexec fixture exposed a separate pathname-provider failure: reopening an empty memfd through /proc/self/fd/<fd> with O_RDONLY|O_CLOEXEC succeeds on Linux but returns ENOENT here; replacing the kexec fixture with an ordinary file does not resolve this proc-memfd reopen limitation."]
+tests = ["tests/guest/portable/fd-lifecycle-differential.c:main", "tests/guest/portable/errno-priority-differential.c:main", "kernel/src/syscall/fs/fd_ops.rs:creat_is_the_x86_64_openat_alias", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/pseudofs/cgroup.rs:cgroup_inode_errseq_is_shared_across_lookups_not_with_other_inodes", "tests/guest/portable/memfd-create-differential.c:test_proc_reopen", "tests/guest/portable/memfd-create-differential.c:test_proc_reopen_permissions", "tests/guest/portable/memfd-create-differential.c:test_unlinked_proc_reopen"]
+validation_gaps = ["Proc-fd reopen regressions cover independent access/status/cursors, permissions, seals and unlinked-inode identity; fd-lifecycle covers O_EMPTYPATH without O_PATH for ordinary files, directories and tmpfiles. Final paired Linux 7.2.3/TheKernel acceptance is pending; the ext4/XFS O_TMPFILE gap is source-confirmed but has no new paired regression in this revision."]
+limitations = ["O_TMPFILE creation is implemented by the tmpfs MemoryNode but not by the ext4 Inode or XfsVfsNode DirNodeOps providers. open_tmpfile_in_fs calls create_anonymous_location and dispatches directly to their inherited create_anonymous default, returning EOPNOTSUPP; Linux 7.2.3 provides ext4_tmpfile and xfs_vn_tmpfile. This provider-specific gap does not apply to ordinary opens or the repaired proc-memfd reopen path."]
 
 [[contract]]
 id = "linux-openat"
@@ -7159,9 +7159,9 @@ status = "partial"
 contract = "linux-openat"
 handler = "kernel/src/syscall/fs/fd_ops.rs:sys_openat"
 conditional = "explicit-none"
-tests = ["tests/guest/portable/errno-priority-differential.c:main", "kernel/src/syscall/fs/fd_ops.rs:creat_is_the_x86_64_openat_alias", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/pseudofs/cgroup.rs:cgroup_inode_errseq_is_shared_across_lookups_not_with_other_inodes"]
-validation_gaps = ["Entry/admission ordering was compared with Linux v7.2.3 source; existing finite probes do not exhaust combined-invalid arguments, provider failures, shared-fd races or fault-prefix behavior; no new paired guest run was performed for this review"]
-limitations = ["Focused Linux 7.2.3/TheKernel kexec fixture exposed a separate pathname-provider failure: reopening an empty memfd through /proc/self/fd/<fd> with O_RDONLY|O_CLOEXEC succeeds on Linux but returns ENOENT here; replacing the kexec fixture with an ordinary file does not resolve this proc-memfd reopen limitation."]
+tests = ["tests/guest/portable/fd-lifecycle-differential.c:main", "tests/guest/portable/errno-priority-differential.c:main", "kernel/src/syscall/fs/fd_ops.rs:creat_is_the_x86_64_openat_alias", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/pseudofs/cgroup.rs:cgroup_inode_errseq_is_shared_across_lookups_not_with_other_inodes", "tests/guest/portable/memfd-create-differential.c:test_proc_reopen", "tests/guest/portable/memfd-create-differential.c:test_proc_reopen_permissions", "tests/guest/portable/memfd-create-differential.c:test_unlinked_proc_reopen"]
+validation_gaps = ["Proc-fd reopen regressions cover independent access/status/cursors, permissions, seals and unlinked-inode identity; fd-lifecycle covers O_EMPTYPATH without O_PATH for ordinary files, directories and tmpfiles. Final paired Linux 7.2.3/TheKernel acceptance is pending; the ext4/XFS O_TMPFILE gap is source-confirmed but has no new paired regression in this revision."]
+limitations = ["O_TMPFILE creation is implemented by the tmpfs MemoryNode but not by the ext4 Inode or XfsVfsNode DirNodeOps providers. open_tmpfile_in_fs calls create_anonymous_location and dispatches directly to their inherited create_anonymous default, returning EOPNOTSUPP; Linux 7.2.3 provides ext4_tmpfile and xfs_vn_tmpfile. This provider-specific gap does not apply to ordinary opens or the repaired proc-memfd reopen path."]
 
 [[contract]]
 id = "linux-openat2"
@@ -9049,9 +9049,9 @@ status = "partial"
 contract = "linux-read"
 handler = "kernel/src/syscall/fs/io.rs:sys_read"
 conditional = "explicit-none"
-tests = ["kernel/src/pseudofs/cgroup.rs:cgroup_pid_numbers_are_caller_visible_not_unseen_global_keys", "tests/guest/tools/container-rootless-run.c:main", "kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/syscall/fs/io/tests.rs:scalar_range_admission_checks_full_request_before_clamping_without_prefault", "kernel/src/syscall/fs/io/tests.rs:regular_scalar_access_error_precedes_bad_user_range_even_for_zero_count"]
-validation_gaps = ["New descriptor/access/range conflict cases and importer host regressions are present; their paired Linux 7.2.3 and TheKernel guest execution has not yet been completed in this revision"]
-limitations = ["Regular VFS files now have access_ok-style range admission; non-File stream providers still reach zero-count or EOF handling without that common range check, so an out-of-range pointer can be accepted without a payload copy"]
+tests = ["kernel/src/pseudofs/cgroup.rs:cgroup_pid_numbers_are_caller_visible_not_unseen_global_keys", "tests/guest/tools/container-rootless-run.c:main", "kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/syscall/fs/io/tests.rs:scalar_range_admission_checks_full_request_before_clamping_without_prefault", "kernel/src/syscall/fs/io/tests.rs:regular_scalar_access_error_precedes_bad_user_range_even_for_zero_count", "kernel/src/syscall/fs/io/tests.rs:pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction", "kernel/src/syscall/fs/io/tests.rs:eventfd_uses_its_real_read_write_mode_not_default_status_flags"]
+validation_gaps = ["Registered regressions now cover native vector-count narrowing and audited File/Directory, pipe, socket, eventfd, timerfd and signalfd admission, including access/positioned modes before user buffers; final paired Linux 7.2.3/TheKernel acceptance is pending. Other provider modes, shared-fd races and payload-fault prefixes are not exhaustively validated."]
+limitations = ["Common access/capability and scalar virtual-range admission applies only to providers implementing FileLike::io_capabilities. InotifyFile, FanotifyFile, UserfaultFile and PerfEventFile still inherit None in kernel/src/file/{inotify,fanotify,userfaultfd,perf}.rs and reach their existing provider-specific admission without the common scalar range gate; this is not a claim that the repaired pipe, socket or VFS-device paths remain broken."]
 
 [[contract]]
 id = "linux-write"
@@ -9091,9 +9091,9 @@ status = "partial"
 contract = "linux-write"
 handler = "kernel/src/syscall/fs/io.rs:sys_write"
 conditional = "explicit-none"
-tests = ["kernel/src/pseudofs/cgroup.rs:cgroup_pid_numbers_are_caller_visible_not_unseen_global_keys", "tests/guest/tools/container-rootless-run.c:main", "kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/syscall/fs/io/tests.rs:scalar_range_admission_checks_full_request_before_clamping_without_prefault", "kernel/src/syscall/fs/io/tests.rs:regular_scalar_access_error_precedes_bad_user_range_even_for_zero_count"]
-validation_gaps = ["New descriptor/access/range conflict cases and importer host regressions are present; their paired Linux 7.2.3 and TheKernel guest execution has not yet been completed in this revision"]
-limitations = ["Regular VFS files now have access_ok-style range admission; non-File stream providers still reach zero-count handling without that common range check, so an out-of-range pointer can be accepted without a payload copy"]
+tests = ["kernel/src/pseudofs/cgroup.rs:cgroup_pid_numbers_are_caller_visible_not_unseen_global_keys", "tests/guest/tools/container-rootless-run.c:main", "kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/syscall/fs/io/tests.rs:scalar_range_admission_checks_full_request_before_clamping_without_prefault", "kernel/src/syscall/fs/io/tests.rs:regular_scalar_access_error_precedes_bad_user_range_even_for_zero_count", "kernel/src/syscall/fs/io/tests.rs:pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction", "kernel/src/syscall/fs/io/tests.rs:eventfd_uses_its_real_read_write_mode_not_default_status_flags"]
+validation_gaps = ["Registered regressions now cover native vector-count narrowing and audited File/Directory, pipe, socket, eventfd, timerfd and signalfd admission, including access/positioned modes before user buffers; final paired Linux 7.2.3/TheKernel acceptance is pending. Other provider modes, shared-fd races and payload-fault prefixes are not exhaustively validated."]
+limitations = ["Common access/capability and scalar virtual-range admission applies only to providers implementing FileLike::io_capabilities. InotifyFile, FanotifyFile, UserfaultFile and PerfEventFile still inherit None in kernel/src/file/{inotify,fanotify,userfaultfd,perf}.rs and reach their existing provider-specific admission without the common scalar range gate; this is not a claim that the repaired pipe, socket or VFS-device paths remain broken."]
 
 [[contract]]
 id = "linux-readv"
@@ -9132,9 +9132,9 @@ status = "partial"
 contract = "linux-readv"
 handler = "kernel/src/syscall/fs/io.rs:sys_readv"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order"]
-validation_gaps = ["New descriptor/access/range conflict cases and importer host regressions are present; their paired Linux 7.2.3 and TheKernel guest execution has not yet been completed in this revision"]
-limitations = ["Directional access for non-File providers such as a write-only pipe end is checked by the provider after iovec import rather than before import as in vfs_readv"]
+tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order", "kernel/src/syscall/fs/io/tests.rs:pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction", "kernel/src/syscall/fs/io/tests.rs:eventfd_uses_its_real_read_write_mode_not_default_status_flags", "kernel/src/syscall/fs/io/tests.rs:native_vector_counts_narrow_before_import_without_changing_shared_importer"]
+validation_gaps = ["Registered regressions now cover native vector-count narrowing and audited File/Directory, pipe, socket, eventfd, timerfd and signalfd admission, including access/positioned modes before user buffers; final paired Linux 7.2.3/TheKernel acceptance is pending. Other provider modes, shared-fd races and payload-fault prefixes are not exhaustively validated."]
+limitations = ["The common pre-import capability gate is still absent for providers inheriting FileLike::io_capabilities=None, for example Epoll in kernel/src/file/epoll.rs and InotifyFile in kernel/src/file/inotify.rs. Their provider operation/access errors are not established before iovec import; audited pipes and anonymous descriptors no longer have the previously recorded missing gate."]
 
 [[contract]]
 id = "linux-writev"
@@ -9173,9 +9173,9 @@ status = "partial"
 contract = "linux-writev"
 handler = "kernel/src/syscall/fs/io.rs:sys_writev"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order"]
-validation_gaps = ["New descriptor/access/range conflict cases and importer host regressions are present; their paired Linux 7.2.3 and TheKernel guest execution has not yet been completed in this revision"]
-limitations = ["Directional access for non-File providers such as a read-only pipe end is checked by the provider after iovec import rather than before import as in vfs_writev", "The regular-file writev adapter still prefaults every admitted payload mapping with check_readable before any data write, which can suppress a Linux positive-prefix result when a later payload faults"]
+tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order", "kernel/src/syscall/fs/io/tests.rs:pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction", "kernel/src/syscall/fs/io/tests.rs:eventfd_uses_its_real_read_write_mode_not_default_status_flags", "kernel/src/syscall/fs/io/tests.rs:native_vector_counts_narrow_before_import_without_changing_shared_importer"]
+validation_gaps = ["Registered regressions now cover native vector-count narrowing and audited File/Directory, pipe, socket, eventfd, timerfd and signalfd admission, including access/positioned modes before user buffers; final paired Linux 7.2.3/TheKernel acceptance is pending. Other provider modes, shared-fd races and payload-fault prefixes are not exhaustively validated."]
+limitations = ["The common pre-import capability gate is still absent for providers inheriting FileLike::io_capabilities=None, for example Epoll in kernel/src/file/epoll.rs and InotifyFile in kernel/src/file/inotify.rs. Their provider operation/access errors are not established before iovec import; audited pipes and anonymous descriptors no longer have the previously recorded missing gate.", "The regular-file writev adapter still prefaults every admitted payload mapping with check_readable before any data write, which can suppress a Linux positive-prefix result when a later payload faults"]
 
 [[contract]]
 id = "linux-lseek"
@@ -9244,9 +9244,9 @@ status = "partial"
 contract = "linux-pread64"
 handler = "kernel/src/syscall/fs/io.rs:sys_pread64"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/syscall/fs/io/tests.rs:scalar_range_admission_checks_full_request_before_clamping_without_prefault", "kernel/src/syscall/fs/io/tests.rs:regular_scalar_access_error_precedes_bad_user_range_even_for_zero_count"]
-validation_gaps = ["New descriptor/access/range conflict cases and importer host regressions are present; their paired Linux 7.2.3 and TheKernel guest execution has not yet been completed in this revision"]
-limitations = ["The new virtual-range admission covers regular VFS files only; supported nonregular device providers retain their earlier pointer/EOF admission rather than the common Linux vfs_read range gate"]
+tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/syscall/fs/io/tests.rs:scalar_range_admission_checks_full_request_before_clamping_without_prefault", "kernel/src/syscall/fs/io/tests.rs:regular_scalar_access_error_precedes_bad_user_range_even_for_zero_count", "kernel/src/syscall/fs/io/tests.rs:pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction", "kernel/src/syscall/fs/io/tests.rs:eventfd_uses_its_real_read_write_mode_not_default_status_flags"]
+validation_gaps = ["Registered regressions cover regular-file and VFS-device range admission and audited pipe/eventfd positioned-mode precedence; final paired Linux 7.2.3/TheKernel acceptance is pending. The remaining inotify positional-I/O error mismatch is source-confirmed but has no new paired regression in this revision."]
+limitations = ["Unaudited anonymous providers still lack positioned-I/O capability admission: InotifyFile inherits FileLike::io_capabilities=None, so positioned_file_handle reaches a failed File downcast and returns EINVAL. Linux inotify descriptors use anon_inode_getfd/alloc_file without FMODE_PREAD or FMODE_PWRITE and therefore return ESPIPE before payload or access-mode checks. The former VFS-device virtual-range omission has been repaired."]
 
 [[contract]]
 id = "linux-pwrite64"
@@ -9283,9 +9283,9 @@ status = "partial"
 contract = "linux-pwrite64"
 handler = "kernel/src/syscall/fs/io.rs:sys_pwrite64"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/syscall/fs/io/tests.rs:scalar_range_admission_checks_full_request_before_clamping_without_prefault", "kernel/src/syscall/fs/io/tests.rs:regular_scalar_access_error_precedes_bad_user_range_even_for_zero_count"]
-validation_gaps = ["New descriptor/access/range conflict cases and importer host regressions are present; their paired Linux 7.2.3 and TheKernel guest execution has not yet been completed in this revision"]
-limitations = ["The new virtual-range admission covers regular VFS files only; supported nonregular device providers retain their earlier pointer/zero-count admission rather than the common Linux vfs_write range gate"]
+tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/syscall/fs/io/tests.rs:scalar_range_admission_checks_full_request_before_clamping_without_prefault", "kernel/src/syscall/fs/io/tests.rs:regular_scalar_access_error_precedes_bad_user_range_even_for_zero_count", "kernel/src/syscall/fs/io/tests.rs:pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction", "kernel/src/syscall/fs/io/tests.rs:eventfd_uses_its_real_read_write_mode_not_default_status_flags"]
+validation_gaps = ["Registered regressions cover regular-file and VFS-device range admission and audited pipe/eventfd positioned-mode precedence; final paired Linux 7.2.3/TheKernel acceptance is pending. The remaining inotify positional-I/O error mismatch is source-confirmed but has no new paired regression in this revision."]
+limitations = ["Unaudited anonymous providers still lack positioned-I/O capability admission: InotifyFile inherits FileLike::io_capabilities=None, so positioned_file_handle reaches a failed File downcast and returns EINVAL. Linux inotify descriptors use anon_inode_getfd/alloc_file without FMODE_PREAD or FMODE_PWRITE and therefore return ESPIPE before payload or access-mode checks. The former VFS-device virtual-range omission has been repaired."]
 
 [[contract]]
 id = "linux-preadv"
@@ -9322,13 +9322,13 @@ checks = [
 [[cell]]
 number = 295
 name = "preadv"
-status = "implemented"
+status = "partial"
 contract = "linux-preadv"
 handler = "kernel/src/syscall/fs/io.rs:sys_preadv"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order"]
-validation_gaps = ["Existing source/helper coverage does not establish the full preadv raw syscall contract in current paired Linux7.2.3 and TheKernel guest execution", "New descriptor/access/range conflict cases and importer host regressions are present; their paired Linux 7.2.3 and TheKernel guest execution has not yet been completed in this revision"]
-limitations = ["explicit-none"]
+tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order", "kernel/src/syscall/fs/io/tests.rs:pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction", "kernel/src/syscall/fs/io/tests.rs:eventfd_uses_its_real_read_write_mode_not_default_status_flags", "kernel/src/syscall/fs/io/tests.rs:native_vector_counts_narrow_before_import_without_changing_shared_importer"]
+validation_gaps = ["Registered regressions now cover native vector-count narrowing and audited File/Directory, pipe, socket, eventfd, timerfd and signalfd admission, including access/positioned modes before user buffers; final paired Linux 7.2.3/TheKernel acceptance is pending. Other provider modes, shared-fd races and payload-fault prefixes are not exhaustively validated.", "The inotify positioned-I/O EINVAL-versus-ESPIPE mismatch is source-confirmed but has no new paired regression in this revision."]
+limitations = ["Unaudited anonymous providers still lack positioned-I/O capability admission: InotifyFile inherits FileLike::io_capabilities=None, so positioned_file_handle reaches a failed File downcast and returns EINVAL. Linux inotify descriptors use anon_inode_getfd/alloc_file without FMODE_PREAD or FMODE_PWRITE and therefore return ESPIPE before payload or access-mode checks."]
 
 [[contract]]
 id = "linux-pwritev"
@@ -9365,13 +9365,13 @@ checks = [
 [[cell]]
 number = 296
 name = "pwritev"
-status = "implemented"
+status = "partial"
 contract = "linux-pwritev"
 handler = "kernel/src/syscall/fs/io.rs:sys_pwritev"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order"]
-validation_gaps = ["Existing source/helper coverage does not establish the full pwritev raw syscall contract in current paired Linux7.2.3 and TheKernel guest execution", "New descriptor/access/range conflict cases and importer host regressions are present; their paired Linux 7.2.3 and TheKernel guest execution has not yet been completed in this revision"]
-limitations = ["explicit-none"]
+tests = ["kernel/src/syscall/fs/io/tests.rs:stream_cursor_and_explicit_io_capabilities_are_independent", "tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order", "kernel/src/syscall/fs/io/tests.rs:pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction", "kernel/src/syscall/fs/io/tests.rs:eventfd_uses_its_real_read_write_mode_not_default_status_flags", "kernel/src/syscall/fs/io/tests.rs:native_vector_counts_narrow_before_import_without_changing_shared_importer"]
+validation_gaps = ["Registered regressions now cover native vector-count narrowing and audited File/Directory, pipe, socket, eventfd, timerfd and signalfd admission, including access/positioned modes before user buffers; final paired Linux 7.2.3/TheKernel acceptance is pending. Other provider modes, shared-fd races and payload-fault prefixes are not exhaustively validated.", "The inotify positioned-I/O EINVAL-versus-ESPIPE mismatch is source-confirmed but has no new paired regression in this revision."]
+limitations = ["Unaudited anonymous providers still lack positioned-I/O capability admission: InotifyFile inherits FileLike::io_capabilities=None, so positioned_file_handle reaches a failed File downcast and returns EINVAL. Linux inotify descriptors use anon_inode_getfd/alloc_file without FMODE_PREAD or FMODE_PWRITE and therefore return ESPIPE before payload or access-mode checks."]
 
 [[contract]]
 id = "linux-sendfile"
@@ -9740,9 +9740,9 @@ status = "partial"
 contract = "linux-preadv2"
 handler = "kernel/src/syscall/fs/io.rs:sys_preadv2"
 conditional = "explicit-none"
-tests = ["tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order"]
-validation_gaps = ["New descriptor/access/range conflict cases and importer host regressions are present; their paired Linux 7.2.3 and TheKernel guest execution has not yet been completed in this revision"]
-limitations = ["The offset-minus-one non-File path checks directional access in the provider after iovec import, so a wrong pipe end combined with invalid iovecs does not yet preserve Linux fd-access precedence"]
+tests = ["tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order", "kernel/src/syscall/fs/io/tests.rs:pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction", "kernel/src/syscall/fs/io/tests.rs:eventfd_uses_its_real_read_write_mode_not_default_status_flags", "kernel/src/syscall/fs/io/tests.rs:native_vector_counts_narrow_before_import_without_changing_shared_importer"]
+validation_gaps = ["Registered regressions now cover native vector-count narrowing and audited File/Directory, pipe, socket, eventfd, timerfd and signalfd admission, including access/positioned modes before user buffers; final paired Linux 7.2.3/TheKernel acceptance is pending. Other provider modes, shared-fd races and payload-fault prefixes are not exhaustively validated.", "The inotify positioned-I/O EINVAL-versus-ESPIPE mismatch is source-confirmed but has no new paired regression in this revision."]
+limitations = ["In the offset-minus-one non-File path, the common pre-import capability gate is still absent for providers inheriting FileLike::io_capabilities=None, for example Epoll in kernel/src/file/epoll.rs and InotifyFile in kernel/src/file/inotify.rs. Their provider operation/access errors are not established before iovec import; audited pipes and anonymous descriptors no longer have the previously recorded missing gate.", "For explicit offsets, unaudited anonymous providers still lack positioned-I/O capability admission: InotifyFile inherits FileLike::io_capabilities=None, so positioned_file_handle reaches a failed File downcast and returns EINVAL. Linux inotify descriptors use anon_inode_getfd/alloc_file without FMODE_PREAD or FMODE_PWRITE and therefore return ESPIPE before payload or access-mode checks."]
 
 [[contract]]
 id = "linux-pwritev2"
@@ -9790,9 +9790,9 @@ status = "partial"
 contract = "linux-pwritev2"
 handler = "kernel/src/syscall/fs/io.rs:sys_pwritev2"
 conditional = "explicit-none"
-tests = ["tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order"]
-validation_gaps = ["New descriptor/access/range conflict cases and importer host regressions are present; their paired Linux 7.2.3 and TheKernel guest execution has not yet been completed in this revision"]
-limitations = ["The offset-minus-one non-File path checks directional access in the provider after iovec import, so a wrong pipe end combined with invalid iovecs does not yet preserve Linux fd-access precedence"]
+tests = ["tests/guest/portable/fs-abi-differential.c:main", "kernel/src/mm/io.rs:iovec_negative_length_precedes_a_later_descriptor_fault", "kernel/src/mm/io.rs:iovec_all_signed_lengths_precede_any_payload_range_check", "kernel/src/mm/io.rs:iovec_single_and_multiple_range_checks_keep_linux_clamp_order", "kernel/src/syscall/fs/io/tests.rs:pipe_modes_precede_scalar_ranges_and_positioned_modes_precede_direction", "kernel/src/syscall/fs/io/tests.rs:eventfd_uses_its_real_read_write_mode_not_default_status_flags", "kernel/src/syscall/fs/io/tests.rs:native_vector_counts_narrow_before_import_without_changing_shared_importer"]
+validation_gaps = ["Registered regressions now cover native vector-count narrowing and audited File/Directory, pipe, socket, eventfd, timerfd and signalfd admission, including access/positioned modes before user buffers; final paired Linux 7.2.3/TheKernel acceptance is pending. Other provider modes, shared-fd races and payload-fault prefixes are not exhaustively validated.", "The inotify positioned-I/O EINVAL-versus-ESPIPE mismatch is source-confirmed but has no new paired regression in this revision."]
+limitations = ["In the offset-minus-one non-File path, the common pre-import capability gate is still absent for providers inheriting FileLike::io_capabilities=None, for example Epoll in kernel/src/file/epoll.rs and InotifyFile in kernel/src/file/inotify.rs. Their provider operation/access errors are not established before iovec import; audited pipes and anonymous descriptors no longer have the previously recorded missing gate.", "For explicit offsets, unaudited anonymous providers still lack positioned-I/O capability admission: InotifyFile inherits FileLike::io_capabilities=None, so positioned_file_handle reaches a failed File downcast and returns EINVAL. Linux inotify descriptors use anon_inode_getfd/alloc_file without FMODE_PREAD or FMODE_PWRITE and therefore return ESPIPE before payload or access-mode checks."]
 
 [[contract]]
 id = "linux-tee"
