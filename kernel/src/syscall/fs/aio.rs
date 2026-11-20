@@ -452,7 +452,9 @@ fn finish_retained_request(context: &AioContext, request: &Arc<AioRequest>, resu
                 data: request.data,
                 obj: request.iocb,
                 res: if terminal == TerminalClaim::Cancelled {
-                    -LinuxError::ECANCELED.code() as i64
+                    // io_cancel may have woken this worker before it got
+                    // the context lock. Both claimants publish the same ABI.
+                    cancelled_completion(request.is_poll)
                 } else {
                     result
                 },
@@ -1626,18 +1628,24 @@ pub fn sys_io_cancel<M: UserMemory + ?Sized>(
         // that was never on `active_reqs`: -EINVAL, never -EAGAIN.
         return Err(AxError::InvalidInput);
     }
-    // No external/provider call occurs below this point.  A synchronous
-    // provider callback may already have removed the map entry; that is the
-    // expected result of the suppressed-CQ path.
+    finish_cancelled_request(&context, &request);
+    // The event is posted to the completion queue even when the worker wins
+    // the terminal claim. This syscall never writes the old result argument.
+    Ok(-(LinuxError::EINPROGRESS.code() as isize))
+}
+
+/// Finalizes a successful cancellation unless the awakened worker (or
+/// context teardown) has already claimed and removed the exact request.
+fn finish_cancelled_request(context: &AioContext, request: &Arc<AioRequest>) {
     let published = {
         let mut state = context.state.lock();
         if state
             .requests
-            .get(&(iocb as u64))
-            .is_some_and(|current| Arc::ptr_eq(current, &request))
+            .get(&request.iocb)
+            .is_some_and(|current| Arc::ptr_eq(current, request))
         {
             let _ = request.operation.claim_terminal();
-            state.requests.remove(&(iocb as u64));
+            state.requests.remove(&request.iocb);
             state.in_flight = state.in_flight.saturating_sub(1);
             // The cancellation event is delivered through the completion
             // queue like any other completion; the deprecated `result`
@@ -1665,10 +1673,7 @@ pub fn sys_io_cancel<M: UserMemory + ?Sized>(
     }
     request.operation.wake_waiters();
     context.waiters.wake();
-    release_context_events(&context);
-    // `io_cancel(2)` reports a successful cancellation as -EINPROGRESS; the
-    // request's own result reaches userspace as res == -ECANCELED.
-    Ok(-(LinuxError::EINPROGRESS.code() as isize))
+    release_context_events(context);
 }
 
 pub fn cleanup_process_aio(owner: Pid) {
@@ -1743,6 +1748,71 @@ mod tests {
             }),
             waiters: PollSet::new(),
         }
+    }
+
+    fn retain_request(context: &AioContext, is_poll: bool) -> Arc<AioRequest> {
+        let request = Arc::new(AioRequest {
+            iocb: 1,
+            data: 2,
+            resfd: None,
+            operation: AsyncOperation::new(),
+            provider: Mutex::new(AioProviderState::Legacy),
+            owned_completion_target: Arc::new(Mutex::new(None)),
+            completion_owner: core::sync::atomic::AtomicU8::new(COMPLETION_NORMAL),
+            pending_provider_result: Mutex::new(None),
+            is_poll,
+        });
+        reserve_submission_slots(context, 1).unwrap();
+        context
+            .state
+            .lock()
+            .requests
+            .insert(request.iocb, request.clone());
+        request
+    }
+
+    #[test]
+    fn cancelled_request_result_is_independent_of_the_terminal_claimant() {
+        for (is_poll, expected) in [(true, 0), (false, -i64::from(LinuxError::ECANCELED.code()))] {
+            for worker_first in [true, false] {
+                let context = context(1);
+                let request = retain_request(&context, is_poll);
+                // The successful cancellation wakes the worker before
+                // io_cancel takes the context lock to publish the CQE.
+                assert!(request.operation.request_cancel());
+                if worker_first {
+                    finish_retained_request(&context, &request, POLLIN as i64);
+                    finish_cancelled_request(&context, &request);
+                } else {
+                    finish_cancelled_request(&context, &request);
+                    finish_retained_request(&context, &request, POLLIN as i64);
+                }
+                assert!(!request.operation.request_cancel());
+                let state = context.state.lock();
+                assert!(state.requests.is_empty());
+                assert_eq!(state.in_flight, 0);
+                assert_eq!(state.events.len(), 1);
+                let event = state.events.front().unwrap();
+                assert_eq!(event.obj, request.iocb);
+                assert_eq!(event.data, request.data);
+                assert_eq!(event.res, expected);
+                assert_eq!(event.res2, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn issued_poll_retains_readiness_when_cancellation_loses() {
+        let context = context(1);
+        let request = retain_request(&context, true);
+        assert!(begin_retained_request(&context, &request));
+        assert!(!request.operation.request_cancel());
+        finish_retained_request(&context, &request, POLLIN as i64);
+        let state = context.state.lock();
+        assert!(state.requests.is_empty());
+        assert_eq!(state.in_flight, 0);
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.events.front().unwrap().res, POLLIN as i64);
     }
 
     #[test]
