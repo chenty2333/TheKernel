@@ -1,15 +1,14 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     mem::size_of,
-    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axhal::time::TimeValue;
 use axtask::{
-    AxCpuMask, AxTaskRef, DeadlineParameters, RR_TIMESLICE_TICKS, RT_PRIORITY_MAX, RT_PRIORITY_MIN,
-    RequestedSlice, SchedClass, SchedState, TaskSchedError, TaskSchedulingSnapshot,
+    AxCpuMask, AxTaskRef, DeadlineParameters, RT_PRIORITY_MAX, RT_PRIORITY_MIN,
+    RequestedSlice, SchedClass, SchedState, TaskSchedError,
     TaskSchedulingUpdate, current,
     future::{BlockOnError, Interrupted, block_on, interruptible},
     sched_state, set_sched_state_versioned_with_uclamp_constraints, set_task_affinity,
@@ -38,6 +37,7 @@ use crate::{
         cpu_clock_sleep_waiters, get_process_including_zombie, get_task, get_visible_task,
         get_visible_task_including_exiting, has_pending_syscall_signal, ns_capable,
         prepare_clock_sleep, process_domain,
+        scheduling::{publish_sched_commit, sched_rr_timeslice_ms},
         security::{
             SchedulerSecurityOperation, SecuritySchedulerContext, SecurityTaskGetSchedulerContext,
             dispatch_scheduler, dispatch_task_getscheduler,
@@ -48,11 +48,6 @@ use crate::{
     time::TimeValueLike,
 };
 
-const SCHED_RR_TIMESLICE_MS_DEFAULT: u32 = {
-    let ms = (RR_TIMESLICE_TICKS * 1000) / axconfig::TICKS_PER_SEC;
-    if ms == 0 { 1 } else { ms as u32 }
-};
-static SCHED_RR_TIMESLICE_MS: AtomicU32 = AtomicU32::new(SCHED_RR_TIMESLICE_MS_DEFAULT);
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct SchedParam {
@@ -453,19 +448,6 @@ fn rr_interval_for_state(state: SchedState) -> Duration {
     }
 }
 
-pub fn sched_rr_timeslice_ms() -> u32 {
-    SCHED_RR_TIMESLICE_MS.load(Ordering::Relaxed)
-}
-
-pub fn set_sched_rr_timeslice_ms(value: i32) {
-    let value = if value <= 0 {
-        SCHED_RR_TIMESLICE_MS_DEFAULT
-    } else {
-        value as u32
-    };
-    SCHED_RR_TIMESLICE_MS.store(value, Ordering::Relaxed);
-}
-
 fn apply_sched_state(task: &AxTaskRef, state: SchedState) -> AxResult<isize> {
     let constraints =
         crate::pseudofs::cgroup::uclamp_constraints_for_pid(task.as_thread().proc_data.proc.pid());
@@ -478,36 +460,6 @@ fn apply_sched_state(task: &AxTaskRef, state: SchedState) -> AxResult<isize> {
         })?;
     publish_sched_commit(task, commit);
     Ok(0)
-}
-
-/// Publishes the scheduler result into the durable Linux task/process views.
-///
-/// Scheduler callers and cgroup live-recompute use this same completion edge:
-/// the runqueue transaction has already updated its aggregate, and this makes
-/// the task cache and zombie-visible process snapshot agree with that commit.
-pub(crate) fn publish_sched_commit(task: &AxTaskRef, commit: TaskSchedulingSnapshot) {
-    #[cfg(feature = "hwp-uclamp")]
-    if let Some(thread) = task.try_as_thread() {
-        // Do this before the durable leader snapshot.  The Thread cache is
-        // the CPU-local HWP consumer and rejects a delayed, older commit by
-        // serial number, while ProcessData retains the existing zombie view.
-        thread.publish_scheduler_clamp(
-            commit.utilization_bounds.minimum,
-            commit.utilization_bounds.maximum,
-            commit.version,
-        );
-    }
-    if let Some(thread) = task.try_as_thread()
-        && let Some(token) = thread
-            .proc_data
-            .scheduler_publication_token(thread.kernel_tid())
-    {
-        let tid = thread.kernel_tid();
-        let thread = task.as_thread();
-        thread
-            .proc_data
-            .publish_scheduler_state(tid, token, task, commit);
-    }
 }
 
 fn apply_sched_state_with_reset(

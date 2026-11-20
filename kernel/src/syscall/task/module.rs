@@ -17,8 +17,7 @@ use crate::{
     file::{File, FileLike, get_typed_file},
     jit_memory::{self, ExecutableCode, MemoryError},
     mm::map_usercopy_error,
-    syscall::sys::UTS_RELEASE,
-    task::AsThread,
+    task::{AsThread, uts::UTS_RELEASE},
 };
 const MAX: usize = 16 * 1024 * 1024;
 const ARGMAX: usize = 4096;

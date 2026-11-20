@@ -19,6 +19,7 @@ mod resources;
 mod restart;
 mod rseq;
 mod scheduler_observer;
+pub(crate) mod scheduling;
 mod seccomp;
 pub(crate) mod security;
 mod signal;
@@ -28,6 +29,7 @@ mod thread_cred;
 mod timer;
 mod user;
 mod usermode_helper;
+pub(crate) mod uts;
 mod world;
 
 // Re-exports from split sub-modules — keep the old `crate::task::*` paths unchanged.

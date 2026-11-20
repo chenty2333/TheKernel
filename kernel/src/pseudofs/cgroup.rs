@@ -37,7 +37,7 @@ use crate::{
     },
     task::{
         AsThread, Cred, Process, ProcessData, get_process_data, get_process_including_zombie,
-        ns_capable, send_signal_to_process_data, try_tasks,
+        ns_capable, scheduling::publish_sched_commit, send_signal_to_process_data, try_tasks,
     },
 };
 
@@ -596,7 +596,7 @@ fn republish_live_uclamp_tasks(
         let (constraints, generation) = uclamp_constraints_for_pid_with_generation(pid);
         match axtask::recompute_task_uclamp(&task, constraints) {
             Ok(commit) => {
-                crate::syscall::publish_sched_commit(&task, commit);
+                publish_sched_commit(&task, commit);
                 // A later policy commit won the race with this task's
                 // recomputation. Keep it dirty for the safe-boundary retry.
                 if generation == committed_generation
@@ -715,7 +715,7 @@ pub(crate) fn reconcile_current_uclamp_if_stale() {
     }
     match axtask::recompute_task_uclamp(&task, constraints) {
         Ok(commit) => {
-            crate::syscall::publish_sched_commit(&task, commit);
+            publish_sched_commit(&task, commit);
             if UCLAMP_POLICY_GENERATION.load(Ordering::Acquire) == generation {
                 thread.publish_uclamp_policy_generation(generation);
             } else {
