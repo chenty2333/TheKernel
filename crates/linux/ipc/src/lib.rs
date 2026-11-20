@@ -1,4 +1,4 @@
-//! System V IPC and POSIX mqueue policy, plus the payload store for SysV queues.
+//! System V IPC state and POSIX mqueue policy.
 //! Namespace managers, permissions context, and user memory stay with the caller.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -6,6 +6,8 @@
 extern crate alloc;
 
 pub mod sysv_msg;
+pub mod sysv_sem;
+pub mod sysv_shm;
 
 pub const IPC_NOWAIT: u16 = 0o4000;
 pub const SEM_UNDO: u16 = 0x1000;

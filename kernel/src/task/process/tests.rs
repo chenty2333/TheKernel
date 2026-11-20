@@ -18,8 +18,8 @@ use tk_linux_signal::{
 
 use super::{
     CgroupNamespace, Dumpability, GroupLeaderIdentityBinding, GroupLeaderSignalIdentity, Mempolicy,
-    MempolicyRange, MempolicySnapshot, MempolicyState, NetworkNamespace, PID_MAX_LIMIT,
-    PTRACE_REVERSE_LINK_HARD_LIMIT, PidNamespace, PidNamespacePids, PreparedPtraceReverseLink,
+    MempolicyRange, MempolicySnapshot, MempolicyState, NetworkNamespace,
+    PTRACE_REVERSE_LINK_HARD_LIMIT, PidNamespace, PreparedPtraceReverseLink,
     ProcessAccessState, ProcessImageBinding, PtraceReverseLinkDrain, PtraceReverseLinkNode,
     PtraceReverseLinks, SIGNAL_QUEUE_GLOBAL_HARD_LIMIT, SIGNAL_QUEUE_PER_USER_HARD_LIMIT,
     TimeNamespace, UserNamespace, UtsNamespace, ZombieSchedulerSnapshot, begin_exec_control,
@@ -2213,8 +2213,8 @@ fn pid_namespace_bindings_cover_ancestors_and_survive_until_reap() {
     let unpublished = child.reserve_process(21).unwrap();
     assert_eq!(child.visible_pid(21), 2);
     drop(unpublished);
-    assert!(!child.pids.lock().by_global.contains_key(&21));
-    assert!(!root.pids.lock().by_global.contains_key(&21));
+    assert_eq!(child.visible_pid_checked(21), None);
+    assert_eq!(root.visible_pid_checked(21), None);
 
     let live = child.reserve_process(22).unwrap();
     live.commit();
@@ -2225,8 +2225,8 @@ fn pid_namespace_bindings_cover_ancestors_and_survive_until_reap() {
     assert_eq!(child.resolve_visible_pid(3), Some(22));
     assert_eq!(root.visible_pid_for(&child, 22), Some(4));
     child.release_reaped_process(22);
-    assert!(!child.pids.lock().by_global.contains_key(&22));
-    assert!(!root.pids.lock().by_global.contains_key(&22));
+    assert_eq!(child.visible_pid_checked(22), None);
+    assert_eq!(root.visible_pid_checked(22), None);
     assert_eq!(child.resolve_visible_pid(3), None);
 
     // Allocation is cyclic rather than LIFO: a released PID is reusable,
@@ -2275,24 +2275,6 @@ fn pid_namespace_shutdown_drains_admitted_clones_and_closes_descendants() {
 }
 
 #[test]
-fn exact_pid_slots_reject_invalid_and_colliding_values() {
-    let mut pids = PidNamespacePids::try_new(None).unwrap();
-    assert_eq!(pids.try_reserve_exact(10, 42), Ok(true));
-    assert_eq!(pids.by_global.get(&10).map(|binding| binding.local), Some(42));
-    assert_eq!(pids.by_local.get(&42), Some(&10));
-    // The preinstalled PID 1 of a new namespace is retried by the common
-    // transaction and must remain part of that transaction without a
-    // duplicate allocation.
-    assert_eq!(pids.try_reserve_exact(10, 42), Ok(false));
-    assert_eq!(pids.try_reserve_exact(11, 42), Err(AxError::AlreadyExists));
-    assert_eq!(pids.try_reserve_exact(12, 0), Err(AxError::InvalidInput));
-    assert_eq!(
-        pids.try_reserve_exact(12, PID_MAX_LIMIT),
-        Err(AxError::InvalidInput)
-    );
-}
-
-#[test]
 fn clone3_set_tid_reserves_each_namespace_and_rolls_back_on_outer_collision() {
     let owner = UserNamespace::try_new_root().unwrap();
     let actor = Cred::try_root(owner.clone()).unwrap();
@@ -2313,7 +2295,7 @@ fn clone3_set_tid_reserves_each_namespace_and_rolls_back_on_outer_collision() {
         child.reserve_process_with_ids(103, &[8, 42], &actor),
         Err(AxError::AlreadyExists)
     ));
-    assert!(!child.pids.lock().by_global.contains_key(&103));
+    assert_eq!(child.visible_pid_checked(103), None);
     assert!(matches!(
         child.reserve_process_with_ids(104, &[2, 3, 4], &actor),
         Err(AxError::InvalidInput)

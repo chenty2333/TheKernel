@@ -1,7 +1,10 @@
 //! `task::process` subsections; see the parent `mod.rs` for the module map.
 
 use super::*;
-use tk_linux_process::NamespaceKind;
+use tk_linux_process::{
+    NamespaceKind, PidBindingError, PidBindingReservation, PidBindings, PidPublication,
+    RESERVED_PID_START,
+};
 
 mod index;
 pub(crate) use index::{
@@ -327,7 +330,7 @@ pub(crate) struct PidNamespace {
     /// Namespace-local PID bindings. A process owns one binding in its own
     /// namespace and every ancestor. The bindings are retained through zombie
     /// state and released only by `reap_process`.
-    pub(crate) pids: SpinNoIrq<PidNamespacePids>,
+    pids: SpinNoIrq<PidBindings>,
     reaper_scope: Option<Arc<ProcessReaperScope>>,
     owner_user_ns: Arc<UserNamespace>,
 }
@@ -342,9 +345,6 @@ const PID_MAX_DEFAULT: Pid = 0x8000;
 /// its `pid_max` sysctl.
 pub(crate) const PID_MAX_LIMIT: Pid = 4 * 1024 * 1024;
 
-/// Linux keeps the low PID region available during the first allocation pass
-/// and restarts cyclic allocation from this point after reaching `pid_max`.
-const RESERVED_PIDS: Pid = 300;
 const PIDS_PER_CPU_DEFAULT: Pid = 1024;
 const PIDS_PER_CPU_MIN: Pid = 8;
 
@@ -353,7 +353,7 @@ fn possible_cpu_count() -> Pid {
 }
 
 fn pid_max_min() -> Pid {
-    (RESERVED_PIDS + 1).max(PIDS_PER_CPU_MIN.saturating_mul(possible_cpu_count()))
+    (RESERVED_PID_START + 1).max(PIDS_PER_CPU_MIN.saturating_mul(possible_cpu_count()))
 }
 
 fn initial_pid_max() -> Pid {
@@ -362,145 +362,12 @@ fn initial_pid_max() -> Pid {
         .min(PID_MAX_LIMIT)
 }
 
-pub(crate) struct PidBinding {
-    pub(crate) local: Pid,
-    // Only the namespace in which this PID was created owns the active
-    // reference. Ancestor PID numbers are translations, not active users.
-    active: bool,
-}
-
-pub(crate) struct PidNamespacePids {
-    pub(crate) by_global: HashMap<Pid, PidBinding>,
-    pub(crate) by_local: HashMap<Pid, Pid>,
-    /// Exclusive local-PID ceiling for this particular namespace.
-    pid_max: Pid,
-    next: Pid,
-    allocation_disabled: bool,
-    pending_publications: usize,
-}
-
-impl PidNamespacePids {
-    pub(crate) fn try_new(init_pid: Option<Pid>) -> AxResult<Self> {
-        Self::try_new_with_pid_max(init_pid, PID_MAX_LIMIT)
-    }
-
-    fn try_new_with_pid_max(init_pid: Option<Pid>, pid_max: Pid) -> AxResult<Self> {
-        if !(pid_max_min()..=PID_MAX_LIMIT).contains(&pid_max) {
-            return Err(AxError::InvalidInput);
-        }
-        let mut pids = Self {
-            by_global: HashMap::new(),
-            by_local: HashMap::new(),
-            pid_max,
-            next: 1,
-            allocation_disabled: false,
-            pending_publications: 0,
-        };
-        if let Some(init_pid) = init_pid {
-            pids.try_insert(init_pid, 1)?;
-            pids.next = 2;
-        }
-        Ok(pids)
-    }
-
-    fn try_insert(&mut self, global_pid: Pid, local_pid: Pid) -> AxResult<()> {
-        if !(1..self.pid_max).contains(&local_pid) {
-            return Err(AxError::NoMemory);
-        }
-        self.by_global
-            .try_reserve(1)
-            .map_err(|_| AxError::NoMemory)?;
-        self.by_local
-            .try_reserve(1)
-            .map_err(|_| AxError::NoMemory)?;
-        if self.by_global.contains_key(&global_pid) || self.by_local.contains_key(&local_pid) {
-            return Err(AxError::AlreadyExists);
-        }
-        self.by_global.insert(global_pid, PidBinding { local: local_pid, active: false });
-        self.by_local.insert(local_pid, global_pid);
-        Ok(())
-    }
-
-    fn try_reserve(&mut self, global_pid: Pid) -> AxResult<bool> {
-        if self.by_global.contains_key(&global_pid) {
-            return Ok(false);
-        }
-        // A `pid_max` sysctl write does not reset Linux's IDR cursor.  If
-        // that cursor now lies beyond the new exclusive bound, the next
-        // cyclic allocation wraps through the post-reserved PID range.
-        let first = if self.next >= self.pid_max {
-            RESERVED_PIDS
-        } else {
-            self.next.max(1)
-        };
-        let mut candidate = first;
-        loop {
-            if !self.by_local.contains_key(&candidate) {
-                self.try_insert(global_pid, candidate)?;
-                // Preserve the actual cyclic cursor, including the exclusive
-                // bound itself.  A later `pid_max` increase must continue at
-                // that former bound rather than prematurely wrap to 300.
-                self.next = candidate + 1;
-                return Ok(true);
-            }
-            candidate = if candidate + 1 == self.pid_max {
-                RESERVED_PIDS
-            } else {
-                candidate + 1
-            };
-            if candidate == first {
-                // Linux's PID allocator reports ID-space exhaustion as
-                // EAGAIN. Keep allocation failures from `try_insert` above
-                // as ENOMEM instead.
-                return Err(LinuxError::EAGAIN.into());
-            }
-        }
-    }
-
-    pub(crate) fn try_reserve_exact(&mut self, global_pid: Pid, local_pid: Pid) -> AxResult<bool> {
-        if !(1..self.pid_max).contains(&local_pid) {
-            return Err(AxError::InvalidInput);
-        }
-        if let Some(existing) = self.by_global.get(&global_pid) {
-            return (existing.local == local_pid)
-                .then_some(false)
-                .ok_or(AxError::AlreadyExists);
-        }
-        self.try_insert(global_pid, local_pid)?;
-        Ok(true)
-    }
-
-    fn reserve_publication(&mut self, global_pid: Pid, local_pid: Option<Pid>) -> AxResult<bool> {
-        if self.allocation_disabled {
-            return Err(AxError::NoMemory);
-        }
-        let allocated = match local_pid {
-            Some(pid) => self.try_reserve_exact(global_pid, pid)?,
-            None => self.try_reserve(global_pid)?,
-        };
-        self.pending_publications += 1;
-        Ok(allocated)
-    }
-
-    fn pid_max(&self) -> Pid {
-        self.pid_max
-    }
-
-    fn try_set_pid_max(&mut self, pid_max: Pid) -> AxResult<()> {
-        if !(pid_max_min()..=PID_MAX_LIMIT).contains(&pid_max) {
-            return Err(AxError::InvalidInput);
-        }
-        self.pid_max = pid_max;
-        Ok(())
-    }
-
-    fn release(&mut self, global_pid: Pid) -> bool {
-        let Some(binding) = self.by_global.remove(&global_pid) else {
-            return false;
-        };
-        let removed = self.by_local.remove(&binding.local);
-        debug_assert_eq!(removed, Some(global_pid));
-        binding.active
+fn pid_binding_error(error: PidBindingError) -> AxError {
+    match error {
+        PidBindingError::InvalidPid => AxError::InvalidInput,
+        PidBindingError::InUse => AxError::AlreadyExists,
+        PidBindingError::NoMemory | PidBindingError::Closed => AxError::NoMemory,
+        PidBindingError::Exhausted => LinuxError::EAGAIN.into(),
     }
 }
 
@@ -508,41 +375,39 @@ impl PidNamespacePids {
 /// binding owned by the namespace until successful process reap.
 pub(crate) struct PidNamespaceReservation {
     namespace: Arc<PidNamespace>,
-    global_pid: Pid,
-    allocated_here: bool,
+    binding: Option<PidBindingReservation>,
     parent: Option<Box<PidNamespaceReservation>>,
-    committed: bool,
 }
 
 impl PidNamespaceReservation {
-pub(crate) fn commit(mut self) {
-        // Avoid turning rollback-only reservations into listns-visible
-        // namespaces. The binding remains active through zombie/PID reap.
-        let mut pids = self.namespace.pids.lock();
-        let binding = pids.by_global.get_mut(&self.global_pid).expect("reserved PID");
-        if !binding.active {
-            self.namespace.namespace.acquire(Some(&self.namespace.owner_user_ns));
-            binding.active = true;
-        }
-        drop(pids);
-        self.commit_recursive();
+    pub(crate) fn commit(mut self) {
+        self.commit_recursive(PidPublication::Local);
     }
 
-    fn commit_recursive(&mut self) {
-        self.committed = true;
-        if let Some(parent) = self.parent.as_mut() {
-            parent.commit_recursive();
+    fn commit_recursive(&mut self, publication: PidPublication) {
+        self.finish_binding(publication);
+        if let Some(parent) = &mut self.parent {
+            parent.commit_recursive(PidPublication::Ancestor);
+        }
+    }
+
+    fn finish_binding(&mut self, publication: PidPublication) {
+        let Some(binding) = self.binding.take() else { return };
+        let mut pids = self.namespace.pids.lock();
+        let activated = pids
+            .finish(binding, publication)
+            .expect("namespace reservation owns the pending PID binding");
+        // Ancestor numeric bindings do not own listns activity. Only the
+        // innermost PID becomes an active owner until authoritative reap.
+        if activated {
+            self.namespace.namespace.acquire(Some(&self.namespace.owner_user_ns));
         }
     }
 }
 
 impl Drop for PidNamespaceReservation {
     fn drop(&mut self) {
-        let mut pids = self.namespace.pids.lock();
-        if !self.committed && self.allocated_here {
-            pids.release(self.global_pid);
-        }
-        pids.pending_publications -= 1;
+        self.finish_binding(PidPublication::Rollback);
     }
 }
 
@@ -581,14 +446,13 @@ pub(crate) fn try_new_initial(
         let namespace = Arc::try_new(Self {
             namespace: NamespaceState::try_new(NamespaceKind::Pid, initial)?,
             parent,
-            pids: SpinNoIrq::new(PidNamespacePids::try_new_with_pid_max(
-                init_pid,
-                if nested {
-                    PID_MAX_LIMIT
-                } else {
-                    initial_pid_max()
-                },
-            )?),
+            pids: SpinNoIrq::new(
+                PidBindings::try_new(
+                    init_pid,
+                    if nested { PID_MAX_LIMIT } else { initial_pid_max() },
+                    pid_max_min()..=PID_MAX_LIMIT,
+                ).map_err(pid_binding_error)?,
+            ),
             reaper_scope,
             owner_user_ns,
         })
@@ -640,17 +504,17 @@ pub(crate) fn reaper_scope(&self) -> Option<Arc<ProcessReaperScope>> {
     }
 
 pub(crate) fn has_no_init(&self) -> bool {
-        self.pids.lock().by_global.is_empty()
+        self.pids.lock().is_empty()
     }
 
     /// Close allocation under the same lock as reservation, then let every
     /// already admitted clone publish or roll back before the exit walk.
 pub(crate) fn disable_allocation(&self) {
-        self.pids.lock().allocation_disabled = true;
+        self.pids.lock().close();
     }
 
 pub(crate) fn has_pending_publications(&self) -> bool {
-        self.pids.lock().pending_publications != 0
+        self.pids.lock().has_pending()
     }
 
     /// Linux disables PID allocation when a namespace's child reaper exits.
@@ -672,7 +536,7 @@ pub(crate) fn has_pending_publications(&self) -> bool {
 
     /// Last PID allocated in this namespace, including subsequently reaped tasks.
 pub(crate) fn last_allocated_pid(&self) -> Pid {
-        self.pids.lock().next.saturating_sub(1)
+        self.pids.lock().last_allocated_pid()
     }
 
     /// The namespace-local, exclusive PID allocation bound.
@@ -684,7 +548,7 @@ pub(crate) fn pid_max(&self) -> Pid {
     /// bindings remain valid when the ceiling is lowered, as on Linux; only
     /// future automatic or explicit allocations are constrained by it.
 pub(crate) fn try_set_pid_max(&self, pid_max: Pid) -> AxResult<()> {
-        self.pids.lock().try_set_pid_max(pid_max)
+        self.pids.lock().set_pid_max(pid_max).map_err(pid_binding_error)
     }
 
     /// Reserves one local PID in this namespace and all of its ancestors.
@@ -702,13 +566,11 @@ pub(crate) fn reserve_process(
             .map(|parent| parent.reserve_process(global_pid))
             .transpose()?
             .map(Box::new);
-        let allocated_here = self.pids.lock().reserve_publication(global_pid, None)?;
+        let binding = self.pids.lock().try_reserve(global_pid, None).map_err(pid_binding_error)?;
         Ok(PidNamespaceReservation {
             namespace: self.clone(),
-            global_pid,
-            allocated_here,
+            binding: Some(binding),
             parent,
-            committed: false,
         })
     }
 
@@ -742,7 +604,7 @@ pub(crate) fn reserve_process_with_ids(
             if !namespace.child_reaper_allows_new_processes() {
                 return Err(AxError::NoMemory);
             }
-            let allocated_here = if let Some(&local_pid) = requested.get(level) {
+            let binding = if let Some(&local_pid) = requested.get(level) {
                 {
                     let pids = namespace.pids.lock();
                     if !(1..pids.pid_max()).contains(&local_pid) {
@@ -751,7 +613,7 @@ pub(crate) fn reserve_process_with_ids(
                     // A namespace can only receive a non-init PID after its
                     // PID 1 exists. Check this before privilege so malformed
                     // namespace state does not become an authorization oracle.
-                    if local_pid != 1 && !pids.by_local.contains_key(&1) {
+                    if local_pid != 1 && pids.global_pid(1).is_none() {
                         return Err(AxError::InvalidInput);
                     }
                 }
@@ -769,19 +631,19 @@ pub(crate) fn reserve_process_with_ids(
                 namespace
                     .pids
                     .lock()
-                    .reserve_publication(global_pid, Some(local_pid))?
+                    .try_reserve(global_pid, Some(local_pid))
+                    .map_err(pid_binding_error)?
             } else {
                 namespace
                     .pids
                     .lock()
-                    .reserve_publication(global_pid, None)?
+                    .try_reserve(global_pid, None)
+                    .map_err(pid_binding_error)?
             };
             let mut reservation = PidNamespaceReservation {
                 namespace: namespace.clone(),
-                global_pid,
-                allocated_here,
+                binding: Some(binding),
                 parent: None,
-                committed: false,
             };
             if let Some(parent) = namespace.parent() {
                 reservation.parent = Some(Box::new(reserve(
@@ -860,16 +722,14 @@ pub(crate) fn visible_pid(&self, global_pid: Pid) -> Pid {
         // allocator and have not been admitted through the kernel lifecycle.
         self.pids
             .lock()
-            .by_global
-            .get(&global_pid)
-            .map(|binding| binding.local)
+            .visible_pid(global_pid)
             .unwrap_or(global_pid)
     }
 
     /// Strict syscall-visible rendering: absence of a namespace binding is
     /// not a global PID and must be rendered as zero by pid_vnr-style users.
 pub(crate) fn visible_pid_checked(&self, global_pid: Pid) -> Option<Pid> {
-        self.pids.lock().by_global.get(&global_pid).map(|binding| binding.local)
+        self.pids.lock().visible_pid(global_pid)
     }
 
     /// Resolves a positive PID visible in this namespace to its kernel-wide
@@ -877,9 +737,7 @@ pub(crate) fn visible_pid_checked(&self, global_pid: Pid) -> Option<Pid> {
     /// syscall lookup must not turn an unseen namespace-local number into a
     /// global task lookup.
 pub(crate) fn resolve_visible_pid(&self, visible_pid: Pid) -> Option<Pid> {
-        (visible_pid != 0)
-            .then(|| self.pids.lock().by_local.get(&visible_pid).copied())
-            .flatten()
+        self.pids.lock().global_pid(visible_pid)
     }
 
 pub(crate) fn proc_inode(&self) -> u64 {

@@ -26,7 +26,7 @@ pub struct PidFd {
     inode: PseudoInode,
     proc_data: Weak<ProcessData>,
     process: Weak<Process>,
-    exit_event: Arc<PollSet>,
+    exit_event: Option<Arc<PollSet>>,
     thread_exit: Option<Arc<AtomicBool>>,
     thread_credential: Option<Weak<CredentialSlot>>,
     thread_task: Option<Once<WeakAxTaskRef>>,
@@ -42,12 +42,32 @@ impl PidFd {
             inode: PseudoInode::pidfd(),
             proc_data: Arc::downgrade(proc_data),
             process: Arc::downgrade(&proc_data.proc),
-            exit_event: proc_data.exit_event.clone(),
+            exit_event: Some(proc_data.exit_event.clone()),
             thread_exit: None,
             thread_credential: None,
             thread_task: None,
             thread_tid: None,
 
+            non_blocking: AtomicBool::new(false),
+            autokill: AtomicBool::new(false),
+        }
+    }
+
+    /// Opens the already-published terminal identity without pretending the
+    /// process still has an address space, credential slot or files table.
+    pub(crate) fn new_zombie(process: &Arc<Process>, thread: bool) -> Self {
+        debug_assert!(process.is_zombie());
+        Self {
+            inode: PseudoInode::pidfd(),
+            proc_data: Weak::new(),
+            process: Arc::downgrade(process),
+            // The descriptor starts readable, so there is no future exit
+            // transition for a registration to wait on.
+            exit_event: None,
+            thread_exit: None,
+            thread_credential: None,
+            thread_task: None,
+            thread_tid: thread.then(|| process.pid()),
             non_blocking: AtomicBool::new(false),
             autokill: AtomicBool::new(false),
         }
@@ -66,7 +86,7 @@ impl PidFd {
             inode: PseudoInode::pidfd(),
             proc_data: Arc::downgrade(&thread.proc_data),
             process: Arc::downgrade(&thread.proc_data.proc),
-            exit_event: thread.exit_event.clone(),
+            exit_event: Some(thread.exit_event.clone()),
             thread_exit: Some(thread.exit.clone()),
             thread_credential: Some(thread.credential_slot_weak()),
             thread_task: Some(Once::new()),
@@ -144,7 +164,12 @@ impl PidFd {
     /// closed instead of falling back to a reused numeric TID.
     pub(crate) fn signal_thread_task(&self) -> AxResult<Option<AxTaskRef>> {
         let Some(binding) = &self.thread_task else {
-            return Ok(None);
+            return if self.thread_tid.is_some() {
+                // PIDFD_THREAD opened on the already-exited group leader.
+                Err(AxError::NoSuchProcess)
+            } else {
+                Ok(None)
+            };
         };
         let expected_tid = self.thread_tid.ok_or(AxError::OperationNotPermitted)?;
         let exit = self
@@ -181,14 +206,14 @@ impl PidFd {
         let Some(tid) = self.thread_tid else {
             return Ok(None);
         };
-        let exit = self
+        let process = self.process()?;
+        let exited = self
             .thread_exit
             .as_ref()
-            .ok_or(AxError::OperationNotPermitted)?;
-        if !exit.load(Ordering::Acquire) {
+            .map_or_else(|| process.is_zombie(), |exit| exit.load(Ordering::Acquire));
+        if !exited {
             return Err(AxError::NoSuchProcess);
         }
-        let process = self.process()?;
         if tid != process.pid() {
             return Err(AxError::NoSuchProcess);
         }
@@ -305,8 +330,10 @@ impl Pollable for PidFd {
         context: &mut Context<'_>,
         events: IoEvents,
     ) -> Result<axpoll::PollRegistration<'a>, axpoll::PollRegistrationError> {
-        if events.contains(IoEvents::READABLE) {
-            axpoll::PollRegistration::single(&self.exit_event, context.waker())
+        if events.contains(IoEvents::READABLE)
+            && let Some(exit_event) = &self.exit_event
+        {
+            axpoll::PollRegistration::single(exit_event, context.waker())
         } else {
             axpoll::PollRegistration::empty()
         }

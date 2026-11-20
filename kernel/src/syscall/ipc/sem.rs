@@ -14,9 +14,12 @@ use linux_raw_sys::{
     ctypes::{c_int, c_ulong, c_ushort},
     general::*,
 };
+pub(crate) use tk_linux_ipc::sysv_sem::SemUndo;
 use tk_linux_ipc::{
-    IpcId, IpcIdTable, SemBuf as AbiSemBuf, SemPlan, ipcid_compose, ipcid_is_stale, ipcid_to_idx,
-    plan_sem_op, sem_undo_delta_in_range,
+    IpcId, IpcIdTable, SemBuf as AbiSemBuf, ipcid_compose, ipcid_is_stale, ipcid_to_idx,
+    sysv_sem::{
+        SemArrayId, SemBlock, SemOpError, SemOpOutcome, SemSnapshot, SemWaitKind, try_semops,
+    },
 };
 use tk_linux_process_adapter::Pid;
 use tk_linux_usercopy::{UserMemory, UserMemoryContext, VmMutPtr, VmPtr, vm_load, vm_write_slice};
@@ -33,7 +36,7 @@ use crate::{
 };
 
 const IPC_MODE_MASK: c_ushort = 0o777;
-const SEM_UNDO: i16 = 0x1000;
+const SEM_UNDO: i16 = tk_linux_ipc::SEM_UNDO as i16;
 
 pub const SEMMSL: usize = 32000;
 /// `include/uapi/linux/sem.h:80-81`: `SEMMNI 32000`, `SEMMNS (SEMMNI*SEMMSL)`;
@@ -54,208 +57,19 @@ fn next_sem_array_serial() -> u64 {
     SEM_ARRAY_SERIAL.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Adjustment values owned by one Linux `sem_undo` list.
-///
-/// `CLONE_SYSVSEM` shares the `Arc<Mutex<SemUndo>>` supplied by the namespace
-/// proxy.  A non-sharing clone gets a fresh list containing a snapshot of the
-/// parent's entries.  The proxy calls `apply_sem_undo` only when the final
-/// owner exits, which is the lifetime boundary required by Linux.
-pub(crate) struct SemUndo {
-    /// Sorted by `(semid, semnum)`, exactly one entry per semaphore of an
-    /// array - the shape Linux gives `struct sem_undo`'s
-    /// `semadj[sma->sem_nsems]` flexible array (`ipc/sem.c:1930-1937`).  A
-    /// fallible reservation replaces Linux's `kvzalloc_flex()` failure mode,
-    /// ENOMEM.
-    entries: Vec<((i32, u16), SemAdjustment)>,
-}
-
-#[derive(Clone, Copy)]
-struct SemAdjustment {
-    value: i32,
-    generation: u64,
-    /// Identity of the array this adjustment was recorded against.  Linux
-    /// `freeary()` clears every undo entry that named an array it removed, and
-    /// `exit_sem()` re-checks the array after re-obtaining it, so an
-    /// adjustment must never reach a *different* array that happens to reuse
-    /// the identifier.
-    serial: u64,
-}
-
-impl SemUndo {
-    pub(crate) const fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-
-    pub(crate) fn try_clone(&self) -> AxResult<Self> {
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(self.entries.len())
-            .map_err(|_| AxError::NoMemory)?;
-        entries.extend_from_slice(&self.entries);
-        Ok(Self { entries })
-    }
-
-    fn find(&self, key: &(i32, u16)) -> Option<&SemAdjustment> {
-        self.entries
-            .binary_search_by_key(key, |(stored, _)| *stored)
-            .ok()
-            .map(|index| &self.entries[index].1)
-    }
-
-    fn insert(&mut self, key: (i32, u16), value: SemAdjustment) -> AxResult<()> {
-        match self
-            .entries
-            .binary_search_by_key(&key, |(stored, _)| *stored)
-        {
-            Ok(index) => self.entries[index].1 = value,
-            Err(index) => {
-                self.entries.try_reserve(1).map_err(|_| AxError::NoMemory)?;
-                self.entries.insert(index, (key, value));
-            }
-        }
-        Ok(())
-    }
-
-    /// Linux `sem_undo.semadj[sem_num]`: the adjustment accumulated so far for
-    /// one semaphore of one array.  An entry that belongs to a different array
-    /// instance or was cleared by `SETVAL` reads as zero.
-    fn prior(&self, semid: i32, serial: u64, semnum: u16) -> i32 {
-        self.find(&(semid, semnum))
-            .filter(|entry| entry.serial == serial)
-            .map_or(0, |entry| entry.value)
-    }
-
-    /// Reserve every new undo key an operation can commit before the
-    /// semaphore values are changed.  `semop` is atomic: an allocation
-    /// failure must not be observed after any member of the operation vector
-    /// has taken effect.  The caller keeps this list locked through `record`,
-    /// so the reservation cannot be consumed by a CLONE_SYSVSEM sibling in
-    /// between.
-    ///
-    /// There is no fixed entry ceiling.  Linux grows one `struct sem_undo` per
-    /// semaphore array the task touches and sizes each by that array's
-    /// `sem_nsems` (`ipc/sem.c:1930-1937`), so a task may hold adjustments on
-    /// many arrays; the only realistic failure is the allocator's, which
-    /// surfaces as ENOMEM (`ipc/sem.c:1938-1942`).  `SEMUME` is the size of
-    /// the *unused* `sem_undo` compatibility field and bounds nothing
-    /// (`include/uapi/linux/sem.h:86-89`).
-    fn prepare_records(&mut self, semid: i32, ops: &[Sembuf]) -> AxResult<()> {
-        let mut additional = 0usize;
-        for (index, op) in ops.iter().enumerate() {
-            if !plan_sem_op(abi_sem_buf(op)).records_undo() {
-                continue;
-            }
-            let key = (semid, op.sem_num);
-            if self.find(&key).is_some()
-                || ops[..index].iter().any(|prior| {
-                    plan_sem_op(abi_sem_buf(prior)).records_undo() && prior.sem_num == op.sem_num
-                })
-            {
-                continue;
-            }
-            additional = additional.checked_add(1).ok_or(AxError::NoMemory)?;
-        }
-        self.entries
-            .try_reserve(additional)
-            .map_err(|_| AxError::NoMemory)
-    }
-
-    /// Records the inverse adjustment for one successfully completed SEM_UNDO
-    /// operation.
-    ///
-    /// Linux `ipc/sem.c:perform_atomic_semop()` rejects an adjustment outside
-    /// `[-SEMAEM - 1, SEMAEM]` with ERANGE instead of clamping it; the caller
-    /// has already made the same check while validating the operation vector,
-    /// so this is the transactional backstop rather than the error path.
-    pub(crate) fn record(
-        &mut self,
-        semid: i32,
-        semnum: u16,
-        sem_op: i16,
-        generation: u64,
-        serial: u64,
-    ) -> AxResult<()> {
-        let prior = self
-            .find(&(semid, semnum))
-            .filter(|entry| entry.serial == serial && entry.generation == generation)
-            .map_or(0, |entry| entry.value);
-        if !sem_undo_delta_in_range(prior, sem_op) {
-            return Err(AxError::from(LinuxError::ERANGE));
-        }
-        // Linux writes the identity for a wait-for-zero, which cannot change
-        // the accumulated adjustment.
-        self.insert(
-            (semid, semnum),
-            SemAdjustment {
-                value: prior - sem_op as i32,
-                generation,
-                serial,
-            },
-        )?;
-        Ok(())
-    }
-}
-
-/// The highest semaphore number one `semop` vector names.
-///
-/// Linux `__do_semtimedop()` accumulates `max` over the vector while it
-/// copies it in and bounds it against `sma->sem_nsems` with EFBIG before it
-/// checks permission.
+/// The highest semaphore number one semop vector names. Linux rejects a
+/// vector that would index past the array before checking its permissions.
 fn highest_sem_num(ops: &[Sembuf]) -> u16 {
     ops.iter().map(|op| op.sem_num).max().unwrap_or(0)
 }
 
-/// Translates one userspace `sembuf` into the ABI crate's view.
-fn abi_sem_buf(op: &Sembuf) -> AbiSemBuf {
-    AbiSemBuf {
-        num: op.sem_num,
-        op: op.sem_op,
-        flags: op.sem_flg,
-    }
-}
-
-/// The `SEM_UNDO` state one semop vector is validated against.
-///
-/// Linux `perform_atomic_semop()` walks the operation vector once, checking
-/// each operation's semaphore value *and* its deferred adjustment in order,
-/// and only then commits.  Staging the adjustments here reproduces that pass
-/// without touching the process's undo list until the vector succeeds; a
-/// repeated `sem_num` accumulates exactly as `semadj[]` does.
-struct SemUndoCheck<'a> {
-    undo: Option<&'a SemUndo>,
-    semid: i32,
-    serial: u64,
-    staged: Vec<(u16, i32)>,
-}
-
-impl SemUndoCheck<'_> {
-    fn prior(&self, semnum: u16) -> i32 {
-        if let Some((_, value)) = self.staged.iter().rev().find(|(num, _)| *num == semnum) {
-            return *value;
+impl From<Sembuf> for AbiSemBuf {
+    fn from(op: Sembuf) -> Self {
+        Self {
+            num: op.sem_num,
+            op: op.sem_op,
+            flags: op.sem_flg,
         }
-        self.undo
-            .map_or(0, |undo| undo.prior(self.semid, self.serial, semnum))
-    }
-
-    /// Validates one operation's deferred adjustment, in vector order.
-    fn check(&mut self, plan: SemPlan, semnum: u16, sem_op: i16) -> AxResult<()> {
-        if !plan.undo() {
-            return Ok(());
-        }
-        let prior = self.prior(semnum);
-        if !sem_undo_delta_in_range(prior, sem_op) {
-            return Err(AxError::from(LinuxError::ERANGE));
-        }
-        self.staged.push((semnum, prior - sem_op as i32));
-        Ok(())
-    }
-}
-
-impl Default for SemUndo {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -444,6 +258,13 @@ impl Semaphore {
         }
     }
 
+    fn snapshot(&self) -> SemSnapshot {
+        SemSnapshot {
+            value: self.value,
+            generation: self.undo_generation,
+        }
+    }
+
     fn reset_value(&mut self, value: u16, pid: __kernel_pid_t) -> AxResult<()> {
         let generation = self
             .undo_generation
@@ -518,6 +339,10 @@ impl SemArray {
             sem.reset_value(*value, pid)?;
         }
         Ok(())
+    }
+
+    fn identity(&self) -> SemArrayId {
+        SemArrayId::new(self.semid, self.serial)
     }
 
     fn nsems(&self) -> usize {
@@ -638,48 +463,28 @@ impl SemManager {
 /// `sem_ctime` - because an undo is an operation, not a `semctl()` change
 /// (`ipc/sem.c:997-1011`, `:2436-2438`).
 pub(crate) fn apply_sem_undo(manager: &Mutex<SemManager>, undo: &mut SemUndo, pid: Pid) {
-    let entries = core::mem::take(&mut undo.entries);
     let mut wake = Vec::new();
     let state = manager.lock();
-    for ((semid, semnum), adjustment) in entries {
-        let Some(array) = state.get_array_by_index(ipcid_to_idx(semid)) else {
+    for adjustment in undo.take_entries() {
+        let Some(array) = state.get_array_by_index(ipcid_to_idx(adjustment.semid())) else {
             continue;
         };
         let mut array = array.lock();
         if array.removed {
             continue;
         }
-        // Linux `freeary()` drops every undo entry that targeted an array it
-        // removed, and `exit_sem()` re-checks the array it looked the undo
-        // structure up against.  A new array can be created at the same index
-        // with the same sequence number, so the array's identity - not just
-        // the identifier - has to match before an adjustment is applied.
-        if adjustment.serial != array.serial {
+        let identity = array.identity();
+        let Some(sem) = array.sems.get_mut(usize::from(adjustment.semaphore())) else {
             continue;
-        }
-        // `exit_sem()` skips entries whose adjustment is zero before it
-        // updates `sempid` or stamps `sem_otime` (`ipc/sem.c:continue`).
-        if adjustment.value == 0 {
-            continue;
-        }
-        let changed = {
-            let Some(sem) = array.sems.get_mut(semnum as usize) else {
-                continue;
-            };
-            if adjustment.generation != sem.undo_generation {
-                continue;
-            }
-            // `ipc_update_pid()` runs for every non-zero adjustment, whether or
-            // not the clamped value differs from the stored one.
-            sem.pid = pid as __kernel_pid_t;
-            let value = (sem.value as i32 + adjustment.value).clamp(0, SEMVMX as i32) as u16;
-            if value == sem.value {
-                false
-            } else {
-                sem.value = value;
-                true
-            }
         };
+        let Some(value) = adjustment.apply(identity, sem.snapshot()) else {
+            continue;
+        };
+        // A live nonzero adjustment updates sempid and otime even when the
+        // clamp prevents the stored value from changing.
+        let changed = sem.value != value;
+        sem.value = value;
+        sem.pid = pid as __kernel_pid_t;
         // `do_smart_update(..., otime = 1, ...)` stamps the operation time for
         // the array; `sem_ctime` is reserved for `semctl()` changes.
         array.semid_ds.sem_otime = ipc_time_secs();
@@ -1231,143 +1036,35 @@ pub fn sys_semctl<M: UserMemory + ?Sized>(
     }
 }
 
-enum SemTryResult {
-    Ready,
-    WouldBlock {
-        sem_num: usize,
-        wait_zero: bool,
-        needed_value: u16,
-        /// Linux `perform_atomic_semop()` returns EAGAIN only when the
-        /// operation that would block carries `IPC_NOWAIT` itself.
-        nowait: bool,
-    },
-}
-
-fn try_apply_single_semop(
-    array: &mut SemArray,
-    op: Sembuf,
-    pid: __kernel_pid_t,
-    undo: &mut SemUndoCheck<'_>,
-) -> AxResult<SemTryResult> {
-    let index = op.sem_num as usize;
-    if index >= array.sems.len() {
-        return Err(AxError::from(LinuxError::EFBIG));
-    }
-
-    let sem = &mut array.sems[index];
-    let value = sem.value as i32;
-    let plan = plan_sem_op(abi_sem_buf(&op));
-    match op.sem_op {
-        delta if delta > 0 => {
-            let new_value = value + delta as i32;
-            if new_value > SEMVMX as i32 {
-                return Err(AxError::from(LinuxError::ERANGE));
-            }
-            // Linux `perform_atomic_semop()` validates the semaphore value and
-            // the deferred adjustment in the same pass and commits only after
-            // the whole vector is valid, so a rejected adjustment leaves the
-            // semaphore untouched.  A would-block result returns before this
-            // check on both kernels.
-            undo.check(plan, op.sem_num, op.sem_op)?;
-            sem.value = new_value as u16;
-        }
-        delta if delta < 0 => {
-            let amount = -(delta as i32);
-            if value < amount {
-                return Ok(SemTryResult::WouldBlock {
-                    sem_num: index,
-                    wait_zero: false,
-                    needed_value: amount as u16,
-                    nowait: op_has_nowait_flag(op.sem_flg),
-                });
-            }
-            undo.check(plan, op.sem_num, op.sem_op)?;
-            sem.value = (value - amount) as u16;
-        }
-        _ => {
-            if value != 0 {
-                return Ok(SemTryResult::WouldBlock {
-                    sem_num: index,
-                    wait_zero: true,
-                    needed_value: 0,
-                    nowait: op_has_nowait_flag(op.sem_flg),
-                });
-            }
-            undo.check(plan, op.sem_num, op.sem_op)?;
-        }
-    }
-
-    sem.pid = pid;
-    array.semid_ds.sem_otime = ipc_time_secs();
-    Ok(SemTryResult::Ready)
-}
-
-fn op_has_nowait_flag(flags: i16) -> bool {
-    flags & tk_linux_ipc::IPC_NOWAIT as i16 != 0
-}
-
-fn try_apply_semops(
+fn attempt_semops(
     array: &mut SemArray,
     ops: &[Sembuf],
     pid: __kernel_pid_t,
-    undo: &mut SemUndoCheck<'_>,
-) -> AxResult<SemTryResult> {
-    if let [op] = ops {
-        return try_apply_single_semop(array, *op, pid, undo);
+    undo: Option<&mut SemUndo>,
+) -> AxResult<SemOpOutcome> {
+    let identity = array.identity();
+    let outcome = try_semops(
+        &mut array.sems,
+        identity,
+        ops,
+        undo,
+        Semaphore::snapshot,
+        |sem, value| {
+            sem.value = value;
+            sem.pid = pid;
+        },
+    )
+    .map_err(|error| match error {
+        SemOpError::Empty => LinuxError::EINVAL.into(),
+        SemOpError::InvalidIndex => LinuxError::EFBIG.into(),
+        SemOpError::OutOfRange => LinuxError::ERANGE.into(),
+        SemOpError::NoMemory => AxError::NoMemory,
+        SemOpError::MissingUndo => AxError::BadState,
+    })?;
+    if outcome == SemOpOutcome::Committed {
+        array.semid_ds.sem_otime = ipc_time_secs();
     }
-
-    let mut values = array.sems.iter().map(|sem| sem.value).collect::<Vec<_>>();
-    for op in ops {
-        let index = op.sem_num as usize;
-        if index >= values.len() {
-            return Err(AxError::from(LinuxError::EFBIG));
-        }
-        let value = values[index] as i32;
-        match op.sem_op {
-            delta if delta > 0 => {
-                let new_value = value + delta as i32;
-                if new_value > SEMVMX as i32 {
-                    return Err(AxError::from(LinuxError::ERANGE));
-                }
-                values[index] = new_value as u16;
-            }
-            delta if delta < 0 => {
-                let amount = -(delta as i32);
-                if value < amount {
-                    return Ok(SemTryResult::WouldBlock {
-                        sem_num: index,
-                        wait_zero: false,
-                        needed_value: amount as u16,
-                        nowait: op_has_nowait_flag(op.sem_flg),
-                    });
-                }
-                values[index] = (value - amount) as u16;
-            }
-            _ => {
-                if value != 0 {
-                    return Ok(SemTryResult::WouldBlock {
-                        sem_num: index,
-                        wait_zero: true,
-                        needed_value: 0,
-                        nowait: op_has_nowait_flag(op.sem_flg),
-                    });
-                }
-            }
-        }
-        // Linux validates the deferred adjustment in the same pass as the
-        // semaphore value, so an operation that would block is reported as
-        // such even when a later operation's adjustment is out of range.
-        undo.check(plan_sem_op(abi_sem_buf(op)), op.sem_num, op.sem_op)?;
-    }
-
-    for (sem, value) in array.sems.iter_mut().zip(values) {
-        sem.value = value;
-    }
-    for op in ops {
-        array.sems[op.sem_num as usize].pid = pid;
-    }
-    array.semid_ds.sem_otime = ipc_time_secs();
-    Ok(SemTryResult::Ready)
+    Ok(outcome)
 }
 
 /// Linux `ksys_semtimedop()` copies the relative timeout into kernel memory
@@ -1423,37 +1120,26 @@ fn deadline_elapsed(deadline: Option<Duration>) -> bool {
     deadline.is_some_and(|deadline| monotonic_duration() >= deadline)
 }
 
-fn sem_wait_ready(
-    array: &Arc<Mutex<SemArray>>,
-    sem_num: usize,
-    wait_zero: bool,
-    needed_value: u16,
-) -> AxResult<bool> {
+fn sem_wait_ready(array: &Arc<Mutex<SemArray>>, blocked: SemBlock) -> AxResult<bool> {
     let array = array.lock();
     if array.removed {
         return Err(AxError::from(LinuxError::EIDRM));
     }
-    let Some(sem) = array.sems.get(sem_num) else {
+    let Some(sem) = array.sems.get(usize::from(blocked.semaphore())) else {
         return Ok(true);
     };
-    Ok(if wait_zero {
-        sem.value == 0
-    } else {
-        sem.value >= needed_value
-    })
+    Ok(blocked.may_retry(sem.value))
 }
 
 fn wait_for_sem(
     waiters: Arc<axtask::WaitQueue>,
     deadline: Option<Duration>,
     array: &Arc<Mutex<SemArray>>,
-    sem_num: usize,
-    wait_zero: bool,
-    needed_value: u16,
+    blocked: SemBlock,
 ) -> AxResult<()> {
     let current = current();
     let thread = current.as_thread();
-    if sem_wait_ready(array, sem_num, wait_zero, needed_value)? {
+    if sem_wait_ready(array, blocked)? {
         return Ok(());
     }
     if has_pending_syscall_signal(thread) {
@@ -1465,15 +1151,14 @@ fn wait_for_sem(
     if deadline.is_none() {
         with_proc_state_hint(ProcStateHint::Interruptible, || {
             waiters.wait_until_interruptible(|| {
-                sem_wait_ready(array, sem_num, wait_zero, needed_value).unwrap_or(true)
-                    || has_pending_syscall_signal(thread)
+                sem_wait_ready(array, blocked).unwrap_or(true) || has_pending_syscall_signal(thread)
             })
         })
         .map_err(AxError::from)?;
         if has_pending_syscall_signal(thread) {
             return Err(AxError::Interrupted);
         }
-        sem_wait_ready(array, sem_num, wait_zero, needed_value)?;
+        sem_wait_ready(array, blocked)?;
         return Ok(());
     }
 
@@ -1482,15 +1167,14 @@ fn wait_for_sem(
         .saturating_sub(monotonic_duration());
     let timed_out = with_proc_state_hint(ProcStateHint::Interruptible, || {
         waiters.wait_timeout_until_interruptible(sleep_for, || {
-            sem_wait_ready(array, sem_num, wait_zero, needed_value).unwrap_or(true)
-                || has_pending_syscall_signal(thread)
+            sem_wait_ready(array, blocked).unwrap_or(true) || has_pending_syscall_signal(thread)
         })
     })
     .map_err(AxError::from)?;
     if has_pending_syscall_signal(thread) {
         return Err(AxError::Interrupted);
     }
-    if sem_wait_ready(array, sem_num, wait_zero, needed_value)? {
+    if sem_wait_ready(array, blocked)? {
         return Ok(());
     }
     if timed_out || deadline_elapsed(deadline) {
@@ -1609,70 +1293,37 @@ pub fn sys_semtimedop<M: UserMemory + ?Sized>(
                 .iter()
                 .any(|op| op.sem_flg & SEM_UNDO != 0)
                 .then(|| sem_undo.undo().lock());
-            if let Some(undo) = undo_guard.as_deref_mut() {
-                undo.as_mut()
-                    .ok_or(AxError::BadState)?
-                    .prepare_records(semid, &ops)?;
-            }
-
-            let mut undo_check = SemUndoCheck {
-                undo: undo_guard.as_deref().and_then(|undo| undo.as_ref()),
-                semid,
-                serial: array.serial,
-                staged: Vec::new(),
+            let undo = match undo_guard.as_deref_mut() {
+                Some(undo) => Some(undo.as_mut().ok_or(AxError::BadState)?),
+                None => None,
             };
-            // Every staged entry is bounded by the operation vector, so a
-            // single reservation keeps the push in `check()` infallible.
-            undo_check
-                .staged
-                .try_reserve(ops.len())
-                .map_err(|_| AxError::NoMemory)?;
-            match try_apply_semops(&mut array, &ops, current_pid, &mut undo_check)? {
-                SemTryResult::Ready => {
-                    if let Some(undo) = undo_guard.as_deref_mut() {
-                        let undo = undo.as_mut().ok_or(AxError::BadState)?;
-                        for op in ops.iter() {
-                            if !plan_sem_op(abi_sem_buf(op)).records_undo() {
-                                continue;
-                            }
-                            undo.record(
-                                semid,
-                                op.sem_num,
-                                op.sem_op,
-                                array.sems[op.sem_num as usize].undo_generation,
-                                array.serial,
-                            )?;
-                        }
-                    }
+            match attempt_semops(&mut array, &ops, current_pid, undo)? {
+                SemOpOutcome::Committed => {
                     let waiters = array.waiters.clone();
+                    drop(undo_guard);
                     drop(array);
                     notify_sem_waiters(waiters);
                     break;
                 }
-                SemTryResult::WouldBlock {
-                    sem_num,
-                    wait_zero,
-                    needed_value,
-                    nowait,
-                } => {
-                    // Linux reports EAGAIN from the flag of the operation that
-                    // would block, not from the vector as a whole.
-                    if nowait {
+                SemOpOutcome::Blocked(blocked) => {
+                    if blocked.nowait() {
                         return Err(AxError::from(LinuxError::EAGAIN));
                     }
-                    (array.waiters.clone(), sem_num, wait_zero, needed_value)
+                    (array.waiters.clone(), blocked)
                 }
             }
         };
 
-        let (waiters, sem_num, wait_zero, needed_value) = wait_state;
+        let (waiters, blocked) = wait_state;
+        let sem_num = usize::from(blocked.semaphore());
+        let wait_zero = blocked.kind() == SemWaitKind::Zero;
         let key = (sem_num, wait_zero);
         if wait_key != Some(key) {
             drop(wait_guard.take());
             wait_guard = Some(add_wait_count(&array, sem_num, wait_zero));
             wait_key = Some(key);
         }
-        wait_for_sem(waiters, deadline, &array, sem_num, wait_zero, needed_value)?;
+        wait_for_sem(waiters, deadline, &array, blocked)?;
     }
     drop(wait_guard);
     Ok(0)
@@ -1726,45 +1377,70 @@ mod setall_snapshot_tests {
         }
     }
 
-    /// Regression: the array table used to be keyed by the published
-    /// identifier with nothing validating the sequence.
-    /// Linux `perform_atomic_semop()` validates the deferred adjustment in the
-    /// same pass as the semaphore value and commits only once the whole vector
-    /// is valid: a rejected adjustment must leave the value unchanged, which
-    /// the single-operation fast path used to violate.
+    fn op(sem_num: u16, sem_op: i16, sem_flg: i16) -> Sembuf {
+        Sembuf {
+            sem_num,
+            sem_op,
+            sem_flg,
+        }
+    }
+
+    fn commit_ops(array: &mut SemArray, ops: &[Sembuf], undo: &mut SemUndo) {
+        assert_eq!(
+            attempt_semops(array, ops, 7, Some(undo)),
+            Ok(SemOpOutcome::Committed)
+        );
+    }
+
     #[test]
     fn rejected_undo_adjustment_leaves_a_single_operation_unapplied() {
         let _context = crate::test_support::scheduler_test_context();
-        let semid = ipcid_compose(2, 0);
-        let mut array = SemArray::new(semid, 1, 1, 0o600, 0, 0);
-        array.sems[0].value = 1;
-        let serial = array.serial;
-        let generation = array.sems[0].undo_generation;
-
+        let mut array = SemArray::new(ipcid_compose(2, 0), 1, 1, 0o600, 0, 0);
         let mut undo = SemUndo::new();
-        // `-SEMAEM - 1` is the lowest legal adjustment; two increments reach it
-        // exactly, so a third increment is out of range.
-        undo.record(semid, 0, SEMVMX as i16, generation, serial)
-            .unwrap();
-        undo.record(semid, 0, 1, generation, serial).unwrap();
-        assert_eq!(undo.prior(semid, serial, 0), -(SEMAEM as i32) - 1);
-
-        let ops = [Sembuf {
-            sem_num: 0,
-            sem_op: 1,
-            sem_flg: SEM_UNDO,
-        }];
-        let mut check = SemUndoCheck {
-            undo: Some(&undo),
-            semid,
-            serial,
-            staged: Vec::new(),
-        };
-        assert!(matches!(
-            try_apply_semops(&mut array, &ops, 0, &mut check),
-            Err(_)
-        ));
+        // Reach the lowest legal adjustment without leaving semval full.
+        commit_ops(
+            &mut array,
+            &[
+                op(0, SEMVMX as i16, SEM_UNDO),
+                op(0, -(SEMVMX as i16), 0),
+                op(0, 1, SEM_UNDO),
+            ],
+            &mut undo,
+        );
+        array.semid_ds.sem_otime = -1;
+        let ops = [op(0, 1, SEM_UNDO)];
+        assert_eq!(
+            attempt_semops(&mut array, &ops, 8, Some(&mut undo)),
+            Err(LinuxError::ERANGE.into())
+        );
         assert_eq!(array.sems[0].value, 1);
+        assert_eq!(array.sems[0].pid, 7);
+        assert_eq!(array.semid_ds.sem_otime, -1);
+
+        // SETVAL must invalidate the old adjustment for validation as well
+        // as for applying undo at the final owner's exit.
+        array.sems[0].reset_value(1, 8).unwrap();
+        commit_ops(&mut array, &ops, &mut undo);
+        assert_eq!(array.sems[0].value, 2);
+    }
+
+    #[test]
+    fn blocked_duplicate_is_not_ready_until_the_live_value_changes() {
+        let _context = crate::test_support::scheduler_test_context();
+        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 1, 0o600, 0, 0)));
+        let blocked = {
+            let mut state = array.lock();
+            state.sems[0].value = 1;
+            let Ok(SemOpOutcome::Blocked(blocked)) =
+                attempt_semops(&mut state, &[op(0, -1, 0), op(0, -1, 0)], 7, None)
+            else {
+                panic!("second decrement must block");
+            };
+            blocked
+        };
+        assert_eq!(sem_wait_ready(&array, blocked), Ok(false));
+        array.lock().sems[0].value = 2;
+        assert_eq!(sem_wait_ready(&array, blocked), Ok(true));
     }
 
     /// The bound `semop` applies to the whole vector before it checks
@@ -1817,39 +1493,54 @@ mod setall_snapshot_tests {
     fn setval_clears_all_prior_owners_only_for_the_selected_semaphore() {
         let _context = crate::test_support::scheduler_test_context();
         let array = Arc::new(Mutex::new(SemArray::new(1, 1, 2, 0o600, 0, 0)));
-        let serial = array.lock().serial;
         let manager = Mutex::new(SemManager::new());
         manager.lock().insert(1, 1, array.clone());
         let mut first = SemUndo::new();
         let mut second = SemUndo::new();
-        first.record(1, 0, -2, 0, serial).unwrap();
-        first.record(1, 1, -3, 0, serial).unwrap();
-        second.record(1, 0, -4, 0, serial).unwrap();
-        second.record(1, 1, -5, 0, serial).unwrap();
-        array.lock().sems[0].reset_value(20, 1).unwrap();
+        {
+            let mut state = array.lock();
+            state.reset_values(&[10, 10], 0).unwrap();
+            commit_ops(
+                &mut state,
+                &[op(0, -2, SEM_UNDO), op(1, -3, SEM_UNDO)],
+                &mut first,
+            );
+            commit_ops(
+                &mut state,
+                &[op(0, -4, SEM_UNDO), op(1, -5, SEM_UNDO)],
+                &mut second,
+            );
+            state.sems[0].reset_value(20, 1).unwrap();
+        }
         apply_sem_undo(&manager, &mut first, 0);
         assert_eq!(array.lock().sems[0].value, 20);
-        assert_eq!(array.lock().sems[1].value, 3);
-        // A new operation replaces, rather than combines with, the cleared
-        // adjustment in a surviving process's undo list.
-        let generation = array.lock().sems[0].undo_generation;
-        second.record(1, 0, -7, generation, serial).unwrap();
+        assert_eq!(array.lock().sems[1].value, 5);
+
+        // The second owner's new operation replaces its old adjustment.
+        commit_ops(&mut array.lock(), &[op(0, -7, SEM_UNDO)], &mut second);
+        assert_eq!(array.lock().sems[0].value, 13);
         apply_sem_undo(&manager, &mut second, 0);
-        assert_eq!(array.lock().sems[0].value, 27);
-        assert_eq!(array.lock().sems[1].value, 8);
+        assert_eq!(array.lock().sems[0].value, 20);
+        assert_eq!(array.lock().sems[1].value, 10);
     }
 
     #[test]
     fn setall_clears_every_prior_undo_adjustment() {
         let _context = crate::test_support::scheduler_test_context();
         let array = Arc::new(Mutex::new(SemArray::new(1, 1, 2, 0o600, 0, 0)));
-        let serial = array.lock().serial;
         let manager = Mutex::new(SemManager::new());
         manager.lock().insert(1, 1, array.clone());
         let mut undo = SemUndo::new();
-        undo.record(1, 0, -2, 0, serial).unwrap();
-        undo.record(1, 1, -3, 0, serial).unwrap();
-        array.lock().reset_values(&[10, 20], 1).unwrap();
+        {
+            let mut state = array.lock();
+            state.reset_values(&[10, 10], 0).unwrap();
+            commit_ops(
+                &mut state,
+                &[op(0, -2, SEM_UNDO), op(1, -3, SEM_UNDO)],
+                &mut undo,
+            );
+            state.reset_values(&[10, 20], 1).unwrap();
+        }
         apply_sem_undo(&manager, &mut undo, 0);
         assert_eq!(array.lock().sems[0].value, 10);
         assert_eq!(array.lock().sems[1].value, 20);
@@ -1876,11 +1567,15 @@ mod setall_snapshot_tests {
         manager.lock().insert(1, semid, retired.clone());
 
         let mut undo = SemUndo::new();
-        undo.record(semid, 0, -3, 0, retired_serial).unwrap();
-        undo.record(semid, 1, -4, 0, retired_serial).unwrap();
-        // Linux stores `semadj - sem_op`, so a decrement of 3 is recorded as
-        // the +3 that restores the semaphore on exit.
-        assert_eq!(undo.prior(semid, retired_serial, 0), 3);
+        {
+            let mut state = retired.lock();
+            state.reset_values(&[10, 10], 0).unwrap();
+            commit_ops(
+                &mut state,
+                &[op(0, -3, SEM_UNDO), op(1, -4, SEM_UNDO)],
+                &mut undo,
+            );
+        }
 
         // IPC_RMID: the array leaves the table and is marked removed.
         retired.lock().removed = true;
@@ -1897,9 +1592,6 @@ mod setall_snapshot_tests {
 
         assert_eq!(successor.lock().sems[0].value, 9);
         assert_eq!(successor.lock().sems[1].value, 9);
-        // The adjustment is inert, not merely skipped: it reads as zero
-        // against the successor, exactly as Linux's freshly zeroed `semadj`.
-        assert_eq!(undo.prior(semid, successor.lock().serial, 0), 0);
     }
 
     #[test]

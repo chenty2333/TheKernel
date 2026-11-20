@@ -3981,6 +3981,9 @@ version = "0.1.0"
 [[package]]
 name = "tk-linux-ipc"
 version = "0.1.0"
+dependencies = [
+ "hashbrown 0.16.1",
+]
 
 [[package]]
 name = "tk-linux-kapi"
@@ -4038,6 +4041,7 @@ name = "tk-linux-process"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "hashbrown 0.16.1",
  "intrusive-collections",
  "kspin",
 ]

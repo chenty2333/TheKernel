@@ -18,6 +18,7 @@ default = []
 
 [dependencies]
 bytemuck = { version = "1.24", default-features = false, features = ["derive"] }
+hashbrown = "0.16"
 intrusive-collections = "0.9"
 kspin = { version = "0.1", features = ["smp"] }
 

@@ -13,8 +13,10 @@ extern crate alloc;
 
 mod linux_abi;
 mod namespace;
+mod pid_bindings;
 mod process;
 mod process_group;
+mod runtime_registry;
 mod session;
 mod wait;
 
@@ -32,6 +34,9 @@ pub use namespace::{
     NamespaceIdsExhausted, NamespaceIndex, NamespaceIndexError, NamespaceKind, NamespaceRecord,
     NamespaceSeekError, NamespaceSelection, NamespaceTypes,
 };
+pub use pid_bindings::{
+    PidBindingError, PidBindingReservation, PidBindings, PidPublication, RESERVED_PID_START,
+};
 pub use process::{
     CommittedProcessExit, CreatedSession, ExitOutcome, InitialProcessAdmission,
     PROCESS_MEMBERSHIP_LIMIT, Process, ProcessAdmission, ProcessDomain, ProcessError,
@@ -40,6 +45,7 @@ pub use process::{
     ThreadExitOutcome, ThreadExitTransition, ThreadIds, ThreadPublicationOutcome,
 };
 pub use process_group::ProcessGroup;
+pub use runtime_registry::{RuntimeRegistry, RuntimeRegistryError, RuntimeWeak};
 pub use session::Session;
 pub use wait::{
     WAIT4_OPTIONS_ALLOWED, WAITID_EVENT_FLAGS, WAITID_OPTIONS_ALLOWED, WaitEventKind,

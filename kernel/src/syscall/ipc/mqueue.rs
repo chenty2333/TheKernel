@@ -1145,14 +1145,6 @@ fn get_mq_queue(fd: i32) -> AxResult<(Arc<Mutex<PosixMqueue>>, Arc<IpcNamespace>
     Ok((queue, ipc_ns))
 }
 
-fn nonblock_flags(file: &crate::file::FileHandle<MqFd>) -> isize {
-    if file.io_status_snapshot().nonblocking() {
-        O_NONBLOCK as isize
-    } else {
-        0
-    }
-}
-
 fn validate_timespec<M: UserMemory + ?Sized>(
     memory: &mut UserMemoryContext<'_, M>,
     timeout: *const timespec,
@@ -1897,15 +1889,43 @@ pub fn sys_mq_notify<M: UserMemory + ?Sized>(
     Ok(0)
 }
 
-fn write_queue_attr<M: UserMemory + ?Sized>(
+fn getset_queue_attr<M: UserMemory + ?Sized, F: FileLike>(
     memory: &mut UserMemoryContext<'_, M>,
+    file: &FileHandle<F>,
     queue: &Mutex<PosixMqueue>,
-    flags: isize,
+    new_nonblocking: Option<bool>,
     destination: *mut MqAttr,
-) -> AxResult<()> {
-    let snapshot = queue.lock().attr(flags);
-    VmMutPtr::vm_write(destination, memory, snapshot)
-        .map_err(map_usercopy_error)
+) -> AxResult<isize> {
+    let want_old = !destination.is_null();
+    let snapshot = {
+        let queue = queue.lock();
+        let mut snapshot = None;
+        if let Some(nonblocking) = new_nonblocking {
+            file.transition_status_flags(
+                |old| (old.raw() & !O_NONBLOCK) | if nonblocking { O_NONBLOCK } else { 0 },
+                |old, new| {
+                    if want_old {
+                        snapshot = Some(queue.attr((old.raw() & O_NONBLOCK) as isize));
+                    }
+                    if old.nonblocking() != new.nonblocking() {
+                        // Both mqueue file variants only update an atomic backend
+                        // mirror; neither takes the queue lock here.
+                        file.set_nonblocking(new.nonblocking())?;
+                    }
+                    Ok(())
+                },
+            )?;
+        } else if want_old {
+            snapshot = Some(queue.attr((file.status_flags() & O_NONBLOCK) as isize));
+        }
+        snapshot
+    };
+    // Linux ipc/mqueue.c snapshots the old state and commits any update
+    // before copying out. A user fault must not undo the committed flags.
+    if let Some(snapshot) = snapshot {
+        VmMutPtr::vm_write(destination, memory, snapshot).map_err(map_usercopy_error)?;
+    }
+    Ok(0)
 }
 
 pub fn sys_mq_getsetattr<M: UserMemory + ?Sized>(
@@ -1921,45 +1941,18 @@ pub fn sys_mq_getsetattr<M: UserMemory + ?Sized>(
         if attr.mq_flags & !(O_NONBLOCK as isize) != 0 {
             return Err(AxError::InvalidInput);
         }
-        Some(attr)
+        Some(attr.mq_flags & O_NONBLOCK as isize != 0)
     };
 
     if let Ok(file) = get_mq_fd(fd) {
-        if !old_attr.is_null() {
-            let flags = nonblock_flags(&file);
-            write_queue_attr(memory, &file.queue, flags, old_attr)?;
-        }
-        if let Some(attr) = new {
-            let nonblocking = attr.mq_flags & O_NONBLOCK as isize != 0;
-            file.transition_status_flags(
-                |old| (old.raw() & !O_NONBLOCK) | if nonblocking { O_NONBLOCK } else { 0 },
-                |old, new| {
-                    if old.nonblocking() != new.nonblocking() {
-                        file.set_nonblocking(new.nonblocking())?;
-                    }
-                    Ok(())
-                },
-            )?;
-        }
-        return Ok(0);
+        return getset_queue_attr(memory, &file, &file.queue, new, old_attr);
     }
 
     let file = get_typed_file::<File>(fd).map_err(|_| AxError::BadFileDescriptor)?;
     let queue = crate::pseudofs::mqueue::queue_for_location(file.inner().location())
         .ok_or(AxError::BadFileDescriptor)?;
 
-    if !old_attr.is_null() {
-        let flags = if file.nonblocking() {
-            O_NONBLOCK as isize
-        } else {
-            0
-        };
-        write_queue_attr(memory, &queue, flags, old_attr)?;
-    }
-    if let Some(attr) = new {
-        file.set_nonblocking(attr.mq_flags & O_NONBLOCK as isize != 0)?;
-    }
-    Ok(0)
+    getset_queue_attr(memory, &file, &queue, new, old_attr)
 }
 
 #[cfg(test)]
@@ -1974,10 +1967,11 @@ mod tests {
     use crate::task::{Cred, CredentialSlot};
 
     #[test]
-    fn attribute_copyout_does_not_hold_queue_or_namespace_locks() {
+    fn attribute_copyout_fault_keeps_the_new_nonblocking_flag() {
         struct Probe<'a> {
             queue: &'a Mutex<PosixMqueue>,
             namespace: &'a IpcNamespace,
+            file: &'a FileHandle<MqFd>,
             writes: usize,
         }
         // SAFETY: the probe never reads user memory and fails writes without
@@ -1986,15 +1980,19 @@ mod tests {
             fn read(&mut self, _: usize, _: &mut [MaybeUninit<u8>]) -> VmResult {
                 Err(UserCopyError::BadAddress)
             }
-            fn write(&mut self, _: usize, _: &[u8]) -> VmResult {
+            fn write(&mut self, _: usize, data: &[u8]) -> VmResult {
                 assert!(self.queue.try_lock().is_some());
                 assert!(self.namespace.mqueue_manager().try_lock().is_some());
+                assert!(self.file.io_status_snapshot().nonblocking());
+                let old_flags =
+                    isize::from_ne_bytes(data[..size_of::<isize>()].try_into().unwrap());
+                assert_eq!(old_flags, 0);
                 self.writes += 1;
                 Err(UserCopyError::BadAddress)
             }
         }
         let namespace = IpcNamespace::try_new(UserNamespace::try_new_root().unwrap()).unwrap();
-        let queue = Mutex::new(
+        let queue = Arc::new(Mutex::new(
             PosixMqueue::new(
                 FsNameBuf::from_vec(b"attr-copyout".to_vec()).unwrap(),
                 0o600,
@@ -2004,19 +2002,39 @@ mod tests {
                 &namespace,
             )
             .unwrap(),
-        );
+        ));
+        let description = crate::file::FileDescription::new_with_flags(
+            Arc::new(MqFd::new(
+                queue.clone(),
+                namespace.clone(),
+                MqAccess::ReadWrite,
+                false,
+            )),
+            O_RDWR,
+        )
+        .unwrap();
+        let file = description.file_handle().downcast::<MqFd>().unwrap();
         let mut probe = Probe {
             queue: &queue,
             namespace: &namespace,
+            file: &file,
             writes: 0,
         };
         let mut memory = UserMemoryContext::new(&mut probe);
         assert_eq!(
-            write_queue_attr(&mut memory, &queue, 0, 8_usize as *mut MqAttr),
+            getset_queue_attr(
+                &mut memory,
+                &file,
+                &queue,
+                Some(true),
+                8_usize as *mut MqAttr,
+            ),
             Err(AxError::BadAddress)
         );
         drop(memory);
         assert_eq!(probe.writes, 1);
+        assert!(file.clone().io_status_snapshot().nonblocking());
+        assert!(file.is_nonblocking());
     }
 
     #[test]

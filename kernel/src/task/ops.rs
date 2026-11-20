@@ -16,11 +16,11 @@ use axhal::{mem::phys_to_virt, paging::MappingFlags};
 use axsync::Mutex;
 use axtask::{AxTaskRef, TaskInner, WeakAxTaskRef, current};
 use bytemuck::AnyBitPattern;
-use hashbrown::{HashMap, HashSet};
 use kernel_guard::NoPreemptIrqSave;
 use linux_raw_sys::general::{FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, ROBUST_LIST_LIMIT};
 use memory_addr::{MemoryAddr, PhysAddr, VirtAddr};
 use spin::Lazy;
+use tk_linux_process::{RuntimeRegistry, RuntimeRegistryError, RuntimeWeak};
 use tk_linux_process_adapter::{ExitOutcome, Pid, ProcessError};
 use tk_linux_signal::{SignalActionFlags, SignalDisposition, SignalInfo, Signo};
 
@@ -53,148 +53,34 @@ type RegistryMutex<T> = axsync::Mutex<T>;
 #[cfg(test)]
 type RegistryMutex<T> = spin::Mutex<T>;
 
-trait RegistryWeak: Clone {
-    type Strong;
-
-    fn downgrade(value: &Self::Strong) -> Self;
-    fn upgrade(&self) -> Option<Self::Strong>;
-    fn is_live(&self) -> bool;
-}
-
-impl<T: ?Sized> RegistryWeak for Weak<T> {
-    type Strong = Arc<T>;
-
-    fn downgrade(value: &Self::Strong) -> Self {
-        Arc::downgrade(value)
-    }
-
-    fn upgrade(&self) -> Option<Self::Strong> {
-        Weak::upgrade(self)
-    }
-
-    fn is_live(&self) -> bool {
-        self.strong_count() != 0
-    }
-}
-
-/// A weak lookup registry with explicit capacity credits.
-///
-/// `HashMap::try_reserve()` alone is not a transaction: another publisher can
-/// consume the spare bucket before a prepared clone commits. `reserved` makes
-/// that capacity unavailable to every other insertion until the admission
-/// token either commits or rolls back.
-struct WeakRegistry<W> {
-    entries: HashMap<Pid, W>,
-    reserved_keys: HashSet<Pid>,
-    reserved: usize,
-    operations: usize,
-    cleanup_due: bool,
-}
-
-/// Ceiling for each Linux-visible weak lookup index. This bounds lookup and
-/// admission metadata; it is not a replacement for RLIMIT_NPROC accounting.
+/// Ceiling for each Linux-visible weak lookup index. This bounds live lookup
+/// and admission metadata; it is not a replacement for RLIMIT_NPROC.
 const MAX_WEAK_REGISTRY_ENTRIES: usize = 65_536;
 
-fn next_registry_reservation(live: usize, reserved: usize) -> AxResult<usize> {
-    let admitted = live.checked_add(reserved).ok_or(AxError::NoMemory)?;
-    if admitted >= MAX_WEAK_REGISTRY_ENTRIES {
-        return Err(AxError::NoMemory);
-    }
-    reserved.checked_add(1).ok_or(AxError::NoMemory)
-}
-
-impl<W> WeakRegistry<W> {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            reserved_keys: HashSet::new(),
-            reserved: 0,
-            operations: 0,
-            cleanup_due: false,
-        }
+fn runtime_registry_error(error: RuntimeRegistryError) -> AxError {
+    match error {
+        RuntimeRegistryError::ZeroKey | RuntimeRegistryError::NotReserved => AxError::BadState,
+        RuntimeRegistryError::Reserved => AxError::ResourceBusy,
+        RuntimeRegistryError::AlreadyPublished => AxError::AlreadyExists,
+        RuntimeRegistryError::AtCapacity | RuntimeRegistryError::NoMemory => AxError::NoMemory,
     }
 }
 
-impl<W: RegistryWeak> WeakRegistry<W> {
-    fn take_one_stale(&mut self) -> Option<W> {
-        let key = self
-            .entries
-            .iter()
-            .find_map(|(&key, value)| (!value.is_live()).then_some(key))?;
-        self.entries.remove(&key)
-    }
-
-    fn get(&self, key: &Pid) -> Option<W::Strong> {
-        self.entries.get(key).and_then(RegistryWeak::upgrade)
-    }
-
-    fn values(&self) -> impl Iterator<Item = W::Strong> + '_ {
-        self.entries.values().filter_map(RegistryWeak::upgrade)
-    }
-
-    fn reserve_slot(&mut self, key: Pid) -> AxResult<()> {
-        if self.reserved_keys.contains(&key) {
-            return Err(AxError::ResourceBusy);
-        }
-        let live = self
-            .entries
-            .values()
-            .filter(|value| value.is_live())
-            .count();
-        let additional = next_registry_reservation(live, self.reserved)?;
-        self.entries
-            .try_reserve(additional)
-            .map_err(|_| AxError::NoMemory)?;
-        self.reserved_keys
-            .try_reserve(1)
-            .map_err(|_| AxError::NoMemory)?;
-        self.reserved_keys.insert(key);
-        self.reserved = additional;
-        self.operations = self.operations.saturating_add(1);
-        if self.operations >= 1_000 {
-            self.cleanup_due = true;
-        }
-        Ok(())
-    }
-
-    fn take_one_stale_if_due(&mut self) -> Option<W> {
-        if !self.cleanup_due {
-            return None;
-        }
-        let stale = self.take_one_stale();
-        if stale.is_none() {
-            self.operations = 0;
-            self.cleanup_due = false;
-        }
-        stale
-    }
-
-    fn release_slot(&mut self, key: Pid) {
-        if self.reserved_keys.remove(&key) {
-            self.reserved = self.reserved.saturating_sub(1);
-        }
-    }
-
-    /// Inserts against a capacity credit created by `reserve_slot()`.
-    /// No allocation is possible while the registry lock is held.
-    fn insert_reserved(&mut self, key: Pid, value: &W::Strong) -> Option<W> {
-        debug_assert!(self.reserved > 0);
-        let had_key_reservation = self.reserved_keys.remove(&key);
-        debug_assert!(had_key_reservation);
-        self.reserved -= 1;
-        self.entries.insert(key, W::downgrade(value))
-    }
-
-    fn remove(&mut self, key: &Pid) -> Option<W> {
-        self.entries.remove(key)
-    }
+fn publish_runtime_slot<W: RuntimeWeak>(
+    registry: &mut RuntimeRegistry<W>,
+    key: Pid,
+    value: &W::Strong,
+) -> Option<W> {
+    registry
+        .insert_reserved(key, value)
+        .expect("runtime slot was reserved by this publication")
 }
 
-static TASK_TABLE: Lazy<RegistryMutex<WeakRegistry<WeakAxTaskRef>>> =
-    Lazy::new(|| RegistryMutex::new(WeakRegistry::new()));
+static TASK_TABLE: Lazy<RegistryMutex<RuntimeRegistry<WeakAxTaskRef>>> =
+    Lazy::new(|| RegistryMutex::new(RuntimeRegistry::new(MAX_WEAK_REGISTRY_ENTRIES)));
 static LIVE_THREADS: AtomicUsize = AtomicUsize::new(0);
-static TASK_ALIAS_TABLE: Lazy<RegistryMutex<WeakRegistry<WeakAxTaskRef>>> =
-    Lazy::new(|| RegistryMutex::new(WeakRegistry::new()));
+static TASK_ALIAS_TABLE: Lazy<RegistryMutex<RuntimeRegistry<WeakAxTaskRef>>> =
+    Lazy::new(|| RegistryMutex::new(RuntimeRegistry::new(MAX_WEAK_REGISTRY_ENTRIES)));
 
 #[cfg(test)]
 std::thread_local! {
@@ -239,8 +125,8 @@ pub(crate) fn release_exec_action_then_complete<A, R>(
     complete()
 }
 
-static PROCESS_TABLE: Lazy<RegistryMutex<WeakRegistry<Weak<ProcessData>>>> =
-    Lazy::new(|| RegistryMutex::new(WeakRegistry::new()));
+static PROCESS_TABLE: Lazy<RegistryMutex<RuntimeRegistry<Weak<ProcessData>>>> =
+    Lazy::new(|| RegistryMutex::new(RuntimeRegistry::new(MAX_WEAK_REGISTRY_ENTRIES)));
 
 fn sigchld_autoreap_policy(
     disposition: &SignalDisposition,
@@ -363,7 +249,7 @@ fn notify_zombie_parent(child: &Arc<Process>, detached_tracer: Option<Pid>) {
     parent_data.child_exit_event.wake();
 }
 
-fn cleanup_registry_if_due<W: RegistryWeak>(registry: &RegistryMutex<WeakRegistry<W>>) {
+fn cleanup_registry_if_due<W: RuntimeWeak>(registry: &RegistryMutex<RuntimeRegistry<W>>) {
     let stale = {
         let mut registry = registry.lock();
         registry.take_one_stale_if_due()
@@ -371,9 +257,9 @@ fn cleanup_registry_if_due<W: RegistryWeak>(registry: &RegistryMutex<WeakRegistr
     drop(stale);
 }
 
-struct RegistryCleanupGuard<'a, W: RegistryWeak>(&'a RegistryMutex<WeakRegistry<W>>);
+struct RegistryCleanupGuard<'a, W: RuntimeWeak>(&'a RegistryMutex<RuntimeRegistry<W>>);
 
-impl<W: RegistryWeak> Drop for RegistryCleanupGuard<'_, W> {
+impl<W: RuntimeWeak> Drop for RegistryCleanupGuard<'_, W> {
     fn drop(&mut self) {
         cleanup_registry_if_due(self.0);
     }
@@ -492,41 +378,21 @@ pub(crate) struct TaskTableAdmission {
     committed: bool,
 }
 
-fn validate_lookup_key(key: Pid) -> AxResult<()> {
-    if key == 0 {
-        Err(AxError::BadState)
-    } else {
-        Ok(())
-    }
-}
-
 fn reserve_unique_task_key(
-    table: &RegistryMutex<WeakRegistry<WeakAxTaskRef>>,
+    table: &RegistryMutex<RuntimeRegistry<WeakAxTaskRef>>,
     key: Pid,
 ) -> AxResult<bool> {
-    validate_lookup_key(key)?;
     let _cleanup = RegistryCleanupGuard(table);
-    let mut table = table.lock();
-    if table.get(&key).is_some() {
-        return Err(AxError::AlreadyExists);
-    }
-    table.reserve_slot(key)?;
+    table.lock().try_reserve(key).map_err(runtime_registry_error)?;
     Ok(true)
 }
 
 fn reserve_process_key(key: Pid, expected: &Arc<ProcessData>) -> AxResult<bool> {
-    validate_lookup_key(key)?;
     let _cleanup = RegistryCleanupGuard(&PROCESS_TABLE);
-    let mut table = PROCESS_TABLE.lock();
-    if let Some(existing) = table.get(&key) {
-        return if Arc::ptr_eq(&existing, expected) {
-            Ok(false)
-        } else {
-            Err(AxError::AlreadyExists)
-        };
-    }
-    table.reserve_slot(key)?;
-    Ok(true)
+    PROCESS_TABLE
+        .lock()
+        .try_reserve_or_match(key, expected)
+        .map_err(runtime_registry_error)
 }
 
 /// Reserves every registry bucket needed to publish `task`.
@@ -572,15 +438,15 @@ impl TaskTableAdmission {
 
         let old_task = self
             .task_slot
-            .then(|| task_table.insert_reserved(self.tid, &self.task))
+            .then(|| publish_runtime_slot(&mut task_table, self.tid, &self.task))
             .flatten();
         let old_alias = self
             .alias_slot
-            .then(|| alias_table.insert_reserved(self.visible_tid, &self.task))
+            .then(|| publish_runtime_slot(&mut alias_table, self.visible_tid, &self.task))
             .flatten();
         let old_process = self
             .process_slot
-            .then(|| process_table.insert_reserved(self.pid, &self.proc_data))
+            .then(|| publish_runtime_slot(&mut process_table, self.pid, &self.proc_data))
             .flatten();
         let result = publish();
         self.committed = true;
@@ -600,13 +466,13 @@ impl Drop for TaskTableAdmission {
             return;
         }
         if self.task_slot {
-            TASK_TABLE.lock().release_slot(self.tid);
+            TASK_TABLE.lock().release_reservation(self.tid);
         }
         if self.alias_slot {
-            TASK_ALIAS_TABLE.lock().release_slot(self.visible_tid);
+            TASK_ALIAS_TABLE.lock().release_reservation(self.visible_tid);
         }
         if self.process_slot {
-            PROCESS_TABLE.lock().release_slot(self.pid);
+            PROCESS_TABLE.lock().release_reservation(self.pid);
         }
     }
 }
@@ -658,7 +524,7 @@ impl TaskAliasAdmission {
             },
             |aliases| {
                 thread.set_tid(alias);
-                aliases.insert_reserved(alias, task)
+                publish_runtime_slot(aliases, alias, task)
             },
         )
     }
@@ -671,7 +537,7 @@ impl TaskAliasAdmission {
 fn commit_exec_alias_publication<R>(
     committed: &mut bool,
     publish_image: impl FnOnce() -> R,
-    publish_alias: impl FnOnce(&mut WeakRegistry<WeakAxTaskRef>) -> Option<WeakAxTaskRef>,
+    publish_alias: impl FnOnce(&mut RuntimeRegistry<WeakAxTaskRef>) -> Option<WeakAxTaskRef>,
 ) -> R {
     let mut aliases = TASK_ALIAS_TABLE.lock();
     #[cfg(test)]
@@ -730,7 +596,7 @@ pub(crate) fn commit_exec_identity_handoff<'a>(
 impl Drop for TaskAliasAdmission {
     fn drop(&mut self) {
         if !self.committed {
-            TASK_ALIAS_TABLE.lock().release_slot(self.alias);
+            TASK_ALIAS_TABLE.lock().release_reservation(self.alias);
         }
     }
 }
@@ -738,29 +604,19 @@ impl Drop for TaskAliasAdmission {
 /// Fallibly snapshots live registry values. Capacity is admitted before the
 /// lock is reacquired; the locked pass only upgrades weak references and
 /// pushes into already-owned storage.
-fn try_registry_values<W: RegistryWeak>(
-    registry: &RegistryMutex<WeakRegistry<W>>,
+fn try_registry_values<W: RuntimeWeak>(
+    registry: &RegistryMutex<RuntimeRegistry<W>>,
 ) -> AxResult<Vec<W::Strong>> {
     let mut snapshot = Vec::new();
     loop {
         snapshot.clear();
-        let required = registry.lock().entries.len();
+        let required = registry.lock().snapshot_capacity_hint();
         if snapshot.capacity() < required {
             snapshot
                 .try_reserve_exact(required)
                 .map_err(|_| AxError::NoMemory)?;
         }
-        let table = registry.lock();
-        let mut retry = false;
-        for task in table.values() {
-            if snapshot.len() == snapshot.capacity() {
-                retry = true;
-                break;
-            }
-            snapshot.push(task);
-        }
-        drop(table);
-        if !retry {
+        if registry.lock().append_live_to(&mut snapshot) {
             return Ok(snapshot);
         }
 
@@ -939,14 +795,7 @@ pub fn get_process_data(pid: Pid) -> AxResult<Arc<ProcessData>> {
 /// Removes exactly this runtime object from the live process index.
 fn remove_process_runtime(proc_data: &Arc<ProcessData>) {
     let pid = proc_data.proc.pid();
-    let removed = {
-        let mut table = PROCESS_TABLE.lock();
-        let matches = table
-            .entries
-            .get(&pid)
-            .is_some_and(|current| current.as_ptr() == Arc::as_ptr(proc_data));
-        matches.then(|| table.remove(&pid)).flatten()
-    };
+    let removed = PROCESS_TABLE.lock().remove_matching(&pid, proc_data);
     drop(removed);
 }
 
@@ -2908,79 +2757,6 @@ mod tests {
             child_exit_completion_steps(false, false),
             [Some(ChildExitCompletionStep::Notify), None]
         );
-    }
-
-    #[test]
-    fn lookup_publication_rejects_pid_zero_before_registry_access() {
-        assert_eq!(validate_lookup_key(0), Err(AxError::BadState));
-        assert_eq!(validate_lookup_key(1), Ok(()));
-    }
-
-    #[test]
-    fn weak_registry_holds_capacity_and_key_credits_until_commit() {
-        let first = Arc::new(11usize);
-        let second = Arc::new(22usize);
-        let mut registry: WeakRegistry<Weak<usize>> = WeakRegistry::new();
-
-        registry.reserve_slot(1).unwrap();
-        assert_eq!(registry.reserve_slot(1), Err(AxError::ResourceBusy));
-        registry.reserve_slot(2).unwrap();
-        assert!(registry.entries.capacity() >= registry.entries.len() + registry.reserved);
-
-        assert!(registry.insert_reserved(1, &first).is_none());
-        assert_eq!(registry.get(&1).as_deref(), Some(&11));
-        assert_eq!(registry.reserved, 1);
-        assert!(registry.reserved_keys.contains(&2));
-
-        assert!(registry.insert_reserved(2, &second).is_none());
-        assert_eq!(registry.get(&2).as_deref(), Some(&22));
-        assert_eq!(registry.reserved, 0);
-        assert!(registry.reserved_keys.is_empty());
-    }
-
-    #[test]
-    fn weak_registry_rollback_releases_only_its_key_credit() {
-        let mut registry: WeakRegistry<Weak<usize>> = WeakRegistry::new();
-        registry.reserve_slot(7).unwrap();
-        registry.reserve_slot(8).unwrap();
-
-        registry.release_slot(7);
-
-        assert_eq!(registry.reserved, 1);
-        assert!(!registry.reserved_keys.contains(&7));
-        assert!(registry.reserved_keys.contains(&8));
-        assert!(registry.entries.capacity() >= registry.entries.len() + registry.reserved);
-    }
-
-    #[test]
-    fn weak_registry_ceiling_counts_live_and_reserved_admissions() {
-        assert_eq!(next_registry_reservation(0, 0), Ok(1));
-        assert_eq!(
-            next_registry_reservation(MAX_WEAK_REGISTRY_ENTRIES - 1, 0),
-            Ok(1)
-        );
-        assert_eq!(
-            next_registry_reservation(MAX_WEAK_REGISTRY_ENTRIES, 0),
-            Err(AxError::NoMemory)
-        );
-        assert_eq!(
-            next_registry_reservation(0, MAX_WEAK_REGISTRY_ENTRIES),
-            Err(AxError::NoMemory)
-        );
-    }
-
-    #[test]
-    fn stale_registry_entries_do_not_consume_live_admission() {
-        let mut registry: WeakRegistry<Weak<usize>> = WeakRegistry::new();
-        let stale = Arc::new(11usize);
-        registry.reserve_slot(1).unwrap();
-        assert!(registry.insert_reserved(1, &stale).is_none());
-        drop(stale);
-
-        registry.reserve_slot(2).unwrap();
-        assert_eq!(registry.reserved, 1);
-        registry.release_slot(2);
-        assert_eq!(registry.reserved, 0);
     }
 
     /// The dump renders a ring that does not fit its own stack.

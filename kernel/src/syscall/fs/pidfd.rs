@@ -22,7 +22,8 @@ use crate::{
         check_current_pinned_process_identity_signal_access,
         check_current_pinned_process_signal_access, check_current_pinned_thread_signal_access,
         check_current_ptrace_image_snapshot, check_current_zombie_signal_access,
-        generate_signal_for_exited_leader, get_process_data, get_visible_task, process_domain,
+        generate_signal_for_exited_leader, get_process_data, get_process_including_zombie,
+        get_visible_task, process_domain,
         send_queued_signal_to_process_data_with_credential,
         send_signal_to_process_data_with_credential,
     },
@@ -452,6 +453,68 @@ fn check_pidfd_getfd_permission(
     Ok(target_image)
 }
 
+fn prepare_pidfd_open_target(
+    target: Pid,
+    thread: bool,
+    published_process: impl FnOnce(Pid) -> AxResult<Arc<Process>>,
+    live_process: impl FnOnce(Pid) -> AxResult<Arc<ProcessData>>,
+    live_task: impl FnOnce(Pid) -> AxResult<AxTaskRef>,
+) -> AxResult<PidFd> {
+    // Unlike the process runtime table, the core registry retains a group
+    // leader through exit publication, zombie state, and WNOWAIT. Its lookup
+    // pins precisely the identity published before any concurrent reap.
+    let identity = match published_process(target) {
+        Ok(identity) => identity,
+        Err(AxError::NoSuchProcess) => {
+            let task = live_task(target)?;
+            let process = &task.as_thread().proc_data.proc;
+            // The final task table entry can survive a concurrent successful
+            // reap briefly. A stale leader is not a live nonleader despite
+            // finding a scheduler object for its number.
+            if process.pid() == target || process.is_zombie() {
+                return Err(AxError::NoSuchProcess);
+            }
+            return if thread {
+                PidFd::new_thread(&task)
+            } else {
+                // An attached PID without TGID linkage names a nonleader.
+                Err(AxError::NotFound)
+            };
+        }
+        Err(error) => return Err(error),
+    };
+
+    if !identity.is_zombie() {
+        if thread {
+            match live_task(target) {
+                Ok(task) if Arc::ptr_eq(&task.as_thread().proc_data.proc, &identity) => {
+                    return PidFd::new_thread(&task);
+                }
+                Ok(_) => return Err(AxError::NoSuchProcess),
+                Err(AxError::NoSuchProcess) => {}
+                Err(error) => return Err(error),
+            }
+        } else {
+            match live_process(target) {
+                Ok(runtime) if Arc::ptr_eq(&runtime.proc, &identity) => {
+                    return Ok(PidFd::new_process(&runtime));
+                }
+                Ok(_) => return Err(AxError::NoSuchProcess),
+                Err(AxError::NoSuchProcess) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    // Runtime removal may win just after our core lookup. Recheck the held
+    // identity, never the number: a reprobe could open a reused PID.
+    if identity.is_zombie() {
+        Ok(PidFd::new_zombie(&identity, thread))
+    } else {
+        Err(AxError::NoSuchProcess)
+    }
+}
+
 pub fn sys_pidfd_open(pid: i32, flags: u32) -> AxResult<isize> {
     debug!("sys_pidfd_open <= pid: {pid}, flags: {flags}");
 
@@ -465,23 +528,13 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> AxResult<isize> {
         .pid_ns()
         .resolve_visible_pid(plan.target)
         .ok_or(AxError::NoSuchProcess)?;
-    let fd = if plan.thread {
-        let task = get_visible_task(target)?;
-        PidFd::new_thread(&task)?
-    } else {
-        match get_process_data(target) {
-            Ok(process) => PidFd::new_process(&process),
-            // kernel/fork.c:1911-1919: a reaped pid is ESRCH, but a live pid
-            // that is not a thread-group leader has no process pidfd and is
-            // reported as ENOENT unless PIDFD_THREAD was requested.
-            Err(error) => {
-                if error == AxError::NoSuchProcess && get_visible_task(target).is_ok() {
-                    return Err(AxError::NotFound);
-                }
-                return Err(error);
-            }
-        }
-    };
+    let fd = prepare_pidfd_open_target(
+        target,
+        plan.thread,
+        get_process_including_zombie,
+        get_process_data,
+        get_visible_task,
+    )?;
     if plan.nonblocking {
         fd.set_nonblocking(true)?;
     }
@@ -1183,5 +1236,74 @@ mod tests {
             true,
             PIDFD_THREAD_SIGNAL_RETRY_LIMIT
         ));
+    }
+}
+
+#[cfg(test)]
+mod open_lifetime_tests {
+    use alloc::sync::Arc;
+
+    use axpoll::{IoEvents, Pollable};
+    use axsync::spin::SpinNoIrq;
+    use tk_linux_process::ProcessDomain;
+    use tk_linux_process_adapter::ZombieSnapshot;
+
+    use super::prepare_pidfd_open_target;
+    use crate::task::{Cred, UserNamespace};
+    use axerrno::AxError;
+
+    #[test]
+    fn pidfd_open_pins_the_unreaped_identity_without_runtime_and_never_rebinds() {
+        let domain = ProcessDomain::try_new().unwrap();
+        let init = domain.try_new_init(1, None).unwrap();
+        let fork = || {
+            let admission = domain.prepare_fork(&init, 42, None).unwrap();
+            let thread = admission.prepare_thread(42).unwrap();
+            admission.commit_with_thread(thread).unwrap()
+        };
+        let child = fork();
+        let user = UserNamespace::try_new_root().unwrap();
+        let cred = Cred::try_root(user).unwrap();
+        assert!(domain
+            .exit(
+                &child,
+                Arc::new(ZombieSnapshot::new(
+                    0,
+                    Default::default(),
+                    Default::default(),
+                    cred,
+                    Arc::new(SpinNoIrq::new(None)),
+                )),
+                drop,
+            )
+            .is_ok());
+
+        let open = |thread| {
+            prepare_pidfd_open_target(
+                child.pid(),
+                thread,
+                |pid| domain.registry().get(pid).ok_or(AxError::NoSuchProcess),
+                |_| Err(AxError::NoSuchProcess),
+                |_| Err(AxError::NoSuchProcess),
+            )
+        };
+        let group = open(false).unwrap();
+        let leader = open(true).unwrap();
+        assert!(group.poll().contains(IoEvents::READABLE));
+        assert!(leader.poll().contains(IoEvents::READABLE));
+        assert_eq!(leader.signal_thread_tid(), Some(42));
+        assert!(Arc::ptr_eq(
+            leader.signal_exited_leader_process().unwrap().as_ref().unwrap(),
+            &child
+        ));
+        assert!(group.process_data().is_err());
+
+        assert!(domain.reap(&child).unwrap());
+        assert!(matches!(open(false), Err(AxError::NoSuchProcess)));
+        assert!(matches!(open(true), Err(AxError::NoSuchProcess)));
+        let reused = fork();
+        assert!(!Arc::ptr_eq(&reused, &group.process().unwrap()));
+        assert!(matches!(open(false), Err(AxError::NoSuchProcess)));
+        assert!(group.poll().contains(IoEvents::READABLE));
     }
 }

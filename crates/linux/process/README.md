@@ -101,3 +101,34 @@ on `panic!`, `expect`, or wrapping arithmetic to enforce registry invariants.
 Consuming thread and initial-process composite tokens also expose infallible
 commit paths after all fallible admission has completed, so an embedding can
 place irreversible runtime publication strictly after core lifecycle commit.
+
+## Runtime lookup indexes
+
+`RuntimeRegistry<W>` indexes weak task/runtime bindings; it does not own the
+persistent process identity or the zombie payload. Each embedding supplies a
+live/reserved ceiling and synchronization. Reserve lookup keys before
+publishing the matching core identity, then commit without allocating, or
+release the reservation on rollback. A second thread can match an already
+published process runtime by owner identity, and exact-owner removal cannot
+unpublish a replacement that reused the same key.
+
+Lookups return an owned pin. Capacity checks and exact-owner comparisons do
+not create such a pin, and `append_live_to` never upgrades a weak reference
+when the output buffer is full. These operations let consumers keep strong
+destructors and stale weak-entry retirement outside their publication locks.
+
+## Namespace-local PID bindings
+
+`PidBindings` owns a PID namespace's two-way numeric translation, exclusive
+`pid_max`, cyclic allocation cursor and pending publication credits. A
+reservation is finished by the embedding as a local PID, an ancestor
+translation, or a rollback. Only the local publication acquires an active
+namespace owner, which is reported again when the binding is released.
+Closing a namespace prevents new preparations without invalidating the ones
+already admitted. Numeric translation alone does not establish task
+existence; callers still resolve that through the process domain.
+
+The embedding owns namespace hierarchy, the child reaper, permission
+preflight, serialization and the active-owner cascade. Lowering the ceiling
+does not invalidate existing translations, and an exhausted first pass
+wraps only across the post-reserved range before returning an error.

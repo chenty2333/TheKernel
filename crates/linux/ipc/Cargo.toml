@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["朝倉水希 <asakuramizu111@gmail.com>", "Mivik <mivikq@gmail.com>", "陈天意 <hi@tychen.cc>"]
-description = "System V IPC queue storage and System V and POSIX mqueue policy"
+description = "System V IPC object state and POSIX mqueue policy"
 license = "Apache-2.0"
 repository.workspace = true
 homepage = "https://github.com/chenty2333/TheKernel"
@@ -13,6 +13,10 @@ keywords = ["kernel", "linux", "no-std", "ipc"]
 categories = ["no-std", "os"]
 [features]
 default = []
+
+[dependencies]
+hashbrown = "0.16"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

@@ -1,7 +1,6 @@
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Write as _,
-    hash::Hash,
     mem::{align_of, offset_of, size_of},
     sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
 };
@@ -20,8 +19,8 @@ use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 #[cfg(all(test, not(target_os = "none")))]
 pub(super) use spin::Mutex;
 use tk_linux_ipc::{
-    IpcId, IpcIdTable, ipcid_compose, ipcid_is_stale, ipcid_to_idx, shm_creation_plan,
-    shm_supports_huge_page_hint,
+    IpcId, ipcid_compose, ipcid_to_idx, shm_creation_plan, shm_supports_huge_page_hint,
+    sysv_shm::{PublishError, ShmSegments},
 };
 use tk_linux_process_adapter::Pid;
 use tk_linux_usercopy::{UserMemory, UserMemoryContext, VmMutPtr, VmPtr};
@@ -29,7 +28,7 @@ use tk_linux_usercopy::{UserMemory, UserMemoryContext, VmMutPtr, VmPtr};
 use super::{
     IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, IpcAccess,
     IpcAccessContext, IpcNamespace, IpcPerm, SHM_DEST, SHM_INFO, SHM_LOCK, SHM_LOCKED, SHM_STAT,
-    SHM_STAT_ANY, SHM_UNLOCK, SHMMIN, ShmLockCharge, allocate_ipc_id,
+    SHM_STAT_ANY, SHM_UNLOCK, SHMMIN, ShmLockCharge,
 };
 use crate::{
     mm::{
@@ -696,127 +695,60 @@ fn reserve_first_shmat_pages(
     Ok((pages, Some(reservation)))
 }
 
-/// A bidirectional hash map, allowing lookup by key or value; SysV shm uses
-/// it to translate between IPC keys and shmids.
-#[derive(Debug, Clone)]
-pub struct BiHashMap<K, V>
-where
-    K: Eq + Hash + Clone,
-    V: Eq + Hash + Clone,
-{
-    forward: HashMap<K, V>,
-    reverse: HashMap<V, K>,
-}
-
-impl<K, V> BiHashMap<K, V>
-where
-    K: Eq + Hash + Clone,
-    V: Eq + Hash + Clone,
-{
-    /// Creates a new empty [`BiHashMap`].
-    pub fn new() -> Self {
-        BiHashMap {
-            forward: HashMap::new(),
-            reverse: HashMap::new(),
-        }
-    }
-
-    fn try_reserve(&mut self, additional: usize) -> AxResult<()> {
-        self.forward
-            .try_reserve(additional)
-            .map_err(|_| AxError::NoMemory)?;
-        self.reverse
-            .try_reserve(additional)
-            .map_err(|_| AxError::NoMemory)
-    }
-
-    /// Inserts a key-value pair into the map, replacing any existing mapping
-    /// for either key or value.
-    pub fn insert(&mut self, key: K, value: V) {
-        if let Some(old_key) = self.reverse.insert(value.clone(), key.clone()) {
-            self.forward.remove(&old_key);
-        }
-        if let Some(old_value) = self.forward.insert(key, value.clone()) {
-            self.reverse.remove(&old_value);
-        }
-    }
-
-    /// Returns a reference to the value corresponding to the given key, if it
-    /// exists.
-    pub fn get_by_key(&self, key: &K) -> Option<&V> {
-        self.forward.get(key)
-    }
-
-    /// Removes a key-value pair by value, returning the key if it existed.
-    pub fn remove_by_value(&mut self, value: &V) -> Option<K> {
-        if let Some(key) = self.reverse.remove(value) {
-            self.forward.remove(&key);
-            Some(key)
-        } else {
-            None
-        }
-    }
-}
-
-impl<K, V> Default for BiHashMap<K, V>
-where
-    K: Eq + Hash + Clone,
-    V: Eq + Hash + Clone,
-{
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// This struct is used to manage the relationship between the shmem and
 /// processes. note: this struct do not modify the struct ShmInner, but only
 /// manage the mapping.
 pub struct ShmManager {
-    /// key <-> published shmid
-    key_shmid: BiHashMap<i32, i32>,
-    /// index -> shm_inner, exactly `shm_ids(ns).ipcs_idr`
-    shmid_inner: HashMap<i32, Arc<Mutex<ShmInner>>>,
-    /// Total pages reserved by live segments, including segments awaiting
-    /// their final detach after IPC_RMID.
-    total_pages: usize,
+    segments: ShmSegments<Arc<Mutex<ShmInner>>>,
     /// pid -> attach address -> shm_id. Hidden fork buckets are charged here
     /// but filtered by every reader until their shared publication bit flips.
     pid_vaddr_shmid: HashMap<Pid, ProcessAttachmentMap<ShmAttachmentRecord>>,
     attachment_count: usize,
-    /// Linux `struct ipc_ids` bookkeeping for this table.
-    ids: IpcIdTable,
 }
 
 impl ShmManager {
     pub(crate) fn new() -> Self {
         ShmManager {
-            key_shmid: BiHashMap::new(),
-            shmid_inner: HashMap::new(),
-            total_pages: 0,
+            segments: ShmSegments::new(),
             pid_vaddr_shmid: HashMap::new(),
             attachment_count: 0,
-            ids: IpcIdTable::new(),
         }
     }
 
     /// Returns the shared memory ID associated with the given key.
     pub fn get_shmid_by_key(&self, key: i32) -> Option<i32> {
-        self.key_shmid.get_by_key(&key).cloned()
+        self.segments.id_for_key(key)
     }
 
-    /// Allocates the identifier for a new segment.  The caller holds the
-    /// manager lock, which is this table's `ipc_ids.rwsem`.
-    fn allocate_id(&mut self, next_id: &AtomicI32) -> AxResult<IpcId> {
-        let segments = &self.shmid_inner;
-        allocate_ipc_id(next_id, &mut self.ids, |index| {
-            segments.contains_key(&index)
-        })
+    fn publish_segment(
+        &mut self,
+        key: i32,
+        pages: usize,
+        next_id: &AtomicI32,
+        build: impl FnOnce(IpcId) -> AxResult<Arc<Mutex<ShmInner>>>,
+    ) -> AxResult<IpcId> {
+        self.segments
+            .try_publish(
+                (key != IPC_PRIVATE).then_some(key),
+                pages,
+                || {
+                    let requested = next_id.swap(-1, Ordering::Relaxed);
+                    (requested >= 0).then_some(requested)
+                },
+                build,
+            )
+            .map_err(|error| match error {
+                PublishError::KeyExists => LinuxError::EEXIST.into(),
+                PublishError::NoSpace => LinuxError::ENOSPC.into(),
+                PublishError::NoMemory => AxError::NoMemory,
+                PublishError::Build(error) => error,
+            })
     }
 
     /// Linux `ipc_obtain_object_idr()`: resolve an index without consulting
     /// its sequence number, which is what `SHM_STAT`/`SHM_STAT_ANY` need.
     pub fn get_inner_by_index(&self, index: i32) -> Option<Arc<Mutex<ShmInner>>> {
-        self.shmid_inner.get(&index).cloned()
+        self.segments.get_by_index(index).cloned()
     }
 
     /// Returns the shared memory inner structure [`ShmInner`] associated with
@@ -826,23 +758,15 @@ impl ShmManager {
     /// stored sequence must match the identifier, so a retired shmid cannot
     /// resolve to a segment that later reused the index.
     pub fn get_inner_by_shmid(&self, shmid: i32) -> Option<Arc<Mutex<ShmInner>>> {
-        if shmid < 0 {
-            return None;
-        }
-        let inner = self.get_inner_by_index(ipcid_to_idx(shmid))?;
-        let sequence = inner.lock().shmid_ds.shm_perm.seq as i32;
-        if ipcid_is_stale(shmid, sequence) {
-            return None;
-        }
-        Some(inner)
+        self.segments.get_by_id(shmid).cloned()
     }
 
     pub fn active_segment_count(&self) -> usize {
-        self.shmid_inner.len()
+        self.segments.len()
     }
 
     pub fn total_page_count(&self) -> usize {
-        self.total_pages
+        self.segments.total_pages()
     }
 
     /// Linux `ipc/shm.c:shm_get_stat()`: the frames of this namespace that are
@@ -851,9 +775,9 @@ impl ShmManager {
     /// A segment obtains its frames when its first attachment publishes them,
     /// so until then it holds none.
     pub fn resident_page_count(&self) -> usize {
-        self.shmid_inner
-            .values()
-            .map(|inner| {
+        self.segments
+            .entries()
+            .map(|(_, inner)| {
                 let inner = inner.lock();
                 if inner.phys_pages.is_some() || inner.pending_first_pages.is_some() {
                     inner.page_num
@@ -872,7 +796,7 @@ impl ShmManager {
         // Linux `ipc_get_maxidx()` reports -1 for an empty table and the
         // syscalls map that to 0.  Segments awaiting their final detach are
         // still in the IDR, so they keep counting towards the maximum.
-        self.ids.max_index().max(0) as isize
+        self.segments.max_index().max(0) as isize
     }
 
     /// Returns the shared memory ID associated with the given pid and virtual
@@ -902,47 +826,10 @@ impl ShmManager {
             })
     }
 
-    fn try_reserve_segment(&mut self, has_key: bool) -> AxResult<()> {
-        self.shmid_inner
-            .try_reserve(1)
-            .map_err(|_| AxError::NoMemory)?;
-        if has_key {
-            self.key_shmid.try_reserve(1)?;
-        }
-        Ok(())
-    }
-
-    /// Inserts a mapping from a key to a shared memory ID after reservation.
-    pub fn insert_key_shmid(&mut self, key: i32, shmid: i32) {
-        self.key_shmid.insert(key, shmid);
-    }
-
-    /// Makes a live-but-destined segment undiscoverable by its old key. Linux
-    /// does this at IPC_RMID time even when attachments keep the shmid object
-    /// and its pages alive until the final detach.
+    /// IPC_RMID unlinks the key even when the segment must retain its ID
+    /// and page charge until the last detach.
     fn remove_key_by_shmid(&mut self, shmid: i32) {
-        self.key_shmid.remove_by_value(&shmid);
-    }
-
-    /// Inserts a mapping from a shared memory ID to its inner
-    /// structure [`ShmInner`].
-    pub fn insert_shmid_inner(
-        &mut self,
-        index: i32,
-        page_num: usize,
-        shm_inner: Arc<Mutex<ShmInner>>,
-    ) -> AxResult<()> {
-        let total_pages = self
-            .total_pages
-            .checked_add(page_num)
-            .ok_or(AxError::NoMemory)?;
-        if self.shmid_inner.contains_key(&index) {
-            return Err(AxError::InvalidInput);
-        }
-        let old = self.shmid_inner.insert(index, shm_inner);
-        debug_assert!(old.is_none(), "duplicate shared memory index {index}");
-        self.total_pages = total_pages;
-        Ok(())
+        self.segments.unlink(shmid);
     }
 
     fn try_reserve_process_attaches(&mut self, pid: Pid, additional: usize) -> AxResult<()> {
@@ -1038,27 +925,9 @@ impl ShmManager {
     }
 
     /// Removes the shared memory segment named by its published identifier.
-    pub fn remove_shmid(&mut self, shmid: i32, page_num: usize) -> AxResult<()> {
-        let index = ipcid_to_idx(shmid);
-        if !self.shmid_inner.contains_key(&index) {
-            return Ok(());
-        }
-        let total_pages = self
-            .total_pages
-            .checked_sub(page_num)
-            .ok_or(AxError::BadState)?;
-        self.key_shmid.remove_by_value(&shmid);
-        if self.shmid_inner.remove(&index).is_none() {
-            return Err(AxError::BadState);
-        }
-        self.total_pages = total_pages;
-        // Linux `ipc_rmid()` updates the cached highest index after the IDR
-        // removal, which `SHM_INFO`/`IPC_INFO` report.
-        let segments = &self.shmid_inner;
-        self.ids
-            .release(index, |candidate| segments.contains_key(&candidate));
-        // Per-process attach maps are cleaned on shmdt/exit. IPC_RMID only
-        // removes the segment once the last attach has gone away.
+    fn remove_shmid(&mut self, shmid: i32) -> AxResult<()> {
+        self.segments.remove(shmid).map_err(|_| AxError::BadState)?;
+        // Attachment maps were already cleaned on shmdt/exit.
         Ok(())
     }
 
@@ -1316,11 +1185,9 @@ fn finalize_sysv_attachment(
             );
             return;
         }
-        (state.rmid && !state.has_attachment_owners()).then_some(state.page_num)
+        state.rmid && !state.has_attachment_owners()
     };
-    if let Some(page_num) = remove_segment
-        && let Err(error) = namespace.shm_manager().lock().remove_shmid(shmid, page_num)
-    {
+    if remove_segment && let Err(error) = namespace.shm_manager().lock().remove_shmid(shmid) {
         error!("failed to finalize removed SysV SHM segment {shmid}: {error:?}");
     }
 }
@@ -1481,7 +1348,7 @@ impl Drop for ShmatAdmission<'_> {
             (
                 removed_exact,
                 (removed_exact && state.rmid && !state.has_attachment_owners())
-                    .then_some((state.shmid, state.page_num)),
+                    .then_some(state.shmid),
             )
         };
         if removed_manager.is_none() || !removed_segment {
@@ -1503,8 +1370,8 @@ impl Drop for ShmatAdmission<'_> {
             }
         };
         if refunded
-            && let Some((shmid, page_num)) = remove_segment
-            && let Err(error) = self.manager.lock().remove_shmid(shmid, page_num)
+            && let Some(shmid) = remove_segment
+            && let Err(error) = self.manager.lock().remove_shmid(shmid)
         {
             error!("failed to finalize removed SysV SHM segment {shmid}: {error:?}");
         }
@@ -1782,7 +1649,7 @@ impl Drop for SysvMremapDuplicateAdmission {
             }
             let removed_segment = removed.is_some();
             let remove_segment = (removed_segment && state.rmid && !state.has_attachment_owners())
-                .then_some((state.shmid, state.page_num));
+                .then_some(state.shmid);
             (removed_segment, remove_segment)
         };
         if !removed_manager || !removed_segment {
@@ -1793,12 +1660,8 @@ impl Drop for SysvMremapDuplicateAdmission {
             );
             return;
         }
-        if let Some((shmid, page_num)) = remove_segment
-            && let Err(error) = self
-                .namespace
-                .shm_manager()
-                .lock()
-                .remove_shmid(shmid, page_num)
+        if let Some(shmid) = remove_segment
+            && let Err(error) = self.namespace.shm_manager().lock().remove_shmid(shmid)
         {
             error!("failed to finalize removed SysV SHM segment {shmid}: {error:?}");
         }
@@ -2067,12 +1930,12 @@ impl Drop for ProcShmForkAdmission<'_> {
                 (
                     removed_exact,
                     (removed_exact && state.rmid && !state.has_attachment_owners())
-                        .then_some((state.shmid, state.page_num)),
+                        .then_some(state.shmid),
                 )
             };
             all_segments_removed &= removed_segment;
-            if let Some((shmid, page_num)) = remove_segment
-                && let Err(error) = self.manager.lock().remove_shmid(shmid, page_num)
+            if let Some(shmid) = remove_segment
+                && let Err(error) = self.manager.lock().remove_shmid(shmid)
             {
                 error!("failed to finalize removed SysV SHM segment {shmid}: {error:?}");
             }
@@ -2389,11 +2252,9 @@ fn clear_proc_shm_in(transaction: &Mutex<()>, manager: &Mutex<ShmManager>, pid: 
         let remove = {
             let mut state = inner.lock();
             state.detach_process_exact(pid, record);
-            (state.rmid && !state.has_attachment_owners()).then_some(state.page_num)
+            state.rmid && !state.has_attachment_owners()
         };
-        if let Some(page_num) = remove
-            && let Err(error) = manager.lock().remove_shmid(record.shmid, page_num)
-        {
+        if remove && let Err(error) = manager.lock().remove_shmid(record.shmid) {
             error!(
                 "failed to finalize removed SysV SHM segment {}: {error:?}",
                 record.shmid
@@ -2454,7 +2315,7 @@ pub(crate) fn sysvipc_shm_snapshot() -> AxResult<String> {
                           uid   gid  cuid  cgid      atime      dtime      ctime        rss       \
                           swap\n";
     const MAX_ROW_LEN: usize = 256;
-    let segment_count = ipc_ns.shm_manager().lock().shmid_inner.len();
+    let segment_count = ipc_ns.shm_manager().lock().active_segment_count();
     let mut segments = Vec::new();
     segments
         .try_reserve_exact(segment_count)
@@ -2463,9 +2324,9 @@ pub(crate) fn sysvipc_shm_snapshot() -> AxResult<String> {
         let manager = ipc_ns.shm_manager().lock();
         segments.extend(
             manager
-                .shmid_inner
-                .iter()
-                .map(|(_, inner)| (inner.lock().shmid, inner.clone())),
+                .segments
+                .entries()
+                .map(|(id, inner)| (id, inner.clone())),
         );
     }
     let capacity = segment_count
@@ -2606,29 +2467,19 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> AxResult<isize> {
     if manager.active_segment_count() >= ipc_ns.shm_ctlmni() {
         return Err(AxError::from(LinuxError::ENOSPC));
     }
-    manager.try_reserve_segment(key != IPC_PRIVATE)?;
-    let id = manager.allocate_id(ipc_ns.next_shm_id())?;
-    let shmid = id.raw();
-
-    let mut inner = ShmInner::new(
-        key,
-        shmid,
-        size,
-        mapping_flags,
-        perm_mode,
-        cur_pid,
-        euid,
-        egid,
-    );
-    inner.shmid_ds.shm_perm.seq = id.sequence() as _;
+    // Allocate the backing descriptor before consuming the next-ID request;
+    // a failed object allocation must not leave an allocated registry slot.
+    let mut inner = ShmInner::new(key, 0, size, mapping_flags, perm_mode, cur_pid, euid, egid);
     inner.no_reserve = creation.no_reserve;
-    let shm_inner = Arc::try_new(Mutex::new(inner)).map_err(|_| AxError::NoMemory)?;
-    manager.insert_shmid_inner(id.index(), page_num, shm_inner)?;
-    if key != IPC_PRIVATE {
-        manager.insert_key_shmid(key, shmid);
-    }
-
-    Ok(shmid as isize)
+    let inner = Arc::try_new(Mutex::new(inner)).map_err(|_| AxError::NoMemory)?;
+    let id = manager.publish_segment(key, page_num, ipc_ns.next_shm_id(), |id| {
+        let mut state = inner.lock();
+        state.shmid = id.raw();
+        state.shmid_ds.shm_perm.seq = id.sequence() as _;
+        drop(state);
+        Ok(inner)
+    })?;
+    Ok(id.raw() as isize)
 }
 
 pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> AxResult<isize> {
@@ -3058,12 +2909,12 @@ pub fn sys_shmctl<M: UserMemory + ?Sized>(
                 return Err(AxError::from(LinuxError::EPERM));
             }
             state.set_removed(true);
-            (!state.has_attachment_owners()).then_some(state.page_num)
+            !state.has_attachment_owners()
         };
         let mut manager = ipc_ns.shm_manager().lock();
         manager.remove_key_by_shmid(shmid);
-        if let Some(page_num) = remove {
-            manager.remove_shmid(shmid, page_num)?;
+        if remove {
+            manager.remove_shmid(shmid)?;
         }
     } else if cmd == SHM_LOCK {
         let mut state = shm_inner.lock();
@@ -3317,11 +3168,24 @@ mod tests {
         VirtAddrRange::new(VirtAddr::from(addr), VirtAddr::from(addr + PAGE_SIZE_4K))
     }
 
+    fn install_segment(manager: &mut ShmManager, inner: Arc<Mutex<ShmInner>>) {
+        let (shmid, key, pages) = {
+            let state = inner.lock();
+            (state.shmid, state.shmid_ds.shm_perm.key, state.page_num)
+        };
+        let id = manager
+            .publish_segment(key, pages, &AtomicI32::new(shmid), |id| {
+                inner.lock().shmid_ds.shm_perm.seq = id.sequence() as _;
+                Ok(inner)
+            })
+            .unwrap();
+        assert_eq!(id.raw(), shmid);
+    }
+
     fn namespace_fixture(inner: &Arc<Mutex<ShmInner>>) -> Arc<IpcNamespace> {
         let namespace = IpcNamespace::try_new(UserNamespace::try_new_root().unwrap()).unwrap();
         let mut manager = namespace.shm_manager().lock();
-        manager.try_reserve_segment(false).unwrap();
-        manager.insert_shmid_inner(SHMID, 1, inner.clone()).unwrap();
+        install_segment(&mut manager, inner.clone());
         drop(manager);
         namespace
     }
@@ -3505,10 +3369,7 @@ mod tests {
         let successor = test_segment(IPC_PRIVATE, SHMID, 1);
         {
             let mut manager = namespace.shm_manager().lock();
-            manager.try_reserve_segment(false).unwrap();
-            manager
-                .insert_shmid_inner(SHMID, 1, successor.clone())
-                .unwrap();
+            install_segment(&mut manager, successor.clone());
         }
         prepare_shmat_admission_in(
             namespace.shm_manager(),
@@ -3566,8 +3427,7 @@ mod tests {
     fn inheritance_fixture() -> (Mutex<()>, Mutex<ShmManager>, Arc<Mutex<ShmInner>>) {
         let inner = test_segment(IPC_PRIVATE, SHMID, 1);
         let mut manager = ShmManager::new();
-        manager.try_reserve_segment(false).unwrap();
-        manager.insert_shmid_inner(SHMID, 1, inner.clone()).unwrap();
+        install_segment(&mut manager, inner.clone());
         let manager = Mutex::new(manager);
         prepare_shmat_admission_in(
             &manager,
@@ -3588,11 +3448,7 @@ mod tests {
         let page_num = 3;
         let inner = test_segment(key, shmid, page_num);
         let mut manager = ShmManager::new();
-        manager.try_reserve_segment(true).unwrap();
-        manager
-            .insert_shmid_inner(shmid, page_num, inner.clone())
-            .unwrap();
-        manager.insert_key_shmid(key, shmid);
+        install_segment(&mut manager, inner.clone());
 
         inner.lock().set_removed(true);
         assert_eq!(inner.lock().shmid_ds.shm_perm.key, IPC_PRIVATE);
@@ -3601,7 +3457,7 @@ mod tests {
         assert!(manager.contains_shmid(shmid));
         assert_eq!(manager.total_page_count(), page_num);
 
-        manager.remove_shmid(shmid, page_num).unwrap();
+        manager.remove_shmid(shmid).unwrap();
         assert!(!manager.contains_shmid(shmid));
         assert_eq!(manager.total_page_count(), 0);
     }
@@ -3615,14 +3471,8 @@ mod tests {
         let sequence = 3;
         let published = ipcid_compose(index, sequence);
         let inner = test_segment(1, published, 1);
-        inner.lock().shmid_ds.shm_perm.seq = sequence as _;
         let mut manager = ShmManager::new();
-
-        assert_eq!(
-            manager.allocate_id(&AtomicI32::new(published)),
-            Ok(IpcId::from_parts(index, sequence))
-        );
-        manager.insert_shmid_inner(index, 1, inner.clone()).unwrap();
+        install_segment(&mut manager, inner.clone());
 
         assert!(manager.get_inner_by_shmid(published).is_some());
         // The index alone is not the published identifier...
@@ -3639,39 +3489,33 @@ mod tests {
         // A segment that was never attached holds no resident frames.
         assert_eq!(manager.resident_page_count(), 0);
 
-        manager.remove_shmid(published, 1).unwrap();
+        manager.remove_shmid(published).unwrap();
         assert!(manager.get_inner_by_index(index).is_none());
         assert_eq!(manager.max_active_index(), 0);
         assert_eq!(manager.total_page_count(), 0);
     }
 
     #[test]
-    fn remove_shmid_underflow_preserves_segment_key_and_page_charge() {
+    fn remove_stale_shmid_preserves_the_live_segment_key_and_charge() {
         let key = 42;
-        let shmid = 7;
+        let current = ipcid_compose(7, 4);
+        let stale = ipcid_compose(7, 3);
         let page_num = 3;
-        let inner = test_segment(key, shmid, page_num);
+        let inner = test_segment(key, current, page_num);
         let mut manager = ShmManager::new();
-        manager.try_reserve_segment(true).unwrap();
-        manager.insert_shmid_inner(shmid, page_num, inner).unwrap();
-        manager.insert_key_shmid(key, shmid);
-        manager.total_pages = page_num - 1;
+        install_segment(&mut manager, inner);
 
-        assert_eq!(
-            manager.remove_shmid(shmid, page_num),
-            Err(AxError::BadState)
-        );
-        assert!(manager.contains_shmid(shmid));
-        assert_eq!(manager.get_shmid_by_key(key), Some(shmid));
-        assert_eq!(manager.total_page_count(), page_num - 1);
+        assert_eq!(manager.remove_shmid(stale), Ok(()));
+        assert!(manager.contains_shmid(current));
+        assert_eq!(manager.get_shmid_by_key(key), Some(current));
+        assert_eq!(manager.total_page_count(), page_num);
     }
 
     #[test]
     fn shmat_admission_is_hidden_then_commits_or_rolls_back_exactly() {
         let inner = test_segment(IPC_PRIVATE, SHMID, 1);
         let mut manager = ShmManager::new();
-        manager.try_reserve_segment(false).unwrap();
-        manager.insert_shmid_inner(SHMID, 1, inner.clone()).unwrap();
+        install_segment(&mut manager, inner.clone());
         let manager = Mutex::new(manager);
 
         let admission = prepare_shmat_admission_in(
@@ -3757,11 +3601,7 @@ mod tests {
             Err(AxError::from(LinuxError::EIDRM))
         );
         let replacement = test_segment(IPC_PRIVATE, SHMID, 1);
-        manager.lock().try_reserve_segment(false).unwrap();
-        manager
-            .lock()
-            .insert_shmid_inner(SHMID, 1, replacement)
-            .unwrap();
+        install_segment(&mut manager.lock(), replacement);
         assert_eq!(
             prepare_shmat_admission_in(&manager, inner, PARENT_PID, SHMID, attachment_range(),)
                 .err(),
@@ -3774,8 +3614,7 @@ mod tests {
     fn pending_shmat_owns_rmid_segment_until_exact_drop() {
         let inner = test_segment(IPC_PRIVATE, SHMID, 1);
         let mut manager = ShmManager::new();
-        manager.try_reserve_segment(false).unwrap();
-        manager.insert_shmid_inner(SHMID, 1, inner.clone()).unwrap();
+        install_segment(&mut manager, inner.clone());
         let manager = Mutex::new(manager);
         let admission = prepare_shmat_admission_in(
             &manager,
@@ -3801,8 +3640,7 @@ mod tests {
     fn shmat_drop_does_not_finalize_rmid_after_identity_mismatch() {
         let inner = test_segment(IPC_PRIVATE, SHMID, 1);
         let mut manager = ShmManager::new();
-        manager.try_reserve_segment(false).unwrap();
-        manager.insert_shmid_inner(SHMID, 1, inner.clone()).unwrap();
+        install_segment(&mut manager, inner.clone());
         let manager = Mutex::new(manager);
         let admission = prepare_shmat_admission_in(
             &manager,
@@ -3838,8 +3676,7 @@ mod tests {
     fn shmat_drop_retains_charge_when_segment_identity_changes() {
         let inner = test_segment(IPC_PRIVATE, SHMID, 1);
         let mut manager = ShmManager::new();
-        manager.try_reserve_segment(false).unwrap();
-        manager.insert_shmid_inner(SHMID, 1, inner.clone()).unwrap();
+        install_segment(&mut manager, inner.clone());
         let manager = Mutex::new(manager);
         let admission = prepare_shmat_admission_in(
             &manager,
