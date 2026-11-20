@@ -609,6 +609,8 @@ fn dispatch_later_syscall(syscall: LaterSyscall) {
             'state = ["explicit-none"]\n'
             'concurrency = ["explicit-none"]\n'
             'teardown = ["explicit-none"]\n'
+            '[contract.errno_model]\nscope = "entry_subset"\nsource = "security/landlock/syscalls.c:172"\n'
+            'checks = [{ id="flags", errno="EINVAL", arg="flags", when="unsupported query bits", source="security/landlock/syscalls.c:233" }]\n'
         )
 
     def test_a_new_contract_must_cite_the_pinned_linux_release(self) -> None:

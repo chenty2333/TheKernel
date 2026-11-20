@@ -1,7 +1,8 @@
 import copy
+import errno
 import unittest
 
-from tools.ci.errno_priority import scenarios, validate
+from tools.ci.errno_priority import expected_errnos, scenarios, validate
 
 
 class PriorityModelTests(unittest.TestCase):
@@ -21,6 +22,14 @@ class PriorityModelTests(unittest.TestCase):
         self.rows.reverse()
         pair, = [pair for pair in scenarios(self.rows) if len(pair) == 2]
         self.assertEqual(pair[0]["errno"], "EFAULT")
+
+    def test_expected_values_derive_from_the_model_and_aliases_do_not_form_pairs(self):
+        contract = {"id": "linux-openat", "errno_model": self.model}
+        label = "openat:FULL_TABLE_AND_UNREADABLE_NAME"
+        self.assertEqual(expected_errnos([contract])[label], errno.EMFILE)
+        self.rows[0]["errno"] = "EAGAIN"
+        self.rows[1]["errno"] = "EWOULDBLOCK"
+        self.assertNotIn(label, expected_errnos([contract]))
 
     def test_unordered_is_not_a_priority_oracle(self):
         for row in self.rows:

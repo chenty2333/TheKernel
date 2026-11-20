@@ -397,15 +397,21 @@ CONTRACTS.update({"ptrace-threads": ("raw-differential", "pass", "TASK_EXACT_STO
 
 CONTRACTS.update({
     "priority-access": ("raw-differential", "pass", "INVALID_MODE UNREADABLE_NAME EMPTY_NAME INVALID_MODE_AND_UNREADABLE_NAME INVALID_MODE_AND_EMPTY_NAME"),
+    "priority-clock_getres": ("raw-differential", "pass", "INVALID_CLOCK UNWRITABLE_RESOLUTION INVALID_CLOCK_AND_UNWRITABLE_RESOLUTION"),
     "priority-creat": ("raw-differential", "pass", "FULL_TABLE UNREADABLE_NAME EMPTY_NAME FULL_TABLE_AND_UNREADABLE_NAME FULL_TABLE_AND_EMPTY_NAME"),
+    "priority-eventfd2": ("raw-differential", "pass", "INVALID_FD_FLAGS FULL_TABLE INVALID_FD_FLAGS_AND_FULL_TABLE"),
     "priority-faccessat": ("raw-differential", "pass", "INVALID_MODE UNREADABLE_NAME EMPTY_NAME INVALID_MODE_AND_UNREADABLE_NAME INVALID_MODE_AND_EMPTY_NAME"),
     "priority-faccessat2": ("raw-differential", "pass", "INVALID_MODE INVALID_AT_FLAGS UNREADABLE_NAME EMPTY_NAME INVALID_MODE_AND_UNREADABLE_NAME INVALID_MODE_AND_EMPTY_NAME INVALID_AT_FLAGS_AND_UNREADABLE_NAME INVALID_AT_FLAGS_AND_EMPTY_NAME"),
+    "priority-getrusage": ("raw-differential", "pass", "INVALID_WHO UNWRITABLE_USAGE INVALID_WHO_AND_UNWRITABLE_USAGE"),
     "priority-open": ("raw-differential", "pass", "CREATE_DIRECTORY FULL_TABLE UNREADABLE_NAME EMPTY_NAME CREATE_DIRECTORY_AND_FULL_TABLE CREATE_DIRECTORY_AND_UNREADABLE_NAME CREATE_DIRECTORY_AND_EMPTY_NAME FULL_TABLE_AND_UNREADABLE_NAME FULL_TABLE_AND_EMPTY_NAME"),
     "priority-openat": ("raw-differential", "pass", "CREATE_DIRECTORY FULL_TABLE UNREADABLE_NAME EMPTY_NAME CREATE_DIRECTORY_AND_FULL_TABLE CREATE_DIRECTORY_AND_UNREADABLE_NAME CREATE_DIRECTORY_AND_EMPTY_NAME FULL_TABLE_AND_UNREADABLE_NAME FULL_TABLE_AND_EMPTY_NAME"),
+    "priority-rt_sigpending": ("raw-differential", "pass", "OVERSIZE_OUTPUT_MASK UNWRITABLE_MASK OVERSIZE_OUTPUT_MASK_AND_UNWRITABLE_MASK"),
+    "priority-signalfd": ("raw-differential", "pass", "WRONG_SIGNAL_SIZE UNREADABLE_MASK FULL_TABLE WRONG_SIGNAL_SIZE_AND_UNREADABLE_MASK WRONG_SIGNAL_SIZE_AND_FULL_TABLE UNREADABLE_MASK_AND_FULL_TABLE"),
+    "priority-signalfd4": ("raw-differential", "pass", "WRONG_SIGNAL_SIZE UNREADABLE_MASK INVALID_FD_FLAGS FULL_TABLE WRONG_SIGNAL_SIZE_AND_UNREADABLE_MASK WRONG_SIGNAL_SIZE_AND_FULL_TABLE UNREADABLE_MASK_AND_INVALID_FD_FLAGS UNREADABLE_MASK_AND_FULL_TABLE INVALID_FD_FLAGS_AND_FULL_TABLE"),
 })
 
 PROGRAM_CASES = {
-    "errno-priority": ("priority-access", "priority-creat", "priority-faccessat", "priority-faccessat2", "priority-open", "priority-openat"),
+    "errno-priority": ("priority-access", "priority-clock_getres", "priority-creat", "priority-eventfd2", "priority-faccessat", "priority-faccessat2", "priority-getrusage", "priority-open", "priority-openat", "priority-rt_sigpending", "priority-signalfd", "priority-signalfd4"),
     "sysfs-catalog": ("sysfs",),
     "kexec-file-admission": ("kexec_file_load",),
     "shadow-stack": ("map_shadow_stack",),
@@ -956,6 +962,17 @@ def run_abi_differential(config: AbiConfig) -> Path:
         if not path.is_file() or not path.stat().st_size:
             raise RunnerError(f"ABI input is missing or empty: {path}")
     programs = selected_programs()
+    priority_expected = None
+    if "errno-priority" in programs:
+        from tools.ci.errno_priority import load_expected_errnos
+        try:
+            priority_expected = load_expected_errnos()
+        except (OSError, ValueError) as error:
+            raise RunnerError(f"cannot read errno model: {error}") from error
+        registered = {f"{case.removeprefix('priority-')}:{marker}"
+                      for case in PROGRAM_CASES["errno-priority"] for marker in CONTRACTS[case][2].split()}
+        if priority_expected.keys() != registered:
+            raise RunnerError("errno model observations differ from the independent ABI registry")
     config.workdir.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="abi-", dir=config.workdir))
     base = directory / "rootfs-base.img"
@@ -1040,16 +1057,15 @@ def run_abi_differential(config: AbiConfig) -> Path:
         base.unlink(missing_ok=True)
         for path in boot_copies:
             path.unlink(missing_ok=True)
-    if failures:
-        if "errno-priority" in programs and clean_logs.keys() == {"baseline", "linux"}:
-            from .errno_comparison import compare
-            labels = {f"{case.removeprefix('priority-')}:{marker}"
-                      for case in PROGRAM_CASES["errno-priority"] for marker in CONTRACTS[case][2].split()}
-            try:
-                kernel, contract = compare(clean_logs["baseline"], clean_logs["linux"], labels)
+    if priority_expected is not None and clean_logs.keys() == {"baseline", "linux"}:
+        from .errno_comparison import compare
+        try:
+            kernel, contract = compare(clean_logs["baseline"], clean_logs["linux"], priority_expected)
+            if kernel or contract:
                 failures.append(f"errno disagreements: kernel={len(kernel)} {kernel}; contract={len(contract)} {contract}")
-            except RunnerError as error:
-                failures.append(f"errno attribution unavailable: {error}")
+        except RunnerError as error:
+            failures.append(f"errno attribution unavailable: {error}")
+    if failures:
         raise RunnerError("; ".join(failures))
     if observations[0] != observations[1]:
         raise RunnerError("Linux and TheKernel ABI observations differ")

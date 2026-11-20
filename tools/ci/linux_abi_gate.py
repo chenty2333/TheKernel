@@ -612,16 +612,15 @@ def contract_cells(contracts_path: Path, entries: dict[int, str], dispatch: Path
     ratchet = load_ratchet(data)
     definitions: dict[str, dict] = {}
     for item in data["contract"]:
-        if not isinstance(item, dict) or set(item) - {"errno_model"} != CONTRACT_FIELDS or not isinstance(item.get("id"), str) or item["id"] in definitions:
+        if not isinstance(item, dict) or set(item) != CONTRACT_FIELDS | {"errno_model"} or not isinstance(item.get("id"), str) or item["id"] in definitions:
             raise GateError("contract definition is invalid or duplicate")
         for field in CONTRACT_FIELDS - {"id"}:
             graph_field(item[field], item["id"], field)
-        if "errno_model" in item:
-            from tools.ci.errno_priority import validate
-            try:
-                validate(item["id"], item["errno_model"], linux_tree)
-            except (ValueError, OSError) as error:
-                raise GateError(f"invalid structured errno: {error}") from error
+        from tools.ci.errno_priority import validate
+        try:
+            validate(item["id"], item["errno_model"], linux_tree)
+        except (ValueError, OSError) as error:
+            raise GateError(f"invalid structured errno: {error}") from error
         definitions[item["id"]] = item
     record_ratchet(definitions, ratchet)
     if linux_tree is not None:

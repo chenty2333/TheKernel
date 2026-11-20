@@ -5,6 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from tests.support import test_tmpdir
+from tests.qemu_runner.test_errno_comparison import priority_records
+from tools.ci.errno_priority import load_expected_errnos
 from tools.qemu_runner.abi_differential import (
     AbiConfig, COMPLETE_MARKER, CONTRACTS, PROGRAMS, PROGRAM_CASES, PROGRAM_SUCCESS, PROGRAM_COMPLETIONS, expected_records, parse_abi_log, run_abi_differential,
 )
@@ -13,14 +15,19 @@ from tools.qemu_runner.model import RunResult
 from tools.qemu_runner.runner import RunnerError
 
 
-def transcript():
+def transcript(*, priority_actual=None):
     lines = ["Linux version 7.2.3 (builder)"]
     for index, name in enumerate(PROGRAMS, 1):
+        if name == "errno-priority":
+            lines.extend(priority_records(load_expected_errnos(), priority_actual, index=index))
+            continue
         cases = {f"{case}.{CONTRACTS[case][0]}" for case in PROGRAM_CASES[name]}
         lines.append(f"# THEKERNEL_TEST_BEGIN {index} abi-{name} timeout_seconds=120")
         lines.extend(record for record in expected_records() if record.split()[1] in cases)
         lines.extend((PROGRAM_SUCCESS[name], f"# THEKERNEL_TEST_END {index} abi-{name} result=0"))
-    return "\n".join(lines + [COMPLETE_MARKER]) + "\n"
+    if priority_actual is None or priority_actual == load_expected_errnos():
+        lines.append(COMPLETE_MARKER)
+    return "\n".join(lines) + "\n"
 
 
 class AbiDifferentialTests(unittest.TestCase):
@@ -186,6 +193,36 @@ class AbiDifferentialTests(unittest.TestCase):
                     with self.assertRaisesRegex(RunnerError, "guest failed"):
                         run_abi_differential(AbiConfig(targets, source, directory))
             self.assertFalse(list(directory.glob("abi-*/*/rootfs.img")))
+
+    def test_errno_attribution_checks_success_and_both_kinds_of_disagreement(self):
+        expected = load_expected_errnos()
+        label = next(iter(expected))
+        different = dict(expected, **{label: 0})
+        good = transcript()
+        bad_observation = good.replace(f"THEKERNEL_ERRNO_OBS {label} ", f"THEKERNEL_ERRNO_OBS {label}_UNKNOWN ")
+        scenarios = (
+            (bad_observation, good, "priority observation|fixture expectation"),
+            (transcript(priority_actual=different), good, "kernel=1.*contract=0"),
+            (good, transcript(priority_actual=different), "kernel=1.*contract=1"),
+            (transcript(priority_actual=different), transcript(priority_actual=different), "kernel=0.*contract=1"),
+        )
+        with test_tmpdir() as temporary:
+            directory = Path(temporary)
+            source = directory / "image"
+            source.write_bytes(b"data")
+            targets = tuple(BenchmarkTarget(name, source, source) for name in ("baseline", "linux"))
+            for product, oracle, reason in scenarios:
+                with self.subTest(reason=reason), ExitStack() as stack:
+                    def fake_run(config):
+                        config.log_path.write_text(oracle if config.workdir.name == "linux" else product)
+                        return RunResult(returncode=0, log_path=config.log_path)
+
+                    stack.enter_context(patch("tools.qemu_runner.abi_differential.validate_thekernel_esp_kernel"))
+                    stack.enter_context(patch("tools.qemu_runner.abi_differential.validate_linux_esp_kernel"))
+                    execute = stack.enter_context(patch("tools.qemu_runner.abi_differential.run", side_effect=fake_run))
+                    with self.assertRaisesRegex(RunnerError, reason):
+                        run_abi_differential(AbiConfig(targets, source, directory))
+                    self.assertEqual(execute.call_count, 2)
 
     def test_stale_linux_payload_is_rejected_before_any_guest(self):
         with test_tmpdir() as temporary:

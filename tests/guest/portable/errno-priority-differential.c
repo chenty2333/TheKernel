@@ -2,306 +2,567 @@
 #include "../errno_priority_fixture.h"
 
 int main(void) {
-    int failed = 0;
+    int failed = 0, case_failed;
+    case_failed = 0;
+    puts("THEKERNEL_ABI_CASE priority-eventfd2.raw-differential");
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("eventfd2:INVALID_FD_FLAGS", syscall(SYS_eventfd2, 0, 0x2), EINVAL, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-eventfd2.raw-differential INVALID_FD_FLAGS pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(1)) return 1;
+    errno = 0;
+    if (check_result("eventfd2:FULL_TABLE", syscall(SYS_eventfd2, 0, 0), EMFILE, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-eventfd2.raw-differential FULL_TABLE pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(1)) return 1;
+    errno = 0;
+    if (check_result("eventfd2:INVALID_FD_FLAGS_AND_FULL_TABLE", syscall(SYS_eventfd2, 0, 0x2), EINVAL, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-eventfd2.raw-differential INVALID_FD_FLAGS_AND_FULL_TABLE pass");
+    if (restore_fds()) return 1;
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-eventfd2.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-eventfd2.raw-differential pass");
+    case_failed = 0;
     puts("THEKERNEL_ABI_CASE priority-creat.raw-differential");
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("creat:FULL_TABLE", syscall(SYS_creat, "/dev/null", 0), EMFILE, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-creat.raw-differential FULL_TABLE pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("creat:UNREADABLE_NAME", syscall(SYS_creat, (const char *)1, 0), EFAULT, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-creat.raw-differential UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("creat:EMPTY_NAME", syscall(SYS_creat, "", 0), ENOENT, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-creat.raw-differential EMPTY_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("creat:FULL_TABLE_AND_UNREADABLE_NAME", syscall(SYS_creat, (const char *)1, 0), EMFILE, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-creat.raw-differential FULL_TABLE_AND_UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("creat:FULL_TABLE_AND_EMPTY_NAME", syscall(SYS_creat, "", 0), EMFILE, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-creat.raw-differential FULL_TABLE_AND_EMPTY_NAME pass");
     if (restore_fds()) return 1;
-    if (!failed) puts("THEKERNEL_ABI_RESULT priority-creat.raw-differential pass");
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-creat.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-creat.raw-differential pass");
+    case_failed = 0;
     puts("THEKERNEL_ABI_CASE priority-access.raw-differential");
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("access:INVALID_MODE", syscall(SYS_access, "/dev/null", 0x8), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-access.raw-differential INVALID_MODE pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("access:UNREADABLE_NAME", syscall(SYS_access, (const char *)1, 0), EFAULT, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-access.raw-differential UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("access:EMPTY_NAME", syscall(SYS_access, "", 0), ENOENT, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-access.raw-differential EMPTY_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("access:INVALID_MODE_AND_UNREADABLE_NAME", syscall(SYS_access, (const char *)1, 0x8), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-access.raw-differential INVALID_MODE_AND_UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("access:INVALID_MODE_AND_EMPTY_NAME", syscall(SYS_access, "", 0x8), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-access.raw-differential INVALID_MODE_AND_EMPTY_NAME pass");
     if (restore_fds()) return 1;
-    if (!failed) puts("THEKERNEL_ABI_RESULT priority-access.raw-differential pass");
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-access.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-access.raw-differential pass");
+    case_failed = 0;
     puts("THEKERNEL_ABI_CASE priority-faccessat.raw-differential");
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat:INVALID_MODE", syscall(SYS_faccessat, AT_FDCWD, "/dev/null", 0x8), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat.raw-differential INVALID_MODE pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat:UNREADABLE_NAME", syscall(SYS_faccessat, AT_FDCWD, (const char *)1, 0), EFAULT, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat.raw-differential UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat:EMPTY_NAME", syscall(SYS_faccessat, AT_FDCWD, "", 0), ENOENT, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat.raw-differential EMPTY_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat:INVALID_MODE_AND_UNREADABLE_NAME", syscall(SYS_faccessat, AT_FDCWD, (const char *)1, 0x8), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat.raw-differential INVALID_MODE_AND_UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat:INVALID_MODE_AND_EMPTY_NAME", syscall(SYS_faccessat, AT_FDCWD, "", 0x8), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat.raw-differential INVALID_MODE_AND_EMPTY_NAME pass");
     if (restore_fds()) return 1;
-    if (!failed) puts("THEKERNEL_ABI_RESULT priority-faccessat.raw-differential pass");
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-faccessat.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-faccessat.raw-differential pass");
+    case_failed = 0;
     puts("THEKERNEL_ABI_CASE priority-faccessat2.raw-differential");
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat2:INVALID_MODE", syscall(SYS_faccessat2, AT_FDCWD, "/dev/null", 0x8, 0), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat2.raw-differential INVALID_MODE pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat2:INVALID_AT_FLAGS", syscall(SYS_faccessat2, AT_FDCWD, "/dev/null", 0, 0x1), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat2.raw-differential INVALID_AT_FLAGS pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat2:UNREADABLE_NAME", syscall(SYS_faccessat2, AT_FDCWD, (const char *)1, 0, 0), EFAULT, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat2.raw-differential UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat2:EMPTY_NAME", syscall(SYS_faccessat2, AT_FDCWD, "", 0, 0), ENOENT, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat2.raw-differential EMPTY_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat2:INVALID_MODE_AND_UNREADABLE_NAME", syscall(SYS_faccessat2, AT_FDCWD, (const char *)1, 0x8, 0), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat2.raw-differential INVALID_MODE_AND_UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat2:INVALID_MODE_AND_EMPTY_NAME", syscall(SYS_faccessat2, AT_FDCWD, "", 0x8, 0), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat2.raw-differential INVALID_MODE_AND_EMPTY_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat2:INVALID_AT_FLAGS_AND_UNREADABLE_NAME", syscall(SYS_faccessat2, AT_FDCWD, (const char *)1, 0, 0x1), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat2.raw-differential INVALID_AT_FLAGS_AND_UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("faccessat2:INVALID_AT_FLAGS_AND_EMPTY_NAME", syscall(SYS_faccessat2, AT_FDCWD, "", 0, 0x1), EINVAL, 0))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-faccessat2.raw-differential INVALID_AT_FLAGS_AND_EMPTY_NAME pass");
     if (restore_fds()) return 1;
-    if (!failed) puts("THEKERNEL_ABI_RESULT priority-faccessat2.raw-differential pass");
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-faccessat2.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-faccessat2.raw-differential pass");
+    case_failed = 0;
+    puts("THEKERNEL_ABI_CASE priority-getrusage.raw-differential");
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("getrusage:INVALID_WHO", syscall(SYS_getrusage, 9, scratch), EINVAL, 0))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-getrusage.raw-differential INVALID_WHO pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("getrusage:UNWRITABLE_USAGE", syscall(SYS_getrusage, 0, (void *)1), EFAULT, 0))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-getrusage.raw-differential UNWRITABLE_USAGE pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("getrusage:INVALID_WHO_AND_UNWRITABLE_USAGE", syscall(SYS_getrusage, 9, (void *)1), EINVAL, 0))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-getrusage.raw-differential INVALID_WHO_AND_UNWRITABLE_USAGE pass");
+    if (restore_fds()) return 1;
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-getrusage.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-getrusage.raw-differential pass");
+    case_failed = 0;
+    puts("THEKERNEL_ABI_CASE priority-clock_getres.raw-differential");
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("clock_getres:INVALID_CLOCK", syscall(SYS_clock_getres, 0x7fffffff, scratch), EINVAL, 0))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-clock_getres.raw-differential INVALID_CLOCK pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("clock_getres:UNWRITABLE_RESOLUTION", syscall(SYS_clock_getres, 1, (void *)1), EFAULT, 0))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-clock_getres.raw-differential UNWRITABLE_RESOLUTION pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("clock_getres:INVALID_CLOCK_AND_UNWRITABLE_RESOLUTION", syscall(SYS_clock_getres, 0x7fffffff, (void *)1), EINVAL, 0))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-clock_getres.raw-differential INVALID_CLOCK_AND_UNWRITABLE_RESOLUTION pass");
+    if (restore_fds()) return 1;
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-clock_getres.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-clock_getres.raw-differential pass");
+    case_failed = 0;
+    puts("THEKERNEL_ABI_CASE priority-rt_sigpending.raw-differential");
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("rt_sigpending:OVERSIZE_OUTPUT_MASK", syscall(SYS_rt_sigpending, scratch, 9), EINVAL, 0))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-rt_sigpending.raw-differential OVERSIZE_OUTPUT_MASK pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("rt_sigpending:UNWRITABLE_MASK", syscall(SYS_rt_sigpending, (void *)1, 8), EFAULT, 0))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-rt_sigpending.raw-differential UNWRITABLE_MASK pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("rt_sigpending:OVERSIZE_OUTPUT_MASK_AND_UNWRITABLE_MASK", syscall(SYS_rt_sigpending, (void *)1, 9), EINVAL, 0))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-rt_sigpending.raw-differential OVERSIZE_OUTPUT_MASK_AND_UNWRITABLE_MASK pass");
+    if (restore_fds()) return 1;
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-rt_sigpending.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-rt_sigpending.raw-differential pass");
+    case_failed = 0;
     puts("THEKERNEL_ABI_CASE priority-open.raw-differential");
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("open:CREATE_DIRECTORY", syscall(SYS_open, "/dev/null", 0x10040, 0), EINVAL, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-open.raw-differential CREATE_DIRECTORY pass");
     if (restore_fds()) return 1;
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("open:FULL_TABLE", syscall(SYS_open, "/dev/null", 0, 0), EMFILE, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-open.raw-differential FULL_TABLE pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("open:UNREADABLE_NAME", syscall(SYS_open, (const char *)1, 0, 0), EFAULT, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-open.raw-differential UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("open:EMPTY_NAME", syscall(SYS_open, "", 0, 0), ENOENT, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-open.raw-differential EMPTY_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("open:CREATE_DIRECTORY_AND_FULL_TABLE", syscall(SYS_open, "/dev/null", 0x10040, 0), EINVAL, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-open.raw-differential CREATE_DIRECTORY_AND_FULL_TABLE pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("open:CREATE_DIRECTORY_AND_UNREADABLE_NAME", syscall(SYS_open, (const char *)1, 0x10040, 0), EINVAL, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-open.raw-differential CREATE_DIRECTORY_AND_UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("open:CREATE_DIRECTORY_AND_EMPTY_NAME", syscall(SYS_open, "", 0x10040, 0), EINVAL, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-open.raw-differential CREATE_DIRECTORY_AND_EMPTY_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("open:FULL_TABLE_AND_UNREADABLE_NAME", syscall(SYS_open, (const char *)1, 0, 0), EMFILE, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-open.raw-differential FULL_TABLE_AND_UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("open:FULL_TABLE_AND_EMPTY_NAME", syscall(SYS_open, "", 0, 0), EMFILE, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-open.raw-differential FULL_TABLE_AND_EMPTY_NAME pass");
     if (restore_fds()) return 1;
-    if (!failed) puts("THEKERNEL_ABI_RESULT priority-open.raw-differential pass");
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-open.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-open.raw-differential pass");
+    case_failed = 0;
     puts("THEKERNEL_ABI_CASE priority-openat.raw-differential");
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("openat:CREATE_DIRECTORY", syscall(SYS_openat, AT_FDCWD, "/dev/null", 0x10040, 0), EINVAL, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-openat.raw-differential CREATE_DIRECTORY pass");
     if (restore_fds()) return 1;
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("openat:FULL_TABLE", syscall(SYS_openat, AT_FDCWD, "/dev/null", 0, 0), EMFILE, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-openat.raw-differential FULL_TABLE pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("openat:UNREADABLE_NAME", syscall(SYS_openat, AT_FDCWD, (const char *)1, 0, 0), EFAULT, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-openat.raw-differential UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("openat:EMPTY_NAME", syscall(SYS_openat, AT_FDCWD, "", 0, 0), ENOENT, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-openat.raw-differential EMPTY_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("openat:CREATE_DIRECTORY_AND_FULL_TABLE", syscall(SYS_openat, AT_FDCWD, "/dev/null", 0x10040, 0), EINVAL, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-openat.raw-differential CREATE_DIRECTORY_AND_FULL_TABLE pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("openat:CREATE_DIRECTORY_AND_UNREADABLE_NAME", syscall(SYS_openat, AT_FDCWD, (const char *)1, 0x10040, 0), EINVAL, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-openat.raw-differential CREATE_DIRECTORY_AND_UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(0)) return 1;
     errno = 0;
     if (check_result("openat:CREATE_DIRECTORY_AND_EMPTY_NAME", syscall(SYS_openat, AT_FDCWD, "", 0x10040, 0), EINVAL, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-openat.raw-differential CREATE_DIRECTORY_AND_EMPTY_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("openat:FULL_TABLE_AND_UNREADABLE_NAME", syscall(SYS_openat, AT_FDCWD, (const char *)1, 0, 0), EMFILE, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-openat.raw-differential FULL_TABLE_AND_UNREADABLE_NAME pass");
     if (restore_fds()) return 1;
     if (prepare_fds(1)) return 1;
     errno = 0;
     if (check_result("openat:FULL_TABLE_AND_EMPTY_NAME", syscall(SYS_openat, AT_FDCWD, "", 0, 0), EMFILE, 1))
-        failed = 1;
+        case_failed = 1;
     else
         puts("THEKERNEL_ABI_ASSERT priority-openat.raw-differential FULL_TABLE_AND_EMPTY_NAME pass");
     if (restore_fds()) return 1;
-    if (!failed) puts("THEKERNEL_ABI_RESULT priority-openat.raw-differential pass");
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-openat.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-openat.raw-differential pass");
+    case_failed = 0;
+    puts("THEKERNEL_ABI_CASE priority-signalfd.raw-differential");
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("signalfd:WRONG_SIGNAL_SIZE", syscall(SYS_signalfd, -1, scratch, 9), EINVAL, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd.raw-differential WRONG_SIGNAL_SIZE pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("signalfd:UNREADABLE_MASK", syscall(SYS_signalfd, -1, (void *)1, 8), EFAULT, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd.raw-differential UNREADABLE_MASK pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(1)) return 1;
+    errno = 0;
+    if (check_result("signalfd:FULL_TABLE", syscall(SYS_signalfd, -1, scratch, 8), EMFILE, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd.raw-differential FULL_TABLE pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("signalfd:WRONG_SIGNAL_SIZE_AND_UNREADABLE_MASK", syscall(SYS_signalfd, -1, (void *)1, 9), EINVAL, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd.raw-differential WRONG_SIGNAL_SIZE_AND_UNREADABLE_MASK pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(1)) return 1;
+    errno = 0;
+    if (check_result("signalfd:WRONG_SIGNAL_SIZE_AND_FULL_TABLE", syscall(SYS_signalfd, -1, scratch, 9), EINVAL, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd.raw-differential WRONG_SIGNAL_SIZE_AND_FULL_TABLE pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(1)) return 1;
+    errno = 0;
+    if (check_result("signalfd:UNREADABLE_MASK_AND_FULL_TABLE", syscall(SYS_signalfd, -1, (void *)1, 8), EFAULT, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd.raw-differential UNREADABLE_MASK_AND_FULL_TABLE pass");
+    if (restore_fds()) return 1;
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-signalfd.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-signalfd.raw-differential pass");
+    case_failed = 0;
+    puts("THEKERNEL_ABI_CASE priority-signalfd4.raw-differential");
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("signalfd4:WRONG_SIGNAL_SIZE", syscall(SYS_signalfd4, -1, scratch, 9, 0), EINVAL, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd4.raw-differential WRONG_SIGNAL_SIZE pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("signalfd4:UNREADABLE_MASK", syscall(SYS_signalfd4, -1, (void *)1, 8, 0), EFAULT, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd4.raw-differential UNREADABLE_MASK pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("signalfd4:INVALID_FD_FLAGS", syscall(SYS_signalfd4, -1, scratch, 8, 0x1), EINVAL, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd4.raw-differential INVALID_FD_FLAGS pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(1)) return 1;
+    errno = 0;
+    if (check_result("signalfd4:FULL_TABLE", syscall(SYS_signalfd4, -1, scratch, 8, 0), EMFILE, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd4.raw-differential FULL_TABLE pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("signalfd4:WRONG_SIGNAL_SIZE_AND_UNREADABLE_MASK", syscall(SYS_signalfd4, -1, (void *)1, 9, 0), EINVAL, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd4.raw-differential WRONG_SIGNAL_SIZE_AND_UNREADABLE_MASK pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(1)) return 1;
+    errno = 0;
+    if (check_result("signalfd4:WRONG_SIGNAL_SIZE_AND_FULL_TABLE", syscall(SYS_signalfd4, -1, scratch, 9, 0), EINVAL, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd4.raw-differential WRONG_SIGNAL_SIZE_AND_FULL_TABLE pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("signalfd4:UNREADABLE_MASK_AND_INVALID_FD_FLAGS", syscall(SYS_signalfd4, -1, (void *)1, 8, 0x1), EFAULT, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd4.raw-differential UNREADABLE_MASK_AND_INVALID_FD_FLAGS pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(1)) return 1;
+    errno = 0;
+    if (check_result("signalfd4:UNREADABLE_MASK_AND_FULL_TABLE", syscall(SYS_signalfd4, -1, (void *)1, 8, 0), EFAULT, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd4.raw-differential UNREADABLE_MASK_AND_FULL_TABLE pass");
+    if (restore_fds()) return 1;
+    if (prepare_fds(1)) return 1;
+    errno = 0;
+    if (check_result("signalfd4:INVALID_FD_FLAGS_AND_FULL_TABLE", syscall(SYS_signalfd4, -1, scratch, 8, 0x1), EINVAL, 1))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-signalfd4.raw-differential INVALID_FD_FLAGS_AND_FULL_TABLE pass");
+    if (restore_fds()) return 1;
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-signalfd4.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-signalfd4.raw-differential pass");
     puts("THEKERNEL_ERRNO_COMPLETE");
     if (failed) return 1;
     puts("THEKERNEL_ERRNO_PRIORITY_OK");

@@ -7,6 +7,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+static unsigned long scratch[32]; /* valid aligned user storage for control arguments */
 static struct rlimit original;
 static int filled[32], count, limited;
 

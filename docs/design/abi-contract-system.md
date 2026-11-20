@@ -141,7 +141,7 @@ matching configured Linux image and the same root filesystem for both guests.
 Build/cache directories and guest images belong under `/home`, never tmpfs.
 
 ### Executable errno priority
-In `config/linux-contracts.toml`, an optional `[contract.errno_model]`
+In `config/linux-contracts.toml`, the required `[contract.errno_model]`
 describes **report** order, not the order values are fetched. Each check names
 its errno, argument (or named process resource), condition, and a Linux 7.2.3
 source line. `report_at` locates a deferred result consumer. For example,
@@ -150,7 +150,7 @@ the saved filename error if reservation succeeded. A bit check records its
 numeric `mask` and whether bits outside it, or all named bits, trigger the
 error. Adjacent rows with the same `unordered` label do not promise an order
 among themselves. `no_errno` and `noreturn` require an empty check list and a
-source location. `entry_subset` is explicitly not a complete syscall contract.
+source location. `restores_context` covers trampolines whose nominal return register is restored user state rather than a syscall error. A `zero_extended_i32` result encoding describes a 32-bit logical error returned zero-extended in RAX; it is not an ordinary libc errno fixture. `entry_subset` is explicitly not a complete syscall contract.
 
 A supported `fixture` builds a fixed invalid input or process state; it does
 not supply the expected errno. `python3 tools/ci/errno_priority.py --write`
@@ -159,6 +159,10 @@ compatible pairs with distinct errors test the order in the ledger. Cases
 whose outcomes are indistinguishable or unspecified do not count as priority
 comparisons. The runner has an independent inventory: removing a check or
 assertion must not silently shrink acceptance. The standard ABI gate rejects
-stale generated code. On a completed pair the pinned Linux result determines
-whether the kernel differs and whether the contract differs. Both can be
-wrong; an incomplete boot/program is neither finding.
+stale generated code. Each program must publish one numeric result per
+registered observation, within its watchdog interval and before the
+completion record. The runner checks both guests' reported expectations
+against the model and checks case markers and exit status against the numeric
+results even when both report success. On a completed pair the pinned Linux
+result determines whether the kernel differs and whether the contract
+differs. Both can be wrong; an incomplete boot/program is neither finding.
