@@ -1,10 +1,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Pure Linux v6.6 restartable-sequence policy contracts.
+//! Pure Linux 7.2.3 normal-path restartable-sequence policy contracts.
 //!
 //! This crate owns the fixed `rseq`/`rseq_cs` value layouts, explicit
-//! exclusive-user-limit descriptor proofs, CPU sentinel checks, restart-gate
+//! descriptor read plans and conditional abort proofs, CPU sentinel checks, restart-gate
 //! classification, and one-registration lifecycle.  It does not perform the
 //! `rseq(2)` syscall, access user memory, inspect instruction bytes, manipulate
 //! instruction pointers, disable IRQs, invoke a scheduler, or own task/thread
@@ -27,15 +27,19 @@ mod thread;
 
 pub use abi::{
     CpuCheck, CpuIdState, RSEQ_ABI_ALIGN, RSEQ_ABI_SIZE, RSEQ_AREA_ALIGN, RSEQ_AREA_SIZE,
-    RSEQ_AREA_SUPPORTED_FLAGS, RSEQ_CPU_ID_REGISTRATION_FAILED, RSEQ_CPU_ID_UNINITIALIZED,
-    RSEQ_CS_ALIGN, RSEQ_CS_SIGNATURE_BYTES, RSEQ_CS_SIZE, RSEQ_CS_SUPPORTED_FLAGS,
-    RSEQ_FLAG_UNREGISTER, RSEQ_FLAG_SLICE_EXT_DEFAULT_ON, RseqArea, RseqCriticalSection, UserAddressLimit,
+    RSEQ_CPU_ID_REGISTRATION_FAILED, RSEQ_CPU_ID_UNINITIALIZED, RSEQ_CS_ALIGN,
+    RSEQ_CS_RESTART_OFFSET, RSEQ_CS_RESTART_SIZE, RSEQ_CS_SIGNATURE_BYTES, RSEQ_CS_SIZE,
+    RSEQ_FLAG_SLICE_EXT_DEFAULT_ON, RSEQ_FLAG_UNREGISTER, RseqArea, RseqCriticalSection,
+    UserAddressLimit,
 };
 pub use descriptor::{
-    RseqDescriptor, ValidatedRseqCriticalSection, ValidatedRseqDescriptor, validate_descriptor,
+    RseqDescriptor, RseqDescriptorReadPlan, ValidatedRseqDescriptor, validate_descriptor,
 };
 pub use error::{ErrnoClass, RseqErrno, RseqError};
-pub use layout::{DecodePlan, DecodedRseq, RseqLayout, decode_area, decode_critical_section};
+pub use layout::{
+    DecodePlan, DecodedRseq, RseqLayout, decode_area, decode_critical_section,
+    decode_restart_fields,
+};
 pub use registration::{
     RegisterPlan, RegistrationLifecycle, RseqEpoch, RseqRegisterPlan, RseqRegistration,
     RseqRegistrationOperation, RseqRegistrationRequest, RseqRegistrationState, RseqUnregisterPlan,

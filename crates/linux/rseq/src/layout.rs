@@ -72,6 +72,16 @@ pub fn decode_critical_section(bytes: &[u8]) -> Result<RseqCriticalSection, Rseq
         _ => unreachable!(),
     }
 }
+/// Decodes only the three fields read by Linux's normal restart path.
+/// The ignored version/flags header is not part of this input span.
+pub fn decode_restart_fields(bytes: &[u8]) -> Result<RseqCriticalSection, RseqError> {
+    if bytes.len() < crate::RSEQ_CS_RESTART_SIZE {
+        return Err(RseqError::InvalidLength);
+    }
+    let word = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    Ok(RseqCriticalSection::new(word(0), word(8), word(16)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

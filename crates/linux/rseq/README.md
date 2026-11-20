@@ -1,23 +1,36 @@
 # tk-linux-rseq
 
 `tk-linux-rseq` is a `no_std`, `forbid(unsafe_code)` policy leaf for
-the Linux v6.6 restartable-sequence ABI. It provides:
+the Linux 7.2.3 normal (non-debug) restartable-sequence path. It provides:
 
 - ABI-compatible 32-byte, 32-byte-aligned `RseqArea` and
   `RseqCriticalSection` values with compile-time layout assertions;
-- proof-bearing descriptor construction requiring an explicit exclusive user
-  address limit for the descriptor object, `start_ip`, post-commit IP, and
-  `abort_ip`;
+- descriptor-pointer admission under an explicit exclusive user limit,
+  a 24-byte normal-path read plan that excludes the version/flags header,
+  and conditional abort-target/signature-address validation;
 - Linux CPU-ID sentinel decoding and equality checks;
 - a one-registration lifecycle with non-wrapping epoch reservations;
 - a thread-scoped preempt/signal/migrate event mask with non-wrapping resume
   revisions; and
 - the pure `RestartDecision::{NoActive, ClearOnly, Abort}` restart gate.
 
-The profile intentionally accepts only zero `rseq.flags` and zero
-`rseq_cs.flags`; any non-zero value on the in-critical restart path is
-`EINVAL`. This keeps the component's restart state machine small and
-verifiable even though Linux exposes additional historical flag bits.
+The normal path follows `include/linux/rseq_entry.h:rseq_update_user_cs` in
+Linux 7.2.3. It ignores descriptor version/flags and area flags, tests interval
+membership with unsigned wrapping `ip - start_ip < post_commit_offset`, and
+checks the abort target only for an actual abort. It does not add the optional
+Linux debug path's checks for version, overflow, non-user start/end addresses,
+or an abort target inside the critical section. The abort target must still
+be below the exclusive user limit, at least four, and preceded by the matching
+registration signature. Those security checks are never bypassed.
+
+The optional rseq slice extension remains disabled. Accepting
+`RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` during registration does not advertise or
+grant an extension. There is no speculative grant state machine here: real
+support would require pre-reschedule IRQ admission, bounded CPU-local timer
+expiry, syscall-entry revocation, and yield-result publication together. The
+current adapter only observes scheduler switches and performs the normal
+final return/signal restart gate. Disabled-profile `prctl` and slice-yield
+results must not be reported as successful grant/revoke/expiry coverage.
 
 ## Side-effect contract
 
@@ -66,29 +79,32 @@ When `RseqArea::rseq_cs == 0`, pass `None` for the descriptor: the gate returns
 must first check the event mask. With no pending preempt, signal, or migration
 event, the gate returns `NoActive`: the adapter publishes the CPU fields but
 must not copy the descriptor, read its signature, clear `rseq_cs`, or change
-the saved IP. With an event pending, the adapter passes a copied
-`RseqDescriptor` and classifies the saved IP using
-`RseqDescriptor::restart_signature_address`. An IP outside the interval is
-`ClearOnly` without touching the abort signature. For an in-range IP, the
-adapter reads the word immediately before `abort_ip`; only a matching
-registered signature and zero flags can produce `Abort`.
+the saved IP. With an event pending, `RseqDescriptorReadPlan` admits the
+pointer before usercopy and requests only the three eight-byte fields at
+bytes 8..32. This matters when the ignored header lies on an inaccessible
+preceding page. The adapter decodes those bytes and classifies the saved IP
+using `RseqDescriptor::restart_signature_address`. An IP outside the wrapped
+interval is `ClearOnly` without validating the abort target or touching its
+signature. For an in-range IP, the adapter reads the word immediately before
+an admitted `abort_ip`; only a matching registered signature produces `Abort`.
 
-Descriptor pointer/address/range/abort-location errors map to Linux restart
-`EINVAL`. The pure descriptor proof checks only that the descriptor pointer
-itself is below the exclusive user limit; the adapter's 32-byte descriptor
-usercopy owns cross-limit/copy failures and maps them to `EFAULT`. An
-abort-signature address underflow or adapter signature-word usercopy failure
-likewise maps through the adapter's `EFAULT` path. An actual abort-signature
-mismatch is a distinct `RestartSignatureMismatch` and maps to restart
-`EINVAL`; registration-signature mismatch remains `EPERM` for `rseq(2)`
-unregister/duplicate checks.
+Descriptor pointer and in-window abort-location errors map to restart
+invalid-data (`EINVAL`) classification. The descriptor read plan checks the
+pointer but leaves cross-limit/unmapped field spans to adapter usercopy and
+its `EFAULT` classification. Abort-signature address underflow is invalid
+data, checked before usercopy; an actual signature-word usercopy failure is
+an access fault. Signature mismatch is `RestartSignatureMismatch` (restart
+`EINVAL`), while registration-signature mismatch remains `EPERM` for
+`rseq(2)` unregister/duplicate checks. Both invalid-data and unrecoverable
+access errors ultimately use the kernel's fatal rseq return path.
 
 `ThreadRseq`, `RseqRegistrationState`, and every prepare/resume/exec/fork
 transaction token are intentionally not `Clone`; copying a pending
 reservation would create two possible finalize paths. Use the explicit
 `prepare_fork`/`commit_fork`/`cancel_fork` API to obtain a child snapshot.
 
-The crate does not fabricate `EFAULT` after a user-memory access because it
-does not access user memory. `DescriptorReadFault` and
-`SignatureAddressUnderflow` are the explicit handoff classifications for the
-adapter's fault path.
+The crate does not access user memory. Its host tests cover normal-path
+classification, exact copy geometry, signature security, and lifecycle
+reservations against the pinned source semantics; they are not executions of
+a Linux oracle or of the live kernel scheduling path. Optional Linux debug
+behavior and live slice grants remain outside this profile.

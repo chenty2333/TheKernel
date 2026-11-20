@@ -4,17 +4,17 @@
 #[repr(i32)]
 pub enum ErrnoClass {
     /// `EINVAL`: malformed ABI values or restart-gate policy violations.
-    InvalidArgument = 22,
+    InvalidArgument  = 22,
     /// `EPERM`: the registration signature does not match an active one.
     PermissionDenied = 1,
     /// `EBUSY`: a registration or lifecycle transaction is already active.
-    Busy = 16,
+    Busy             = 16,
     /// `EFAULT`: an adapter failed to access user memory.
-    Fault = 14,
+    Fault            = 14,
     /// `EAGAIN`: a legacy caller attempted to finalize a stale plan.
-    Stale = 11,
+    Stale            = 11,
     /// `EOVERFLOW`: a non-wrapping policy counter was exhausted.
-    Overflow = 75,
+    Overflow         = 75,
 }
 
 impl ErrnoClass {
@@ -54,8 +54,6 @@ pub enum RseqError {
     InvalidLength,
     /// Registration flags contained a bit outside the operation profile.
     InvalidRegistrationFlags,
-    /// The active area flags are unsupported in an in-critical restart.
-    InvalidAreaFlags,
     /// A registration already exists with the exact same address, length, and
     /// signature.
     AlreadyRegistered,
@@ -69,20 +67,14 @@ pub enum RseqError {
     InvalidDescriptorAddress,
     /// The copied descriptor could not be obtained from user memory.
     DescriptorReadFault,
-    /// The descriptor version was not the Linux v6.6 version zero.
-    InvalidVersion,
-    /// The descriptor flags contained an unsupported bit in an active restart.
-    InvalidFlags,
     /// `start_ip + post_commit_offset` overflowed.
     AddressOverflow,
     /// A descriptor pointer or code address was outside the exclusive user
     /// address limit proof supplied by the adapter.  The descriptor's byte
     /// span is intentionally left to the adapter's usercopy/EFAULT path.
     AddressOutOfRange,
-    /// The abort target fell inside the critical-section instruction range.
-    AbortInCriticalSection,
     /// `abort_ip - sizeof(u32)` underflowed while deriving the signature word.
-    /// This follows the adapter's user-fault path and maps to `EFAULT`.
+    /// Linux classifies this as invalid restart data, before any usercopy.
     SignatureAddressUnderflow,
     /// A supplied signature address was not the word immediately preceding
     /// `abort_ip`.
@@ -120,21 +112,16 @@ impl RseqError {
             Self::SignatureMismatch => ErrnoClass::PermissionDenied,
             Self::StalePlan => ErrnoClass::Stale,
             Self::EpochExhausted | Self::RevisionExhausted => ErrnoClass::Overflow,
-            Self::InvalidAreaAddress
-            | Self::DescriptorReadFault
-            | Self::SignatureAddressUnderflow => ErrnoClass::Fault,
+            Self::InvalidAreaAddress | Self::DescriptorReadFault => ErrnoClass::Fault,
             Self::InvalidAlignment
             | Self::InvalidLength
             | Self::InvalidRegistrationFlags
-            | Self::InvalidAreaFlags
             | Self::NotRegistered
             | Self::RegistrationMismatch
             | Self::InvalidDescriptorAddress
-            | Self::InvalidVersion
-            | Self::InvalidFlags
             | Self::AddressOverflow
             | Self::AddressOutOfRange
-            | Self::AbortInCriticalSection
+            | Self::SignatureAddressUnderflow
             | Self::SignatureAddressMismatch
             | Self::ActiveDescriptorMismatch
             | Self::RestartSignatureMismatch

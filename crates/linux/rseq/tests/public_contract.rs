@@ -76,7 +76,7 @@ fn unregister_finalize_cannot_be_staled_by_event_revision() {
 }
 
 #[test]
-fn descriptor_requires_exclusive_user_limit_and_checks_range() {
+fn descriptor_requires_exclusive_user_pointer_limit() {
     let cs = RseqCriticalSection::new(0x1000, 0x20, 0x3000);
     assert_eq!(cs.post_commit_ip(), Ok(0x1020));
     assert_eq!(cs.signature_address(), Ok(0x2ffc));
@@ -85,28 +85,8 @@ fn descriptor_requires_exclusive_user_limit_and_checks_range() {
         Err(RseqError::AddressOutOfRange)
     );
     assert_eq!(
-        RseqDescriptor::new(
-            0x2000,
-            RseqCriticalSection::new(u64::MAX - 3, 4, 0x3000),
-            USER_LIMIT,
-        ),
-        Err(RseqError::AddressOverflow)
-    );
-    assert_eq!(
-        RseqDescriptor::new(
-            0x2000,
-            RseqCriticalSection::new(0x1000, 0x200, 0x1100),
-            USER_LIMIT,
-        ),
-        Err(RseqError::AbortInCriticalSection)
-    );
-    assert_eq!(
-        RseqDescriptor::new(
-            0x2000,
-            RseqCriticalSection::from_raw(1, 0, 0x1000, 1, 0x3000),
-            USER_LIMIT,
-        ),
-        Err(RseqError::InvalidVersion)
+        RseqDescriptor::new(0, cs, USER_LIMIT),
+        Err(RseqError::InvalidDescriptorAddress)
     );
 }
 
@@ -114,7 +94,7 @@ fn descriptor_requires_exclusive_user_limit_and_checks_range() {
 fn descriptor_pointer_check_does_not_preclassify_crossing_usercopy_as_einval() {
     let cs = RseqCriticalSection::new(0x1000, 0x20, 0x3000);
     // The pointer itself is below the exclusive limit, while the adapter's
-    // 32-byte copy would cross it.  That copy must be the adapter's EFAULT
+    // normal field copy would cross it. That copy must be the adapter's EFAULT
     // decision, not this pure component's EINVAL proof.
     assert!(RseqDescriptor::new(USER_LIMIT.exclusive() - 16, cs, USER_LIMIT).is_ok());
     assert_eq!(
@@ -421,7 +401,7 @@ fn exec_clears_only_after_successful_commit() {
 }
 
 #[test]
-fn underflow_is_adapter_fault_and_restart_range_errors_are_einval() {
+fn abort_underflow_and_restart_range_errors_are_invalid_data() {
     let descriptor = RseqDescriptor::new(
         0x2000,
         RseqCriticalSection::new(0x1000, 0x20, 0),
@@ -441,7 +421,7 @@ fn underflow_is_adapter_fault_and_restart_range_errors_are_einval() {
     );
     assert_eq!(
         RseqError::SignatureAddressUnderflow.errno(),
-        ErrnoClass::Fault
+        ErrnoClass::InvalidArgument
     );
     assert_eq!(
         RseqError::AddressOverflow.errno(),
@@ -485,13 +465,32 @@ fn cpu_sentinels_remain_linux_compatible() {
 
 #[test]
 fn linux_7_2_extended_registration_keeps_legacy_alignment() {
-    assert!(RseqRegistrationRequest::new(0x1020, 32, 0).validate().is_ok());
-    assert!(RseqRegistrationRequest::new(0x1020, 33, 0).validate().is_err());
+    assert!(
+        RseqRegistrationRequest::new(0x1020, 32, 0)
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        RseqRegistrationRequest::new(0x1020, 33, 0)
+            .validate()
+            .is_err()
+    );
     for length in [33, 64, 4096] {
-        assert!(RseqRegistrationRequest::new(0x1000, length, 0).validate().is_ok());
+        assert!(
+            RseqRegistrationRequest::new(0x1000, length, 0)
+                .validate()
+                .is_ok()
+        );
     }
-    assert!(RseqRegistrationRequest::new(0x1000, 31, 0).validate().is_err());
-    assert_eq!(RseqRegistrationOperation::from_flags(2), Ok(RseqRegistrationOperation::Register));
+    assert!(
+        RseqRegistrationRequest::new(0x1000, 31, 0)
+            .validate()
+            .is_err()
+    );
+    assert_eq!(
+        RseqRegistrationOperation::from_flags(2),
+        Ok(RseqRegistrationOperation::Register)
+    );
     assert!(RseqRegistrationOperation::from_flags(3).is_err());
     assert!(RseqRegistrationOperation::from_flags(4).is_err());
 }

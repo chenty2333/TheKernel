@@ -56,14 +56,16 @@ pub fn decide_restart(
 
     // Linux 7.2.3 include/linux/rseq_entry.h (rseq_update_user_cs):
     // clear a stale pointer outside the window without touching the signature.
-    if descriptor.restart_signature_address(instruction_pointer)?.is_none() {
+    if descriptor
+        .restart_signature_address(instruction_pointer)?
+        .is_none()
+    {
         return Ok(RestartDecision::ClearOnly);
     }
     if abort_signature != registration_signature {
         return Err(RseqError::RestartSignatureMismatch);
     }
 
-    descriptor.validate_restart_flags(area.flags)?;
     Ok(RestartDecision::Abort)
 }
 

@@ -11,9 +11,8 @@ use axhal::{
 use axsync::{Mutex, spin::SpinNoIrq};
 use kernel_guard::NoPreemptIrqSave;
 use tk_linux_rseq::{
-    ForkMode, ForkPlan, RestartDecision, ResumePlan, RseqArea, RseqCriticalSection, RseqDescriptor,
+    ForkMode, ForkPlan, RestartDecision, ResumePlan, RseqArea, RseqDescriptorReadPlan,
     RseqError, RseqEventMask, RseqRegistration, ThreadRseq, UserAddressLimit, decode_area,
-    decode_critical_section,
 };
 
 use super::Thread;
@@ -141,27 +140,24 @@ impl Thread {
             return Ok(());
         }
 
-        let user_limit = user_address_limit();
-        if !user_limit.contains(area.rseq_cs) {
-            return Err(UserNofaultError::BadAddress);
-        }
-        let descriptor_address =
-            usize::try_from(area.rseq_cs).map_err(|_| UserNofaultError::BadAddress)?;
+        let read_plan = RseqDescriptorReadPlan::new(area.rseq_cs, user_address_limit())
+            .map_err(|_| UserNofaultError::BadAddress)?;
+        let descriptor_address = usize::try_from(read_plan.read_address())
+            .map_err(|_| UserNofaultError::BadAddress)?;
         fault_user_range_task(
             aspace,
             descriptor_address,
-            tk_linux_rseq::RSEQ_CS_SIZE,
+            read_plan.read_len(),
             MappingFlags::READ,
         )?;
-        let mut descriptor_bytes = [0u8; tk_linux_rseq::RSEQ_CS_SIZE];
+        let mut descriptor_bytes = [0u8; tk_linux_rseq::RSEQ_CS_RESTART_SIZE];
         read_user_nofault_task(descriptor_address, aspace, &mut descriptor_bytes).map_err(
             |error| match error {
                 UserNofaultError::Retry => UserNofaultError::BadAddress,
                 error => error,
             },
         )?;
-        let critical_section = decode_rseq_critical_section(&descriptor_bytes);
-        let descriptor = RseqDescriptor::from_user(area.rseq_cs, critical_section, user_limit)
+        let descriptor = read_plan.decode(&descriptor_bytes)
             .map_err(|_| UserNofaultError::BadAddress)?;
         let Some(signature_address) = descriptor
             .restart_signature_address(instruction_pointer)
@@ -208,25 +204,23 @@ impl Thread {
             let (descriptor, abort_signature) = if !has_pending_event || area.rseq_cs == 0 {
                 (None, 0)
             } else {
-                let user_limit = user_address_limit();
-                // Linux validates the descriptor pointer before attempting
-                // its 32-byte copy. Keep an out-of-range pointer in the
-                // policy/EINVAL path instead of turning it into a copy fault.
-                if !user_limit.contains(area.rseq_cs) {
-                    return Ok(map_rseq_gate_action(RseqError::AddressOutOfRange));
-                }
-                let descriptor_address = match usize::try_from(area.rseq_cs) {
+                // Linux's normal path reads only start/offset/abort, not
+                // the optional debug header. A header on an inaccessible
+                // preceding page must not turn this observation into EFAULT.
+                let read_plan = match RseqDescriptorReadPlan::new(area.rseq_cs, user_address_limit()) {
+                    Ok(plan) => plan,
+                    Err(error) => return Ok(map_rseq_gate_action(error)),
+                };
+                let descriptor_address = match usize::try_from(read_plan.read_address()) {
                     Ok(address) => address,
                     Err(_) => return Ok(UserReturnHookAction::Fault),
                 };
-                let mut descriptor_bytes = [0u8; tk_linux_rseq::RSEQ_CS_SIZE];
+                let mut descriptor_bytes = [0u8; tk_linux_rseq::RSEQ_CS_RESTART_SIZE];
                 transaction.read(descriptor_address, &mut descriptor_bytes)?;
-                let critical_section = decode_rseq_critical_section(&descriptor_bytes);
-                let descriptor =
-                    match RseqDescriptor::from_user(area.rseq_cs, critical_section, user_limit) {
-                        Ok(descriptor) => descriptor,
-                        Err(error) => return Ok(map_rseq_gate_action(error)),
-                    };
+                let descriptor = match read_plan.decode(&descriptor_bytes) {
+                    Ok(descriptor) => descriptor,
+                    Err(error) => return Ok(map_rseq_gate_action(error)),
+                };
                 let abort_signature = match descriptor.restart_signature_address(uctx.ip() as u64) {
                     Ok(Some(address)) => {
                         let Ok(address) = usize::try_from(address) else {
@@ -481,17 +475,11 @@ fn decode_rseq_area(bytes: &[u8; tk_linux_rseq::RSEQ_AREA_SIZE]) -> RseqArea {
     decode_area(bytes).expect("fixed rseq area has ABI-required size")
 }
 
-fn decode_rseq_critical_section(
-    bytes: &[u8; tk_linux_rseq::RSEQ_CS_SIZE],
-) -> RseqCriticalSection {
-    decode_critical_section(bytes).expect("fixed rseq_cs has ABI-required size")
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
 
-    use tk_linux_rseq::RseqRegistrationRequest;
+    use tk_linux_rseq::{RseqCriticalSection, RseqDescriptor, RseqRegistrationRequest};
 
     use super::*;
 

@@ -14,16 +14,12 @@ pub const RSEQ_ABI_ALIGN: usize = 64;
 pub const RSEQ_CS_SIZE: usize = 32;
 /// Linux v6.6 `struct rseq_cs` alignment.
 pub const RSEQ_CS_ALIGN: usize = 32;
+/// First descriptor byte read by Linux's normal (non-debug) restart path.
+pub const RSEQ_CS_RESTART_OFFSET: usize = offset_of!(RseqCriticalSection, start_ip);
+/// Bytes read by the normal restart path: start, offset, and abort address.
+pub const RSEQ_CS_RESTART_SIZE: usize = RSEQ_CS_SIZE - RSEQ_CS_RESTART_OFFSET;
 /// Number of bytes occupied by the signature word immediately before abort.
 pub const RSEQ_CS_SIGNATURE_BYTES: u64 = size_of::<u32>() as u64;
-/// The TheKernel v6.6 profile accepts no `rseq_cs.flags` bits in the restart
-/// path.  This deliberately keeps the component's restart contract at the
-/// zero-flags subset.
-pub const RSEQ_CS_SUPPORTED_FLAGS: u32 = 0;
-/// The TheKernel v6.6 profile accepts no `rseq.flags` bits in the restart
-/// path.  This deliberately keeps the component's restart contract at the
-/// zero-flags subset.
-pub const RSEQ_AREA_SUPPORTED_FLAGS: u32 = 0;
 /// `rseq(2)` unregister operation flag.
 pub const RSEQ_FLAG_UNREGISTER: u32 = 1;
 /// Requests slice extension by default if the kernel implements it.
@@ -77,7 +73,7 @@ pub struct RseqArea {
     pub cpu_id: u32,
     /// User address of the active [`RseqCriticalSection`], or zero.
     pub rseq_cs: u64,
-    /// Area flags; this profile requires the zero mask.
+    /// Area flags; ignored by the normal descriptor restart path.
     pub flags: u32,
     /// NUMA node ID maintained by the adapter/kernel.
     pub node_id: u32,
@@ -118,19 +114,6 @@ impl RseqArea {
     /// Clears the modeled active descriptor value in a caller-owned copy.
     pub fn clear_critical_section(&mut self) {
         self.rseq_cs = 0;
-    }
-
-    /// Validates area flags for the in-critical-section restart path.
-    ///
-    /// The restart gate deliberately calls this only after it has established
-    /// that the saved IP is inside the descriptor interval.  An out-of-range
-    /// IP is always a clear-only case, even when user flags are non-zero.
-    pub const fn validate_restart_flags(self) -> Result<(), RseqError> {
-        if self.flags & !RSEQ_AREA_SUPPORTED_FLAGS != 0 {
-            Err(RseqError::InvalidAreaFlags)
-        } else {
-            Ok(())
-        }
     }
 
     /// Classifies the two CPU fields, including Linux's reserved sentinels.
@@ -216,10 +199,9 @@ impl CpuIdState {
 #[repr(C, align(32))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RseqCriticalSection {
-    /// Descriptor format version; v6.6 requires zero.
+    /// Descriptor format version; ignored by the normal restart path.
     pub version: u32,
-    /// Descriptor flags; this profile validates the zero mask only for an
-    /// in-critical-section restart.
+    /// Descriptor flags; ignored by the normal restart path.
     pub flags: u32,
     /// First instruction in the critical section.
     pub start_ip: u64,
@@ -258,7 +240,8 @@ impl RseqCriticalSection {
         }
     }
 
-    /// Checked post-commit instruction address.
+    /// Checked arithmetic helper; the normal restart predicate deliberately
+    /// uses wrapping subtraction instead of this endpoint.
     pub const fn post_commit_ip(self) -> Result<u64, RseqError> {
         match self.start_ip.checked_add(self.post_commit_offset) {
             Some(ip) => Ok(ip),
@@ -275,40 +258,10 @@ impl RseqCriticalSection {
         }
     }
 
-    /// Tests whether an instruction pointer is in the half-open critical
-    /// section interval `[start_ip, post_commit_ip)`.
-    pub fn contains(self, instruction_pointer: u64) -> Result<bool, RseqError> {
-        let end = self.post_commit_ip()?;
-        Ok(instruction_pointer >= self.start_ip && instruction_pointer < end)
-    }
-
-    /// Validates descriptor arithmetic and all user code addresses against an
-    /// exclusive user limit.  Flags are intentionally checked by the restart
-    /// gate only after IP interval classification.
-    pub(crate) fn validate_for_user(self, user_limit: UserAddressLimit) -> Result<(), RseqError> {
-        if self.version != 0 {
-            return Err(RseqError::InvalidVersion);
-        }
-        let end = self.post_commit_ip()?;
-        if !user_limit.contains(self.start_ip)
-            || !user_limit.contains(end)
-            || !user_limit.contains(self.abort_ip)
-        {
-            return Err(RseqError::AddressOutOfRange);
-        }
-        if self.contains(self.abort_ip)? {
-            return Err(RseqError::AbortInCriticalSection);
-        }
-        Ok(())
-    }
-
-    /// Validates descriptor flags for the in-critical-section restart path.
-    pub const fn validate_restart_flags(self) -> Result<(), RseqError> {
-        if self.flags & !RSEQ_CS_SUPPORTED_FLAGS != 0 {
-            Err(RseqError::InvalidFlags)
-        } else {
-            Ok(())
-        }
+    /// Linux 7.2.3 normal restart predicate: unsigned subtraction followed
+    /// by comparison, even for a wrapped interval or a non-user start IP.
+    pub const fn contains(self, instruction_pointer: u64) -> bool {
+        instruction_pointer.wrapping_sub(self.start_ip) < self.post_commit_offset
     }
 
     /// Verifies that a caller-provided address names the signature word Linux
