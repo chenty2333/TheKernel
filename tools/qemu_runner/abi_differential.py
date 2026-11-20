@@ -395,7 +395,17 @@ CONTRACTS.update({"ptrace-exit": ("raw-differential", "pass", "TRACER_FIRST_EXIT
 
 CONTRACTS.update({"ptrace-threads": ("raw-differential", "pass", "TASK_EXACT_STOP_REGISTERS_RESUME_AND_EXIT")})
 
+CONTRACTS.update({
+    "priority-access": ("raw-differential", "pass", "INVALID_MODE UNREADABLE_NAME EMPTY_NAME INVALID_MODE_AND_UNREADABLE_NAME INVALID_MODE_AND_EMPTY_NAME"),
+    "priority-creat": ("raw-differential", "pass", "FULL_TABLE UNREADABLE_NAME EMPTY_NAME FULL_TABLE_AND_UNREADABLE_NAME FULL_TABLE_AND_EMPTY_NAME"),
+    "priority-faccessat": ("raw-differential", "pass", "INVALID_MODE UNREADABLE_NAME EMPTY_NAME INVALID_MODE_AND_UNREADABLE_NAME INVALID_MODE_AND_EMPTY_NAME"),
+    "priority-faccessat2": ("raw-differential", "pass", "INVALID_MODE INVALID_AT_FLAGS UNREADABLE_NAME EMPTY_NAME INVALID_MODE_AND_UNREADABLE_NAME INVALID_MODE_AND_EMPTY_NAME INVALID_AT_FLAGS_AND_UNREADABLE_NAME INVALID_AT_FLAGS_AND_EMPTY_NAME"),
+    "priority-open": ("raw-differential", "pass", "CREATE_DIRECTORY FULL_TABLE UNREADABLE_NAME EMPTY_NAME CREATE_DIRECTORY_AND_FULL_TABLE CREATE_DIRECTORY_AND_UNREADABLE_NAME CREATE_DIRECTORY_AND_EMPTY_NAME FULL_TABLE_AND_UNREADABLE_NAME FULL_TABLE_AND_EMPTY_NAME"),
+    "priority-openat": ("raw-differential", "pass", "CREATE_DIRECTORY FULL_TABLE UNREADABLE_NAME EMPTY_NAME CREATE_DIRECTORY_AND_FULL_TABLE CREATE_DIRECTORY_AND_UNREADABLE_NAME CREATE_DIRECTORY_AND_EMPTY_NAME FULL_TABLE_AND_UNREADABLE_NAME FULL_TABLE_AND_EMPTY_NAME"),
+})
+
 PROGRAM_CASES = {
+    "errno-priority": ("priority-access", "priority-creat", "priority-faccessat", "priority-faccessat2", "priority-open", "priority-openat"),
     "sysfs-catalog": ("sysfs",),
     "kexec-file-admission": ("kexec_file_load",),
     "shadow-stack": ("map_shadow_stack",),
@@ -509,6 +519,7 @@ def selected_programs() -> tuple[str, ...]:
         )
     return selected
 PROGRAM_SUCCESS = {
+    "errno-priority": "THEKERNEL_ERRNO_PRIORITY_OK",
     "sysfs-catalog": "THEKERNEL_SYSFS_CATALOG_DIFFERENTIAL_OK",
     "kexec-file-admission": "THEKERNEL_KEXEC_FILE_ADMISSION_DIFFERENTIAL_OK",
     "shadow-stack": "THEKERNEL_SHADOW_STACK_DIFFERENTIAL_OK",
@@ -949,6 +960,8 @@ def run_abi_differential(config: AbiConfig) -> Path:
     directory = Path(tempfile.mkdtemp(prefix="abi-", dir=config.workdir))
     base = directory / "rootfs-base.img"
     observations = []
+    failures = []
+    clean_logs = {}
     boot_copies = []
     try:
         targets = []
@@ -1015,13 +1028,29 @@ def run_abi_differential(config: AbiConfig) -> Path:
                 if (not result.guest_clean_shutdown or result.error_message is not None
                         or result.runner_termination_reason is not None):
                     raise RunnerError(f"ABI guest failed: {target.name}; log={result.log_path}")
+                clean_logs[target.name] = result.log_path
                 observations.append(parse_abi_log(result.log_path, linux=target.name == "linux", programs=programs))
+            except RunnerError as error:
+                # A product assertion failure must not suppress the Linux
+                # oracle run. Neither guest failing can ever count as a pass.
+                failures.append(str(error))
             finally:
                 rootfs.unlink(missing_ok=True)
     finally:
         base.unlink(missing_ok=True)
         for path in boot_copies:
             path.unlink(missing_ok=True)
+    if failures:
+        if "errno-priority" in programs and clean_logs.keys() == {"baseline", "linux"}:
+            from .errno_comparison import compare
+            labels = {f"{case.removeprefix('priority-')}:{marker}"
+                      for case in PROGRAM_CASES["errno-priority"] for marker in CONTRACTS[case][2].split()}
+            try:
+                kernel, contract = compare(clean_logs["baseline"], clean_logs["linux"], labels)
+                failures.append(f"errno disagreements: kernel={len(kernel)} {kernel}; contract={len(contract)} {contract}")
+            except RunnerError as error:
+                failures.append(f"errno attribution unavailable: {error}")
+        raise RunnerError("; ".join(failures))
     if observations[0] != observations[1]:
         raise RunnerError("Linux and TheKernel ABI observations differ")
     return directory

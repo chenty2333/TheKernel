@@ -239,7 +239,7 @@ def arms(path: Path, function_name: str = "dispatch_syscall", subject: str = "sy
 LATER_SYSCALLS = {470: ("listns", "Listns"), 471: ("rseq_slice_yield", "RseqSliceYield")}
 
 
-def later_routes(path: Path, table: set[str]) -> list[tuple[str, str]]:
+def later_routes(path: Path, table: set[str], *, slice_enabled: bool = False) -> list[tuple[str, str]]:
     if not {name for name, _ in LATER_SYSCALLS.values()} <= table:
         return []
     decoded = [(mask_rust_noncode(p).strip(), mask_rust_noncode(e).strip())
@@ -253,14 +253,29 @@ def later_routes(path: Path, table: set[str]) -> list[tuple[str, str]]:
     variants = {f"LaterSyscall::{variant}": name for name, variant in LATER_SYSCALLS.values()}
     if len(dispatched) != len(variants) or {p for p, _ in dispatched} != set(variants):
         raise GateError("Linux 7.2 later dispatch needs exactly one unconditional arm per variant")
-    return [(f"Sysno::{variants[p]}", e) for p, e in dispatched]
+    # The optional x86 slice ABI must have a real handler in the enabled
+    # build and an actual NI dispatch in the disabled one (not inferred NI
+    # just because a manifest calls it disabled). Check both literal arms.
+    checked = []
+    for pattern, expression in dispatched:
+        if variants[pattern] == "rseq_slice_yield":
+            shape = (r'\s*\{\s*#\[cfg\(feature\s*=\s*"rseq-slice-extension"\)\]\s*'
+                     r'\{\s*(sys_rseq_slice_yield\(\))\s*\}\s*'
+                     r'#\[cfg\(not\(feature\s*=\s*"rseq-slice-extension"\)\)\]\s*'
+                     r'\{\s*(sys_ni_syscall\(\))\s*\}\s*\}\s*')
+            matched = re.fullmatch(shape, expression)
+            if not matched:
+                raise GateError("471 requires matching enabled handler and disabled NI cfg arms")
+            expression = matched[1 if slice_enabled else 2]
+        checked.append((f"Sysno::{variants[pattern]}", expression))
+    return checked
 
 
 def routes(path: Path, table: set[str], witness: str) -> tuple[set[str], set[str], list[tuple[str, str]]]:
     parsed = arms(path)
     if path.resolve() == DISPATCH.resolve():
         entry = mask_rust_noncode(path.with_name("mod.rs").read_text(encoding="utf-8"))
-        seccomp = entry.find("seccomp::enforce_syscall_seccomp(uctx)")
+        seccomp = entry.find("seccomp::enforce_syscall_seccomp(thr, uctx)")
         explicit = entry.find("dispatch::decode_later_syscall(uctx.sysno())")
         decode = entry.find("Sysno::new(uctx.sysno())")
         if not 0 <= seccomp < explicit < decode:
@@ -475,7 +490,7 @@ def record_ratchet(definitions: dict[str, dict], baseline: dict[str, set[str]]) 
     """
     uncited = {
         ident for ident, definition in definitions.items()
-        if not any(LINUX_CITATION.search(item) for field, value in definition.items() if field != "id" for item in value)
+        if not any(LINUX_CITATION.search(item) for field, value in definition.items() if field not in {"id", "errno_model"} for item in value)
     }
     unreviewed = {
         ident for ident, definition in definitions.items()
@@ -597,10 +612,16 @@ def contract_cells(contracts_path: Path, entries: dict[int, str], dispatch: Path
     ratchet = load_ratchet(data)
     definitions: dict[str, dict] = {}
     for item in data["contract"]:
-        if not isinstance(item, dict) or set(item) != CONTRACT_FIELDS or not isinstance(item.get("id"), str) or item["id"] in definitions:
+        if not isinstance(item, dict) or set(item) - {"errno_model"} != CONTRACT_FIELDS or not isinstance(item.get("id"), str) or item["id"] in definitions:
             raise GateError("contract definition is invalid or duplicate")
         for field in CONTRACT_FIELDS - {"id"}:
             graph_field(item[field], item["id"], field)
+        if "errno_model" in item:
+            from tools.ci.errno_priority import validate
+            try:
+                validate(item["id"], item["errno_model"], linux_tree)
+            except (ValueError, OSError) as error:
+                raise GateError(f"invalid structured errno: {error}") from error
         definitions[item["id"]] = item
     record_ratchet(definitions, ratchet)
     if linux_tree is not None:

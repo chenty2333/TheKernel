@@ -419,6 +419,14 @@ def main(argv: list[str] | None = None) -> int:
     errors: list[str] = []
     if not args.skip_ledger:
         errors.extend(ledger_errors())
+    if "errno-priority" in programs:
+        from tools.ci.errno_priority import generate
+        try:
+            current = (PORTABLE / "errno-priority-differential.c").read_text()
+            if current != generate(tomllib.loads(LEDGER.read_text())["contract"]):
+                errors.append("errno-priority: generated guest differs from ledger; run tools/ci/errno_priority.py --write")
+        except (OSError, ValueError) as error:
+            errors.append(f"errno-priority: {error}")
     if not args.program:
         errors.extend(app_interface_errors())
     for program in programs:

@@ -101,7 +101,16 @@ pub(super) fn dispatch_later_syscall(
             uctx.arg2(),
             uctx.arg3() as u32,
         ),
-        LaterSyscall::RseqSliceYield => sys_ni_syscall(),
+        LaterSyscall::RseqSliceYield => {
+            #[cfg(feature = "rseq-slice-extension")]
+            {
+                sys_rseq_slice_yield()
+            }
+            #[cfg(not(feature = "rseq-slice-extension"))]
+            {
+                sys_ni_syscall()
+            }
+        }
     };
     emit_exit(number, uctx, &result);
     result

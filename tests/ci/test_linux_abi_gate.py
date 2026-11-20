@@ -47,7 +47,10 @@ class GateTests(unittest.TestCase):
 }
 fn dispatch_later_syscall(syscall: LaterSyscall) {
     match syscall {
-        LaterSyscall::Listns => super::task::sys_listns(0), LaterSyscall::RseqSliceYield => sys_ni_syscall(),
+        LaterSyscall::Listns => super::task::sys_listns(0), LaterSyscall::RseqSliceYield => {
+            #[cfg(feature = "rseq-slice-extension")] { sys_rseq_slice_yield() }
+            #[cfg(not(feature = "rseq-slice-extension"))] { sys_ni_syscall() }
+        },
     }
 }
 """
@@ -474,6 +477,18 @@ fn dispatch_later_syscall(syscall: LaterSyscall) {
             path.write_text(path.read_text().replace("471 => Some(", "472 => Some("))
             with self.assertRaisesRegex(gate.GateError, "raw-number decode"):
                 gate.routes(path, set(entries.values()), gate.WITNESS)
+
+    def test_slice_extension_requires_a_real_enabled_route(self):
+        with test_tmpdir() as temp:
+            root = Path(temp)
+            _, entries = self.source(root / "linux")
+            path = root / "dispatch.rs"
+            self.dispatch(path, entries)
+            enabled = dict(gate.later_routes(path, set(entries.values()), slice_enabled=True))
+            self.assertEqual(enabled["Sysno::rseq_slice_yield"], "sys_rseq_slice_yield()")
+            path.write_text(path.read_text().replace("sys_rseq_slice_yield()", "sys_ni_syscall()"))
+            with self.assertRaisesRegex(gate.GateError, "enabled handler"):
+                gate.later_routes(path, set(entries.values()))
 
     def test_raw_decode_match_result_cannot_be_ignored(self) -> None:
         with test_tmpdir() as temp:

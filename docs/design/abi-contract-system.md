@@ -139,3 +139,26 @@ Omit the filter for the full registered suite. A filtered success is reported
 as partial coverage; it must not be presented as full acceptance. Use the
 matching configured Linux image and the same root filesystem for both guests.
 Build/cache directories and guest images belong under `/home`, never tmpfs.
+
+### Executable errno priority
+In `config/linux-contracts.toml`, an optional `[contract.errno_model]`
+describes **report** order, not the order values are fetched. Each check names
+its errno, argument (or named process resource), condition, and a Linux 7.2.3
+source line. `report_at` locates a deferred result consumer. For example,
+`openat` imports the filename before allocating a descriptor; it only returns
+the saved filename error if reservation succeeded. A bit check records its
+numeric `mask` and whether bits outside it, or all named bits, trigger the
+error. Adjacent rows with the same `unordered` label do not promise an order
+among themselves. `no_errno` and `noreturn` require an empty check list and a
+source location. `entry_subset` is explicitly not a complete syscall contract.
+
+A supported `fixture` builds a fixed invalid input or process state; it does
+not supply the expected errno. `python3 tools/ci/errno_priority.py --write`
+regenerates the portable program. Single conditions check the fixture;
+compatible pairs with distinct errors test the order in the ledger. Cases
+whose outcomes are indistinguishable or unspecified do not count as priority
+comparisons. The runner has an independent inventory: removing a check or
+assertion must not silently shrink acceptance. The standard ABI gate rejects
+stale generated code. On a completed pair the pinned Linux result determines
+whether the kernel differs and whether the contract differs. Both can be
+wrong; an incomplete boot/program is neither finding.
