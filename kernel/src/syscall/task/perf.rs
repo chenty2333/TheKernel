@@ -327,22 +327,22 @@ fn dynamic_probe_event(
             if attr.config1 == 0 {
                 return Err(AxError::InvalidInput);
             }
-            let (addr, probe_name) = if crate::syscall::task::is_direct_kprobe_address(attr.config1)
+            let (addr, probe_name) = if crate::modules::is_direct_kprobe_address(attr.config1)
             {
                 // For direct-address kprobes config1 is the exact address;
                 // config2 is meaningful only for symbol-based probes.
                 let address = attr.config1;
-                crate::syscall::task::validate_kprobe_address(address)?;
+                crate::modules::validate_kprobe_address(address)?;
                 (address, None)
             } else {
                 let name = memory
                     .load_until_nul_bounded(
                         attr.config1 as *const u8,
-                        crate::syscall::task::KPROBE_SYMBOL_MAX,
+                        crate::modules::KPROBE_SYMBOL_MAX,
                     )
                     .map_err(map_usercopy_error)?;
                 let symbol = core::str::from_utf8(&name).map_err(|_| AxError::InvalidInput)?;
-                let address = crate::syscall::task::resolve_kprobe_symbol(symbol, attr.config2)?;
+                let address = crate::modules::resolve_kprobe_symbol(symbol, attr.config2)?;
                 (
                     address,
                     Some(Arc::try_new(name).map_err(|_| AxError::NoMemory)?),

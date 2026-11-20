@@ -407,7 +407,7 @@ pub(crate) fn drain_one_deferred_kprobe_restore() -> bool {
         KPROBE_RETURN_REFS[index].store(0, Ordering::Release);
         retiring.store(0, Ordering::Release);
         slot.store(0, Ordering::Release);
-        crate::syscall::release_kprobe_address(address);
+        crate::modules::release_kprobe_address(address);
         return true;
     }
     false
@@ -425,9 +425,9 @@ fn kprobe_slot(address: u64) -> Option<usize> {
 /// instruction. The caller must publish the INT3 only after this succeeds.
 pub(crate) fn register_kprobe(address: u64, retprobe: bool) -> AxResult<()> {
     if retprobe {
-        crate::syscall::validate_kretprobe_address(address)?;
+        crate::modules::validate_kretprobe_address(address)?;
     }
-    crate::syscall::retain_kprobe_address(address)?;
+    crate::modules::retain_kprobe_address(address)?;
     for (index, slot) in KPROBES.iter().enumerate() {
         let key = address & KPROBE_ADDRESS_MASK;
         loop {
@@ -463,7 +463,7 @@ pub(crate) fn register_kprobe(address: u64, retprobe: bool) -> AxResult<()> {
                         // custody; the registration already acquired its own.
                         KPROBE_RETURN_REFS[index].store(u64::from(retprobe), Ordering::Release);
                         slot.store(key | (1 << 48), Ordering::Release);
-                        crate::syscall::release_kprobe_address(address);
+                        crate::modules::release_kprobe_address(address);
                         return Ok(());
                     }
                     slot.fetch_and(!KPROBE_PATCHING, Ordering::Release);
@@ -471,7 +471,7 @@ pub(crate) fn register_kprobe(address: u64, retprobe: bool) -> AxResult<()> {
                 }
                 let refs = kprobe_refs(old);
                 if refs == KPROBE_REFS_MASK {
-                    crate::syscall::release_kprobe_address(address);
+                    crate::modules::release_kprobe_address(address);
                     return Err(AxError::StorageFull);
                 }
                 if slot
@@ -508,7 +508,7 @@ pub(crate) fn register_kprobe(address: u64, retprobe: bool) -> AxResult<()> {
                 Ok(patch) => patch,
                 Err(error) => {
                     slot.store(0, Ordering::Release);
-                    crate::syscall::release_kprobe_address(address);
+                    crate::modules::release_kprobe_address(address);
                     return Err(error);
                 }
             };
@@ -517,7 +517,7 @@ pub(crate) fn register_kprobe(address: u64, retprobe: bool) -> AxResult<()> {
                 Err(error) => {
                     drop(patch);
                     slot.store(0, Ordering::Release);
-                    crate::syscall::release_kprobe_address(address);
+                    crate::modules::release_kprobe_address(address);
                     return Err(error);
                 }
             };
@@ -525,12 +525,12 @@ pub(crate) fn register_kprobe(address: u64, retprobe: bool) -> AxResult<()> {
                 let _ = patch.replace_byte(address as usize, saved);
                 let _ = patch.commit();
                 slot.store(0, Ordering::Release);
-                crate::syscall::release_kprobe_address(address);
+                crate::modules::release_kprobe_address(address);
                 return Err(AxError::InvalidInput);
             }
             if let Err(error) = patch.commit() {
                 slot.store(0, Ordering::Release);
-                crate::syscall::release_kprobe_address(address);
+                crate::modules::release_kprobe_address(address);
                 return Err(error);
             }
             KPROBE_SAVED[index].store(saved, Ordering::Release);
@@ -540,7 +540,7 @@ pub(crate) fn register_kprobe(address: u64, retprobe: bool) -> AxResult<()> {
             return Ok(());
         }
     }
-    crate::syscall::release_kprobe_address(address);
+    crate::modules::release_kprobe_address(address);
     Err(AxError::StorageFull)
 }
 
@@ -603,7 +603,7 @@ pub(crate) fn unregister_kprobe(address: u64, retprobe: bool) {
                     KPROBE_RETIRING[index].store(0, Ordering::Release);
                     slot.store(0, Ordering::Release);
                 }
-                crate::syscall::release_kprobe_address(address);
+                crate::modules::release_kprobe_address(address);
                 return;
             }
             if refs == 0 {

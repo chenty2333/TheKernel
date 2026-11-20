@@ -33,6 +33,7 @@ mod file;
 mod jit_memory;
 mod keyring;
 mod mm;
+mod modules;
 mod mounts;
 mod nfs_gss;
 mod nfs_transport;

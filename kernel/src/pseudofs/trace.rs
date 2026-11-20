@@ -567,9 +567,9 @@ fn parse_kprobe_target(value: &str) -> VfsResult<u64> {
             .checked_add(addend)
             .ok_or(VfsError::InvalidInput)?
     } else {
-        crate::syscall::resolve_kprobe_symbol(base, addend).map_err(|_| VfsError::InvalidInput)?
+        crate::modules::resolve_kprobe_symbol(base, addend).map_err(|_| VfsError::InvalidInput)?
     };
-    crate::syscall::validate_kprobe_address(address).map_err(|_| VfsError::InvalidInput)?;
+    crate::modules::validate_kprobe_address(address).map_err(|_| VfsError::InvalidInput)?;
     Ok(address)
 }
 

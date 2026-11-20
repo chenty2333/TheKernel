@@ -115,7 +115,7 @@ pub fn init(args: &[String], envs: &[String]) {
     axruntime::boot_progress::trace_exit("entry:init_jit_memory");
 
     axruntime::boot_progress::trace_enter("entry:init_kernel_module_exports");
-    if let Err(error) = crate::syscall::init_kernel_module_exports() {
+    if let Err(error) = crate::modules::init_kernel_module_exports() {
         // Module relocation has a single, explicit native ABI.  Do not boot
         // with an empty or partially published export registry, because that
         // would make later module admission depend on boot ordering.
