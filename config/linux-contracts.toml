@@ -2951,8 +2951,8 @@ status = "implemented"
 contract = "linux-exit_group"
 handler = "kernel/src/syscall/task/exit.rs:sys_exit_group"
 conditional = "explicit-none"
-tests = ["tests/guest/portable/exit-status.c:main", "tests/guest/portable/wait-abi-differential.c:main", "tests/guest/portable/ptrace-fork-differential.c:main"]
-validation_gaps = ["Raw exit_group status is checked through parent wait; multithreaded group teardown remain outside the finite assertions; the registered cases passed two complete matched suite runs", "The parent-observed raw exit_group status case passed both guests twice; a complete multithread group teardown matrix remains untested"]
+tests = ["tests/guest/portable/exit-status.c:main", "tests/guest/portable/wait-abi-differential.c:case_exit_group", "tests/guest/portable/ptrace-fork-differential.c:main"]
+validation_gaps = ["The paired leader and nonleader cases verify group wait status, peer TID disappearance and close of the group-held pipe writer. Same-group CLONE_THREAD admission racing exit_group and exit_group racing an exec de-thread transaction are not covered."]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -11712,15 +11712,15 @@ limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-getpriority"
-flags = ["flag:entry-specific scheduler policy, priority, clock, affinity or I/O permission arguments"]
-structs = ["struct:native x86_64 getpriority argument/result layout"]
+flags = ["flag:which selects PRIO_PROCESS, PRIO_PGRP or PRIO_USER; zero who selects the caller task, process group or real UID respectively"]
+structs = ["explicit-none"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
 errno_order = ["errno:Invalid signed-int which EINVAL before target selection; no selected visible task leaves ESRCH, otherwise return maximum 20-minus-nice over matching tasks; no permission check or usercopy (Linux kernel/sys.c:329-393)."]
-usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
-state = ["state:resolve task identity and credentials, validate native scheduling or I/O privilege arguments, and apply/query task-owned state", "state:Errno source comparison: schedule.rs truncates raw arguments to native C int and implements process/group/real-UID selection and retained zombie values. Group enumeration and concurrent retirement ordering are not established by this bounded review."]
-concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
-teardown = ["teardown:release temporary references; persistent file and context resources follow final-owner teardown"]
+usercopy = ["explicit-none"]
+state = ["state:narrow both arguments to native signed int; return the greatest 20-minus-nice across the selected visible tasks, including retained unreaped targets", "state:Paired raw process, process-group and real-UID queries cover fixed membership. The kernel adapter resolves live runtime state and zombie snapshots separately."]
+concurrency = ["concurrency:Linux traverses group members with the tasklist read lock and scans users under RCU (Linux kernel/sys.c:340-391); matching observation during membership changes and task retirement is not established for the kernel adapter"]
+teardown = ["teardown:release retained task, process and credential references; no scheduling state changes"]
 
 [contract.errno_model]
 scope = "all_reported"
@@ -11737,8 +11737,8 @@ status = "implemented"
 contract = "linux-getpriority"
 handler = "kernel/src/syscall/task/schedule.rs:sys_getpriority"
 conditional = "explicit-none"
-tests = ["tests/guest/portable/wait-abi-differential.c:main"]
-validation_gaps = ["The paired wait-abi case verifies libc getpriority(PRIO_PROCESS) on the exact unreaped zombie after setpriority. Raw return mapping and process/group/real-UID selector cases are not yet established on both guests"]
+tests = ["tests/guest/portable/wait-abi-differential.c:case_getpriority", "tests/guest/portable/wait-abi-differential.c:main"]
+validation_gaps = ["The paired Linux 7.2.3/TheKernel cases verify native argument narrowing, raw result mapping, process/group/real-UID selection and missing or reaped targets; the existing libc check covers one retained zombie. Queries across PID namespace visibility boundaries and during concurrent group membership changes or target retirement remain untested."]
 limitations = ["explicit-none"]
 
 [[contract]]
