@@ -17,7 +17,7 @@ use core::{
     cell::UnsafeCell,
     ffi::{CStr, c_char, c_int, c_long, c_ulong, c_void},
     hint::spin_loop,
-    mem::{offset_of, size_of},
+    mem::{align_of, offset_of, size_of},
     ptr,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
@@ -132,7 +132,8 @@ struct PageRecord {
     flags: AtomicU32,
     index: AtomicU64,
     mapping: AtomicPtr<AddressSpace>,
-    next: *mut PageRecord,
+    next_by_page: *mut PageRecord,
+    next_by_pfn: *mut PageRecord,
     kind: u8,
     order: u32,
     block: *mut u8,
@@ -140,18 +141,169 @@ struct PageRecord {
 
 unsafe impl Send for PageRecord {}
 
-#[derive(Default)]
+/// Both indices contain the same published records, protected by one lock.
+/// Buckets provide locality, not a capacity limit: links live in the records,
+/// so publication and retirement never allocate under the registry lock.
+const REGISTRY_BUCKET_BITS: u32 = 12;
+const REGISTRY_BUCKETS: usize = 1 << REGISTRY_BUCKET_BITS;
+
+struct PageIndex<const PFN: bool> {
+    heads: [*mut PageRecord; REGISTRY_BUCKETS],
+}
+
+impl<const PFN: bool> PageIndex<PFN> {
+    const fn new() -> Self {
+        Self {
+            heads: [ptr::null_mut(); REGISTRY_BUCKETS],
+        }
+    }
+
+    fn bucket(key: usize) -> usize {
+        // Linux hash_64's multiplicative hash. Strip the fixed alignment
+        // bits from page identities (PFNs are already frame numbers).
+        let value = if PFN {
+            key
+        } else {
+            key / align_of::<PageRecord>()
+        };
+        ((value as u64).wrapping_mul(0x61c8_8646_80b5_83eb) >> (64 - REGISTRY_BUCKET_BITS)) as usize
+    }
+
+    /// The record must be live. Callers never call this on a lookup key.
+    unsafe fn key(record: *mut PageRecord) -> usize {
+        if PFN {
+            unsafe { (*record).physical >> PAGE_SHIFT }
+        } else {
+            record.addr()
+        }
+    }
+
+    /// The record must be live, and the caller must serialize access to the
+    /// corresponding index for any read or write through the returned link.
+    unsafe fn next(record: *mut PageRecord) -> *mut *mut PageRecord {
+        if PFN {
+            unsafe { ptr::addr_of_mut!((*record).next_by_pfn) }
+        } else {
+            unsafe { ptr::addr_of_mut!((*record).next_by_page) }
+        }
+    }
+
+    fn find(&self, key: usize) -> *mut PageRecord {
+        let mut record = self.heads[Self::bucket(key)];
+        while !record.is_null() {
+            record_registry_probe();
+            // SAFETY: Only live registered records are linked in a bucket.
+            // Compare address keys rather than dereferencing the caller's key.
+            unsafe {
+                if Self::key(record) == key {
+                    return record;
+                }
+                record = *Self::next(record);
+            }
+        }
+        ptr::null_mut()
+    }
+
+    /// Insert a previously unpublished record with a unique key.
+    unsafe fn link_new(&mut self, record: *mut PageRecord) {
+        // SAFETY: A fresh record has valid storage and neither link is live.
+        unsafe {
+            let head = &mut self.heads[Self::bucket(Self::key(record))];
+            *Self::next(record) = *head;
+            *head = record;
+        }
+    }
+
+    /// Unlink a known-live member using its immutable key.
+    unsafe fn unlink(&mut self, record: *mut PageRecord) {
+        // SAFETY: Look up the bucket while the record is still live. Walk
+        // pointer slots belonging to this index under its exclusive borrow.
+        unsafe {
+            let mut link = ptr::from_mut(&mut self.heads[Self::bucket(Self::key(record))]);
+            loop {
+                let current = *link;
+                assert!(!current.is_null(), "invalid PageRegistry membership");
+                record_registry_probe();
+                let next = Self::next(current);
+                if current == record {
+                    *link = *next;
+                    *next = ptr::null_mut();
+                    break;
+                }
+                link = next;
+            }
+        }
+    }
+}
+
 struct PageRegistry {
-    first: *mut PageRecord,
+    by_page: PageIndex<false>,
+    by_pfn: PageIndex<true>,
     count: usize,
 }
 
 unsafe impl Send for PageRegistry {}
 
-static PAGE_REGISTRY: SpinLock<PageRegistry> = SpinLock::new(PageRegistry {
-    first: ptr::null_mut(),
-    count: 0,
-});
+impl PageRegistry {
+    const fn new() -> Self {
+        Self {
+            by_page: PageIndex::new(),
+            by_pfn: PageIndex::new(),
+            count: 0,
+        }
+    }
+
+    fn find_pfn(&self, pfn: usize) -> *mut PageRecord {
+        self.by_pfn.find(pfn)
+    }
+
+    /// Publish one fresh record, rejecting conflicting frame identities.
+    unsafe fn try_publish(&mut self, record: *mut PageRecord) -> bool {
+        let pfn = unsafe { (*record).physical >> PAGE_SHIFT };
+        if !self.find_pfn(pfn).is_null() {
+            return false;
+        }
+        // SAFETY: The caller owns the fresh record; no member with this PFN
+        // exists and the exclusive registry borrow protects both transitions.
+        unsafe { self.publish(record) };
+        true
+    }
+
+    /// Publish a fresh record with a unique PFN. Its allocator already
+    /// guarantees its address is distinct from all other live records.
+    unsafe fn publish(&mut self, record: *mut PageRecord) {
+        // SAFETY: The caller owns the record and has checked PFN uniqueness
+        // under this same lock. Both indices are invisible until unlock.
+        unsafe {
+            self.by_page.link_new(record);
+            self.by_pfn.link_new(record);
+        }
+        self.count += 1;
+    }
+
+    /// Retire a live member from both indices before freeing its memory.
+    unsafe fn unlink(&mut self, record: *mut PageRecord) {
+        // SAFETY: This is a known member, still live throughout both unlinks.
+        unsafe {
+            self.by_page.unlink(record);
+            self.by_pfn.unlink(record);
+        }
+        self.count -= 1;
+    }
+}
+
+static PAGE_REGISTRY: SpinLock<PageRegistry> = SpinLock::new(PageRegistry::new());
+
+#[cfg(test)]
+std::thread_local! {
+    static REGISTRY_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[inline]
+fn record_registry_probe() {
+    #[cfg(test)]
+    REGISTRY_PROBES.set(REGISTRY_PROBES.get() + 1);
+}
 
 /// Linux `struct folio` uses `struct page` as its first member.  This target
 /// keeps both as opaque pointer identities; `page_folio()` is therefore an
@@ -380,7 +532,8 @@ unsafe fn alloc_page(mapping: *mut AddressSpace, index: u64) -> *mut Page {
             flags: AtomicU32::new(PAGE_UPTODATE),
             index: AtomicU64::new(index),
             mapping: AtomicPtr::new(mapping),
-            next: ptr::null_mut(),
+            next_by_page: ptr::null_mut(),
+            next_by_pfn: ptr::null_mut(),
             kind: PAGE_KIND_OWNED,
             order: 0,
             block: ptr::null_mut(),
@@ -393,37 +546,21 @@ unsafe fn alloc_page(mapping: *mut AddressSpace, index: u64) -> *mut Page {
 
     {
         let mut registry = PAGE_REGISTRY.lock();
-        let mut current = registry.first;
-        while !current.is_null() {
-            if unsafe { (*current).physical >> PAGE_SHIFT } == physical >> PAGE_SHIFT {
-                drop(registry);
-                unsafe {
-                    dealloc(address, PAGE_LAYOUT);
-                    free_object(record);
-                }
-                return ptr::null_mut();
+        // SAFETY: The caller owns this fresh record.
+        if !unsafe { registry.try_publish(record) } {
+            drop(registry);
+            unsafe {
+                dealloc(address, PAGE_LAYOUT);
+                free_object(record);
             }
-            current = unsafe { (*current).next };
+            return ptr::null_mut();
         }
-        unsafe { (*record).next = registry.first };
-        registry.first = record;
-        registry.count += 1;
     }
     record.cast::<Page>()
 }
 
 fn find_record(registry: &PageRegistry, page: *const Page) -> *mut PageRecord {
-    if page.is_null() {
-        return ptr::null_mut();
-    }
-    let mut current = registry.first;
-    while !current.is_null() {
-        if current.cast::<Page>() == page.cast_mut() {
-            return current;
-        }
-        current = unsafe { (*current).next };
-    }
-    ptr::null_mut()
+    registry.by_page.find(page.addr())
 }
 
 /// Try to resolve a page identity registered by the LinuxKPI shmem allocator.
@@ -443,16 +580,10 @@ pub unsafe fn page_to_phys(page: *const Page) -> usize {
 }
 
 /// Bridge called by the source-derived PFN-to-page path.
+/// Returns a borrowed identity: the caller must already keep the frame
+/// registered. Use `pin_physical_frame` when a new reference is needed.
 pub fn pfn_to_page(pfn: c_ulong) -> *mut Page {
-    let registry = PAGE_REGISTRY.lock();
-    let mut current = registry.first;
-    while !current.is_null() {
-        if unsafe { ((*current).physical >> PAGE_SHIFT) as c_ulong } == pfn {
-            return current.cast::<Page>();
-        }
-        current = unsafe { (*current).next };
-    }
-    ptr::null_mut()
+    PAGE_REGISTRY.lock().find_pfn(pfn as usize).cast()
 }
 
 /// Bridge called by `linux::highmem::kmap_local_page`.
@@ -471,11 +602,19 @@ pub unsafe fn get_page(page: *mut Page) {
     let registry = PAGE_REGISTRY.lock();
     let record = find_record(&registry, page);
     assert!(!record.is_null(), "get_page received an unregistered Page");
-    let old = unsafe { (*record).refs.fetch_add(1, Ordering::Relaxed) };
+    // SAFETY: A successful lookup holds this record live under the lock.
+    unsafe { retain_registered_record(record) };
+}
+
+/// Take a reference to a live record while holding the registry lock.
+unsafe fn retain_registered_record(record: *mut PageRecord) {
+    let refs = unsafe { &(*record).refs };
+    let old = refs.load(Ordering::Relaxed);
     assert!(
         old != 0 && old != usize::MAX,
         "invalid page reference count"
     );
+    refs.store(old + 1, Ordering::Relaxed);
 }
 
 /// Increment a folio reference; folio and page have the same identity here.
@@ -484,45 +623,45 @@ pub unsafe fn folio_get(folio: *mut Folio) {
 }
 
 /// Decrement a Linux page reference and free backing storage on the last put.
+/// # Safety
+/// The caller must own the reference it returns. For a compound member,
+/// this must be an extra pin or `get_page` reference, not the allocation's
+/// own reference (which is released by `free_pages` for the whole block).
 pub unsafe fn put_page(page: *mut Page) {
     if page.is_null() {
         return;
     }
-    let mut free = false;
     let record = {
         let mut registry = PAGE_REGISTRY.lock();
-        let mut link = &mut registry.first as *mut *mut PageRecord;
-        let mut current = unsafe { *link };
-        while !current.is_null() && current.cast::<Page>() != page {
-            link = unsafe { ptr::addr_of_mut!((*current).next) };
-            current = unsafe { *link };
-        }
-        assert!(!current.is_null(), "put_page received an unregistered Page");
-        let record = current;
+        let record = find_record(&registry, page);
+        assert!(!record.is_null(), "put_page received an unregistered Page");
         let kind = unsafe { (*record).kind };
-        assert!(
-            kind == PAGE_KIND_OWNED || kind == PAGE_KIND_FOREIGN,
-            "compound page subpages are released only by __free_pages"
-        );
-        let old = unsafe { (*record).refs.fetch_sub(1, Ordering::AcqRel) };
+        // All ref transitions are serialized by this lock. Keep the base
+        // reference of every compound subpage with the allocation owner:
+        // callers may return extra get_page/pin_physical_frame references.
+        let refs = unsafe { &(*record).refs };
+        let old = refs.load(Ordering::Relaxed);
         assert!(old != 0, "page reference underflow");
-        if old == 1 {
-            unsafe { *link = (*record).next };
-            registry.count -= 1;
-            free = true;
+        assert!(
+            old > 1 || kind == PAGE_KIND_OWNED || kind == PAGE_KIND_FOREIGN,
+            "the allocation reference of a compound page belongs to __free_pages"
+        );
+        refs.store(old - 1, Ordering::Relaxed);
+        if old > 1 {
+            return;
         }
+        // SAFETY: Unlink on the last reference before releasing the lock.
+        unsafe { registry.unlink(record) };
         record
     };
-    if free {
-        let kind = unsafe { (*record).kind };
-        unsafe {
-            (*record).magic = 0;
-            // A foreign record only describes frames owned by another subsystem.
-            if kind == PAGE_KIND_OWNED {
-                dealloc((*record).address, PAGE_LAYOUT);
-            }
-            free_object(record);
+    let kind = unsafe { (*record).kind };
+    unsafe {
+        (*record).magic = 0;
+        // A foreign record only describes frames owned by another subsystem.
+        if kind == PAGE_KIND_OWNED {
+            dealloc((*record).address, PAGE_LAYOUT);
         }
+        free_object(record);
     }
 }
 
@@ -542,6 +681,10 @@ pub unsafe fn alloc_pages(gfp: u32, order: u32) -> *mut Page {
     let Ok(layout) = core::alloc::Layout::from_size_align(bytes, PAGE_SIZE) else {
         return ptr::null_mut();
     };
+    let mut records = alloc::vec::Vec::new();
+    if records.try_reserve_exact(count).is_err() {
+        return ptr::null_mut();
+    }
     let block = unsafe { alloc_zeroed(layout) };
     if block.is_null() {
         return ptr::null_mut();
@@ -555,7 +698,6 @@ pub unsafe fn alloc_pages(gfp: u32, order: u32) -> *mut Page {
         return ptr::null_mut();
     }
 
-    let mut records = alloc::vec::Vec::with_capacity(count);
     for index in 0..count {
         let record = unsafe {
             alloc_object(PageRecord {
@@ -566,7 +708,8 @@ pub unsafe fn alloc_pages(gfp: u32, order: u32) -> *mut Page {
                 flags: AtomicU32::new(PAGE_UPTODATE),
                 index: AtomicU64::new(index as u64),
                 mapping: AtomicPtr::new(ptr::null_mut()),
-                next: ptr::null_mut(),
+                next_by_page: ptr::null_mut(),
+                next_by_pfn: ptr::null_mut(),
                 kind: if index == 0 {
                     PAGE_KIND_COMPOUND_HEAD
                 } else {
@@ -588,15 +731,8 @@ pub unsafe fn alloc_pages(gfp: u32, order: u32) -> *mut Page {
 
     let mut registry = PAGE_REGISTRY.lock();
     let duplicate = records.iter().any(|record| {
-        let physical = unsafe { (**record).physical };
-        let mut current = registry.first;
-        while !current.is_null() {
-            if unsafe { (*current).physical } == physical {
-                return true;
-            }
-            current = unsafe { (*current).next };
-        }
-        false
+        let pfn = unsafe { (**record).physical >> PAGE_SHIFT };
+        !registry.find_pfn(pfn).is_null()
     });
     if duplicate {
         drop(registry);
@@ -606,11 +742,12 @@ pub unsafe fn alloc_pages(gfp: u32, order: u32) -> *mut Page {
         unsafe { dealloc(block, layout) };
         return ptr::null_mut();
     }
-    for record in &records {
-        unsafe { (**record).next = registry.first };
-        registry.first = *record;
-        registry.count += 1;
+    for &record in &records {
+        // SAFETY: All PFNs were checked under this lock and the allocation
+        // produces distinct records for contiguous frames.
+        unsafe { registry.publish(record) };
     }
+    drop(registry);
     records[0].cast::<Page>()
 }
 
@@ -628,48 +765,64 @@ pub unsafe fn free_pages(page: *mut Page, order: u32) {
         unsafe { put_page(page) };
         return;
     }
-    let mut registry = PAGE_REGISTRY.lock();
-    let head = find_record(&registry, page);
-    assert!(
-        !head.is_null(),
-        "__free_pages received an unregistered Page"
-    );
-    assert!(
-        unsafe { (*head).kind == PAGE_KIND_COMPOUND_HEAD && (*head).order == order },
-        "__free_pages order does not match the allocation"
-    );
-    assert!(
-        unsafe { (*head).refs.load(Ordering::Acquire) } == 1,
-        "__free_pages on a referenced compound page"
-    );
-    let block = unsafe { (*head).block };
-    let head_physical = unsafe { (*head).physical };
-    let count = 1usize << order;
-    let mut released = alloc::vec::Vec::with_capacity(count);
-    for index in 0..count {
-        let physical = head_physical + index * PAGE_SIZE;
-        let mut link = &mut registry.first as *mut *mut PageRecord;
-        let mut current = unsafe { *link };
-        while !current.is_null() && unsafe { (*current).physical } != physical {
-            link = unsafe { ptr::addr_of_mut!((*current).next) };
-            current = unsafe { *link };
-        }
+    let (block, mut retired) = {
+        let mut registry = PAGE_REGISTRY.lock();
+        let head = find_record(&registry, page);
         assert!(
-            !current.is_null(),
-            "compound page subpage missing from registry"
+            !head.is_null(),
+            "__free_pages received an unregistered Page"
         );
-        unsafe { *link = (*current).next };
-        registry.count -= 1;
-        released.push(current);
-    }
-    drop(registry);
+        assert!(
+            unsafe { (*head).kind == PAGE_KIND_COMPOUND_HEAD && (*head).order == order },
+            "__free_pages order does not match the allocation"
+        );
+        let block = unsafe { (*head).block };
+        let head_pfn = unsafe { (*head).physical >> PAGE_SHIFT };
+        let count = 1usize << order;
+        // Preflight the entire contiguous block with the same lock held
+        // through unlink, including tails. No new pin can race this check.
+        for index in 0..count {
+            let record = registry.find_pfn(head_pfn + index);
+            assert!(
+                !record.is_null(),
+                "compound page subpage missing from registry"
+            );
+            assert!(
+                if index == 0 {
+                    record == head
+                } else {
+                    unsafe { (*record).kind == PAGE_KIND_COMPOUND_TAIL }
+                },
+                "invalid compound page member"
+            );
+            assert_eq!(
+                unsafe { (*record).refs.load(Ordering::Relaxed) },
+                1,
+                "__free_pages on a referenced compound page"
+            );
+        }
+        let mut retired = ptr::null_mut();
+        for index in 0..count {
+            let record = registry.find_pfn(head_pfn + index);
+            // SAFETY: Preflight established this member is live and has no
+            // other reference. The page link can be repurposed after unlink.
+            unsafe {
+                registry.unlink(record);
+                (*record).next_by_page = retired;
+            }
+            retired = record;
+        }
+        (block, retired)
+    };
     let layout = core::alloc::Layout::from_size_align(PAGE_SIZE << order, PAGE_SIZE)
         .expect("compound page layout");
     unsafe {
         dealloc(block, layout);
-        for record in released {
-            (*record).magic = 0;
-            free_object(record);
+        while !retired.is_null() {
+            let next = (*retired).next_by_page;
+            (*retired).magic = 0;
+            free_object(retired);
+            retired = next;
         }
     }
 }
@@ -677,17 +830,19 @@ pub unsafe fn free_pages(page: *mut Page, order: u32) {
 /// Return the registered page for a physical frame, taking one reference. A
 /// frame that has no record yet becomes a `FOREIGN` record for the duration of
 /// the pin; the frame itself stays owned by its original allocator.
+/// # Safety
+/// The caller must keep the physical frame allocated while acquiring a pin
+/// and throughout the pin's lifetime when the frame is externally owned.
 pub unsafe fn pin_physical_frame(physical: usize) -> *mut Page {
     let frame = physical & !(PAGE_SIZE - 1);
+    let pfn = frame >> PAGE_SHIFT;
     {
         let registry = PAGE_REGISTRY.lock();
-        let mut current = registry.first;
-        while !current.is_null() {
-            if unsafe { (*current).physical } == frame {
-                unsafe { (*current).refs.fetch_add(1, Ordering::AcqRel) };
-                return current.cast::<Page>();
-            }
-            current = unsafe { (*current).next };
+        let current = registry.find_pfn(pfn);
+        if !current.is_null() {
+            // SAFETY: The index lock protects this registry-owned record.
+            unsafe { retain_registered_record(current) };
+            return current.cast::<Page>();
         }
     }
     let address = direct_map_address(frame);
@@ -703,7 +858,8 @@ pub unsafe fn pin_physical_frame(physical: usize) -> *mut Page {
             flags: AtomicU32::new(PAGE_UPTODATE),
             index: AtomicU64::new(0),
             mapping: AtomicPtr::new(ptr::null_mut()),
-            next: ptr::null_mut(),
+            next_by_page: ptr::null_mut(),
+            next_by_pfn: ptr::null_mut(),
             kind: PAGE_KIND_FOREIGN,
             order: 0,
             block: ptr::null_mut(),
@@ -713,20 +869,17 @@ pub unsafe fn pin_physical_frame(physical: usize) -> *mut Page {
         return ptr::null_mut();
     }
     let mut registry = PAGE_REGISTRY.lock();
-    let mut current = registry.first;
-    while !current.is_null() {
-        if unsafe { (*current).physical } == frame {
-            // Lost a race with another pin of the same frame; use that record.
-            unsafe { (*current).refs.fetch_add(1, Ordering::AcqRel) };
-            drop(registry);
-            unsafe { free_object(record) };
-            return current.cast::<Page>();
-        }
-        current = unsafe { (*current).next };
+    let current = registry.find_pfn(pfn);
+    if !current.is_null() {
+        // Lost a race with another pin of the same frame; use that record.
+        // SAFETY: The existing member and its reference are locked.
+        unsafe { retain_registered_record(current) };
+        drop(registry);
+        unsafe { free_object(record) };
+        return current.cast::<Page>();
     }
-    unsafe { (*record).next = registry.first };
-    registry.first = record;
-    registry.count += 1;
+    // SAFETY: Fresh record with a unique PFN, checked under this lock.
+    unsafe { registry.publish(record) };
     record.cast::<Page>()
 }
 
@@ -1643,7 +1796,182 @@ pub extern "C" fn get_nr_swap_pages() -> c_long {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{boxed::Box, vec::Vec};
+
     use super::*;
+
+    #[test]
+    fn registry_distinguishes_colliding_pfns_and_rejects_duplicates() {
+        // Deliberately exercise both a shared bucket and a separate bucket
+        // without depending on placement decisions of the host allocator.
+        let pfn = 123;
+        let bucket = PageIndex::<true>::bucket(pfn);
+        let collision = (pfn + 1..)
+            .find(|key| PageIndex::<true>::bucket(*key) == bucket)
+            .unwrap();
+        let other = (pfn + 1..)
+            .find(|key| PageIndex::<true>::bucket(*key) != bucket)
+            .unwrap();
+        let make_record = |pfn| {
+            Box::new(PageRecord {
+                magic: PAGE_MAGIC,
+                address: ptr::null_mut(), // identity-only fixture, never mapped
+                physical: pfn << PAGE_SHIFT,
+                refs: AtomicUsize::new(1),
+                flags: AtomicU32::new(0),
+                index: AtomicU64::new(0),
+                mapping: AtomicPtr::new(ptr::null_mut()),
+                next_by_page: ptr::null_mut(),
+                next_by_pfn: ptr::null_mut(),
+                kind: PAGE_KIND_FOREIGN,
+                order: 0,
+                block: ptr::null_mut(),
+            })
+        };
+        let (mut a, mut b, mut c, mut duplicate) = (
+            make_record(pfn),
+            make_record(collision),
+            make_record(other),
+            make_record(pfn),
+        );
+        let (a, b, c, duplicate) = (
+            ptr::from_mut(&mut *a),
+            ptr::from_mut(&mut *b),
+            ptr::from_mut(&mut *c),
+            ptr::from_mut(&mut *duplicate),
+        );
+        let mut registry = PageRegistry::new();
+        unsafe {
+            assert!(registry.try_publish(a));
+            assert!(registry.try_publish(b));
+            assert!(registry.try_publish(c));
+            assert!(!registry.try_publish(duplicate));
+            assert_eq!(registry.count, 3);
+            assert_eq!(registry.find_pfn(pfn), a);
+            assert_eq!(registry.find_pfn(collision), b);
+            assert_eq!(registry.find_pfn(other), c);
+            assert!(find_record(&registry, duplicate.cast()).is_null());
+            // Remove a non-head collision while the colliding peer remains.
+            registry.unlink(a);
+            assert!(find_record(&registry, a.cast()).is_null());
+            assert!(registry.find_pfn(pfn).is_null());
+            assert_eq!(find_record(&registry, b.cast()), b);
+            assert_eq!(registry.find_pfn(collision), b);
+            registry.unlink(c);
+            registry.unlink(b);
+        }
+        assert_eq!(registry.count, 0);
+    }
+
+    #[test]
+    fn compound_extra_pin_blocks_whole_free_then_releases_without_partial_removal() {
+        const ORDER: u32 = 2;
+        unsafe {
+            let head = alloc_pages(GFP_DIRECT_RECLAIM, ORDER);
+            assert!(!head.is_null());
+            let base = try_page_to_phys(head).unwrap();
+            let first_pfn = (base >> PAGE_SHIFT) as c_ulong;
+            let member_pfns = first_pfn..first_pfn + (1 << ORDER);
+            let members: Vec<_> = member_pfns.clone().map(pfn_to_page).collect();
+            assert_eq!(members[0], head);
+            assert!(members.iter().all(|page| !page.is_null()));
+            assert!(std::panic::catch_unwind(|| put_page(head)).is_err());
+
+            let tail = pin_physical_frame(base + 3 * PAGE_SIZE);
+            assert_eq!(tail, members[3]);
+            assert!(std::panic::catch_unwind(|| free_pages(head, ORDER)).is_err());
+            assert!(
+                member_pfns
+                    .clone()
+                    .map(pfn_to_page)
+                    .eq(members.iter().copied())
+            );
+            assert_eq!(try_page_to_phys(tail), Some(base + 3 * PAGE_SIZE));
+            put_page(tail);
+            free_pages(head, ORDER);
+            assert!(member_pfns.map(pfn_to_page).all(|page| page.is_null()));
+            assert!(members.iter().all(|&page| try_page_to_phys(page).is_none()));
+        }
+    }
+
+    #[test]
+    fn concurrent_foreign_pins_share_an_identity_and_retire_only_the_record() {
+        unsafe {
+            let backing = alloc_zeroed(PAGE_LAYOUT);
+            assert!(!backing.is_null());
+            let frame = phys_addr(backing);
+            assert!(try_page_to_phys(backing.cast()).is_none());
+            let barrier = std::sync::Barrier::new(2);
+            let page = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    barrier.wait();
+                    pin_physical_frame(frame).addr()
+                });
+                barrier.wait();
+                let page = pin_physical_frame(frame + 1);
+                assert!(!page.is_null());
+                assert_eq!(worker.join().unwrap(), page.addr());
+                page
+            });
+            let pfn = (frame >> PAGE_SHIFT) as c_ulong;
+            put_page(page);
+            assert_eq!(pfn_to_page(pfn), page);
+            assert_eq!(try_page_to_phys(page), Some(frame));
+            put_page(page);
+            assert!(pfn_to_page(pfn).is_null());
+            assert!(try_page_to_phys(page).is_none());
+            // A foreign pin doesn't take ownership of the RAM allocation.
+            backing.write(0x40);
+            assert_eq!(backing.read(), 0x40);
+            dealloc(backing, PAGE_LAYOUT);
+        }
+    }
+
+    #[test]
+    fn resident_shmem_lookup_work_stays_bounded_per_page() {
+        // A small plane and a full 32 MiB-class dumb buffer, without timing
+        // assertions. Exercise the actual shmem refs, PFN translation, first
+        // CPU-write dirty accounting and retirement used by GEM.
+        let work: Vec<_> = [128, 8_100]
+            .into_iter()
+            .map(|count| {
+                REGISTRY_PROBES.set(0);
+                unsafe {
+                    let file =
+                        shmem_file_setup(c"resident-index".as_ptr(), (count * PAGE_SIZE) as u64, 0);
+                    assert!(!file.is_null() && !crate::config::IS_ERR(file));
+                    let mut mapped = Vec::with_capacity(count);
+                    for index in 0..count {
+                        let page = shmem_read_mapping_page((*file).f_mapping, index as _);
+                        assert!(!page.is_null() && !crate::config::IS_ERR(page));
+                        mapped.push(page);
+                    }
+                    for &page in &mapped {
+                        let physical = try_page_to_phys(page).unwrap();
+                        let pfn = (physical >> PAGE_SHIFT) as c_ulong;
+                        assert_eq!(pfn_to_page(pfn), page);
+                        assert_eq!(pin_physical_frame(physical), page);
+                        assert!(folio_mark_dirty(page_folio(page)));
+                        put_page(page);
+                    }
+                    fput_file(file);
+                    for page in mapped {
+                        let pfn = (try_page_to_phys(page).unwrap() >> PAGE_SHIFT) as c_ulong;
+                        assert_eq!(pfn_to_page(pfn), page);
+                        put_page(page);
+                        assert!(pfn_to_page(pfn).is_null());
+                        assert_eq!(try_page_to_phys(page), None);
+                    }
+                }
+                (count, REGISTRY_PROBES.get())
+            })
+            .collect();
+        std::eprintln!("shmem registry candidates examined: {work:?}");
+        assert!(
+            work.iter().all(|&(pages, probes)| probes < pages * 64),
+            "{work:?}"
+        );
+    }
 
     #[test]
     fn read_mapping_page_rejects_a_null_mapping() {
