@@ -125,6 +125,9 @@ macro_rules! handle_trap {
         }
     }};
     (IRQ, $vector:expr, $frame:expr) => {{
+        handle_trap!(IRQ, $vector, $frame, (|| {}))
+    }};
+    (IRQ, $vector:expr, $frame:expr, $before_exit:expr) => {{
         $crate::trap::notify_irq_boundary($crate::trap::IrqBoundary::Enter);
         $crate::trap::notify_irq_context($crate::trap::IrqBoundary::Enter, $vector, $frame);
         let result = {
@@ -143,6 +146,7 @@ macro_rules! handle_trap {
                 false
             }
         };
+        ($before_exit)();
         $crate::trap::notify_irq_context($crate::trap::IrqBoundary::Exit, $vector, $frame);
         $crate::trap::notify_irq_boundary($crate::trap::IrqBoundary::Exit);
         result

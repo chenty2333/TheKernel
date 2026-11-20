@@ -148,7 +148,7 @@ pub fn try_new_user_task(name: String, mut uctx: UserContext) -> AxResult<TaskIn
                             thr.install_user_io_permissions();
                         }
                         action
-                    }) {
+                    }, || {}) {
                         UserReturnHookResult::Returned(reason) => break reason,
                         UserReturnHookResult::Retry => {
                             thr.perf_clock_domain_transition(false);

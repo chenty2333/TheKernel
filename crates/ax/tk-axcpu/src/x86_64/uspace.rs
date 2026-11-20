@@ -242,7 +242,7 @@ impl UserContext {
     ///
     /// This function returns when an exception or syscall occurs.
     pub fn run(&mut self) -> ReturnReason {
-        match self.run_with_return_hook(|_| UserReturnHookAction::EnterUser) {
+        match self.run_with_return_hook(|_| UserReturnHookAction::EnterUser, || {}) {
             UserReturnHookResult::Returned(reason) => reason,
             UserReturnHookResult::Retry | UserReturnHookResult::Fault => {
                 unreachable!("the unconditional user-entry hook cannot reject a return")
@@ -260,10 +260,14 @@ impl UserContext {
     /// [`UserReturnHookAction::Fault`] restore interrupts before returning to
     /// the caller, so policy code can perform blocking/faulting work in task
     /// context. The hook runs exactly once; a retry loop belongs to its
-    /// scheduler or ABI owner.
+    /// scheduler or ABI owner. `before_user_irq_exit` runs only for an IRQ
+    /// taken from user mode, after its device handler/EOI and before the
+    /// outermost IRQ-exit scheduling callback. It must not block, enable
+    /// interrupts, or enter the scheduler.
     pub fn run_with_return_hook(
         &mut self,
         hook: impl FnOnce(&mut Self) -> UserReturnHookAction,
+        before_user_irq_exit: impl FnOnce(),
     ) -> UserReturnHookResult {
         extern "C" {
             fn enter_user(uctx: &mut UserContext);
@@ -352,7 +356,10 @@ impl UserContext {
                 address: self.ip(),
             }),
             (IRQ_VECTOR_START..=IRQ_VECTOR_END, _) => {
-                handle_trap!(IRQ, vector as _);
+                // The same frame-aware IRQ dispatch owns CPL attribution,
+                // post-handler observations, and the outermost preemption
+                // boundary for both kernel and user interrupts.
+                handle_trap!(IRQ, vector as _, &self.tf, before_user_irq_exit);
                 ReturnReason::Interrupt
             }
             _ => ReturnReason::Exception(ExceptionInfo {
