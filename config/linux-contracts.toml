@@ -807,14 +807,14 @@ limitations = ["explicit-none"]
 [[contract]]
 id = "linux-eventfd"
 flags = ["flag:legacy eventfd uses eventfd2 flags zero"]
-structs = ["struct:native-endian u64 eventfd read and write value"]
+structs = ["explicit-none"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:invalid creation flags EINVAL before descriptor allocation; I/O size/value validation then blocking or EAGAIN"]
-usercopy = ["usercopy:eight-byte value import/export; failed value import leaves counter unchanged"]
-state = ["state:counter max UINT64_MAX-1; ordinary read consumes counter and semaphore read consumes one; poll reflects counter capacity", "state:Source scope: native x86_64 eventfd entry (Linux fs/eventfd.c:419-422); do_eventfd handler (Linux fs/eventfd.c:379-412). Entry/handler provenance only; not a complete errno-order, provider, or concurrency audit."]
-concurrency = ["concurrency:atomic counter compare-and-update with readiness wakeups after state transition"]
-teardown = ["teardown:close releases OFD references; CLOEXEC closes descriptor on exec"]
+errno_order = ["errno:legacy eventfd fixes flags to zero; context ENOMEM precedes fd reservation EMFILE/ENOMEM, then pseudo-dentry ENOMEM, global file-table ENFILE, file allocation ENOMEM and configurable file-security errors; descriptor publication is last (Linux fs/eventfd.c:379-422, Linux include/linux/file.h:195-203, Linux fs/file_table.c:243-282, Linux fs/file_table.c:415-431)"]
+usercopy = ["explicit-none"]
+state = ["state:creation accepts an unsigned-int initial count without a counter-overflow check; the later eventfd ID allocation result is stored but never returned as a creation errno. Ordinary anonymous-inode initialization has completed, eventfd file operations have no module owner, and file-security hook errors remain outside this subset (Linux fs/eventfd.c:302-311, Linux fs/eventfd.c:379-411, Linux fs/anon_inodes.c:141-165, Linux fs/anon_inodes.c:343-355, Linux fs/file_table.c:183-187)"]
+concurrency = ["concurrency:fd reservation precedes anonymous-file construction; file ownership transfers into the descriptor table only at fd_publish (Linux include/linux/file.h:195-203, Linux include/linux/file.h:225-233)"]
+teardown = ["teardown:failed preparation returns the reserved descriptor and any file reference; untransferred context is freed by automatic cleanup (Linux fs/eventfd.c:379-411, Linux include/linux/file.h:162-168)"]
 
 [contract.errno_model]
 scope = "entry_subset"
@@ -822,6 +822,13 @@ source = "fs/eventfd.c:419-422"
 checks = [
     { id = "context", errno = "ENOMEM", arg = "context", when = "could not allocate event counter context", source = "fs/eventfd.c:391-393" },
     { id = "descriptor_limit", errno = "EMFILE", arg = "files", when = "no unused descriptor number below the process limit", source = "fs/file.c:590-594", report_at = "include/linux/file.h:195-202" },
+    { id = "fd_growth_limit", errno = "EMFILE", arg = "files", when = "descriptor-table growth requires a slot at or above sysctl_nr_open", source = "fs/file.c:309-311", report_at = "fs/eventfd.c:403-407" },
+    { id = "fd_growth_capacity", errno = "EMFILE", arg = "files", when = "capping table size to rounded-down sysctl_nr_open leaves fewer slots than requested, including a concurrent limit reduction", source = "fs/file.c:188-197", report_at = "fs/eventfd.c:403-407" },
+    { id = "fd_array_size", errno = "EMFILE", arg = "files", when = "rounded descriptor-table pointer array would exceed INT_MAX bytes on x86_64", source = "fs/file.c:200-213", report_at = "fs/eventfd.c:403-407" },
+    { id = "fd_table_allocation", errno = "ENOMEM", arg = "files", when = "descriptor-table growth cannot allocate the table, pointer array or bitmaps", source = "fs/file.c:215-242", report_at = "fs/eventfd.c:403-407" },
+    { id = "dentry_allocation", errno = "ENOMEM", arg = "resources", when = "after successful descriptor reservation, anonymous-file pseudo-dentry allocation fails", source = "fs/file_table.c:407-409", report_at = "fs/eventfd.c:403-407" },
+    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after pseudo-dentry allocation, both approximate and exact file counts reach file-max and CAP_SYS_ADMIN does not bypass the limit", source = "fs/file_table.c:252-282", report_at = "fs/eventfd.c:403-407" },
+    { id = "file_allocation", errno = "ENOMEM", arg = "resources", when = "file-max admission succeeded but file slab allocation fails; subsequent configurable security_file_alloc errors remain outside this subset", source = "fs/file_table.c:262-269", report_at = "fs/eventfd.c:403-407" },
 ]
 
 [[cell]]
@@ -838,14 +845,14 @@ limitations = ["explicit-none"]
 [[contract]]
 id = "linux-eventfd2"
 flags = ["flag:EFD_CLOEXEC EFD_NONBLOCK EFD_SEMAPHORE; other bits return EINVAL"]
-structs = ["struct:native-endian u64 eventfd read and write value"]
+structs = ["explicit-none"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:invalid creation flags EINVAL before descriptor allocation; I/O size/value validation then blocking or EAGAIN"]
-usercopy = ["usercopy:eight-byte value import/export; failed value import leaves counter unchanged"]
-state = ["state:counter max UINT64_MAX-1; ordinary read consumes counter and semaphore read consumes one; poll reflects counter capacity", "state:Source scope: native x86_64 eventfd2 entry (Linux fs/eventfd.c:414-417); do_eventfd handler (Linux fs/eventfd.c:379-412). Entry/handler provenance only; not a complete errno-order, provider, or concurrency audit."]
-concurrency = ["concurrency:atomic counter compare-and-update with readiness wakeups after state transition"]
-teardown = ["teardown:close releases OFD references; CLOEXEC closes descriptor on exec"]
+errno_order = ["errno:invalid creation flags EINVAL precede all allocation; context ENOMEM precedes fd reservation EMFILE/ENOMEM, then pseudo-dentry ENOMEM, global file-table ENFILE, file allocation ENOMEM and configurable file-security errors; descriptor publication is last (Linux fs/eventfd.c:379-422, Linux include/linux/file.h:195-203, Linux fs/file_table.c:243-282, Linux fs/file_table.c:415-431)"]
+usercopy = ["explicit-none"]
+state = ["state:creation accepts an unsigned-int initial count without a counter-overflow check; the later eventfd ID allocation result is stored but never returned as a creation errno. Ordinary anonymous-inode initialization has completed, eventfd file operations have no module owner, and file-security hook errors remain outside this subset (Linux fs/eventfd.c:302-311, Linux fs/eventfd.c:379-411, Linux fs/anon_inodes.c:141-165, Linux fs/anon_inodes.c:343-355, Linux fs/file_table.c:183-187)"]
+concurrency = ["concurrency:fd reservation precedes anonymous-file construction; file ownership transfers into the descriptor table only at fd_publish (Linux include/linux/file.h:195-203, Linux include/linux/file.h:225-233)"]
+teardown = ["teardown:failed preparation returns the reserved descriptor and any file reference; untransferred context is freed by automatic cleanup (Linux fs/eventfd.c:379-411, Linux include/linux/file.h:162-168)"]
 
 [contract.errno_model]
 scope = "entry_subset"
@@ -854,6 +861,13 @@ checks = [
     { id = "flags", errno = "EINVAL", arg = "flags", when = "bits outside CLOEXEC, NONBLOCK and SEMAPHORE", source = "fs/eventfd.c:388-389", mask = 526337, mask_test = "outside", fixture = "invalid_fd_flags" },
     { id = "context", errno = "ENOMEM", arg = "context", when = "could not allocate event counter context", source = "fs/eventfd.c:391-393" },
     { id = "descriptor_limit", errno = "EMFILE", arg = "files", when = "no unused descriptor number below the process limit", source = "fs/file.c:590-594", report_at = "include/linux/file.h:195-202", fixture = "full_table" },
+    { id = "fd_growth_limit", errno = "EMFILE", arg = "files", when = "descriptor-table growth requires a slot at or above sysctl_nr_open", source = "fs/file.c:309-311", report_at = "fs/eventfd.c:403-407" },
+    { id = "fd_growth_capacity", errno = "EMFILE", arg = "files", when = "capping table size to rounded-down sysctl_nr_open leaves fewer slots than requested, including a concurrent limit reduction", source = "fs/file.c:188-197", report_at = "fs/eventfd.c:403-407" },
+    { id = "fd_array_size", errno = "EMFILE", arg = "files", when = "rounded descriptor-table pointer array would exceed INT_MAX bytes on x86_64", source = "fs/file.c:200-213", report_at = "fs/eventfd.c:403-407" },
+    { id = "fd_table_allocation", errno = "ENOMEM", arg = "files", when = "descriptor-table growth cannot allocate the table, pointer array or bitmaps", source = "fs/file.c:215-242", report_at = "fs/eventfd.c:403-407" },
+    { id = "dentry_allocation", errno = "ENOMEM", arg = "resources", when = "after successful descriptor reservation, anonymous-file pseudo-dentry allocation fails", source = "fs/file_table.c:407-409", report_at = "fs/eventfd.c:403-407" },
+    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after pseudo-dentry allocation, both approximate and exact file counts reach file-max and CAP_SYS_ADMIN does not bypass the limit", source = "fs/file_table.c:252-282", report_at = "fs/eventfd.c:403-407" },
+    { id = "file_allocation", errno = "ENOMEM", arg = "resources", when = "file-max admission succeeded but file slab allocation fails; subsequent configurable security_file_alloc errors remain outside this subset", source = "fs/file_table.c:262-269", report_at = "fs/eventfd.c:403-407" },
 ]
 
 [[cell]]
@@ -10539,13 +10553,13 @@ limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-timerfd_create"
-flags = ["flag:TFD_* and clock IDs"]
+flags = ["flag:TFD_CLOEXEC=0x80000 and TFD_NONBLOCK=0x800 are the only creation bits; accepted clocks are MONOTONIC, REALTIME, REALTIME_ALARM, BOOTTIME and BOOTTIME_ALARM (Linux include/uapi/linux/timerfd.h:30-33, Linux include/linux/timerfd.h:14-18, Linux fs/timerfd.c:433-439)"]
 structs = ["struct:native x86_64 timerfd_create argument/result layout"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:unsupported flag bits or clock EINVAL precede CAP_WAKE_ALARM EPERM for alarm clocks; allocation ENOMEM and fd admission follow; creation performs no RTC-availability test (Linux fs/timerfd.c:424-470)"]
-usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
-state = ["state:manage timer descriptor expiration count, absolute/relative arming, cancellation and remaining-time output"]
+errno_order = ["errno:creation flag mask then clock selection EINVAL precede alarm CAP_WAKE_ALARM EPERM, context ENOMEM, fd reservation EMFILE/ENOMEM, pseudo-dentry ENOMEM, global file-limit ENFILE and file allocation/security errors; creation performs no RTC-availability test (Linux fs/timerfd.c:424-470, Linux include/linux/file.h:195-203, Linux fs/file_table.c:243-282, Linux fs/file_table.c:415-431)"]
+usercopy = ["explicit-none"]
+state = ["state:initialize a disarmed hrtimer/alarm context before constructing the anonymous file; configurable security_file_alloc failures remain outside this entry_subset (Linux fs/timerfd.c:446-467, Linux fs/file_table.c:183-187)"]
 concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
 teardown = ["teardown:release temporary references; persistent file and context resources follow final-owner teardown"]
 
@@ -10553,10 +10567,18 @@ teardown = ["teardown:release temporary references; persistent file and context 
 scope = "entry_subset"
 source = "fs/timerfd.c:424-471"
 checks = [
-    { id = "arguments", errno = "EINVAL", arg = "flags", when = "flags contain bits outside TFD_CREATE_FLAGS or clockid is not MONOTONIC, REALTIME, REALTIME_ALARM, BOOTTIME or BOOTTIME_ALARM", source = "fs/timerfd.c:433-439" },
+    { id = "flags", errno = "EINVAL", arg = "flags", when = "creation flags contain bits outside TFD_CLOEXEC and TFD_NONBLOCK", source = "fs/timerfd.c:433-439", mask = 526336, mask_test = "outside" },
+    { id = "clock", errno = "EINVAL", arg = "clockid", when = "clockid is not MONOTONIC, REALTIME, REALTIME_ALARM, BOOTTIME or BOOTTIME_ALARM", source = "fs/timerfd.c:434-439" },
     { id = "alarm_capability", errno = "EPERM", arg = "credentials", when = "alarm clock requested without CAP_WAKE_ALARM", source = "fs/timerfd.c:441-444" },
-    { id = "allocation", errno = "ENOMEM", arg = "resources", when = "timerfd context allocation fails; other FD/anonymous inode admission errors are outside this subset", source = "fs/timerfd.c:446-448" },
-    { id = "descriptor_limit", errno = "EMFILE", arg = "resources", when = "FD reservation reaches descriptor limit before file constructor evaluation; FD-table allocation errors outside subset", source = "fs/file.c:590-592", report_at = "fs/timerfd.c:464-467" },
+    { id = "allocation", errno = "ENOMEM", arg = "resources", when = "timerfd context allocation fails before descriptor reservation", source = "fs/timerfd.c:446-448" },
+    { id = "descriptor_limit", errno = "EMFILE", arg = "resources", when = "FD reservation reaches process descriptor limit before file constructor evaluation", source = "fs/file.c:590-592", report_at = "fs/timerfd.c:464-467" },
+    { id = "fd_growth_limit", errno = "EMFILE", arg = "files", when = "descriptor-table growth requires a slot at or above sysctl_nr_open", source = "fs/file.c:309-311", report_at = "fs/timerfd.c:464-470" },
+    { id = "fd_growth_capacity", errno = "EMFILE", arg = "files", when = "capping table size to rounded-down sysctl_nr_open leaves fewer slots than requested, including a concurrent limit reduction", source = "fs/file.c:188-197", report_at = "fs/timerfd.c:464-470" },
+    { id = "fd_array_size", errno = "EMFILE", arg = "files", when = "rounded descriptor-table pointer array would exceed INT_MAX bytes on x86_64", source = "fs/file.c:200-213", report_at = "fs/timerfd.c:464-470" },
+    { id = "fd_table_allocation", errno = "ENOMEM", arg = "files", when = "descriptor-table growth cannot allocate the table, pointer array or bitmaps", source = "fs/file.c:215-242", report_at = "fs/timerfd.c:464-470" },
+    { id = "dentry_allocation", errno = "ENOMEM", arg = "resources", when = "after successful descriptor reservation, anonymous-file pseudo-dentry allocation fails", source = "fs/file_table.c:407-409", report_at = "fs/timerfd.c:464-470" },
+    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after pseudo-dentry allocation, both approximate and exact file counts reach file-max and CAP_SYS_ADMIN does not bypass the limit", source = "fs/file_table.c:252-282", report_at = "fs/timerfd.c:464-470" },
+    { id = "file_allocation", errno = "ENOMEM", arg = "resources", when = "file-max admission succeeded but file slab allocation fails; subsequent configurable security_file_alloc errors remain outside this subset", source = "fs/file_table.c:262-269", report_at = "fs/timerfd.c:464-470" },
 ]
 
 [[cell]]
@@ -10572,13 +10594,13 @@ limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-timerfd_settime"
-flags = ["flag:TFD_* and clock IDs"]
+flags = ["flag:TFD_TIMER_ABSTIME=0x1 and TFD_TIMER_CANCEL_ON_SET=0x2 are accepted independently; cancellation is enabled only for realtime/alarm-realtime with both bits, not rejected for other clocks or relative mode (Linux include/uapi/linux/timerfd.h:30-31, Linux fs/timerfd.c:161-175)"]
 structs = ["struct:native x86_64 timerfd_settime argument/result layout"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:replacement copy EFAULT precedes flags or interval/value EINVAL, fd EBADF, wrong descriptor type EINVAL, then alarm-clock CAP_WAKE_ALARM EPERM even for disarm; timer cancellation/replacement completes before optional old-value copyout EFAULT (Linux fs/timerfd.c:473-542, Linux fs/timerfd.c:567-582)"]
-usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
-state = ["state:manage timer descriptor expiration count, absolute/relative arming, cancellation and remaining-time output"]
+errno_order = ["errno:copy new interval then new value (EFAULT) before flag-mask, interval and value EINVAL; descriptor EBADF and type EINVAL precede alarm CAP_WAKE_ALARM EPERM even for disarm. Cancellation/reprogramming can return ECANCELED before any old-value output; successful replacement copies optional old interval then old value (EFAULT), without rollback (Linux kernel/time/time.c:980-1014, Linux include/linux/time.h:62-68, Linux fs/timerfd.c:473-542, Linux fs/timerfd.c:567-583)"]
+usercopy = ["usercopy:both new timespecs are imported before validation; old output is optional and copied interval-first. A value-copy fault can leave the old interval visible; neither output fault undoes the new timer (Linux kernel/time/time.c:980-1014, Linux fs/timerfd.c:574-580)"]
+state = ["state:nonzero arming resets expiration/tick state before the cancellation check; ECANCELED can follow actual rearming, skips old-value output and does not reach the settime_flags assignment. Zero expiration disarms and skips cancellation reporting (Linux fs/timerfd.c:238-267, Linux fs/timerfd.c:576-580)"]
 concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
 teardown = ["teardown:release temporary references; persistent file and context resources follow final-owner teardown"]
 
@@ -10586,13 +10608,17 @@ teardown = ["teardown:release temporary references; persistent file and context 
 scope = "all_reported"
 source = "fs/timerfd.c:567-583"
 checks = [
-    { id = "input", errno = "EFAULT", arg = "utmr", when = "new itimerspec cannot be copied", source = "fs/timerfd.c:574-575" },
-    { id = "arguments", errno = "EINVAL", arg = "flags", when = "flags contain bits outside TFD_SETTIME_FLAGS or new itimerspec is invalid", source = "fs/timerfd.c:480-482" },
+    { id = "input_interval", errno = "EFAULT", arg = "utmr", when = "new interval timespec cannot be copied", source = "kernel/time/time.c:985-987", report_at = "fs/timerfd.c:574-575" },
+    { id = "input_value", errno = "EFAULT", arg = "utmr", when = "new interval was copied but new expiration timespec cannot be copied; interval validity is not checked yet", source = "kernel/time/time.c:989-991", report_at = "fs/timerfd.c:574-575" },
+    { id = "flags", errno = "EINVAL", arg = "flags", when = "bits outside ABSTIME and CANCEL_ON_SET", source = "fs/timerfd.c:480-482", mask = 3, mask_test = "outside" },
+    { id = "interval", errno = "EINVAL", arg = "utmr", when = "new interval has negative seconds or nanoseconds outside 0..999999999, even when expiration is zero", source = "include/linux/time.h:64-66", report_at = "fs/timerfd.c:480-482" },
+    { id = "value", errno = "EINVAL", arg = "utmr", when = "interval is valid but new expiration has negative seconds or nanoseconds outside 0..999999999", source = "include/linux/time.h:64-66", report_at = "fs/timerfd.c:480-482" },
     { id = "descriptor", errno = "EBADF", arg = "ufd", when = "file descriptor does not exist", source = "fs/timerfd.c:484-486" },
     { id = "file_type", errno = "EINVAL", arg = "ufd", when = "descriptor does not refer to timerfd operations", source = "fs/timerfd.c:488-489" },
     { id = "alarm_capability", errno = "EPERM", arg = "credentials", when = "alarm timerfd requires CAP_WAKE_ALARM", source = "fs/timerfd.c:493-494" },
     { id = "canceled", errno = "ECANCELED", arg = "ufd", when = "nonzero new expiration observes cancel-on-set cancellation after reprogramming", source = "fs/timerfd.c:254-263" },
-    { id = "output", errno = "EFAULT", arg = "otmr", when = "nonnull old itimerspec cannot be copied after successful reprogramming", source = "fs/timerfd.c:579-580" },
+    { id = "output_interval", errno = "EFAULT", arg = "otmr", when = "reprogramming returned zero and nonnull old output cannot receive its interval timespec", source = "kernel/time/time.c:1008-1010", report_at = "fs/timerfd.c:579-580" },
+    { id = "output_value", errno = "EFAULT", arg = "otmr", when = "reprogramming returned zero and old interval was copied, but old expiration copy fails", source = "kernel/time/time.c:1012-1014", report_at = "fs/timerfd.c:579-580" },
 ]
 
 [[cell]]
@@ -10608,13 +10634,13 @@ limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-timerfd_gettime"
-flags = ["flag:TFD_* and clock IDs"]
+flags = ["explicit-none"]
 structs = ["struct:native x86_64 timerfd_gettime argument/result layout"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:fd lookup EBADF then descriptor type EINVAL before expiry refresh and remaining-time snapshot; successful snapshot reaches output copyout EFAULT (Linux fs/timerfd.c:545-591)"]
-usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
-state = ["state:manage timer descriptor expiration count, absolute/relative arming, cancellation and remaining-time output"]
+errno_order = ["errno:fd lookup EBADF then descriptor type EINVAL precede expiry refresh and snapshot; copy interval before remaining expiration, with EFAULT at either output. No alarm capability/RTC/cancellation-error check is performed (Linux fs/timerfd.c:545-564, Linux fs/timerfd.c:585-592, Linux kernel/time/time.c:1003-1014)"]
+usercopy = ["usercopy:output is required; NULL is an output EFAULT after descriptor/type checks. Interval can be visible when the following value copy fails (Linux fs/timerfd.c:585-592, Linux kernel/time/time.c:1008-1014)"]
+state = ["state:under the timer waitqueue lock, refresh an expired periodic timer and its ticks before sampling interval and remaining time; output failure does not undo that refresh (Linux fs/timerfd.c:556-564)"]
 concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
 teardown = ["teardown:release temporary references; persistent file and context resources follow final-owner teardown"]
 
@@ -10624,7 +10650,8 @@ source = "fs/timerfd.c:585-592"
 checks = [
     { id = "descriptor", errno = "EBADF", arg = "ufd", when = "file descriptor does not exist", source = "fs/timerfd.c:550-551" },
     { id = "file_type", errno = "EINVAL", arg = "ufd", when = "descriptor does not refer to timerfd operations", source = "fs/timerfd.c:552-553" },
-    { id = "output", errno = "EFAULT", arg = "otmr", when = "remaining-time snapshot cannot be copied out", source = "fs/timerfd.c:591" },
+    { id = "output_interval", errno = "EFAULT", arg = "otmr", when = "descriptor and type are valid but interval snapshot cannot be copied", source = "kernel/time/time.c:1008-1010", report_at = "fs/timerfd.c:591" },
+    { id = "output_value", errno = "EFAULT", arg = "otmr", when = "interval was copied but remaining expiration snapshot cannot be copied", source = "kernel/time/time.c:1012-1014", report_at = "fs/timerfd.c:591" },
 ]
 
 [[cell]]
