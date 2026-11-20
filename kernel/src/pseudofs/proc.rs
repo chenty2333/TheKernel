@@ -2089,6 +2089,31 @@ impl SimpleFileOps for PreparedFdMagicLink {
         Ok(Cow::Owned(bytes))
     }
 
+    fn magic_link_target(&self) -> Option<VfsResult<Location>> {
+        let target = (|| {
+            let task = self.task.upgrade().ok_or(VfsError::NotFound)?;
+            let image = proc_fd_image_access(&task, self.process_view)?;
+            let description = task
+                .as_thread()
+                .try_fd_table()
+                .ok_or(VfsError::NotFound)?
+                .get_description_number(self.fd)
+                .map_err(|_| VfsError::NotFound)?;
+            // A proc fd link follows the retained inode, not its display name
+            // (which may contain an opaque memfd label or " (deleted)"). The
+            // normal open pipeline checks the caller's requested access and
+            // creates a fresh OFD/cursor; this is deliberately not dup().
+            let location = description.inner.vfs_location().cloned();
+            validate_proc_fd_image(&task, &image)?;
+            Ok(location)
+        })();
+        match target {
+            Ok(Some(location)) => Some(Ok(location)),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }
+
     fn write_all(&self, _data: &[u8]) -> VfsResult<()> {
         Err(VfsError::BadFileDescriptor)
     }

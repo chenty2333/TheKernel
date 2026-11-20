@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -367,6 +368,107 @@ static int test_creation_fsids(void) {
     return 0;
 }
 
+/* /proc fd links identify the retained inode, not a pathname or a dup. */
+static int test_proc_reopen(void) {
+    int fd = (int)do_memfd_create("reopen:/opaque/name", MFD_ALLOW_SEALING);
+    if (fd < 0) return fail("memfd-reopen-create");
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    int empty = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat original, reopened;
+    if (empty < 0 || fstat(empty, &reopened) || reopened.st_size != 0 || close(empty))
+        return fail("memfd-reopen-empty");
+    if (write(fd, "abcdef", 6) != 6 || lseek(fd, 3, SEEK_SET) != 3 ||
+        fcntl(fd, F_SETFL, O_APPEND | O_NONBLOCK) || fstat(fd, &original))
+        return fail("memfd-reopen-source");
+    int rd = open(path, O_RDONLY | O_CLOEXEC);
+    int wr = openat(AT_FDCWD, path, O_WRONLY | O_APPEND);
+    if (rd < 0 || wr < 0) return fail("memfd-reopen-open");
+    if ((fcntl(rd, F_GETFL) & (O_ACCMODE | O_APPEND | O_NONBLOCK)) != O_RDONLY ||
+        (fcntl(wr, F_GETFL) & (O_ACCMODE | O_APPEND | O_NONBLOCK)) != (O_WRONLY | O_APPEND) ||
+        fcntl(rd, F_GETFD) != FD_CLOEXEC || fcntl(wr, F_GETFD) != 0 ||
+        lseek(rd, 0, SEEK_CUR) != 0 || lseek(wr, 0, SEEK_CUR) != 0)
+        return fail("memfd-reopen-independent-flags");
+    char data[8] = {0};
+    if (read(rd, data, 2) != 2 || memcmp(data, "ab", 2) || lseek(fd, 0, SEEK_CUR) != 3)
+        return fail("memfd-reopen-independent-offset");
+    errno = 0;
+    if (write(rd, "x", 1) != -1 || errno != EBADF) return fail("memfd-reopen-readonly");
+    errno = 0;
+    if (read(wr, data, 1) != -1 || errno != EBADF) return fail("memfd-reopen-writeonly");
+    if (fcntl(fd, F_SETFL, 0) || !(fcntl(wr, F_GETFL) & O_APPEND) ||
+        write(wr, "Z", 1) != 1 || lseek(wr, 0, SEEK_CUR) != 7 ||
+        lseek(fd, 0, SEEK_CUR) != 3 || lseek(rd, 0, SEEK_CUR) != 2)
+        return fail("memfd-reopen-independent-append");
+    errno = 0;
+    if (open(path, O_RDONLY | O_NOFOLLOW) != -1 || errno != ELOOP)
+        return fail("memfd-reopen-nofollow");
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) ||
+        fcntl(rd, F_GET_SEALS) != F_SEAL_SHRINK || fcntl(wr, F_GET_SEALS) != F_SEAL_SHRINK)
+        return fail("memfd-reopen-shared-seals");
+    errno = 0;
+    if (open(path, O_RDWR | O_TRUNC) != -1 || errno != EPERM)
+        return fail("memfd-reopen-sealed-truncate");
+    if (close(fd) || fstat(rd, &reopened) || reopened.st_nlink != 0 ||
+        reopened.st_dev != original.st_dev || reopened.st_ino != original.st_ino ||
+        pread(rd, data, sizeof(data), 0) != 7 || memcmp(data, "abcdefZ", 7))
+        return fail("memfd-reopen-retained-inode");
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", rd);
+    int rw = open(path, O_RDWR);
+    if (rw < 0 || (fcntl(rw, F_GETFL) & O_ACCMODE) != O_RDWR ||
+        lseek(rw, 0, SEEK_CUR) != 0 || fstat(rw, &reopened) ||
+        reopened.st_ino != original.st_ino || reopened.st_dev != original.st_dev)
+        return fail("memfd-reopen-access-not-dup");
+    if (close(wr) || close(rd) || close(rw)) return fail("memfd-reopen-close");
+    return 0;
+}
+
+static int test_proc_reopen_permissions(void) {
+    int fd = (int)do_memfd_create("reopen-permission", 0);
+    if (fd < 0 || fchmod(fd, 0600) || write(fd, "x", 1) != 1)
+        return fail("memfd-reopen-permission-fixture");
+    pid_t child = fork();
+    if (child < 0) return fail("memfd-reopen-permission-fork");
+    if (!child) {
+        if (setgid(65534) || setuid(65534)) _exit(71);
+        char path[64], byte;
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        /* An inherited OFD keeps its access, but a new open must check DAC. */
+        if (pread(fd, &byte, 1, 0) != 1 || byte != 'x') _exit(72);
+        errno = 0;
+        if (open(path, O_RDONLY) != -1 || errno != EACCES) _exit(73);
+        _exit(0);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status))
+        return fail("memfd-reopen-permission-child");
+    if (close(fd)) return fail("memfd-reopen-permission-close");
+    return 0;
+}
+
+static int test_unlinked_proc_reopen(void) {
+    char name[] = "/tmp/thekernel-proc-reopen-XXXXXX", path[64], data[4] = {0};
+    int original = mkstemp(name);
+    if (original < 0 || write(original, "old", 3) != 3 || unlink(name))
+        return fail("proc-reopen-unlinked-fixture");
+    /* Reusing the old display pathname must never redirect this fd link. */
+    int replacement = open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (replacement < 0 || write(replacement, "new", 3) != 3)
+        return fail("proc-reopen-replacement-fixture");
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", original);
+    int reopened = openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+    struct stat before, after, other;
+    if (reopened < 0 || fstat(original, &before) || fstat(reopened, &after) ||
+        fstat(replacement, &other) || after.st_nlink != 0 ||
+        before.st_dev != after.st_dev || before.st_ino != after.st_ino ||
+        (other.st_dev == after.st_dev && other.st_ino == after.st_ino))
+        return fail("proc-reopen-unlinked-identity");
+    if (close(original) || read(reopened, data, 3) != 3 || memcmp(data, "old", 3) ||
+        close(reopened) || close(replacement) || unlink(name))
+        return fail("proc-reopen-unlinked-lifetime");
+    return 0;
+}
+
 static int test_anonymous_exec(void) {
     int src = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     int fd = (int)do_memfd_create("exec:/proc/self/exe", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -446,6 +548,13 @@ int main(int argc, char **argv) {
         return 1;
     puts("THEKERNEL_ABI_ASSERT memfd-create.portable-differential "
          "MFD_FILE_SHAPE pass");
+
+    if (test_proc_reopen()) return 1;
+    puts("THEKERNEL_ABI_ASSERT memfd-create.portable-differential MFD_PROC_REOPEN_OFD pass");
+    if (test_proc_reopen_permissions()) return 1;
+    puts("THEKERNEL_ABI_ASSERT memfd-create.portable-differential MFD_PROC_REOPEN_DAC pass");
+    if (test_unlinked_proc_reopen()) return 1;
+    puts("THEKERNEL_ABI_ASSERT memfd-create.portable-differential UNLINKED_PROC_REOPEN_IDENTITY pass");
 
     if (test_creation_fsids()) return 1;
     puts("THEKERNEL_ABI_ASSERT memfd-create.portable-differential MFD_CREATOR_FS_IDS pass");
