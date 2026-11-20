@@ -516,6 +516,154 @@ static void *nothread_forker(void *unused)
     return NULL;
 }
 
+/* Exercise native selector and return semantics in a new session and a UID
+ * with no other tasks. Positive nice increases need no CAP_SYS_NICE. */
+static void case_getpriority(void)
+{
+    enum { REAL_UID = 61238, EFFECTIVE_UID = 61239 };
+    volatile long *answers = map_shared();
+    begin("getpriority.raw-differential");
+    EXPECT_ERR("BAD_SELECTOR", syscall(SYS_getpriority, -1, -1), EINVAL);
+    EXPECT_ERR("MISSING_PID", syscall(SYS_getpriority, PRIO_PROCESS, -1), ESRCH);
+    EXPECT_ERR("MISSING_PGRP", syscall(SYS_getpriority, PRIO_PGRP, -1), ESRCH);
+    EXPECT_ERR("UNMAPPED_UID", syscall(SYS_getpriority, PRIO_USER, -1), ESRCH);
+    EXPECT_ERR("UID_FIXTURE_EMPTY", syscall(SYS_getpriority, PRIO_USER, REAL_UID), ESRCH);
+
+    pid_t target = fork();
+    if (!target) {
+        int ready[2], release[2], status;
+        char token;
+        if (setsid() != getpid() ||
+            setresuid(REAL_UID, EFFECTIVE_UID, EFFECTIVE_UID) != 0 ||
+            setpriority(PRIO_PROCESS, 0, 7) != 0 || pipe(ready) || pipe(release))
+            _exit(1);
+        pid_t peer = fork();
+        if (!peer) {
+            close(ready[0]);
+            close(release[1]);
+            if (setpriority(PRIO_PROCESS, 0, 12) != 0 ||
+                write(ready[1], "R", 1) != 1 || read(release[0], &token, 1) != 1)
+                _exit(1);
+            _exit(0);
+        }
+        close(ready[1]);
+        close(release[0]);
+        if (peer < 0 || read(ready[0], &token, 1) != 1)
+            _exit(2);
+
+        answers[0] = syscall(SYS_getpriority, PRIO_PROCESS, 0) == 13 &&
+                     syscall(SYS_getpriority, PRIO_PROCESS, peer) == 8;
+        answers[1] = syscall(SYS_getpriority, PRIO_PGRP, 0) == 13 &&
+                     syscall(SYS_getpriority, PRIO_PGRP, getpgrp()) == 13;
+        answers[2] = syscall(SYS_getpriority, PRIO_USER, 0) == 13 &&
+                     syscall(SYS_getpriority, PRIO_USER, REAL_UID) == 13;
+        errno = 0;
+        answers[3] = syscall(SYS_getpriority, PRIO_USER, EFFECTIVE_UID) == -1 &&
+                     errno == ESRCH;
+        answers[4] = syscall(SYS_getpriority, UINT64_C(1) << 32, UINT64_C(1) << 32) == 13;
+        if (write(release[1], "X", 1) != 1 || waitpid(peer, &status, 0) != peer || status != 0)
+            _exit(3);
+        _exit(0);
+    }
+    int status;
+    check("SELECTOR_FIXTURE_EXIT", target > 0 && waitpid(target, &status, 0) == target &&
+          status == 0);
+    check("PROCESS_RAW_RETURN", answers[0] == 1);
+    check("GROUP_BEST_NICE", answers[1] == 1);
+    check("REAL_UID_BEST_NICE", answers[2] == 1);
+    check("EFFECTIVE_UID_NOT_SELECTED", answers[3] == 1);
+    check("NATIVE_INT_TRUNCATION", answers[4] == 1);
+    if (target > 0)
+        EXPECT_ERR("REAPED_PID", syscall(SYS_getpriority, PRIO_PROCESS, target), ESRCH);
+    munmap((void *)answers, PAGE);
+    done();
+}
+
+struct exit_group_peer {
+    int ready, trigger, hold;
+    int calls_exit_group, value;
+};
+
+static void *exit_group_peer_main(void *opaque)
+{
+    const struct exit_group_peer *peer = opaque;
+    char token;
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+    if (write(peer->ready, &tid, sizeof(tid)) != sizeof(tid))
+        _exit(125);
+    if (!peer->calls_exit_group) {
+        /* No task writes this pipe; only group exit can retire this peer. */
+        read(peer->hold, &token, 1);
+        _exit(125);
+    }
+    if (read(peer->trigger, &token, 1) != 1)
+        _exit(125);
+    syscall(SYS_exit_group, peer->value);
+    _exit(125);
+}
+
+static int check_exit_group_teardown(int worker_calls, int value)
+{
+    int ready[2], trigger[2], hold[2], lifetime[2];
+    if (pipe(ready) || pipe(trigger) || pipe(hold) || pipe2(lifetime, O_NONBLOCK))
+        return 0;
+    pid_t child = fork();
+    if (!child) {
+        close(ready[0]);
+        close(trigger[1]);
+        close(hold[1]);
+        close(lifetime[0]);
+        const struct exit_group_peer peer = {
+            .ready = ready[1], .trigger = trigger[0], .hold = hold[0],
+            .calls_exit_group = worker_calls, .value = value,
+        };
+        pthread_t thread;
+        char token;
+        if (pthread_create(&thread, NULL, exit_group_peer_main, (void *)&peer) != 0)
+            _exit(125);
+        if (worker_calls) {
+            read(hold[0], &token, 1);
+            _exit(125);
+        }
+        if (read(trigger[0], &token, 1) != 1)
+            _exit(125);
+        syscall(SYS_exit_group, value);
+        _exit(125);
+    }
+    close(ready[1]);
+    close(trigger[0]);
+    close(hold[0]);
+    close(lifetime[1]);
+    pid_t tid = -1;
+    int status = -1;
+    char token;
+    int good = child > 0 && read(ready[0], &tid, sizeof(tid)) == sizeof(tid) &&
+               tid > 0 && tid != child && syscall(SYS_tgkill, child, tid, 0) == 0 &&
+               write(trigger[1], "X", 1) == 1;
+    if (child > 0) {
+        if (!good)
+            kill(child, SIGKILL);
+        good = waitpid(child, &status, 0) == child && good &&
+               status == ((value & 0xff) << 8);
+        errno = 0;
+        good &= syscall(SYS_tgkill, child, tid, 0) == -1 && errno == ESRCH;
+        good &= read(lifetime[0], &token, 1) == 0;
+    }
+    close(ready[0]);
+    close(trigger[1]);
+    close(hold[1]);
+    close(lifetime[0]);
+    return good;
+}
+
+static void case_exit_group(void)
+{
+    begin("exit_group.raw-differential");
+    check("LEADER_EXIT_GROUP_TEARDOWN", check_exit_group_teardown(0, 0x16d));
+    check("NONLEADER_EXIT_GROUP_TEARDOWN", check_exit_group_teardown(1, 0x1a2));
+    done();
+}
+
 int main(void)
 {
     /* ---------------- wait4(2) argument contract ---------------- */
@@ -1800,6 +1948,9 @@ int main(void)
         }
     }
     done();
+
+    case_getpriority();
+    case_exit_group();
 
     /* ---------------- ioprio_set(2)/ioprio_get(2) contract ---------------- */
     begin("ioprio.raw-differential");

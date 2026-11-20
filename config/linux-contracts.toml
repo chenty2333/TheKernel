@@ -4366,8 +4366,8 @@ status = "partial"
 contract = "linux-msgsnd"
 handler = "kernel/src/syscall/ipc/msg.rs:sys_msgsnd"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest creation/removal/reuse, permissions and operation state matrix remains unexecuted"]
+tests = ["tests/guest/portable/sysv-ipc-differential.c:case_errno_order", "tests/guest/portable/sysv-ipc-differential.c:case_task_pid_rendering"]
+validation_gaps = ["Paired cases cover native send argument order, a successful payload round trip and sender PID accounting; blocked-receiver handoff under competing senders/receivers and signal/restart behavior remain outside that coverage"]
 limitations = ["a message addressed to a blocked receiver is enqueued and every waiter is woken, so a racing third task can consume it where Linux hands it straight to the blocked receiver (ipc/msg.c:816-846, :939-946); the sleeping syscall has no ERESTARTNOHAND restart class and reports EINTR (ipc/msg.c:929-932)"]
 
 [[contract]]
@@ -4517,8 +4517,8 @@ status = "partial"
 contract = "linux-semop"
 handler = "kernel/src/syscall/ipc/sem.rs:sys_semop"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest creation/removal/reuse, permissions and operation state matrix remains unexecuted"]
+tests = ["tests/guest/portable/sysv-ipc-differential.c:case_sem_flags", "tests/guest/portable/sysv-ipc-differential.c:case_errno_order", "tests/guest/portable/sysv-ipc-differential.c:case_sem_undo_unshare"]
+validation_gaps = ["Paired cases cover operation flags, wait-for-zero, selected access/error ordering and SEM_UNDO with unshare; wake ordering, interruption races and the full permissions matrix remain unaudited in the guest run"]
 limitations = ["blocked operations are broadcast-woken and re-race the array lock instead of being completed in FIFO order by update_queue (ipc/sem.c:52-55, :974-992); a signal arriving after the waker already completed the operation is reported as EINTR instead of the completed result (ipc/sem.c:2191-2211)"]
 
 [[contract]]
@@ -4590,8 +4590,8 @@ status = "partial"
 contract = "linux-semtimedop"
 handler = "kernel/src/syscall/ipc/sem.rs:sys_semtimedop"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest creation/removal/reuse, permissions and operation state matrix remains unexecuted"]
+tests = ["tests/guest/portable/sysv-ipc-differential.c:case_errno_order"]
+validation_gaps = ["Paired raw semtimedop assertions cover count, vector and timeout argument precedence; valid timeout expiry, waiter ordering and signal/restart races are not established by that case"]
 limitations = ["blocked operations are broadcast-woken and re-race the array lock instead of being completed in FIFO order by update_queue (ipc/sem.c:52-55, :974-992); a signal arriving after the waker already completed the operation is reported as EINTR instead of the completed result (ipc/sem.c:2191-2211)"]
 
 [[contract]]
@@ -4629,8 +4629,8 @@ status = "partial"
 contract = "linux-shmget"
 handler = "kernel/src/syscall/ipc/shm.rs:sys_shmget"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest creation/removal/reuse, permissions and operation state matrix remains unexecuted"]
+tests = ["tests/guest/portable/sysv-ipc-differential.c:case_shm_dest_stat", "tests/guest/portable/sysv-ipc-differential.c:case_shm_hugetlb_existing_key"]
+validation_gaps = ["Paired cases cover ordinary private/keyed creation and an existing key with SHM_HUGETLB; new huge-segment admission, overcommit and the full permission/limit matrix remain outside that coverage"]
 limitations = ["SHM_HUGETLB returns EINVAL and SHM_NORESERVE reservation policy is not implemented - no hugetlb hstate pool and no overcommit accounting exist, so a 4 GiB segment is admitted here and refused by Linux with ENOMEM from shmem_kernel_file_setup() commit accounting (ipc/shm.c:743-758); shm_rmid_forced does not exist, so a creator's exit never destroys an unattached segment (ipc/shm.c:358-363, :447-540)"]
 
 [[contract]]
@@ -4663,8 +4663,8 @@ status = "partial"
 contract = "linux-shmat"
 handler = "kernel/src/syscall/ipc/shm.rs:sys_shmat"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest creation/removal/reuse, permissions and operation state matrix remains unexecuted"]
+tests = ["tests/guest/portable/sysv-ipc-differential.c:case_shm_dest_stat", "tests/guest/portable/sysv-ipc-differential.c:case_shmat_address_range"]
+validation_gaps = ["Paired cases cover the attachment that keeps an IPC_RMID segment live, misaligned addresses and the native address-range limit; remap, partial unmap and permission combinations are not established by those cases"]
 limitations = ["shm_nattch/shm_atime/shm_lpid count attachment records rather than VMAs, so a partial unmap or mprotect split is invisible (mm/vma.c:543-544, ipc/shm.c:293-299); re-attaching at a base whose record survived a partial unmap is EEXIST"]
 
 [[contract]]
@@ -4696,8 +4696,8 @@ status = "partial"
 contract = "linux-shmctl"
 handler = "kernel/src/syscall/ipc/shm.rs:sys_shmctl"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest creation/removal/reuse, permissions and operation state matrix remains unexecuted"]
+tests = ["tests/guest/portable/sysv-ipc-differential.c:case_shm_dest_stat", "tests/guest/portable/sysv-ipc-differential.c:case_errno_order"]
+validation_gaps = ["Paired cases cover IPC_RMID with an attachment, SHM_STAT before/after last detach and selected IPC_SET/identifier ordering; residency reporting, forced removal and the SHM_LOCK charge/permission matrix are not established"]
 limitations = ["SHM_INFO reports reserved pages as resident pages instead of actual residency (the first shmat eagerly allocates every frame and resident_page_count() counts the whole segment, against inode->i_mapping->nrpages, ipc/shm.c:952); SHM_LOCK skips the RLIMIT_MEMLOCK==0 EPERM when a charge already exists and its budget is per IPC-namespace+real-uid (ipc/shm.c:1194-1206, mm/mlock.c:797-822); shm_rmid_forced is absent; /proc/sysvipc/shm masks SHM_DEST/SHM_LOCKED out of the perms column and prints whole-segment rss (ipc/shm.c:1860-1882)"]
 
 [[contract]]
@@ -4768,8 +4768,8 @@ status = "partial"
 contract = "linux-mq_open"
 handler = "kernel/src/syscall/ipc/mqueue.rs:sys_mq_open"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest queue permissions, blocking handoff, notification and resource-limit matrix remains unexecuted"]
+tests = ["tests/guest/portable/posix-mqueue-differential.c:case_mq_open"]
+validation_gaps = ["Paired raw mq_open checks cover defaults, name/flag semantics, RLIMIT_MSGQUEUE charging and live descriptor/name lifetime; exhausting namespace queue slots while unlinked descriptors remain open is outside that coverage"]
 limitations = ["Namespace queue-count admission counts live named queues only; Linux increments mq_queues_count in mqueue_create_attr() and decrements it only in mqueue_evict_inode() (ipc/mqueue.c:557, :586), so an unlinked-but-open queue keeps its slot and create/unlink/close bursts answer ENOSPC where this kernel admits them"]
 
 [[contract]]
@@ -4803,8 +4803,8 @@ status = "partial"
 contract = "linux-mq_unlink"
 handler = "kernel/src/syscall/ipc/mqueue.rs:sys_mq_unlink"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest queue permissions, blocking handoff, notification and resource-limit matrix remains unexecuted"]
+tests = ["tests/guest/portable/posix-mqueue-differential.c:case_mq_unlink"]
+validation_gaps = ["Paired raw mq_unlink checks cover name errors, owner and sticky-directory authority, and name reuse; namespace queue-count pressure with unlinked live descriptors is outside that coverage"]
 limitations = ["An unlinked queue releases its namespace queue-count slot immediately; Linux holds the slot until mqueue_evict_inode() retires the inode (ipc/mqueue.c:557), so a create/unlink/close burst is admitted here where Linux answers ENOSPC"]
 
 [[contract]]
@@ -4842,8 +4842,8 @@ status = "partial"
 contract = "linux-mq_timedsend"
 handler = "kernel/src/syscall/ipc/mqueue.rs:sys_mq_timedsend"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Direct Linux 7.2.3 guest queue permissions, blocking handoff, notification and resource-limit matrix remains unexecuted"]
+tests = ["tests/guest/portable/posix-mqueue-differential.c:case_mq_timedsend"]
+validation_gaps = ["Paired raw mq_timedsend checks cover argument order, full-queue EAGAIN, message priority and one blocked sender handoff; wake order across senders with different scheduler priorities is not established"]
 limitations = ["Blocked queue waiters are served in arrival order; Linux's wq_add() inserts before the first waiter with task->prio <= current->prio and wq_get_first_waiter() returns the tail (ipc/mqueue.c:689-701, :757), so waiters at different nice values are ordered differently"]
 
 [[contract]]
@@ -11737,8 +11737,8 @@ status = "implemented"
 contract = "linux-getpriority"
 handler = "kernel/src/syscall/task/schedule.rs:sys_getpriority"
 conditional = "explicit-none"
-tests = []
-validation_gaps = ["Existing source/helper coverage does not establish the full getpriority raw syscall contract in current paired Linux7.2.3 and TheKernel guest execution"]
+tests = ["tests/guest/portable/wait-abi-differential.c:main"]
+validation_gaps = ["The paired wait-abi case verifies libc getpriority(PRIO_PROCESS) on the exact unreaped zombie after setpriority. Raw return mapping and process/group/real-UID selector cases are not yet established on both guests"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -13892,15 +13892,11 @@ final_static_allowlist = [
     "213:epoll_create",
     "216:remap_file_pages",
     "217:getdents64",
-    "220:semtimedop",
     "225:timer_getoverrun",
     "231:exit_group",
     "232:epoll_wait",
     "235:utimes",
     "23:select",
-    "240:mq_open",
-    "241:mq_unlink",
-    "242:mq_timedsend",
     "245:mq_getsetattr",
     "24:sched_yield",
     "258:mkdirat",
@@ -13922,12 +13918,9 @@ final_static_allowlist = [
     "295:preadv",
     "296:pwritev",
     "299:recvmmsg",
-    "29:shmget",
     "305:clock_adjtime",
     "309:getcpu",
-    "30:shmat",
     "312:kcmp",
-    "31:shmctl",
     "320:kexec_file_load",
     "322:execveat",
     "329:pkey_mprotect",
@@ -13952,9 +13945,7 @@ final_static_allowlist = [
     "59:execve",
     "5:fstat",
     "60:exit",
-    "65:semop",
     "67:shmdt",
-    "69:msgsnd",
     "6:lstat",
     "70:msgrcv",
     "78:getdents",
