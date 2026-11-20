@@ -97,11 +97,13 @@ pub fn sys_sysfs<M: UserMemory + ?Sized>(
 ) -> AxResult<isize> {
     match option as u32 as i32 {
         1 => {
+            // fs_index uses strndup_user(PATH_MAX): a missing terminator is
+            // EINVAL. An empty (but accessible) name is simply not in the catalog.
             let name = vm_load_until_nul_bounded(memory, arg1.cast::<u8>(), SYSFS_NAME_PATH_MAX)
-                .map_err(map_usercopy_error)?;
-            if name.is_empty() {
-                return Err(LinuxError::ENOENT.into());
-            }
+                .map_err(|err| match err {
+                    tk_linux_usercopy::UserCopyError::TooLong => AxError::InvalidInput,
+                    other => map_usercopy_error(other),
+                })?;
             filesystem_type_catalog()
                 .iter()
                 .position(|entry| entry[..entry.len() - 1] == name)
@@ -3156,7 +3158,7 @@ mod tests {
         memory.memory_mut().bytes[0] = 0;
         assert_eq!(
             sys_sysfs(&mut memory, 1, core::ptr::null(), core::ptr::null_mut()),
-            Err(LinuxError::ENOENT.into())
+            Err(AxError::InvalidInput)
         );
 
         memory.memory_mut().readable = false;
@@ -3169,7 +3171,7 @@ mod tests {
         memory.memory_mut().bytes[..SYSFS_NAME_PATH_MAX].fill(b'x');
         assert_eq!(
             sys_sysfs(&mut memory, 1, core::ptr::null(), core::ptr::null_mut()),
-            Err(AxError::NameTooLong)
+            Err(AxError::InvalidInput)
         );
     }
 

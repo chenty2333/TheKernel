@@ -1247,3 +1247,34 @@ fn ftruncate_negative_length_precedes_invalid_and_opath_fd_admission() {
         assert_eq!(result, Err(AxError::InvalidInput));
     }
 }
+
+#[test]
+fn scalar_range_admission_checks_full_request_before_clamping_without_prefault() {
+    let end = crate::config::USER_SPACE_BASE + crate::config::USER_SPACE_SIZE;
+    assert_eq!(scalar_user_io_len(usize::MAX, 0), Err(AxError::BadAddress));
+    assert_eq!(scalar_user_io_len(usize::MAX - 3, 8), Err(AxError::BadAddress));
+    assert_eq!(scalar_user_io_len(end, 0), Ok(0));
+    assert_eq!(scalar_user_io_len(1, 1), Ok(1));
+    assert_eq!(scalar_user_io_len(0, crate::mm::MAX_RW_COUNT + 1), Ok(crate::mm::MAX_RW_COUNT));
+    assert_eq!(
+        scalar_user_io_len(end - crate::mm::MAX_RW_COUNT, crate::mm::MAX_RW_COUNT + 1),
+        Err(AxError::BadAddress),
+    );
+}
+
+#[test]
+fn regular_scalar_access_error_precedes_bad_user_range_even_for_zero_count() {
+    let fs = IoContractFs::new(NodeFlags::NON_CACHEABLE, 0);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let file = File::new(options.open_loc(fs.location()).unwrap().into_file().unwrap());
+    assert_eq!(
+        regular_scalar_io_len(&file, FileFlags::WRITE, usize::MAX, 0),
+        Err(AxError::BadFileDescriptor),
+    );
+    assert_eq!(
+        regular_scalar_io_len(&file, FileFlags::READ, usize::MAX, 0),
+        Err(AxError::BadAddress),
+    );
+    assert_eq!(regular_scalar_io_len(&file, FileFlags::READ, 1, 1), Ok(1));
+}

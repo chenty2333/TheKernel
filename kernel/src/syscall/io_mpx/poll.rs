@@ -285,16 +285,8 @@ pub fn sys_ppoll(
     sigmask: UserConstPtr<SignalSet>,
     sigsetsize: usize,
 ) -> AxResult<isize> {
-    let sigmask = if sigmask.is_null() {
-        None
-    } else {
-        // Validate the scalar size before copying the non-NULL mask. This is
-        // Linux's EINVAL-before-EFAULT ordering for malformed ppoll calls.
-        check_sigset_size(sigsetsize)?;
-        Some(read_user_value(&caller, sigmask.address().as_usize())?)
-    };
-    let nfds = checked_nfds(nfds.try_into().map_err(|_| AxError::InvalidInput)?)?;
-    let mut poll_fds = snapshot_pollfds(&caller, fds, nfds)?;
+    // Linux fs/select.c checks the timeout before the signal-mask arguments
+    // and starts the deadline before importing the descriptor array.
     let timeout_value = if timeout.is_null() {
         None
     } else {
@@ -304,14 +296,22 @@ pub fn sys_ppoll(
         )
     };
     let started = axhal::time::monotonic_time();
-    let result = do_poll(
-        Some(uctx),
-        &mut poll_fds,
-        timeout_value,
-        sigmask,
-        &caller,
-        fds,
-    );
+    let sigmask = if sigmask.is_null() {
+        None
+    } else {
+        // Validate the scalar size before copying the non-NULL mask. This is
+        // Linux's EINVAL-before-EFAULT ordering for malformed ppoll calls.
+        check_sigset_size(sigsetsize)?;
+        Some(read_user_value(&caller, sigmask.address().as_usize())?)
+    };
+    let result = (|| {
+        let nfds = checked_nfds(nfds.try_into().map_err(|_| AxError::InvalidInput)?)?;
+        let mut poll_fds = snapshot_pollfds(&caller, fds, nfds)?;
+        let remaining = timeout_value.map(|duration| {
+            duration.saturating_sub(axhal::time::monotonic_time().saturating_sub(started))
+        });
+        do_poll(Some(uctx), &mut poll_fds, remaining, sigmask, &caller, fds)
+    })();
     // Linux `SYSCALL_DEFINE5(ppoll)` ends in
     // `poll_select_finish(&end_time, tsp, PT_TIMESPEC, ret)`, which writes the
     // remaining time back to the caller's `tsp` on every return path --

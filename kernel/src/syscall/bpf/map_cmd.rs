@@ -136,7 +136,7 @@ pub fn bpf_map_create<M: UserMemory + ?Sized>(
     // Create fd for the map.
     use crate::file::bpf::BpfMapFd;
     BpfMapFd::new(map, id, attr.map_name, memory_charge, struct_ops_btf)
-        .add_to_fd_table(false)
+        .add_to_fd_table(true)
         .map(|fd| fd as isize)
 }
 

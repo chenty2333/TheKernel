@@ -2271,11 +2271,13 @@ pub fn sys_get_robust_list(
     };
     let target = task.try_as_thread().ok_or(AxError::NoSuchProcess)?;
     let robust_head = target.robust_list_head() as *const robust_list_head;
-    caller
-        .write_bytes(head as usize, &(robust_head as usize).to_ne_bytes())
-        .map_err(map_usercopy_error)?;
+    // Linux kernel/futex/syscalls.c:get_robust_list publishes the size first.
+    // If the head copy faults, the caller can still observe the stored size.
     caller
         .write_bytes(size as usize, &size_of::<robust_list_head>().to_ne_bytes())
+        .map_err(map_usercopy_error)?;
+    caller
+        .write_bytes(head as usize, &(robust_head as usize).to_ne_bytes())
         .map_err(map_usercopy_error)?;
     // Retain the exact credential/image authorization through both the target
     // read and userspace result publication. This prevents the caller from

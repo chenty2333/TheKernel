@@ -1692,7 +1692,6 @@ pub fn sys_kexec_file_load<M: UserMemory + ?Sized>(
     flags: u64,
 ) -> AxResult<isize> {
     let actor = boot_capable()?;
-    let _load_transaction = KEXEC_LOAD_TRANSACTION.try_lock().ok_or(LinuxError::EBUSY)?;
     if flags
         & !(KEXEC_FILE_UNLOAD
             | KEXEC_FILE_ON_CRASH
@@ -1704,6 +1703,8 @@ pub fn sys_kexec_file_load<M: UserMemory + ?Sized>(
     {
         return Err(AxError::InvalidInput);
     }
+    // Linux checks the flag vocabulary before trying the global load lock.
+    let _load_transaction = KEXEC_LOAD_TRANSACTION.try_lock().ok_or(LinuxError::EBUSY)?;
     // The x86_64 product has no flattened-device-tree boot contract.  Treat
     // FORCE_DTB as a recognized, unavailable architecture feature rather
     // than conflating it with an unknown flag.
@@ -1728,11 +1729,11 @@ pub fn sys_kexec_file_load<M: UserMemory + ?Sized>(
         }
         return Ok(0);
     }
-    if cmdline_len != 0 && cmdline.is_null() {
-        return Err(AxError::InvalidInput);
-    }
     // Probe the kernel without reserving destination pages before initrd fd
-    // access. This keeps malformed kernel errors ahead of initrd errors.
+    // access or command-line import. Linux kimage_file_prepare_segments()
+    // does not inspect a NULL command-line pointer until memdup_user(), after
+    // reading/probing the kernel and reading any initrd. Keep EBADF or image
+    // errors ahead of that eventual EFAULT.
     let kernel_image = read_fd_all(kernel)?;
     probe_kernel_image(&kernel_image)?;
     let initrd_image = if flags & KEXEC_FILE_NO_INITRAMFS == 0 {

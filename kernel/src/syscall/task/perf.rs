@@ -636,7 +636,19 @@ pub(crate) fn perf_plan(
         }
     }
 
-    let capabilities = perf_capabilities(exact_aux);
+    // Linux's CPU/task-clock PMUs count scheduler time, not hypervisor-mode
+    // samples, and accept exclude_hv without changing the clock source
+    // (kernel/events/core.c:12411-12427,12496-12512). Keep that admission
+    // source-specific: hardware PMUs still need an implemented domain filter.
+    let software_clock = attr.event_type == linux_perf::PERF_TYPE_SOFTWARE
+        && matches!(
+            attr.config,
+            linux_perf::PERF_COUNT_SW_CPU_CLOCK | linux_perf::PERF_COUNT_SW_TASK_CLOCK
+        );
+    let mut capabilities = perf_capabilities(exact_aux);
+    if software_clock {
+        capabilities.attr_flags |= linux_perf::ATTR_EXCLUDE_HV;
+    }
     let attr_flags = capabilities.attr_flags;
 
     #[cfg(feature = "pmu")]
@@ -659,7 +671,7 @@ pub(crate) fn perf_plan(
             extra_tail,
             target,
         },
-        perf_capabilities(exact_aux),
+        capabilities,
     )
     .map_err(map_perf_attr_reject)?;
     if precise_ip_level(&attr) > 1 {
@@ -694,6 +706,12 @@ pub(crate) fn perf_plan(
     // The V0 record planner has no clock field; do not ask it to interpret
     // the extension a second time after the complete planner validated it.
     schema_attr.flags &= !linux_perf::ATTR_USE_CLOCKID;
+    // The full schema above retains the requested flag. The older execution
+    // plan has no hypervisor domain, so lower this proved-inert clock bit
+    // before asking it to describe actual backend behavior.
+    if software_clock {
+        schema_attr.flags &= !linux_perf::ATTR_EXCLUDE_HV;
+    }
     let v0 = PerfEventAttrV0::from(schema_attr);
     let legacy = if let Some(plan) = dynamic_source_plan(
         schema_attr,
@@ -1303,6 +1321,10 @@ pub(crate) fn sys_perf_event_open(
     group_fd: i32,
     flags: u64,
 ) -> AxResult<isize> {
+    // Independent of the attr pointer (Linux kernel/events/core.c:perf_event_open).
+    if flags & !linux_perf::PERF_OPEN_FLAGS_ALL != 0 {
+        return Err(AxError::InvalidInput);
+    }
     let attr_size = read_attr_size(&memory, attr)?;
     let copy_len = match attr_copy_len(attr_size) {
         Ok(copy_len) => copy_len,
@@ -1822,6 +1844,51 @@ mod tests {
         };
         let (schema, _) = super::perf_plan(collector, tk_linux_perf::PERF_ATTR_SIZE_VER9, &[], target).unwrap();
         assert_eq!(schema.wakeup, tk_linux_perf::Wakeup::Watermark(131072));
+    }
+
+    #[test]
+    fn software_clocks_accept_inert_hypervisor_exclusion_without_widening_hardware() {
+        let _context = crate::test_support::scheduler_test_context();
+        let target = super::PerfOpenTarget {
+            target: super::PerfTarget::Task { pid: 0, cpu: -1 },
+            group_fd: -1,
+            output_fd: -1,
+            open_flags: tk_linux_perf::PERF_FLAG_FD_CLOEXEC,
+        };
+        for config in [
+            tk_linux_perf::PERF_COUNT_SW_CPU_CLOCK,
+            tk_linux_perf::PERF_COUNT_SW_TASK_CLOCK,
+        ] {
+            let attr = super::PerfEventAttr {
+                event_type: tk_linux_perf::PERF_TYPE_SOFTWARE,
+                config,
+                flags: tk_linux_perf::ATTR_DISABLED
+                    | tk_linux_perf::ATTR_EXCLUDE_KERNEL
+                    | tk_linux_perf::ATTR_EXCLUDE_HV,
+                ..super::PerfEventAttr::default()
+            };
+            let (schema, plan) = super::perf_plan(attr, PERF_ATTR_SIZE_VER0, &[], target).unwrap();
+            assert_eq!(schema.flags, attr.flags);
+            assert!(plan.disabled && plan.exclude_kernel && plan.close_on_exec);
+            assert_eq!(
+                plan.event,
+                if config == tk_linux_perf::PERF_COUNT_SW_CPU_CLOCK {
+                    tk_linux_perf::Event::SoftwareCpuClock
+                } else {
+                    tk_linux_perf::Event::SoftwareTaskClock
+                },
+            );
+        }
+        let hardware = super::PerfEventAttr {
+            event_type: tk_linux_perf::PERF_TYPE_HARDWARE,
+            config: tk_linux_perf::PERF_COUNT_HW_CPU_CYCLES,
+            flags: tk_linux_perf::ATTR_EXCLUDE_HV,
+            ..super::PerfEventAttr::default()
+        };
+        assert!(matches!(
+            super::perf_plan(hardware, PERF_ATTR_SIZE_VER0, &[], target),
+            Err(AxError::OperationNotSupported),
+        ));
     }
 
     #[test]

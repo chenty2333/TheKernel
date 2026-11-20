@@ -26,7 +26,19 @@ pub fn sys_bpf<M: UserMemory + ?Sized>(
 ) -> AxResult<isize> {
     debug!("sys_bpf <= cmd: {cmd}, attr: {attr_ptr:#x}, size: {attr_size}");
 
-    match BpfCommand::try_from(cmd).map_err(|_| AxError::InvalidInput)? {
+    let Ok(cmd) = BpfCommand::try_from(cmd) else {
+        // __sys_bpf imports the common union before dispatch even when no
+        // command handler will consume it. The largest member in the native
+        // v7.2.3 union is the program-load attribute (168 bytes).
+        if attr_size as usize > memory_addr::PAGE_SIZE_4K {
+            return Err(AxError::ArgumentListTooLong);
+        }
+        type UnionWords = [u64; size_of::<tk_linux_bpf::BpfAttrProgLoad>() / size_of::<u64>()];
+        let _: UnionWords =
+            crate::mm::copy_struct_from_user(memory, attr_ptr as *const u8, attr_size as usize)?;
+        return Err(AxError::InvalidInput);
+    };
+    match cmd {
         BpfCommand::MapCreate => bpf_map_create(memory, attr_ptr, attr_size),
         BpfCommand::MapLookupElem => bpf_map_lookup_elem(memory, attr_ptr, attr_size),
         BpfCommand::MapUpdateElem => bpf_map_update_elem(memory, attr_ptr, attr_size),

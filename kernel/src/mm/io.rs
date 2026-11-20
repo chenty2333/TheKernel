@@ -9,7 +9,19 @@ use super::{
     UserMemoryCapability, check_user_readable_with, check_user_writable_with, map_usercopy_error,
 };
 
-const MAX_RW_COUNT: usize = 0x7fff_f000;
+pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
+
+/// Linux access_ok-style virtual range admission, without touching mappings.
+/// Low unmapped addresses are valid here; the actual copy reports their fault.
+pub(crate) fn check_io_user_range(address: usize, length: usize) -> AxResult<()> {
+    let end = crate::config::USER_SPACE_BASE + crate::config::USER_SPACE_SIZE;
+    if address.checked_add(length).is_none_or(|limit| limit > end) {
+        Err(AxError::BadAddress)
+    } else {
+        Ok(())
+    }
+}
+
 
 const INLINE_IOVEC_CAPACITY: usize = 8;
 const EMPTY_IOVEC: IoVec = IoVec {
@@ -57,6 +69,13 @@ impl ImportedIoVecs {
             Self::Heap(entries) => entries,
         }
     }
+
+    fn as_mut_slice(&mut self) -> &mut [IoVec] {
+        match self {
+            Self::Inline { entries, len } => &mut entries[..*len],
+            Self::Heap(entries) => entries,
+        }
+    }
 }
 
 pub struct IoVectorBuf {
@@ -74,14 +93,17 @@ impl IoVectorBuf {
         if iovcnt > 1024 {
             return Err(AxError::InvalidInput);
         }
+        let mut imported = ImportedIoVecs::with_capacity(iovcnt)?;
         if iovcnt > 0 {
             let bytes = iovcnt
                 .checked_mul(mem::size_of::<IoVec>())
                 .ok_or(AxError::BadAddress)?;
-            check_user_readable_with(&capability, iovs as usize, bytes)?;
+            check_io_user_range(iovs as usize, bytes)?;
         }
-        let mut imported = ImportedIoVecs::with_capacity(iovcnt)?;
-        let mut len: usize = 0;
+        // copy_iovec_from_user reads one descriptor at a time and rejects a
+        // negative length before attempting a later descriptor. A whole-array
+        // mapping prefault changes that precedence. Payload addresses are not
+        // checked until all descriptor copies and signed lengths are valid.
         for i in 0..iovcnt {
             let iov = capability
                 .read_value(iovs.wrapping_add(i))
@@ -89,10 +111,18 @@ impl IoVectorBuf {
             if iov.iov_len < 0 {
                 return Err(AxError::InvalidInput);
             }
-            if len < MAX_RW_COUNT {
-                len += (iov.iov_len as usize).min(MAX_RW_COUNT - len);
-            }
             imported.push(iov);
+        }
+        let mut len: usize = 0;
+        for iov in imported.as_mut_slice() {
+            let requested = iov.iov_len as usize;
+            let admitted = requested.min(MAX_RW_COUNT - len);
+            // Linux's single-vector import_ubuf specialization clamps before
+            // access_ok; __import_iovec's multiple-vector loop checks each
+            // full range first, even after the aggregate cap is reached.
+            check_io_user_range(iov.iov_base as usize, if iovcnt == 1 { admitted } else { requested })?;
+            iov.iov_len = admitted as i64;
+            len += admitted;
         }
         Ok(Self {
             capability,
@@ -381,6 +411,60 @@ mod tests {
         assert!(matches!(
             imported.check_readable(),
             Err(AxError::BadAddress)
+        ));
+    }
+
+    #[test]
+    fn iovec_negative_length_precedes_a_later_descriptor_fault() {
+        let capability = mapped_capability();
+        capability.write_value(0x1ff0 as *mut IoVec, IoVec {
+            iov_base: 0x3000, iov_len: -1,
+        }).unwrap();
+        assert!(matches!(
+            IoVectorBuf::new(capability, 0x1ff0 as *const IoVec, 2),
+            Err(AxError::InvalidInput),
+        ));
+    }
+
+    #[test]
+    fn iovec_all_signed_lengths_precede_any_payload_range_check() {
+        let capability = mapped_capability();
+        for (index, entry) in [
+            IoVec { iov_base: u64::MAX, iov_len: 1 },
+            IoVec { iov_base: 0x3000, iov_len: -1 },
+        ].into_iter().enumerate() {
+            capability.write_value((0x1000 + index * 16) as *mut IoVec, entry).unwrap();
+        }
+        assert!(matches!(
+            IoVectorBuf::new(capability.clone(), 0x1000 as *const IoVec, 2),
+            Err(AxError::InvalidInput),
+        ));
+        capability.write_value(0x1010 as *mut IoVec, IoVec { iov_base: 0x3000, iov_len: 0 }).unwrap();
+        assert!(matches!(
+            IoVectorBuf::new(capability.clone(), 0x1000 as *const IoVec, 2),
+            Err(AxError::BadAddress),
+        ));
+        capability.write_value(0x1000 as *mut IoVec, IoVec { iov_base: 0x2000, iov_len: 1 }).unwrap();
+        // An unmapped payload is legal at import: only provider consumption
+        // may fault it. In particular EOF must not become an eager EFAULT.
+        assert_eq!(IoVectorBuf::new(capability, 0x1000 as *const IoVec, 2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn iovec_single_and_multiple_range_checks_keep_linux_clamp_order() {
+        let capability = mapped_capability();
+        let end = crate::config::USER_SPACE_BASE + crate::config::USER_SPACE_SIZE;
+        capability.write_value(0x1000 as *mut IoVec, IoVec {
+            iov_base: (end - MAX_RW_COUNT) as u64,
+            iov_len: (MAX_RW_COUNT + 1) as i64,
+        }).unwrap();
+        capability.write_value(0x1010 as *mut IoVec, IoVec { iov_base: 0, iov_len: 0 }).unwrap();
+        let single = IoVectorBuf::new(capability.clone(), 0x1000 as *const IoVec, 1).unwrap();
+        assert_eq!(single.len(), MAX_RW_COUNT);
+        assert_eq!(single.entry(0).unwrap().iov_len, MAX_RW_COUNT as i64);
+        assert!(matches!(
+            IoVectorBuf::new(capability, 0x1000 as *const IoVec, 2),
+            Err(AxError::BadAddress),
         ));
     }
 

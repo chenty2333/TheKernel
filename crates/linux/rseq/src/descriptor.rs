@@ -34,7 +34,8 @@ impl RseqDescriptorReadPlan {
         self.read_address
     }
 
-    /// Number of bytes to copy; independent of the full descriptor layout.
+    /// Total span of the three 64-bit restart fields, independent of the
+    /// full descriptor layout. A nofault adapter may need separate loads.
     pub const fn read_len(self) -> usize {
         RSEQ_CS_RESTART_SIZE
     }

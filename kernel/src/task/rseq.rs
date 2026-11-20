@@ -11,8 +11,8 @@ use axhal::{
 use axsync::{Mutex, spin::SpinNoIrq};
 use kernel_guard::NoPreemptIrqSave;
 use tk_linux_rseq::{
-    ForkMode, ForkPlan, RestartDecision, ResumePlan, RseqArea, RseqDescriptorReadPlan,
-    RseqError, RseqEventMask, RseqRegistration, ThreadRseq, UserAddressLimit, decode_area,
+    ForkMode, ForkPlan, RestartDecision, ResumePlan, RseqArea, RseqDescriptorReadPlan, RseqError,
+    RseqEventMask, RseqRegistration, ThreadRseq, UserAddressLimit, decode_area,
 };
 
 use super::Thread;
@@ -142,22 +142,23 @@ impl Thread {
 
         let read_plan = RseqDescriptorReadPlan::new(area.rseq_cs, user_address_limit())
             .map_err(|_| UserNofaultError::BadAddress)?;
-        let descriptor_address = usize::try_from(read_plan.read_address())
-            .map_err(|_| UserNofaultError::BadAddress)?;
+        let descriptor_address =
+            usize::try_from(read_plan.read_address()).map_err(|_| UserNofaultError::BadAddress)?;
         fault_user_range_task(
             aspace,
             descriptor_address,
             read_plan.read_len(),
             MappingFlags::READ,
         )?;
-        let mut descriptor_bytes = [0u8; tk_linux_rseq::RSEQ_CS_RESTART_SIZE];
-        read_user_nofault_task(descriptor_address, aspace, &mut descriptor_bytes).map_err(
-            |error| match error {
-                UserNofaultError::Retry => UserNofaultError::BadAddress,
-                error => error,
-            },
-        )?;
-        let descriptor = read_plan.decode(&descriptor_bytes)
+        let descriptor_bytes = read_restart_words(read_plan, |address, bytes| {
+            read_user_nofault_task(address, aspace, bytes)
+        })
+        .map_err(|error| match error {
+            UserNofaultError::Retry => UserNofaultError::BadAddress,
+            error => error,
+        })?;
+        let descriptor = read_plan
+            .decode(&descriptor_bytes)
             .map_err(|_| UserNofaultError::BadAddress)?;
         let Some(signature_address) = descriptor
             .restart_signature_address(instruction_pointer)
@@ -207,16 +208,14 @@ impl Thread {
                 // Linux's normal path reads only start/offset/abort, not
                 // the optional debug header. A header on an inaccessible
                 // preceding page must not turn this observation into EFAULT.
-                let read_plan = match RseqDescriptorReadPlan::new(area.rseq_cs, user_address_limit()) {
-                    Ok(plan) => plan,
-                    Err(error) => return Ok(map_rseq_gate_action(error)),
-                };
-                let descriptor_address = match usize::try_from(read_plan.read_address()) {
-                    Ok(address) => address,
-                    Err(_) => return Ok(UserReturnHookAction::Fault),
-                };
-                let mut descriptor_bytes = [0u8; tk_linux_rseq::RSEQ_CS_RESTART_SIZE];
-                transaction.read(descriptor_address, &mut descriptor_bytes)?;
+                let read_plan =
+                    match RseqDescriptorReadPlan::new(area.rseq_cs, user_address_limit()) {
+                        Ok(plan) => plan,
+                        Err(error) => return Ok(map_rseq_gate_action(error)),
+                    };
+                let descriptor_bytes = read_restart_words(read_plan, |address, bytes| {
+                    transaction.read(address, bytes)
+                })?;
                 let descriptor = match read_plan.decode(&descriptor_bytes) {
                     Ok(descriptor) => descriptor,
                     Err(error) => return Ok(map_rseq_gate_action(error)),
@@ -475,6 +474,23 @@ fn decode_rseq_area(bytes: &[u8; tk_linux_rseq::RSEQ_AREA_SIZE]) -> RseqArea {
     decode_area(bytes).expect("fixed rseq area has ABI-required size")
 }
 
+/// Read the three normal rseq restart fields through the MM adapter's scalar
+/// operations. A combined 24-byte request is not a supported nofault span.
+fn read_restart_words(
+    plan: RseqDescriptorReadPlan,
+    mut read: impl FnMut(usize, &mut [u8]) -> Result<(), UserNofaultError>,
+) -> Result<[u8; tk_linux_rseq::RSEQ_CS_RESTART_SIZE], UserNofaultError> {
+    let start = usize::try_from(plan.read_address()).map_err(|_| UserNofaultError::BadAddress)?;
+    let mut bytes = [0u8; tk_linux_rseq::RSEQ_CS_RESTART_SIZE];
+    for (index, word) in bytes.chunks_exact_mut(8).enumerate() {
+        let address = start
+            .checked_add(index * 8)
+            .ok_or(UserNofaultError::BadAddress)?;
+        read(address, word)?;
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -489,6 +505,30 @@ mod tests {
 
     fn read_u64(bytes: &[u8], offset: usize) -> u64 {
         u64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn restart_descriptor_uses_supported_nofault_loads_without_touching_the_header() {
+        // The descriptor's two ignored header fields occupy the last eight
+        // bytes of an unreadable page. The restart fields are accessible.
+        let plan = RseqDescriptorReadPlan::new(0x1ff8, UserAddressLimit::new(0x8000)).unwrap();
+        let words = [0x3010_u64, 0x20, 0x9004];
+        let mut reads = 0;
+        let bytes = read_restart_words(plan, |address, bytes| {
+            assert_eq!(address, 0x2000 + 8 * reads);
+            assert_eq!(bytes.len(), 8, "the nofault adapter admits 8-byte words");
+            bytes.copy_from_slice(&words[reads].to_ne_bytes());
+            reads += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(reads, 3);
+
+        let descriptor = plan.decode(&bytes).unwrap();
+        assert_eq!(descriptor.critical_section().start_ip, 0x3010);
+        // Saved IP after the window: the abort target is deliberately
+        // outside userspace but must not be validated for a clear-only event.
+        assert_eq!(descriptor.restart_signature_address(0x3030), Ok(None));
     }
 
     #[test]

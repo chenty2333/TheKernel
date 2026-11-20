@@ -461,6 +461,31 @@ fn generic_write_after_socket_policy<T>(
     write()
 }
 
+// Linux vfs_read/vfs_write use access_ok on the original request before
+// MAX_RW_COUNT clamping. This admits an address *range*, not mappings: EOF
+// and zero-length providers may return without touching an unmapped low VA.
+fn scalar_user_io_len(address: usize, requested: usize) -> AxResult<usize> {
+    crate::mm::check_io_user_range(address, requested)?;
+    Ok(requested.min(crate::mm::MAX_RW_COUNT))
+}
+
+fn regular_scalar_io_len(
+    file: &File,
+    access: FileFlags,
+    address: usize,
+    requested: usize,
+) -> AxResult<usize> {
+    // FMODE_READ/WRITE admission precedes access_ok, including count zero.
+    file.inner().access(access)?;
+    if file.inner().location().node_type() == NodeType::RegularFile {
+        scalar_user_io_len(address, requested)
+    } else {
+        // Device/stream provider ordering is a separate contract; do not
+        // impose the regular-file path's admission here without its audit.
+        Ok(requested)
+    }
+}
+
 fn check_file_write_admission(file: &File, len: usize) -> AxResult<()> {
     file.inner().access(FileFlags::WRITE)?;
     if len != 0 {
@@ -2072,6 +2097,10 @@ pub fn sys_read(
     let f = get_file_like(fd)?;
     let status = f.io_status_snapshot();
     f.check_io_status(status)?;
+    let len = match f.downcast_ref::<File>() {
+        Some(file) => regular_scalar_io_len(file, FileFlags::READ, buf as usize, len)?,
+        None => len,
+    };
     let socket = PinnedSocketDescription::from_file_handle(&f, status)?;
     if socket.is_some() && len == 0 {
         return Ok(0);
@@ -2158,6 +2187,9 @@ pub fn sys_readv(
     let f = get_file_like(fd)?;
     let status = f.io_status_snapshot();
     f.check_io_status(status)?;
+    if let Some(file) = f.downcast_ref::<File>() {
+        file.inner().access(FileFlags::READ)?;
+    }
     let socket = PinnedSocketDescription::from_file_handle(&f, status)?;
     let iov = IoVectorBuf::new(capability.clone(), iov, iovcnt)?;
     let len = iov.len();
@@ -2220,6 +2252,11 @@ pub fn sys_write(
     let actor = FanotifyEventActor::current();
     let f = get_file_like(fd)?;
     let status = f.io_status_snapshot();
+    f.check_io_status(status)?;
+    let len = match f.downcast_ref::<File>() {
+        Some(file) => regular_scalar_io_len(file, FileFlags::WRITE, buf as usize, len)?,
+        None => len,
+    };
     let socket = PinnedSocketDescription::from_file_handle(&f, status)?;
     let (written, status) = generic_write_after_socket_policy(
         socket.as_ref(),
@@ -2318,11 +2355,15 @@ pub fn sys_writev(
     debug!("sys_writev <= fd: {fd}, iovcnt: {iovcnt}");
     let security = current_vfs_security();
     let actor = FanotifyEventActor::current();
+    let f = get_file_like(fd)?;
+    let status = f.io_status_snapshot();
+    f.check_io_status(status)?;
+    if let Some(file) = f.downcast_ref::<File>() {
+        file.inner().access(FileFlags::WRITE)?;
+    }
     let iov = IoVectorBuf::new(capability.clone(), iov, iovcnt)?;
     let len = iov.len();
     let imported_iov_count = iov.iovcnt();
-    let f = get_file_like(fd)?;
-    let status = f.io_status_snapshot();
     let socket = PinnedSocketDescription::from_file_handle(&f, status)?;
     let written = generic_write_after_socket_policy(
         socket.as_ref(),
@@ -2894,8 +2935,7 @@ fn fuse_copy_file_range_with_positions(
     }
 }
 
-fn seekable_fd(fd: c_int) -> AxResult<FileHandle<dyn FileLike>> {
-    let file_like = get_file_like(fd)?;
+fn seekable_file_handle(file_like: FileHandle<dyn FileLike>) -> AxResult<FileHandle<dyn FileLike>> {
     file_like.check_io_access()?;
     match FileLikeKind::from_file_like(file_like.as_ref()) {
         FileLikeKind::Fifo | FileLikeKind::Socket => Err(AxError::from(LinuxError::ESPIPE)),
@@ -4064,10 +4104,14 @@ pub(crate) fn execute_classic_aio_operation_cancellable(
 
 pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> AxResult<isize> {
     debug!("sys_lseek <= {fd} {offset} {whence}");
+    // ksys_lseek obtains an I/O-capable descriptor before whence admission.
+    // Keep that exact OFD pinned through sparse lookup and cursor publication.
+    let file_like = get_file_like(fd)?;
+    file_like.check_io_access()?;
     match whence {
-        0..=2 => seek_file_like(&seekable_fd(fd)?, offset, whence),
+        0..=2 => seek_file_like(&seekable_file_handle(file_like)?, offset, whence),
         SEEK_DATA | SEEK_HOLE => {
-            let file = positioned_file(fd, FileFlags::empty())?;
+            let file = positioned_file_handle(file_like, FileFlags::empty())?;
             if offset < 0 {
                 return Err(LinuxError::ENXIO.into());
             }
@@ -4078,7 +4122,7 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> AxResult<i
                 tmp::seek_data_or_hole(file.inner().location(), offset as u64, whence == SEEK_HOLE)
             {
                 let off = result?;
-                seek_file_like(&seekable_fd(fd)?, off as __kernel_off_t, 0)?;
+                seek_file_like(&file.clone().into_file_like(), off as __kernel_off_t, 0)?;
                 return Ok(off as isize);
             }
             // Remote sparse layout is authoritative at the FUSE daemon.  A
@@ -4095,7 +4139,7 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> AxResult<i
             } else {
                 generic_seek_data_or_hole(file.inner(), offset as u64, whence == SEEK_HOLE)?
             };
-            seek_file_like(&seekable_fd(fd)?, off as __kernel_off_t, 0)?;
+            seek_file_like(&file.clone().into_file_like(), off as __kernel_off_t, 0)?;
             Ok(off as isize)
         }
         _ => Err(AxError::InvalidInput),
@@ -4835,6 +4879,7 @@ pub fn sys_pread64(
         return Err(AxError::InvalidInput);
     }
     let f = positioned_read_file(fd)?;
+    let len = regular_scalar_io_len(&f, FileFlags::READ, buf as usize, len)?;
     let context = current_io_operation_context(&f);
     validate_direct_io(&f, buf as usize, len, offset as u64)?;
     if len != 0 {
@@ -5252,6 +5297,7 @@ pub fn sys_pwrite64(
     // for a zero-length request. Proc id-map controls return ESPIPE here
     // rather than a silent zero-byte success.
     let f = positioned_write_file(fd)?;
+    let len = regular_scalar_io_len(&f, FileFlags::WRITE, buf as usize, len)?;
     if len == 0 {
         return Ok(0);
     }
