@@ -100,11 +100,10 @@ impl AddrSpace {
         access_flags: MappingFlags,
     ) -> AxResult {
         self.validate_region(start, size)?;
-        // All generic COW fault/populate users operate on 4 KiB spans.  Make
-        // that representation explicit here, rather than relying on each
-        // usercopy, process_vm, or task-fault caller to remember the huge-PMD
-        // boundary rule.
-        self.ensure_4k_granularity(start, size)?;
+        // Generic fault/populate users operate on base-page spans. Demote
+        // transparent leaves here, but let native shared backings populate
+        // in their own granule, as below.
+        self.ensure_population_granularity(start, size)?;
         let end = start + size;
 
         while let Some(area) = self.areas.find(start) {

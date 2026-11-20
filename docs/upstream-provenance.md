@@ -84,9 +84,11 @@ At ≥ 40, `crates/linux/**` holds **110 verbatim lines in 49 fenced blocks acro
 20 files**, plus **25 further verbatim lines in 5 files outside fenced blocks**,
 in unfenced `///` prose lists and in `//` comments. No ≥ 40 match anywhere in the
 directory is a Rust statement. At ≥ 25 the fenced count is **211 lines / 59
-blocks / 22 files**, the count outside fences **41 lines**, and 3 of those are
-Rust code: `mm/src/mempolicy.rs:732,838,856` is the `MPOL_WEIGHTED_INTERLEAVE,`
-enum variant, an ABI name rather than a borrowed sentence. A `--include-rules`
+blocks / 22 files**, the count outside fences **44 lines**, and 6 of those are
+Rust code consisting of UAPI enum names: three uses of `MPOL_WEIGHTED_INTERLEAVE`
+and three BPF program-type constants in the object-admission test. The three
+BPF matches are the only change to the `crates/linux` totals from the previous
+scan (outside/code 41/3 to 44/6 at ≥ 25). A `--include-rules`
 run moves the ≥ 40 outside-fence count from 25 to 53; the 28-line difference is
 the `bpf`/`futex` rules above and nothing else, so the rule filter is the only
 place where this scan and a naive one disagree.
@@ -265,12 +267,13 @@ where the text *is* rather than where a comment claims it is. Sites marked
 | `fsnotify/src/lib.rs:599` | 0 | 1 | `…fanotify_user.c:1655` | file name only (`:591`) |
 | `mm/src/tests.rs:231` | 1 | 1 | `mm/mmap.c:189` | `mm/mmap.c:184-191` |
 | `mm/src/mempolicy.rs:732,838,856` — Rust `code`, not a comment | 0 | 3 | the `MPOL_WEIGHTED_INTERLEAVE` enumerator of `include/uapi/linux/mempolicy.h` | n/a; an ABI name in a Rust enum |
-| **Total** | **25** | **41** | | |
+| `bpf/tests/object_admission.rs:21-23` — Rust `code`, not a comment | 0 | 3 | `include/uapi/linux/bpf.h:1068,1070,1080` | n/a; UAPI enum names in a TheKernel-authored test |
+| **Total** | **25** | **44** | | |
 
 `bpf/src/uapi.rs` and `futex/src/lib.rs` produce 28 further raw ≥ 40 matches, all
 of them `// ----------` rule lines; they are excluded by the ASCII-rule filter and
-are not Linux text. `crates/linux/{bpf,futex}/**` scan clean at ≥ 20 once rules
-are filtered, and hold no Linux source text.
+are not Linux text. `crates/linux/futex/**` scans clean at ≥ 20 once rules are
+filtered. The BPF test matches above are UAPI names, not Linux source excerpts.
 
 ## crates/ax — what the scan finds
 
@@ -1325,12 +1328,12 @@ SPDX status, not a conclusion about redistribution.
 | `kernel/src/pseudofs/dev/console_fb.rs` | TheKernel console-surface implementation; behavior references include DRM fb-helper suspend/restore | TheKernel implementation, not a port of a Linux source file |
 
 The excerpts scanner does not measure function counts or attribute licenses.
-Its measured seven-field tuples, re-derived for this tree and pinned by
-`tests/ci/test_linux_excerpt_baseline.py`, are:
+Its measured seven-field tuples, with the later BPF test-name delta above and
+pinned by `tests/ci/test_linux_excerpt_baseline.py`, are:
 
 | Scope | >=40 | >=25 |
 | --- | --- | --- |
-| `crates/linux` | `(110,49,20,25,0,18,21)` | `(211,59,22,41,3,20,21)` |
+| `crates/linux` | `(110,49,20,25,0,18,21)` | `(211,59,22,44,6,20,21)` |
 | `kernel/src` | `(85,41,19,130,8,0,0)` | `(157,50,24,301,16,0,0)` |
 | `crates/ax` | `(0,0,0,1220,1186,0,0)` | `(18,15,4,3207,3164,0,0)` |
 

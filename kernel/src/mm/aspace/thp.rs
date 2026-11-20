@@ -1178,14 +1178,28 @@ impl AddrSpace {
     }
 
     /// Ensures that mutations which operate at page granularity never leave a
-    /// private anonymous huge COW mapping or a transparent shared/file huge
-    /// mapping behind them. A native huge shared backing instead requires
-    /// its own page geometry; a split would make its leaves disagree with
-    /// the backing's map, fault and retire operations.
+    /// private anonymous huge COW mapping or an alias-preserving shared/file
+    /// huge mapping behind them.
     ///
     /// Call this after the operation's non-MM admission gates, but before it
     /// prepares VMA/PTE mutations or observes individual PTEs.
     pub(crate) fn ensure_4k_granularity(&mut self, start: VirtAddr, size: usize) -> AxResult {
+        self.demote_large_leaves(start, size, false)
+    }
+
+    /// Population can widen its request to a native shared backing's own
+    /// granule. Unlike an explicit base-page mutation, it must keep those
+    /// native leaves intact for the provider's populate call.
+    pub(super) fn ensure_population_granularity(&mut self, start: VirtAddr, size: usize) -> AxResult {
+        self.demote_large_leaves(start, size, true)
+    }
+
+    fn demote_large_leaves(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        preserve_native_shared: bool,
+    ) -> AxResult {
         self.validate_region(start, size)?;
         if size == 0 {
             return Ok(());
@@ -1210,7 +1224,10 @@ impl AddrSpace {
                     area.start() <= candidate
                         && area.end() >= candidate + COLLAPSE_2M_SIZE
                         && match area.backend() {
-                            Backend::Shared(shared) => shared.pages().page_size() == PageSize::Size4K,
+                            Backend::Shared(shared) => {
+                                !preserve_native_shared
+                                    || shared.pages().page_size() == PageSize::Size4K
+                            }
                             Backend::File(_) => true,
                             _ => false,
                         }

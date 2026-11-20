@@ -48,7 +48,9 @@ SCAN_BASELINE: dict[tuple[str, int], tuple[int, ...]] = {
     # changed outside-fence/code matches by +7 at 40 and +15 at 25.
     # Identity counts are not source attribution.
     ("crates/ax", 40): (0, 0, 0, 1220, 1186, 0, 0),
-    ("crates/linux", 25): (211, 59, 22, 41, 3, 20, 21),
+    # Three additional BPF object-admission test matches are UAPI names, not
+    # copied implementation text; see the outside-fence inventory.
+    ("crates/linux", 25): (211, 59, 22, 44, 6, 20, 21),
     ("kernel/src", 25): (157, 50, 24, 301, 16, 0, 0),
 # 2026-10-16 (V2: legacy kernel DRM core deleted in bc5bc89a; DRM moved onto
 # tk-drm-upstream with efidrm/sysfb, drm_format_helper, cfb/fb_io, sync_file,

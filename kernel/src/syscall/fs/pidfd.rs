@@ -1245,7 +1245,7 @@ mod open_lifetime_tests {
 
     use axpoll::{IoEvents, Pollable};
     use axsync::spin::SpinNoIrq;
-    use tk_linux_process::ProcessDomain;
+    use tk_linux_process::{ExitOutcome, ProcessDomain, ThreadExitTransition};
     use tk_linux_process_adapter::ZombieSnapshot;
 
     use super::prepare_pidfd_open_target;
@@ -1264,19 +1264,23 @@ mod open_lifetime_tests {
         let child = fork();
         let user = UserNamespace::try_new_root().unwrap();
         let cred = Cred::try_root(user).unwrap();
-        assert!(domain
-            .exit(
-                &child,
-                Arc::new(ZombieSnapshot::new(
-                    0,
-                    Default::default(),
-                    Default::default(),
-                    cred,
-                    Arc::new(SpinNoIrq::new(None)),
-                )),
-                drop,
-            )
-            .is_ok());
+        // Model the kernel's real final-thread exit edge: it first removes
+        // the last membership and reserves authoritative zombie publication.
+        let ThreadExitTransition::FinalThread(exit) = domain.exit_thread(&child, 42, 0).unwrap()
+        else {
+            panic!("the only thread owns final exit");
+        };
+        let committed = exit.commit(
+            Arc::new(ZombieSnapshot::new(
+                0,
+                Default::default(),
+                Default::default(),
+                cred,
+                Arc::new(SpinNoIrq::new(None)),
+            )),
+            drop,
+        );
+        assert_eq!(committed.outcome(), ExitOutcome::BecameZombie);
 
         let open = |thread| {
             prepare_pidfd_open_target(

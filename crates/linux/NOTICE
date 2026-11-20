@@ -46,9 +46,10 @@ fenced blocks across 20 files inside `crates/linux/**`, 211 lines in 59 blocks
 across 22 files at the inclusive ≥ 25-character threshold, plus 25 further
 verbatim lines in 5 files that sit outside fenced doc blocks — in unfenced
 `///` prose lists and in `//` comments (`io-uring` 17, `process` 4, `fsnotify` 3,
-`mm` 1; 41 such lines at ≥ 25, 3 of which are Rust `code` rather than text).
-Those outside-fence lines carry the same file-and-range citations but not the
-`Excerpt:` marker, and are a code-side follow-up for their owners.
+`mm` 1; 44 such lines at ≥ 25, 6 of which are Rust `code` rather than text).
+The six Rust lines are UAPI enum names, three mempolicy and three BPF, not
+copied implementation text. The outside-fence prose matches are inventoried
+in `docs/upstream-provenance.md` and do not carry the `Excerpt:` marker.
 
 The scan was run against Linux only. No reference tree for Zircon, Asterinas,
 FreeBSD, gVisor, liburing, or libpcap is recorded anywhere in this repository,
