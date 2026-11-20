@@ -83,8 +83,7 @@ impl Thread {
     ///
     /// This only publishes the bounded event flag. It does not clear user
     /// memory, inspect a critical-section descriptor, or alter a saved return
-    /// context; those final-return semantics are intentionally not claimed by
-    /// this phase of the kernel integration.
+    /// context; the final-return gate owns those effects.
     pub(crate) fn notify_rseq(&self, events: RseqEventMask) -> Result<(), RseqError> {
         self.with_rseq_state(|state| {
             // Linux only tracks restart observations for an active
@@ -112,15 +111,15 @@ impl Thread {
         instruction_pointer: u64,
         aspace: &Arc<Mutex<crate::mm::AddrSpace>>,
     ) -> Result<(), UserNofaultError> {
-        let Some(registration) = self.with_rseq_state(|state| state.registration()) else {
+        let Some(work) = self.with_rseq_state(|state| state.return_work()) else {
             return Ok(());
         };
+        let registration = work.registration();
         let area_address = usize::try_from(registration.area_address())
             .map_err(|_| UserNofaultError::BadAddress)?;
 
-        // The return gate always publishes CPU fields, so the area must be
-        // writable even when no critical section is active. `populate_area`
-        // performs the actual missing-page allocation and COW remap here.
+        // The attempted return owed a user write even when no critical
+        // section was active. Resolve a missing page or COW in task context.
         fault_user_range_task(
             aspace,
             area_address,
@@ -137,10 +136,8 @@ impl Thread {
         )?;
         let area = decode_rseq_area(&area_bytes);
         // Descriptor and signature pages are only part of the recovery span
-        // when a scheduler/signal/migration observation is pending. An
-        // ordinary return may see a freshly published rseq_cs; resolving that
-        // descriptor here would reintroduce the same no-event fault that the
-        // final gate deliberately avoids.
+        // when a scheduler/signal/migration observation is pending. Consult
+        // state again: this task may have scheduled while resolving the area.
         if area.rseq_cs == 0 || self.with_rseq_state(|state| state.pending_events().is_empty()) {
             return Ok(());
         }
@@ -188,19 +185,13 @@ impl Thread {
         if self.rseq_slice_fault.swap(false, core::sync::atomic::Ordering::Relaxed) {
             return UserReturnHookAction::Fault;
         }
-        let Some(registration) = self.with_rseq_state(|state| state.registration()) else {
+        // No other CPU owns a running task's rseq state. This IRQ-disabled
+        // snapshot is therefore sufficient through the final return. Work
+        // for the live slice timer still runs in its separate return hook.
+        let Some(work) = self.with_rseq_state(|state| state.return_work()) else {
             return UserReturnHookAction::EnterUser;
         };
-
-        // A successful V2 IRQ grant cannot have pending restart events or a
-        // pending control clear. The identity that just ran stays current;
-        // Linux's optimized V2 path does not rewrite its unchanged CPU IDs.
-        #[cfg(feature = "rseq-slice-extension")]
-        if self.rseq_slice_work.load(core::sync::atomic::Ordering::Relaxed)
-            && self.with_rseq_state(|state| state.pending_events().is_empty())
-        {
-            return UserReturnHookAction::EnterUser;
-        }
+        let registration = work.registration();
 
         let area_address = match usize::try_from(registration.area_address()) {
             Ok(address) => address,
@@ -214,24 +205,18 @@ impl Thread {
             transaction.read(area_address, &mut area_bytes)?;
             let area = decode_rseq_area(&area_bytes);
 
-            // Descriptor validation and signature access are driven only by a
-            // pending PREEMPT/SIGNAL/MIGRATE observation. Ordinary user
-            // returns still publish CPU fields, but must not clear an active
-            // rseq_cs or fault on a descriptor which userspace has just
-            // published outside a critical window.
-            let has_pending_event =
-                self.with_rseq_state(|state| !state.pending_events().is_empty());
+            // Initial/forced ID publication need not inspect or clear an
+            // active rseq_cs. Only a real restart observation does that.
+            let events = work.events();
             #[cfg(feature = "rseq-slice-extension")]
             let slice_clear_address =
                 (registration.area_length() as usize > tk_linux_rseq::RSEQ_AREA_SIZE
                     && rseq_slice_enabled()
-                    && self.with_rseq_state(|state| {
-                        state.slice().clear_pending()
-                            || state.pending_events().contains(RseqEventMask::PREEMPT)
-                            || state.pending_events().contains(RseqEventMask::MIGRATE)
-                    }))
+                    && (work.clear_slice()
+                        || events.contains(RseqEventMask::PREEMPT)
+                        || events.contains(RseqEventMask::MIGRATE)))
                 .then_some(area_address + tk_linux_rseq::RSEQ_SLICE_CONTROL_OFFSET);
-            let (descriptor, abort_signature) = if !has_pending_event || area.rseq_cs == 0 {
+            let (descriptor, abort_signature) = if events.is_empty() || area.rseq_cs == 0 {
                 (None, 0)
             } else {
                 // Linux's normal path reads only start/offset/abort, not

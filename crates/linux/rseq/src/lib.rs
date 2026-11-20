@@ -52,8 +52,8 @@ pub use slice::{
     RSEQ_SLICE_EXTENSION_NS, RSEQ_SLICE_YIELD_SYSCALL, RseqSliceControl, RseqSliceState,
 };
 pub use thread::{
-    ExecPlan, ForkMode, ForkPlan, ResumePlan, RseqEventMask, RseqRevision, ThreadRegisterPlan,
-    ThreadRseq, ThreadUnregisterPlan,
+    ExecPlan, ForkMode, ForkPlan, ResumePlan, RseqEventMask, RseqReturnWork, RseqRevision,
+    ThreadRegisterPlan, ThreadRseq, ThreadUnregisterPlan,
 };
 
 /// Alias retained as the concise state name used by syscall adapters.

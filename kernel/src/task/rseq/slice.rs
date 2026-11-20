@@ -62,8 +62,7 @@ impl Thread {
             }
             let Some(registration) = self.with_rseq_state(|state| {
                 if !state.slice().enabled()
-                    || state.slice().clear_pending()
-                    || !state.pending_events().is_empty()
+                    || state.return_work().is_some()
                     || state.has_pending_operation()
                 {
                     return None;

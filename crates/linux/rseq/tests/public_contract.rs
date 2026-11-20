@@ -73,6 +73,57 @@ fn unregister_finalize_cannot_be_staled_by_event_revision() {
     state.raise_events(RseqEventMask::SIGNAL).unwrap();
     assert_eq!(state.commit_unregister(plan), registration);
     assert_eq!(state.lifecycle(), RegistrationLifecycle::Unregistered);
+    assert!(state.pending_events().is_empty());
+    assert!(state.return_work().is_none());
+}
+
+#[test]
+fn ordinary_return_needs_no_user_access_after_initial_identity_commits() {
+    for length in [32, 33] {
+        let mut state = ThreadRseq::new();
+        let request = RseqRegistrationRequest::new(0x1000, length, 9);
+        assert!(state.return_work().is_none());
+        let register = state.prepare_register(request).unwrap();
+        assert!(state.return_work().is_none());
+        let registration = state.commit_register(register);
+        let work = state.return_work().expect("initial ID publication");
+        assert_eq!(work.registration(), registration);
+        assert_eq!(work.events(), RseqEventMask::EMPTY);
+
+        // A publication-only event must neither inspect nor clear rseq_cs.
+        let area = area_with_descriptor(0);
+        let initial = state.begin_resume(area, None, 0x1004, 9, 0).unwrap();
+        assert_eq!(initial.decision(), RestartDecision::NoActive);
+        state.cancel_resume(initial);
+        assert!(state.return_work().is_some(), "retry still owes initial IDs");
+        let retried = state.begin_resume(area, None, 0x1004, 9, 0).unwrap();
+        state.commit_resume(retried);
+        assert!(state.return_work().is_none(), "idle active registration");
+
+        state.raise_events(RseqEventMask::MIGRATE).unwrap();
+        assert_eq!(state.return_work().unwrap().events(), RseqEventMask::MIGRATE);
+        let migrated = state
+            .begin_resume(area, Some(descriptor(0)), 0x1004, 9, 9)
+            .unwrap();
+        assert_eq!(migrated.decision(), RestartDecision::Abort);
+        state.cancel_resume(migrated);
+        assert_eq!(state.return_work().unwrap().events(), RseqEventMask::MIGRATE);
+        let done = state
+            .begin_resume(area, Some(descriptor(0)), 0x1004, 9, 9)
+            .unwrap();
+        state.commit_resume(done);
+        assert!(state.return_work().is_none());
+
+        let exec = state.prepare_exec().unwrap();
+        state.cancel_exec(exec);
+        assert_eq!(state.return_work().unwrap().events(), RseqEventMask::EMPTY);
+        let unregister = state.prepare_unregister(request).unwrap();
+        state.cancel_unregister(unregister);
+        assert_eq!(state.return_work().unwrap().registration(), registration);
+        let exec = state.prepare_exec().unwrap();
+        assert!(state.on_exec_success(exec).is_some());
+        assert!(state.return_work().is_none());
+    }
 }
 
 #[test]
@@ -344,25 +395,29 @@ fn fork_modes_match_linux_and_preserve_generation_identity() {
     let parent_revision = parent.revision().get();
 
     let clone_plan = parent.prepare_fork(ForkMode::CloneVm).unwrap();
-    assert_eq!(
-        parent.raise_events(RseqEventMask::MIGRATE),
-        Err(RseqError::OperationInProgress)
-    );
+    parent.raise_events(RseqEventMask::MIGRATE).unwrap();
     let clone = parent.commit_fork(clone_plan);
     assert_eq!(clone.lifecycle(), RegistrationLifecycle::Unregistered);
-    assert!(clone.pending_events().is_empty());
+    assert!(clone.return_work().is_none());
     assert!(clone.epoch().get() > parent_epoch);
     assert!(clone.revision().get() > parent_revision);
 
-    parent.raise_events(RseqEventMask::MIGRATE).unwrap();
+    let inherited = RseqEventMask::SIGNAL.union(RseqEventMask::MIGRATE);
     let fork_plan = parent.prepare_fork(ForkMode::PrivateVm).unwrap();
     assert_eq!(parent.prepare_exec(), Err(RseqError::OperationInProgress));
+    // The scheduler may preempt the parent during child construction. That
+    // observation belongs to the parent, not to the already copied child.
+    parent.raise_events(RseqEventMask::PREEMPT).unwrap();
     let fork = parent.commit_fork(fork_plan);
     assert_eq!(
         fork.registration().map(RseqRegistration::request),
         parent.registration().map(RseqRegistration::request)
     );
-    assert_eq!(fork.pending_events(), parent.pending_events());
+    assert_eq!(fork.return_work().unwrap().events(), inherited);
+    assert_eq!(
+        parent.return_work().unwrap().events(),
+        inherited.union(RseqEventMask::PREEMPT)
+    );
     assert!(fork.epoch().get() > parent_epoch);
     assert!(fork.revision().get() > parent_revision);
 }

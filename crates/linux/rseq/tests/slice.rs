@@ -1,6 +1,6 @@
 use tk_linux_rseq::{
-    ForkMode, RSEQ_SLICE_EXTENSION_NS, RseqRegistrationRequest, RseqSliceControl, RseqSliceState,
-    ThreadRseq,
+    ForkMode, RSEQ_SLICE_EXTENSION_NS, RseqArea, RseqRegistrationRequest, RseqSliceControl,
+    RseqSliceState, ThreadRseq,
 };
 
 #[test]
@@ -57,6 +57,28 @@ fn request_and_grant_are_distinct_bytes_and_reserved_bits_survive_grant() {
         Some(0xfeed_0100)
     );
     assert_eq!(RseqSliceState::new(false).grant(0), None);
+}
+
+#[test]
+fn live_grant_does_not_request_return_copy_but_revoked_grant_does() {
+    let mut thread = ThreadRseq::new();
+    let register = thread
+        .prepare_register(RseqRegistrationRequest::new(0x4000, 33, 9))
+        .unwrap();
+    thread.commit_register(register);
+    let initial = thread
+        .begin_resume(RseqArea::initial(), None, 0, 9, 0)
+        .unwrap();
+    thread.commit_resume(initial);
+    thread.slice_mut().set_enabled(true);
+    thread.slice_mut().grant(123).unwrap();
+    assert!(thread.return_work().is_none());
+    assert!(thread.slice_mut().revoke());
+    let clear = thread.return_work().expect("revocation must clear the visible grant");
+    assert!(clear.clear_slice());
+    assert!(clear.events().is_empty());
+    thread.slice_mut().user_cleared();
+    assert!(thread.return_work().is_none());
 }
 
 #[test]

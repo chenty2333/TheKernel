@@ -10,11 +10,12 @@ use tk_linux_rseq::{
     ErrnoClass, RSEQ_CPU_ID_UNINITIALIZED, RseqError, RseqRegistrationOperation,
     RseqRegistrationRequest,
 };
+use tk_linux_signal::{SignalInfo, Signo};
 use tk_linux_usercopy::{UserCopyError, UserMemory, UserMemoryContext};
 
 use crate::{
     mm::{AddrSpace, AddressSpaceUserMemory},
-    task::{AsThread, Thread},
+    task::{AsThread, Thread, force_signal_current_thread},
 };
 
 const CPU_ID_START_OFFSET: usize = 0;
@@ -244,6 +245,10 @@ fn unregister(
         }
         Err(error) => {
             thr.with_rseq_state(|state| state.cancel_unregister(plan));
+            // Linux rseq_reset_ids() both fails the syscall and forces
+            // SIGSEGV. The registration remains live; an idle return no
+            // longer probes the area and cannot stand in for this signal.
+            force_signal_current_thread(SignalInfo::new_kernel(Signo::SIGSEGV));
             Err(map_rseq_usercopy_error(error))
         }
     }

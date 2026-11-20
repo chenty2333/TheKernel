@@ -2292,10 +2292,9 @@ impl TaskExt for Box<Thread> {
         }
         let state = self.proc_data.aspace_tlb_state();
         state.enter_current();
-        // A scheduler enter is the migration observation consumed by the
-        // final IRQ-disabled user-return gate.  The event publication is
-        // allocation-free and intentionally best-effort while a lifecycle
-        // transaction owns the rseq state.
+        // Keep the conservative ID refresh on every actual switch-in,
+        // including migration, before the next IRQ-disabled user return.
+        // This must enqueue even during a pending parent fork reservation.
         let _ = self.notify_rseq(tk_linux_rseq::RseqEventMask::MIGRATE);
         self.acquire_active_scope_read();
         self.resume_cpu_accounting_after_switch();

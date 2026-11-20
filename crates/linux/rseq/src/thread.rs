@@ -103,6 +103,7 @@ impl ForkMode {
 struct ResumeReservation {
     revision: RseqRevision,
     events: RseqEventMask,
+    publish_ids: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -132,14 +133,14 @@ struct ForkReservation {
 /// In particular, an event revision published between a side effect and its
 /// finalize cannot strand the side effect behind a stale-plan error.  Events
 /// raised during a resume reservation remain pending for the next gate.  A
-/// fork reservation is stricter: event publication and all lifecycle
-/// reservations are rejected until the fork is committed or canceled, so its
-/// child snapshot cannot race with parent state changes.
+/// fork reservation instead freezes a copy of the child. New scheduler
+/// events must still reach the parent while the child is being constructed.
 #[derive(Debug, Eq, PartialEq)]
 pub struct ThreadRseq {
     registration: RseqRegistrationState,
     slice: RseqSliceState,
     pending_events: RseqEventMask,
+    publish_ids: bool,
     revision: RseqRevision,
     resume_reservation: Option<ResumeReservation>,
     exec_reservation: Option<ExecReservation>,
@@ -153,6 +154,7 @@ impl ThreadRseq {
             registration: RseqRegistrationState::new(),
             slice: RseqSliceState::new(false),
             pending_events: RseqEventMask::EMPTY,
+            publish_ids: false,
             revision: RseqRevision::new(0),
             resume_reservation: None,
             exec_reservation: None,
@@ -166,6 +168,7 @@ impl ThreadRseq {
             registration: RseqRegistrationState::new(),
             slice: RseqSliceState::new(false),
             pending_events: RseqEventMask::EMPTY,
+            publish_ids: false,
             revision,
             resume_reservation: None,
             exec_reservation: None,
@@ -209,6 +212,23 @@ impl ThreadRseq {
         self.pending_events
     }
 
+    /// The embedding IRQ-disabled return gate may skip all rseq user access
+    /// if this yields `None`. A live slice's timer is a separate obligation;
+    /// only a revoked slice with a user-visible grant requires a user write.
+    #[inline]
+    pub fn return_work(&self) -> Option<RseqReturnWork> {
+        let registration = self.registration()?;
+        let clear_slice = self.slice.clear_pending();
+        if !self.publish_ids && self.pending_events.is_empty() && !clear_slice {
+            return None;
+        }
+        Some(RseqReturnWork {
+            registration,
+            events: self.pending_events,
+            clear_slice,
+        })
+    }
+
     /// Whether a side-effect transaction is in flight.
     pub const fn has_pending_operation(&self) -> bool {
         self.registration.has_pending_operation()
@@ -249,6 +269,9 @@ impl ThreadRseq {
     /// Finalizes a successful adapter-side registration.  This method is
     /// intentionally non-fallible after the side effect.
     pub fn commit_register(&mut self, plan: ThreadRegisterPlan) -> RseqRegistration {
+        // The syscall initialized the user area with sentinel IDs. The first
+        // real return publishes the current CPU even if it never scheduled.
+        self.publish_ids = true;
         self.registration.commit_register(plan.plan)
     }
 
@@ -276,6 +299,8 @@ impl ThreadRseq {
     /// branch.
     pub fn commit_unregister(&mut self, plan: ThreadUnregisterPlan) -> RseqRegistration {
         self.slice = RseqSliceState::new(false);
+        self.pending_events = RseqEventMask::EMPTY;
+        self.publish_ids = false;
         self.registration.commit_unregister(plan.plan)
     }
 
@@ -286,12 +311,6 @@ impl ThreadRseq {
 
     /// Publishes pending preemption/signal/migration observations.
     pub fn raise_events(&mut self, events: RseqEventMask) -> Result<(), RseqError> {
-        // A fork snapshot is a point-in-time child contract.  Do not let an
-        // event race between prepare_fork and its external commit; callers
-        // must cancel the failed fork or commit the reserved snapshot first.
-        if self.fork_reservation.is_some() {
-            return Err(RseqError::OperationInProgress);
-        }
         let revision = self.revision.next()?;
         self.pending_events = self.pending_events.union(events);
         self.revision = revision;
@@ -303,11 +322,10 @@ impl ThreadRseq {
         self.raise_events(events)
     }
 
-    /// Begins a restart decision.  A successful gate snapshots and consumes
-    /// all pending events, regardless of whether it returns `NoActive`,
-    /// `ClearOnly`, or `Abort`.  The snapshot is reserved before the adapter
-    /// performs its side effect; events raised after this point remain in
-    /// `pending_events` for the next gate.
+    /// Begins a restart decision. A successful gate consumes its ID publish
+    /// obligation and pending events regardless of the restart decision. The
+    /// snapshot is reserved before the adapter performs its side effect;
+    /// newer events remain pending for the next gate.
     pub fn begin_resume(
         &mut self,
         area: RseqArea,
@@ -329,21 +347,22 @@ impl ThreadRseq {
             abort_signature,
         )?;
         let events = self.pending_events;
-        if events.is_empty() {
-            return Ok(ResumePlan {
-                revision: self.revision,
+        let publish_ids = self.publish_ids;
+        if publish_ids || !events.is_empty() {
+            let revision = self.revision.next()?;
+            self.pending_events = RseqEventMask::EMPTY;
+            self.publish_ids = false;
+            self.revision = revision;
+            self.resume_reservation = Some(ResumeReservation {
+                revision,
                 events,
-                decision,
+                publish_ids,
             });
         }
-
-        let revision = self.revision.next()?;
-        self.pending_events = RseqEventMask::EMPTY;
-        self.revision = revision;
-        self.resume_reservation = Some(ResumeReservation { revision, events });
         Ok(ResumePlan {
-            revision,
+            revision: self.revision,
             events,
+            publish_ids,
             decision,
         })
     }
@@ -351,13 +370,14 @@ impl ThreadRseq {
     /// Finalizes a successful adapter-side restart-gate operation.  No event
     /// revision check can fail after the external side effect.
     pub fn commit_resume(&mut self, plan: ResumePlan) -> RestartDecision {
-        if !plan.events.is_empty() {
+        if plan.publish_ids || !plan.events.is_empty() {
             let reservation = self.resume_reservation.take();
             assert_eq!(
                 reservation,
                 Some(ResumeReservation {
                     revision: plan.revision,
                     events: plan.events,
+                    publish_ids: plan.publish_ids,
                 }),
                 "rseq resume finalize token does not belong to this state"
             );
@@ -368,17 +388,19 @@ impl ThreadRseq {
     /// Restores reserved events after an adapter-side restart-gate side effect
     /// failed.  Events raised while the side effect was in flight are kept.
     pub fn cancel_resume(&mut self, plan: ResumePlan) {
-        if !plan.events.is_empty() {
+        if plan.publish_ids || !plan.events.is_empty() {
             let reservation = self.resume_reservation.take();
             assert_eq!(
                 reservation,
                 Some(ResumeReservation {
                     revision: plan.revision,
                     events: plan.events,
+                    publish_ids: plan.publish_ids,
                 }),
                 "rseq resume cancel token does not belong to this state"
             );
             self.pending_events = self.pending_events.union(plan.events);
+            self.publish_ids |= plan.publish_ids;
         }
     }
 
@@ -411,12 +433,13 @@ impl ThreadRseq {
         );
         let old = self.registration.reset_after_exec(plan.epoch);
         self.pending_events = RseqEventMask::EMPTY;
+        self.publish_ids = false;
         self.slice = RseqSliceState::new(false);
         old
     }
 
-    /// Leaves registration/events intact when the external exec attempt
-    /// failed.
+    /// Keeps the old registration and forces ID publication after a failed
+    /// exec attempt, corresponding to Linux bprm_execve's error path.
     pub fn cancel_exec(&mut self, plan: ExecPlan) {
         let reservation = self.exec_reservation.take();
         assert_eq!(
@@ -427,10 +450,12 @@ impl ThreadRseq {
             }),
             "rseq exec-cancel token does not belong to this state"
         );
+        self.publish_ids |= self.registration().is_some();
     }
 
-    /// Reserves and fences the child snapshot before an adapter starts its
-    /// external fork side effect.  `commit_fork` is infallible for the
+    /// Takes the child snapshot before an adapter starts its external fork
+    /// side effect. Scheduler events published afterward are parent-only.
+    /// `commit_fork` is infallible for the
     /// returned token.  The parent revision and registration epoch are
     /// consumed at preparation time and are not rolled back on cancellation,
     /// so a failed external fork cannot reuse a transaction identity.
@@ -456,6 +481,7 @@ impl ThreadRseq {
                 // VM fork inherits opt-in, not a CPU deadline or yield result.
                 slice: RseqSliceState::new(mode == ForkMode::PrivateVm && self.slice.enabled()),
                 pending_events,
+                publish_ids: mode == ForkMode::PrivateVm && self.publish_ids,
                 revision,
                 resume_reservation: None,
                 exec_reservation: None,
@@ -521,6 +547,8 @@ impl ThreadRseq {
         self.revision = revision;
         let old = self.registration.reset_after_exec(epoch);
         self.pending_events = RseqEventMask::EMPTY;
+        self.publish_ids = false;
+        self.slice = RseqSliceState::new(false);
         Ok(old)
     }
 }
@@ -583,14 +611,38 @@ impl ThreadUnregisterPlan {
     }
 }
 
-/// Resume decision plus the exact pending-event/revision reservation it may
-/// consume.  A plan reserves every non-empty event snapshot, regardless of
-/// its decision; an event-free plan has no state to reserve.
+/// The obligations that require the return adapter to access the user area.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RseqReturnWork {
+    registration: RseqRegistration,
+    events: RseqEventMask,
+    clear_slice: bool,
+}
+
+impl RseqReturnWork {
+    /// The registration that owns the user area.
+    pub const fn registration(self) -> RseqRegistration {
+        self.registration
+    }
+
+    /// Observations that can require descriptor inspection or IP fixup.
+    pub const fn events(self) -> RseqEventMask {
+        self.events
+    }
+
+    /// Whether a revoked slice still needs its user control word cleared.
+    pub const fn clear_slice(self) -> bool {
+        self.clear_slice
+    }
+}
+
+/// Resume decision plus the exact ID and event work it may consume.
 #[derive(Debug, Eq, PartialEq)]
 #[must_use = "finalize or cancel after adapter-side resume handling"]
 pub struct ResumePlan {
     revision: RseqRevision,
     events: RseqEventMask,
+    publish_ids: bool,
     decision: RestartDecision,
 }
 
