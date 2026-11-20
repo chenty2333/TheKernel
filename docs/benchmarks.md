@@ -79,6 +79,10 @@ it rejects a run with a worker making zero measured progress. It also reports th
 progress gap. These short windows are useful regression probes, not proof of
 starvation freedom.
 
+The direct `scheduler-mixed` selector runs just the mixed workload in a fresh
+guest with the same warmup, traced handoffs and pressure-worker checks. It
+does not replace the four-mode `scheduler` suite.
+
 ## Exact wake-to-run samples
 
 Scheduler rows also contain `wake_trace`, measured for the handoff child rather

@@ -534,7 +534,7 @@ static void pressure_worker(struct pressure_state *state, unsigned id, int io, i
     }
 }
 
-static void scheduler(unsigned iterations, const char *path)
+static void scheduler(unsigned iterations, const char *path, int mixed_only)
 {
     long detected = sysconf(_SC_NPROCESSORS_ONLN);
     unsigned workers = detected > 0 ? (detected > 64 ? 64 : (unsigned)detected) : 0;
@@ -573,6 +573,7 @@ static void scheduler(unsigned iterations, const char *path)
     signal(SIGPIPE, SIG_IGN);
     const char *pressures[] = {"none", "cpu", "io", "mixed"};
     for (unsigned mode = 0; mode < 4; mode++) {
+        if (mixed_only && strcmp(pressures[mode], "mixed")) continue;
         memset(state, 0, sizeof(*state));
         if (debug) memset(debug, 0, sizeof(*debug) * MAX_PRESSURE_WORKERS);
         unsigned total = mode == 3 ? workers * 2 : (mode ? workers : 0);
@@ -1344,7 +1345,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 4) {
-        fprintf(stderr, "usage: %s scheduler|io|syscall|process|ipc|memory|fs|net|net-tcp|net-tcp-rtt|net-tcp-stream|net-udp|net-unix|native|all"
+        fprintf(stderr, "usage: %s scheduler|scheduler-mixed|io|syscall|process|ipc|memory|fs|net|net-tcp|net-tcp-rtt|net-tcp-stream|net-udp|net-unix|native|all"
                         " ITERATIONS EXCLUSIVE_DATA_FILE\n", argv[0]);
         fprintf(stderr, "       %s perf-lifecycle|diagnostics\n", argv[0]);
         return 2;
@@ -1355,7 +1356,8 @@ int main(int argc, char **argv)
     if (errno || !*argv[2] || *end || count < MAX_QD || count > 1000000UL) {
         fprintf(stderr, "iterations must be an integer in [32, 1000000]\n"); return 2;
     }
-    int sched = !strcmp(argv[1], "scheduler"), io = !strcmp(argv[1], "io");
+    int mixed_only = !strcmp(argv[1], "scheduler-mixed");
+    int sched = mixed_only || !strcmp(argv[1], "scheduler"), io = !strcmp(argv[1], "io");
     int all = !strcmp(argv[1], "all");
     int native = native_selected(argv[1]);
 #ifdef KERNEL_BENCH_NATIVE_SMOKE
@@ -1374,7 +1376,7 @@ int main(int argc, char **argv)
     io_capture = capture != NULL;
     /* Bound a missing CQE or pipe handoff on both oracle and guest. */
     alarm(600);
-    if (sched || all) scheduler((unsigned)count, argv[3]);
+    if (sched || all) scheduler((unsigned)count, argv[3], mixed_only);
     if (io || all) io_suite((unsigned)count, argv[3]);
     if (native || all) native_suite(argv[1], (unsigned)count, argv[0], argv[3]);
     return 0;

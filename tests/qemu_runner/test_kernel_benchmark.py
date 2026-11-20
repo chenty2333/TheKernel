@@ -277,6 +277,25 @@ int main(int argc, char **argv) {
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("native payload mismatch", result.stderr)
 
+    def test_isolated_mixed_pressure_keeps_all_worker_and_trace_requirements(self):
+        with test_tmpdir() as temporary:
+            log = Path(temporary) / "console.log"
+            mixed = next(row for row in scheduler_rows() if row["pressure"] == "mixed")
+            write_log(log, [mixed])
+            self.assertEqual(set(parse_benchmark_log(log, "scheduler-mixed", 32, workers=1)),
+                             {("scheduler", "mixed")})
+            with self.assertRaises(RunnerError):
+                parse_benchmark_log(log, "scheduler", 32, workers=1)
+            mixed["wake_trace"]["samples"] = 0
+            write_log(log, [mixed])
+            with self.assertRaises(RunnerError):
+                parse_benchmark_log(log, "scheduler-mixed", 32, workers=1)
+            mixed["wake_trace"]["samples"] = 32
+            mixed["zero_progress_workers"] = 1
+            write_log(log, [mixed])
+            with self.assertRaisesRegex(RunnerError, "no progress"):
+                parse_benchmark_log(log, "scheduler-mixed", 32, workers=1)
+
     def test_parser_rejects_partial_duplicate_and_starved_pressure(self):
         with test_tmpdir() as temporary:
             log = Path(temporary) / "console.log"
@@ -477,7 +496,7 @@ int main(int argc, char **argv) {
 
     def test_uart_commands_fit_independent_prompt_lines_at_max_iterations(self):
         with test_tmpdir() as temporary:
-            for suite in ("scheduler", "io", "syscall", "process", "ipc", "memory", "fs", "net",
+            for suite in ("scheduler", "scheduler-mixed", "io", "syscall", "process", "ipc", "memory", "fs", "net",
                           "net-tcp", "net-tcp-rtt", "net-tcp-stream", "net-udp", "net-unix", "native", "all"):
                 config = replace(self.config(temporary), suite=suite, iterations=1000000, cpus=4)
                 for linux in (False, True):

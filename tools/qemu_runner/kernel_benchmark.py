@@ -77,7 +77,7 @@ APPLICATION_SUITES = {
     "app-c-build": ("c_multifile_build",),
 }
 APPLICATION_DRIVER = "/opt/thekernel-tests/apps/benchmark.py"
-BENCHMARK_SUITES = ("scheduler", "io", *NATIVE_SUITES, *NETWORK_SUITES, "native", "all", *APPLICATION_SUITES)
+BENCHMARK_SUITES = ("scheduler", "scheduler-mixed", "io", *NATIVE_SUITES, *NETWORK_SUITES, "native", "all", *APPLICATION_SUITES)
 
 
 @dataclass(frozen=True)
@@ -117,6 +117,8 @@ def _expected_scenarios(suite: str, io_target: bool = False) -> set[tuple]:
         if suite != "io":
             raise RunnerError("I/O target requires suite io")
         return {IO_TARGET}
+    if suite == "scheduler-mixed":
+        return {("scheduler", "mixed")}
     if suite in APPLICATION_SUITES:
         return {("apps", workload) for workload in APPLICATION_SUITES[suite]}
     if suite in NETWORK_SUITES:
@@ -593,7 +595,7 @@ def _benchmark_commands(config: BenchmarkConfig, *, linux: bool = False) -> str:
         lines.append("export KERNEL_BENCH_IO_TARGET=1")
     if config.io_trace and not linux:
         lines.append("export KERNEL_BENCH_IO_TRACE=1")
-    if config.suite in {"scheduler", "all"}:
+    if config.suite in {"scheduler", "scheduler-mixed", "all"}:
         lines += ["tp=/sys/kernel/tracing",
                   '[ -r "$tp/events/sched/sched_wakeup/id" ] || /bin/busybox mount -t tracefs tracefs "$tp" || failed=1']
     invocation = (f'/usr/bin/python3 -IB "$b" {config.suite} {config.iterations}' if application
