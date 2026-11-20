@@ -11,7 +11,7 @@ use linux_raw_sys::general::{
 };
 
 use crate::{
-    file::{FileLike, ResolveAtResult, add_file_like_with_flags, inotify::InotifyFile, resolve_at},
+    file::{ResolveAtResult, FileDescription, get_nonpath_description, inotify::InotifyFile, reserve_fd, resolve_at},
     mm::{UserMemoryCapability, map_usercopy_error},
 };
 
@@ -44,12 +44,10 @@ pub fn sys_inotify_init1(flags: i32) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
 
-    add_file_like_with_flags(
-        InotifyFile::new(flags & IN_NONBLOCK != 0)?,
-        flags & IN_CLOEXEC != 0,
-        O_RDONLY | (flags & O_NONBLOCK),
-    )
-    .map(|fd| fd as isize)
+    let group = InotifyFile::new(flags & IN_NONBLOCK != 0)?;
+    let fd = reserve_fd(flags & IN_CLOEXEC != 0)?;
+    let description = FileDescription::new_with_flags(group, O_RDONLY | (flags & O_NONBLOCK))?;
+    fd.publish(description).map(|number| number as isize)
 }
 
 pub fn sys_inotify_add_watch(
@@ -61,11 +59,12 @@ pub fn sys_inotify_add_watch(
     if mask & !ALL_INOTIFY_BITS != 0 || mask & ALL_INOTIFY_BITS == 0 {
         return Err(AxError::InvalidInput);
     }
-    let inotify = crate::file::inotify::InotifyFile::from_fd(fd)?;
+    let description = get_nonpath_description(fd)?;
     if mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0 {
         return Err(AxError::InvalidInput);
     }
 
+    let inotify = description.file_handle().downcast::<InotifyFile>()?;
     let pathname = FsPathBuf::from_vec(
         memory
             .load_until_nul(pathname.cast::<u8>())
@@ -87,7 +86,7 @@ pub fn sys_inotify_add_watch(
 }
 
 pub fn sys_inotify_rm_watch(fd: i32, wd: i32) -> AxResult<isize> {
-    let inotify = crate::file::inotify::InotifyFile::from_fd(fd)?;
+    let inotify = get_nonpath_description(fd)?.file_handle().downcast::<InotifyFile>()?;
     inotify.remove_watch(wd)?;
     Ok(0)
 }

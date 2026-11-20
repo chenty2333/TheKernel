@@ -270,6 +270,11 @@ int main(void) {
     check(pipe(pipes)==0,"rm-pipe");
     int rmfd=syscall(SYS_inotify_init1,IN_NONBLOCK); check(rmfd>=0,"rm-instance");
     int rmwd=syscall(SYS_inotify_add_watch,rmfd,probe,IN_MODIFY); check(rmwd>=1,"rm-watch");
+    int rm_path = open("/", O_PATH | O_CLOEXEC);
+    check(rm_path >= 0, "rm-path-open");
+    ERROR(syscall(SYS_inotify_rm_watch,rm_path,rmwd),EBADF,"rm-path");
+    ERROR(syscall(SYS_inotify_add_watch,rm_path,BAD,IN_ATTRIB),EBADF,"add-path-before-name");
+    check(close(rm_path) == 0, "rm-path-close"); mark("PATH_FD_REJECTED");
     ERROR(syscall(SYS_inotify_rm_watch,-1,rmwd),EBADF,"rm-bad-fd-first"); mark("FD_BEFORE_WD");
     int dead[2]; check(pipe(dead)==0,"rm-dead-pipe");
     close(dead[0]); close(dead[1]);
@@ -310,6 +315,11 @@ int main(void) {
      * (:275-291). */
     begin("signalfd.raw-differential");
     uint64_t selected=SIGBIT(SIGUSR1), unselected=SIGBIT(SIGUSR2);
+    int sfpath = open("/", O_PATH | O_CLOEXEC);
+    check(sfpath >= 0, "sf-path-open");
+    ERROR(syscall(SYS_signalfd,sfpath,&selected,8),EBADF,"signalfd-path");
+    ERROR(syscall(SYS_signalfd4,sfpath,&selected,8,0),EBADF,"signalfd4-path");
+    check(close(sfpath) == 0, "sf-path-close"); mark("PATH_FD_REJECTED");
     ERROR(syscall(SYS_signalfd,-1,&selected,0),EINVAL,"sfd-zero-size");
     ERROR(syscall(SYS_signalfd,-1,&selected,4),EINVAL,"sfd-short-size");
     ERROR(syscall(SYS_signalfd,-1,&selected,16),EINVAL,"sfd-long-size"); mark("SIZEMASK_EINVAL");

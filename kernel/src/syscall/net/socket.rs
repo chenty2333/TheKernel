@@ -32,7 +32,7 @@ use crate::{
         AcceptedSocketSecurityRef, AfAlgSocket, BareAcceptedSocketSecurityRef, FileDescription,
         FileHandle, FileLike, HciSocket, NetlinkSocket, PacketSocket, PendingSocketSecurityRef,
         PinnedSocketDescription, PreparedSocketAddress, Socket, SocketBackendKind, XdpSocket,
-        af_alg, af_xdp, close_file_like, get_file_description, packet_socket::packet_error,
+        af_alg, af_xdp, close_file_like, get_nonpath_description, packet_socket::packet_error,
         permission::VfsSecurityContext, reserve_fd,
     },
     file::scm_rights::{
@@ -1391,10 +1391,7 @@ pub fn sys_accept4(
     // checks the file type or consumes a connection (net/socket.c:1997-2013,
     // 2062-2068, 2083-2091; include/linux/file.h:195-202).
     let snapshot = SocketSyscallSnapshot::capture();
-    let description = get_file_description(fd)?;
-    if description.is_path_only() {
-        return Err(AxError::BadFileDescriptor);
-    }
+    let description = get_nonpath_description(fd)?;
     let (nonblocking, cloexec) = parse_accept4_flags(flags)?;
     let fd_slot = reserve_fd(cloexec)?;
     let pinned = PinnedSocketDescription::from_description(description)?;

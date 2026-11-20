@@ -30,12 +30,12 @@ pub struct Signalfd {
 }
 
 impl Signalfd {
-    pub fn new(mask: SignalSet) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn try_new(mask: SignalSet) -> AxResult<Arc<Self>> {
+        Arc::try_new(Self {
             mask: RwLock::new(SignalfdMask::new(mask).signals()),
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
-        })
+        }).map_err(|_| AxError::NoMemory)
     }
 
     pub fn update_mask(&self, mask: SignalSet) {
@@ -246,7 +246,7 @@ mod tests {
         requested.add(Signo::SIGSTOP);
         requested.add(Signo::SIGUSR1);
 
-        let signalfd = Signalfd::new(requested);
+        let signalfd = Signalfd::try_new(requested).unwrap();
         let mask = signalfd.mask();
         assert!(!mask.has(Signo::SIGKILL));
         assert!(!mask.has(Signo::SIGSTOP));

@@ -7,7 +7,7 @@ use tk_linux_signal::SignalSet;
 use tk_linux_usercopy::{UserMemory, UserMemoryContext, VmPtr};
 
 use crate::{
-    file::{FileLike, add_file_like_with_flags, signalfd::Signalfd},
+    file::{FileDescription, FileLike, get_nonpath_description, reserve_fd, signalfd::Signalfd},
     mm::map_usercopy_error,
 };
 
@@ -62,24 +62,21 @@ pub fn sys_signalfd4<M: UserMemory + ?Sized>(
 
     // If fd is not -1, we should modify the existing signalfd
     if fd != -1 {
-        let signalfd = Signalfd::from_fd(fd)?;
+        let signalfd = get_nonpath_description(fd)?.file_handle().downcast::<Signalfd>()?;
         signalfd.update_mask(mask);
         // Linux applies creation flags only when allocating a new descriptor.
         return Ok(fd as _);
     }
 
     // Create a new Signalfd
-    let signalfd = Signalfd::new(mask);
+    let signalfd = Signalfd::try_new(mask)?;
     signalfd.set_nonblocking(flags.contains(SignalfdFlags::NONBLOCK))?;
 
     // Add to file descriptor table
     let status_flags = O_RDWR | (flags.bits() & O_NONBLOCK);
-    add_file_like_with_flags(
-        signalfd as _,
-        flags.contains(SignalfdFlags::CLOEXEC),
-        status_flags,
-    )
-    .map(|fd| fd as _)
+    let fd = reserve_fd(flags.contains(SignalfdFlags::CLOEXEC))?;
+    let description = FileDescription::new_with_flags(signalfd, status_flags)?;
+    fd.publish(description).map(|number| number as isize)
 }
 
 #[cfg(test)]

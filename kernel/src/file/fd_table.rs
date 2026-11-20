@@ -147,6 +147,16 @@ pub fn get_file_description(fd: c_int) -> AxResult<Arc<FileDescription>> {
     current_fd_table().get_description(fd)
 }
 
+/// Linux fdget() (not fdget_raw): retain the OFD and reject O_PATH before
+/// the caller examines the provider or performs a command-specific check.
+pub(crate) fn get_nonpath_description(fd: c_int) -> AxResult<Arc<FileDescription>> {
+    let description = get_file_description(fd)?;
+    if description.is_path_only() {
+        return Err(AxError::BadFileDescriptor);
+    }
+    Ok(description)
+}
+
 /// Capture an fd as a republishable SCM_RIGHTS queue right.
 pub(crate) fn get_file_description_for_scm(fd: c_int) -> AxResult<ScmDescriptorCustody> {
     current_fd_table().get_description_for_scm(fd)
