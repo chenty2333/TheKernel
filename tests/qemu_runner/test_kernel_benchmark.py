@@ -216,6 +216,91 @@ int main(int argc, char **argv)
                                  r"monotonic_ns=[1-9][0-9]* errno=[0-9]+")
 
     @unittest.skipUnless(shutil.which("gcc"), "requires the guest C compiler (gcc)")
+    def test_wake_trace_publishes_validated_pages_before_a_partial_record(self):
+        with test_tmpdir() as temporary:
+            root = Path(temporary)
+            source, binary = root / "wake-drain.c", root / "wake-drain"
+            source.write_text('''#define main benchmark_main
+#include "kernel-bench.c"
+#undef main
+
+static void mock_ring_write(struct trace_ring *ring, uint64_t pos,
+                            const void *record, size_t length)
+{
+    size_t offset = pos & (ring->size - 1);
+    size_t first = length < ring->size - offset ? length : ring->size - offset;
+    unsigned char *data = (unsigned char *)ring->mapping + ring->offset;
+    memcpy(data + offset, record, first);
+    memcpy(data, (const unsigned char *)record + first, length - first);
+}
+
+int main(int argc, char **argv)
+{
+    enum { PAGE = 4096, RING = 2 * PAGE, RECORD = 24, BATCH = (PAGE + RECORD - 1) / RECORD };
+    if (argc != 2) return 2;
+    int partial = !strcmp(argv[1], "partial");
+    struct trace_edge edges[BATCH + 2];
+    struct wake_trace trace = {
+        .page_size = PAGE, .ring_count = 1, .target = 42, .start = 1,
+        .edges = edges, .capacity = BATCH + 2,
+    };
+    struct trace_ring *ring = &trace.rings[0];
+    ring->mapping = mmap(NULL, PAGE + RING, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (ring->mapping == MAP_FAILED) return 2;
+    ring->offset = PAGE;
+    ring->size = RING;
+    ring->cpu = 3;
+    uint64_t start = RING - 16; /* The first complete sample wraps. */
+    ring->mapping->data_tail = start;
+    struct perf_event_header header = {.type = PERF_RECORD_SAMPLE, .size = RECORD};
+    unsigned char record[RECORD] = {0};
+    uint32_t raw_len = 4, pid = 42;
+    memcpy(record, &header, sizeof(header));
+    memcpy(record + 16, &raw_len, sizeof(raw_len));
+    memcpy(record + 20, &pid, sizeof(pid));
+    for (unsigned i = 0; i < BATCH + 1; i++) {
+        uint64_t ts = i + 1;
+        memcpy(record + 8, &ts, sizeof(ts));
+        mock_ring_write(ring, start + i * RECORD, record, sizeof(record));
+    }
+    uint64_t end = start + (BATCH + 1) * RECORD;
+    if (!partial) {
+        ring->mapping->data_head = end;
+        wake_trace_drain(&trace);
+        return !(ring->mapping->data_tail == end && ring->records == BATCH + 1 &&
+                 trace.count == BATCH + 1 && edges[0].time == 1 &&
+                 edges[BATCH].time == BATCH + 1);
+    }
+
+    /* An incomplete next record must fail, not reclaim its bytes. The
+     * parent's shared metadata still sees the earlier fully consumed page. */
+    mock_ring_write(ring, end, &header, sizeof(header));
+    ring->mapping->data_head = end + sizeof(header);
+    pid_t consumer = fork();
+    if (consumer < 0) return 2;
+    if (!consumer) {
+        wake_trace_drain(&trace);
+        _exit(2);
+    }
+    int status;
+    if (waitpid(consumer, &status, 0) != consumer ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 1) return 3;
+    return ring->mapping->data_tail != start + BATCH * RECORD;
+}
+''', encoding="utf-8")
+            subprocess.run([
+                "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                "-I", str(repo_root() / "tests/guest/tools"),
+                str(source), "-o", str(binary),
+            ], check=True, timeout=60)
+            subprocess.run([str(binary), "complete"], check=True, timeout=5)
+            partial = subprocess.run([str(binary), "partial"], text=True, capture_output=True, timeout=5)
+            self.assertEqual(partial.returncode, 0, partial.stderr)
+            self.assertIn("event=sched_wakeup cpu=3 record_type=9", partial.stderr)
+            self.assertIn("partial trace record", partial.stderr)
+
+    @unittest.skipUnless(shutil.which("gcc"), "requires the guest C compiler (gcc)")
     def test_native_socket_deadline_bounds_a_peer_that_sends_nothing(self):
         with test_tmpdir() as temporary:
             root = Path(temporary)

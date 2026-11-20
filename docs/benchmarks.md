@@ -90,6 +90,11 @@ than the collecting parent. Per-CPU perf rings sample the real `sched_wakeup`
 and `sched_switch` tracepoints with `CLOCK_MONOTONIC`. Field offsets and event
 IDs come from tracefs. After each reply the parent drains the rings; no sampler
 thread is introduced. The runner mounts tracefs in the guest when needed.
+Each drain acquires a producer-head snapshot per ring. It release-publishes
+the consumer tail at the first fully validated and accounted record boundary
+after each guest page of consumed bytes, then releases any remainder before
+moving on. The producer may reuse that prefix while the consumer finishes
+the original snapshot; no partial record is released or skipped.
 
 The collector retains target-child events, orders them by sample time across
 CPUs, and pairs each wake with the first subsequent switch to that child.
@@ -123,6 +128,12 @@ per CPU; its memory is part of the caller RSS measurement. Overflow,
 LOST, throttling, malformed records, missing samples, unmatched wakes, or a
 final event count inconsistent with collected records fail the experiment.
 A bounded edge buffer fails explicitly if unusually many target events fill it.
+Loss diagnostics identify the event and CPU, and an offending record's type
+and ring positions when available. Earlier runs that reported loss remain
+failed: earlier collectors withheld their consumed bytes until the end of
+each ring, but the logs do not establish whether that delay contributed to
+loss. Comparisons with the revised collector are separate runs using the
+same executable on each kernel, not replacements for those results.
 
 ## Foreground resource measurements
 

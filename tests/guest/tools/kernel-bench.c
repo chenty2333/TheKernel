@@ -158,13 +158,14 @@ struct trace_ring {
     int fd;
     struct perf_event_mmap_page *mapping;
     size_t bytes, offset, size;
-    unsigned pid_offset, prev_pid_offset, prev_state_offset, kind;
+    unsigned pid_offset, prev_pid_offset, prev_state_offset, kind, cpu;
     uint64_t records;
 };
 struct trace_edge { uint64_t time; unsigned kind; };
 struct wake_trace {
     struct trace_ring rings[TRACE_CPUS * 2];
     unsigned ring_count;
+    size_t page_size;
     pid_t target;
     struct trace_edge *edges;
     size_t count, capacity;
@@ -203,6 +204,7 @@ static void wake_trace_open(struct wake_trace *trace, pid_t child, unsigned iter
     const char *events[] = {"sched_wakeup", "sched_switch"};
     long cpus = sysconf(_SC_NPROCESSORS_ONLN), page = sysconf(_SC_PAGESIZE);
     if (cpus < 1 || cpus > TRACE_CPUS || page <= 0) { errno = EINVAL; fail("trace CPU topology"); }
+    trace->page_size = (size_t)page;
     for (unsigned kind = 0; kind < 2; kind++) {
         char path[160];
         snprintf(path, sizeof(path), "/sys/kernel/tracing/events/sched/%s/id", events[kind]);
@@ -240,6 +242,7 @@ static void wake_trace_open(struct wake_trace *trace, pid_t child, unsigned iter
             ring->pid_offset = offset;
             ring->prev_pid_offset = prev_pid;
             ring->prev_state_offset = prev_state;
+            ring->cpu = (unsigned)cpu;
             if (!ring->size || (ring->size & (ring->size - 1)) ||
                 ring->offset > ring->bytes || ring->size > ring->bytes - ring->offset) {
                 errno = EINVAL; fail("scheduler trace ring layout");
@@ -257,41 +260,59 @@ static void trace_copy(struct trace_ring *ring, uint64_t tail, void *out, size_t
     memcpy((char *)out + first, data, size - first);
 }
 
+static const char *trace_event_name(const struct trace_ring *ring)
+{
+    return ring->kind ? "sched_switch" : "sched_wakeup";
+}
+
+static void trace_drain_fail(const struct trace_ring *ring, const char *reason, int error,
+                             uint64_t head, uint64_t tail, uint64_t published_tail,
+                             const struct perf_event_header *header)
+{
+    fprintf(stderr, "scheduler trace failure: event=%s cpu=%u", trace_event_name(ring), ring->cpu);
+    if (header)
+        fprintf(stderr, " record_type=%u record_bytes=%u", header->type, (unsigned)header->size);
+    fprintf(stderr, " snapshot_head=%" PRIu64 " cursor=%" PRIu64 " published_tail=%" PRIu64
+            " ring_bytes=%zu accounted_samples=%" PRIu64 "\n",
+            head, tail, published_tail, ring->size, ring->records);
+    errno = error;
+    fail(reason);
+}
+
 static void wake_trace_drain(struct wake_trace *trace)
 {
     for (unsigned i = 0; i < trace->ring_count; i++) {
         struct trace_ring *ring = &trace->rings[i];
         uint64_t head = __atomic_load_n(&ring->mapping->data_head, __ATOMIC_ACQUIRE);
         uint64_t tail = __atomic_load_n(&ring->mapping->data_tail, __ATOMIC_RELAXED);
-        if (head - tail > ring->size) { errno = EOVERFLOW; fail("scheduler trace overrun"); }
+        uint64_t published_tail = tail;
+        if (head - tail > ring->size)
+            trace_drain_fail(ring, "scheduler trace overrun", EOVERFLOW, head, tail, published_tail, NULL);
         while (tail < head) {
             struct perf_event_header header;
-            if (head - tail < sizeof(header)) { errno = EIO; fail("partial trace header"); }
+            if (head - tail < sizeof(header))
+                trace_drain_fail(ring, "partial trace header", EIO, head, tail, published_tail, NULL);
             trace_copy(ring, tail, &header, sizeof(header));
-            if (header.size < sizeof(header) || header.size > head - tail) {
-                errno = EIO; fail("partial trace record");
-            }
-            if (header.type == PERF_RECORD_LOST || header.type == PERF_RECORD_LOST_SAMPLES) {
-                errno = EOVERFLOW; fail("lost scheduler samples");
-            }
+            if (header.size < sizeof(header) || header.size > head - tail)
+                trace_drain_fail(ring, "partial trace record", EIO, head, tail, published_tail, &header);
+            if (header.type == PERF_RECORD_LOST || header.type == PERF_RECORD_LOST_SAMPLES)
+                trace_drain_fail(ring, "lost scheduler samples", EOVERFLOW, head, tail, published_tail, &header);
             if (header.type == PERF_RECORD_SAMPLE) {
-                ring->records++;
                 unsigned char record[256];
                 uint64_t timestamp;
                 uint32_t raw_size, pid;
-                if (header.size < 20 || header.size > sizeof(record)) { errno = EIO; fail("trace sample size"); }
+                if (header.size < 20 || header.size > sizeof(record))
+                    trace_drain_fail(ring, "trace sample size", EIO, head, tail, published_tail, &header);
                 trace_copy(ring, tail, record, header.size);
                 memcpy(&timestamp, record + 8, 8);
                 memcpy(&raw_size, record + 16, 4);
-                if (raw_size > header.size - 20U || raw_size < ring->pid_offset + 4) {
-                    errno = EIO; fail("trace raw payload");
-                }
+                if (raw_size > header.size - 20U || raw_size < ring->pid_offset + 4)
+                    trace_drain_fail(ring, "trace raw payload", EIO, head, tail, published_tail, &header);
                 if (ring->kind) {
                     uint32_t previous_pid;
                     uint64_t previous_state;
-                    if (raw_size < ring->prev_pid_offset + 4 || raw_size < ring->prev_state_offset + 8) {
-                        errno = EIO; fail("trace switch-out payload");
-                    }
+                    if (raw_size < ring->prev_pid_offset + 4 || raw_size < ring->prev_state_offset + 8)
+                        trace_drain_fail(ring, "trace switch-out payload", EIO, head, tail, published_tail, &header);
                     memcpy(&previous_pid, record + 20 + ring->prev_pid_offset, 4);
                     memcpy(&previous_state, record + 20 + ring->prev_state_offset, 8);
                     if (previous_pid == (uint32_t)trace->target && previous_state == 1 &&
@@ -302,17 +323,27 @@ static void wake_trace_drain(struct wake_trace *trace)
                 if (pid == (uint32_t)trace->target && timestamp > trace->latest_runnable)
                     trace->latest_runnable = timestamp;
                 if (pid == (uint32_t)trace->target && trace->start && timestamp >= trace->start) {
-                    if (trace->count == trace->capacity) { errno = EOVERFLOW; fail("target trace capacity"); }
+                    if (trace->count == trace->capacity)
+                        trace_drain_fail(ring, "target trace capacity", EOVERFLOW, head, tail, published_tail, &header);
                     trace->edges[trace->count++] = (struct trace_edge){timestamp, ring->kind};
                 }
+                ring->records++;
             } else if (header.type != PERF_RECORD_THROTTLE && header.type != PERF_RECORD_UNTHROTTLE) {
-                errno = EIO; fail("unexpected scheduler trace record");
+                trace_drain_fail(ring, "unexpected scheduler trace record", EIO, head, tail, published_tail, &header);
             } else {
-                errno = EOVERFLOW; fail("throttled scheduler trace");
+                trace_drain_fail(ring, "throttled scheduler trace", EOVERFLOW, head, tail, published_tail, &header);
             }
             tail += header.size;
+            // The fully parsed and accounted prefix is reusable. Preserve
+            // this drain's original head snapshot and never release a
+            // partial record, even across the physical wrap point.
+            if (tail - published_tail >= trace->page_size) {
+                __atomic_store_n(&ring->mapping->data_tail, tail, __ATOMIC_RELEASE);
+                published_tail = tail;
+            }
         }
-        __atomic_store_n(&ring->mapping->data_tail, tail, __ATOMIC_RELEASE);
+        if (tail != published_tail)
+            __atomic_store_n(&ring->mapping->data_tail, tail, __ATOMIC_RELEASE);
     }
 }
 
@@ -358,6 +389,10 @@ static void wake_trace_stop(struct wake_trace *trace)
         if (read(trace->rings[i].fd, counts, sizeof(counts)) != sizeof(counts))
             fail("scheduler trace final count");
         if (counts[1] || counts[0] != trace->rings[i].records) {
+            fprintf(stderr, "scheduler trace final counts: event=%s cpu=%u count=%" PRIu64
+                    " lost=%" PRIu64 " accounted_samples=%" PRIu64 "\n",
+                    trace_event_name(&trace->rings[i]), trace->rings[i].cpu,
+                    counts[0], counts[1], trace->rings[i].records);
             errno = EOVERFLOW; fail("lost or unaccounted scheduler trace records");
         }
     }
