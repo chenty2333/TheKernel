@@ -5108,29 +5108,30 @@ limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-adjtimex"
-flags = ["flag:clock id and timer flags; absolute/relative deadlines; timex adjustment mode bits"]
-structs = ["struct:native timeval timezone timespec itimerspec itimerval sigevent timex or tms as required"]
-multiplexer_commands = ["mux:clock id selects realtime monotonic CPU or timer clock domain"]
+flags = ["flag:timex modes use ADJ_ADJTIME=0x8000 and ADJ_OFFSET_READONLY=0x2000 bit tests, not exact SINGLESHOT/SS_READ equality; the nominal missing-SINGLESHOT check cannot fire because ADJ_OFFSET_SINGLESHOT=0x8001 includes ADJ_ADJTIME; there is no blanket unrecognized-mode-bit rejection (Linux include/linux/timex.h:58-60, Linux include/uapi/linux/timex.h:139-153, Linux kernel/time/timekeeping.c:2834-2888)"]
+structs = ["struct:native x86_64 __kernel_timex; ADJ_SETOFFSET time.tv_usec is nanoseconds with ADJ_NANO, microseconds otherwise"]
+multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:timex copy-in EFAULT; ADJ_ADJTIME missing SINGLESHOT EINVAL before capability EPERM, otherwise nonzero modes require CAP_SYS_TIME before ADJ_TICK range EINVAL; SETOFFSET capability and subsecond range precede frequency overflow EINVAL; clock-validity and offset-injection checks precede commit; final copyout EFAULT overrides even an operation error (Linux kernel/time/time.c:269-281, Linux kernel/time/timekeeping.c:2832-2907, Linux kernel/time/timekeeping.c:2931-2970)"]
+errno_order = ["errno:timex copy-in EFAULT; ADJ_ADJTIME read-only-bit/capability EPERM, otherwise nonzero modes require CAP_SYS_TIME before ADJ_TICK range EINVAL; SETOFFSET capability and subsecond range precede frequency overflow EINVAL; offset-injection checks precede commit; final copyout EFAULT overrides even an operation error (Linux kernel/time/time.c:269-281, Linux kernel/time/timekeeping.c:2832-2907, Linux kernel/time/timekeeping.c:2931-2970)"]
 usercopy = ["usercopy:owned native records and bounded byte outputs; scalar-only operations avoid user access"]
-state = ["state:read time or accounting; retain process timer identity; setters update time/timer ownership and delivery state"]
-concurrency = ["concurrency:owner locks retain coherent state across competing threads and asynchronous timer or signal delivery"]
-teardown = ["teardown:release imported data and temporary references; timer deletion cancels outstanding ownership"]
+state = ["state:adjust the core timekeeper only; auxiliary and fd-backed clocks are not dispatched by adjtimex. The shared clock_valid guard cannot fail for the initialized core timekeeper (Linux kernel/time/timekeeping.c:2008-2013, Linux kernel/time/timekeeping.c:2043, Linux kernel/time/timekeeping.c:2953-2956). NTP returns nonnegative TIME_* states, including TIME_ERROR, rather than errno; ordinary mode processing clamps frequency/error/time-constant values and ignores an out-of-range ADJ_TAI constant (Linux kernel/time/timekeeping.c:2991-3010, Linux kernel/time/ntp.c:720-764, Linux kernel/time/ntp.c:811-850)"]
+concurrency = ["concurrency:mode validation precedes the timekeeper lock; clock validity, offset admission and NTP mutation are serialized under that lock (Linux kernel/time/timekeeping.c:2940-2984)"]
+teardown = ["teardown:timex input/output is a stack snapshot; output EFAULT does not undo an already committed clock adjustment (Linux kernel/time/time.c:269-282)"]
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "kernel/time/time.c:269-282"
 checks = [
     { id = "input", errno = "EFAULT", arg = "txc_p", when = "timex cannot be copied in", source = "kernel/time/time.c:278-279" },
     { id = "output", errno = "EFAULT", arg = "txc_p", when = "timex copyout fails, overriding even an error already returned by do_adjtimex", source = "kernel/time/time.c:281" },
-    { id = "adjtime_mode", errno = "EINVAL", arg = "txc_p", when = "ADJ_ADJTIME is set without any ADJ_OFFSET_SINGLESHOT mask bit", source = "kernel/time/timekeeping.c:2834-2837", report_at = "kernel/time/time.c:281" },
     { id = "adjtime_capability", errno = "EPERM", arg = "credentials", when = "ADJ_ADJTIME without ADJ_OFFSET_READONLY requires CAP_SYS_TIME", source = "kernel/time/timekeeping.c:2838-2840", report_at = "kernel/time/time.c:281" },
     { id = "change_capability", errno = "EPERM", arg = "credentials", when = "without ADJ_ADJTIME, nonzero modes require CAP_SYS_TIME", source = "kernel/time/timekeeping.c:2841-2844", report_at = "kernel/time/time.c:281" },
     { id = "tick", errno = "EINVAL", arg = "txc_p", when = "without ADJ_ADJTIME, ADJ_TICK has tick outside 900000/USER_HZ..1100000/USER_HZ", source = "kernel/time/timekeeping.c:2849-2852", report_at = "kernel/time/time.c:281" },
     { id = "offset_capability", errno = "EPERM", arg = "credentials", when = "ADJ_SETOFFSET requires CAP_SYS_TIME", source = "kernel/time/timekeeping.c:2855-2858", report_at = "kernel/time/time.c:281" },
     { id = "offset_fraction", errno = "EINVAL", arg = "txc_p", when = "ADJ_SETOFFSET has negative fractional time or fractional time >= one second in selected units", source = "kernel/time/timekeeping.c:2868-2876", report_at = "kernel/time/time.c:281" },
     { id = "frequency", errno = "EINVAL", arg = "txc_p", when = "ADJ_FREQUENCY multiplication by PPM_SCALE overflows signed 64 bits", source = "kernel/time/timekeeping.c:2884-2888", report_at = "kernel/time/time.c:281" },
+    { id = "offset_floor", errno = "EINVAL", arg = "txc_p", when = "ADJ_SETOFFSET delta is less than wall_to_monotonic, so the proposed realtime precedes monotonic time", source = "kernel/time/timekeeping.c:1714-1720", report_at = "kernel/time/time.c:281" },
+    { id = "offset_range", errno = "EINVAL", arg = "txc_p", when = "ADJ_SETOFFSET passes the monotonic floor but current realtime plus delta fails timespec64_valid_settod", source = "kernel/time/timekeeping.c:1716-1720", report_at = "kernel/time/time.c:281" },
 ]
 
 [[cell]]
@@ -5463,13 +5464,13 @@ limitations = ["Encoded CPU-clock targets use get_visible_task and cannot query 
 
 [[contract]]
 id = "linux-clock_adjtime"
-flags = ["flag:clock id and timer flags; absolute/relative deadlines; timex adjustment mode bits"]
-structs = ["struct:native timeval timezone timespec itimerspec itimerval sigevent timex or tms as required"]
-multiplexer_commands = ["mux:clock id selects realtime monotonic CPU or timer clock domain"]
+flags = ["flag:core realtime timex modes use ADJ_ADJTIME=0x8000 and ADJ_OFFSET_READONLY=0x2000 bit tests, not exact SINGLESHOT/SS_READ equality; the nominal missing-SINGLESHOT check cannot fire because ADJ_OFFSET_SINGLESHOT=0x8001 includes ADJ_ADJTIME; there is no blanket unrecognized-mode-bit rejection (Linux include/linux/timex.h:58-60, Linux include/uapi/linux/timex.h:139-153, Linux kernel/time/timekeeping.c:2834-2888)"]
+structs = ["struct:native x86_64 __kernel_timex; ADJ_SETOFFSET time.tv_usec is nanoseconds with ADJ_NANO, microseconds otherwise"]
+multiplexer_commands = ["mux:CLOCK_REALTIME selects core adjustment; auxiliary and fd-encoded dynamic clocks dispatch separate providers; a recognized clock without clock_adj reports EOPNOTSUPP (Linux kernel/time/posix-timers.c:1160-1169, Linux kernel/time/timekeeping.c:3205-3225)"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:timex copy-in EFAULT before clock classification EINVAL or missing adjust operation EOPNOTSUPP; realtime follows adjtimex mode/capability/offset ordering; dynamic clock descriptor errors precede write-authority EACCES and provider operation; only nonnegative operation results reach copyout EFAULT (Linux kernel/time/posix-timers.c:1160-1186, Linux kernel/time/posix-clock.c:224-245, Linux kernel/time/timekeeping.c:2832-2907)"]
+errno_order = ["errno:timex copy-in EFAULT before clock classification EINVAL or missing adjust operation EOPNOTSUPP; realtime follows adjtimex mode/capability/frequency validation, then offset floor/range ordering; dynamic clock descriptor errors precede write-authority EACCES and provider operation; only nonnegative operation results reach copyout EFAULT (Linux kernel/time/posix-timers.c:1160-1186, Linux kernel/time/posix-clock.c:224-245, Linux kernel/time/timekeeping.c:2832-2907)"]
 usercopy = ["usercopy:owned native records and bounded byte outputs; scalar-only operations avoid user access"]
-state = ["state:read time or accounting; retain process timer identity; setters update time/timer ownership and delivery state"]
+state = ["state:core realtime adjustment conditions are enumerated here; auxiliary-clock activation, auxiliary-only mode restrictions and fd-backed driver callback errors remain outside this entry_subset (Linux kernel/time/timekeeping.c:2891-2904, Linux kernel/time/timekeeping.c:3204-3217, Linux kernel/time/posix-clock.c:238-241)"]
 concurrency = ["concurrency:owner locks retain coherent state across competing threads and asynchronous timer or signal delivery"]
 teardown = ["teardown:release imported data and temporary references; timer deletion cancels outstanding ownership"]
 
@@ -5480,13 +5481,14 @@ checks = [
     { id = "input", errno = "EFAULT", arg = "utx", when = "timex cannot be copied in before clock dispatch", source = "kernel/time/posix-timers.c:1178-1179" },
     { id = "clock", errno = "EINVAL", arg = "which_clock", when = "clockid_to_kclock finds no clock implementation", source = "kernel/time/posix-timers.c:1164-1165" },
     { id = "adjust_support", errno = "EOPNOTSUPP", arg = "which_clock", when = "clock implementation has no clock_adj callback", source = "kernel/time/posix-timers.c:1166-1167" },
-    { id = "adjtime_mode", errno = "EINVAL", arg = "utx", when = "CLOCK_REALTIME: ADJ_ADJTIME is set without any ADJ_OFFSET_SINGLESHOT mask bit", source = "kernel/time/timekeeping.c:2834-2837" },
     { id = "adjtime_capability", errno = "EPERM", arg = "credentials", when = "CLOCK_REALTIME: ADJ_ADJTIME without ADJ_OFFSET_READONLY requires CAP_SYS_TIME", source = "kernel/time/timekeeping.c:2838-2840" },
     { id = "change_capability", errno = "EPERM", arg = "credentials", when = "CLOCK_REALTIME: without ADJ_ADJTIME, nonzero modes require CAP_SYS_TIME", source = "kernel/time/timekeeping.c:2841-2844" },
     { id = "tick", errno = "EINVAL", arg = "utx", when = "CLOCK_REALTIME: without ADJ_ADJTIME, ADJ_TICK has tick outside 900000/USER_HZ..1100000/USER_HZ", source = "kernel/time/timekeeping.c:2849-2852" },
     { id = "offset_capability", errno = "EPERM", arg = "credentials", when = "CLOCK_REALTIME: ADJ_SETOFFSET requires CAP_SYS_TIME", source = "kernel/time/timekeeping.c:2855-2858" },
     { id = "offset_fraction", errno = "EINVAL", arg = "utx", when = "CLOCK_REALTIME: ADJ_SETOFFSET has negative fractional time or fractional time >= one second in selected units", source = "kernel/time/timekeeping.c:2868-2876" },
     { id = "frequency", errno = "EINVAL", arg = "utx", when = "CLOCK_REALTIME: ADJ_FREQUENCY multiplication by PPM_SCALE overflows signed 64 bits", source = "kernel/time/timekeeping.c:2884-2888" },
+    { id = "offset_floor", errno = "EINVAL", arg = "utx", when = "CLOCK_REALTIME: ADJ_SETOFFSET delta is less than wall_to_monotonic, so the proposed realtime precedes monotonic time", source = "kernel/time/timekeeping.c:1714-1720" },
+    { id = "offset_range", errno = "EINVAL", arg = "utx", when = "CLOCK_REALTIME: ADJ_SETOFFSET passes the monotonic floor but current realtime plus delta fails timespec64_valid_settod", source = "kernel/time/timekeeping.c:1716-1720" },
     { id = "dynamic_descriptor", errno = "EINVAL", arg = "which_clock", when = "dynamic clock encodes absent FD or non-clock FD", source = "kernel/time/posix-clock.c:197-206" },
     { id = "dynamic_removed", errno = "ENODEV", arg = "which_clock", when = "dynamic clock descriptor refers to unregistered device", source = "kernel/time/posix-clock.c:208-215" },
     { id = "dynamic_read_only", errno = "EACCES", arg = "utx", when = "dynamic clock adjustment has nonzero modes and file lacks FMODE_WRITE", source = "kernel/time/posix-clock.c:233-235" },
@@ -11349,23 +11351,24 @@ limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-nanosleep"
-flags = ["flag:entry-specific scheduler policy, priority, clock, affinity or I/O permission arguments"]
-structs = ["struct:native x86_64 nanosleep argument/result layout"]
+flags = ["explicit-none"]
+structs = ["struct:native x86_64 __kernel_timespec request and optional remainder; nonnegative seconds and 0..999999999 nanoseconds"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
 errno_order = ["errno:request copy EFAULT before nonnegative seconds and nanosecond range EINVAL; a completed sleep does not touch rem; interruption may copy a positive remainder and EFAULT overrides the restart-block/EINTR path (Linux kernel/time/hrtimer.c:2371-2422, Linux kernel/time/hrtimer.c:2466-2480)"]
 usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
-state = ["state:resolve task identity and credentials, validate native scheduling or I/O privilege arguments, and apply/query task-owned state"]
-concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
-teardown = ["teardown:release temporary references; persistent file and context resources follow final-owner teardown"]
+state = ["state:relative CLOCK_MONOTONIC sleep uses a stack hrtimer_sleeper; request conversion saturates at KTIME_MAX, not an overflow errno; successful expiration does not access remainder (Linux kernel/time/hrtimer.c:2437-2480, Linux include/linux/ktime.h:36-42, Linux include/linux/ktime.h:68-72)"]
+concurrency = ["concurrency:timer completion wins when the sleeper task is cleared; interrupted nonnull-remainder path also returns success if the computed remainder is nonpositive (Linux kernel/time/hrtimer.c:2408-2422)"]
+teardown = ["teardown:cancel and destroy the stack timer; relative interruption stores its original absolute expiry in the restart block. With no delivered handler x86 resumes via restart_syscall; a delivered handler receives EINTR regardless of SA_RESTART (Linux kernel/time/hrtimer.c:2401-2404, Linux kernel/time/hrtimer.c:2425-2461, Linux arch/x86/kernel/signal.c:263-270, Linux arch/x86/kernel/signal.c:343-357)"]
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "kernel/time/hrtimer.c:2466-2481"
 checks = [
     { id = "input", errno = "EFAULT", arg = "rqtp", when = "request timespec cannot be copied", source = "kernel/time/hrtimer.c:2471-2472" },
     { id = "timespec", errno = "EINVAL", arg = "rqtp", when = "request has negative seconds or nanoseconds outside 0..999999999", source = "kernel/time/hrtimer.c:2474-2475" },
-    { id = "remainder", errno = "EFAULT", arg = "rmtp", when = "interrupted relative sleep with positive remaining time cannot copy nonnull native remainder; restart/signal handling is outside this subset", source = "kernel/time/hrtimer.c:2380-2382" },
+    { id = "remainder", errno = "EFAULT", arg = "rmtp", when = "interrupted relative sleep with positive remaining time cannot copy nonnull native remainder; this EFAULT replaces the internal restart result", source = "kernel/time/hrtimer.c:2380-2382" },
+    { id = "interrupted", errno = "EINTR", arg = "signals", when = "sleep returns ERESTART_RESTARTBLOCK and x86 delivers a signal handler, after any requested remainder was copied; SA_RESTART does not restart this result", source = "kernel/time/hrtimer.c:2420-2422", report_at = "arch/x86/kernel/signal.c:267-270" },
 ]
 
 [[cell]]
@@ -11776,15 +11779,15 @@ limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-clock_nanosleep"
-flags = ["flag:entry-specific scheduler policy, priority, clock, affinity or I/O permission arguments"]
+flags = ["flag:TIMER_ABSTIME=0x1 selects absolute sleep and suppresses remainder output; ordinary and CPU clock providers ignore other bits, while alarm providers reject bits outside 0x1 after RTC admission (Linux kernel/time/posix-timers.c:1355-1380, Linux kernel/time/posix-timers.c:1400-1404, Linux kernel/time/posix-cpu-timers.c:770-772, Linux kernel/time/alarmtimer.c:774-781)"]
 structs = ["struct:native x86_64 clock_nanosleep argument/result layout"]
-multiplexer_commands = ["explicit-none"]
+multiplexer_commands = ["mux:realtime, monotonic, boottime and TAI use hrtimers; process/encoded CPU clocks use CPU timers; alarm clocks require RTC and CAP_WAKE_ALARM. CLOCK_THREAD_CPUTIME_ID lacks nsleep and reports EOPNOTSUPP before import, unlike encoded self-thread clock EINVAL after import (Linux kernel/time/posix-timers.c:1390-1399, Linux kernel/time/posix-cpu-timers.c:1639-1642, Linux kernel/time/posix-cpu-timers.c:1719-1730)"]
 provider_ioctls = ["explicit-none"]
 errno_order = ["errno:clock classification EINVAL or absent nsleep EOPNOTSUPP precedes request copy EFAULT then time range EINVAL; absolute sleeps ignore rem; ordinary clocks mask TIMER_ABSTIME, while alarm clocks check RTC EOPNOTSUPP then extra flags EINVAL then CAP_WAKE_ALARM EPERM; encoded self-thread sleeps are EINVAL after import (Linux kernel/time/posix-timers.c:1355-1406, Linux kernel/time/alarmtimer.c:765-781, Linux kernel/time/posix-cpu-timers.c:1630-1653)"]
 usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
-state = ["state:resolve task identity and credentials, validate native scheduling or I/O privilege arguments, and apply/query task-owned state"]
+state = ["state:ordinary hrtimer and alarm interruption/remainder paths are enumerated; CPU timer target-reaping, firing/disarm races and restart revalidation remain a partial audit rather than an exhaustive provider model (Linux kernel/time/posix-cpu-timers.c:1537-1664)"]
 concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
-teardown = ["teardown:release temporary references; persistent file and context resources follow final-owner teardown"]
+teardown = ["teardown:ordinary hrtimer/alarm providers cancel stack timers; absolute interruption becomes ERESTARTNOHAND and relative interruption stores the original expiry for restart_syscall, neither internal code escapes as userspace errno (Linux kernel/time/hrtimer.c:2437-2461, Linux kernel/time/alarmtimer.c:795-806, Linux kernel/time/posix-cpu-timers.c:1644-1664, Linux arch/x86/kernel/signal.c:343-357)"]
 
 [contract.errno_model]
 scope = "entry_subset"
@@ -11798,9 +11801,13 @@ checks = [
     { id = "cpu_target", errno = "EINVAL", arg = "which_clock", when = "CPU provider cannot resolve allowed timer target", source = "kernel/time/posix-cpu-timers.c:391-395", report_at = "kernel/time/posix-cpu-timers.c:1552" },
     { id = "cpu_target_reaped", errno = "ESRCH", arg = "which_clock", when = "CPU provider cannot lock target sighand when arming sleep timer", source = "kernel/time/posix-cpu-timers.c:717-723", report_at = "kernel/time/posix-cpu-timers.c:1564-1568" },
     { id = "alarm_device", errno = "EOPNOTSUPP", arg = "which_clock", when = "alarm clock selected but no RTC device exists", source = "kernel/time/alarmtimer.c:774-775" },
-    { id = "alarm_flags", errno = "EINVAL", arg = "flags", when = "alarm provider has RTC device but flags contain bits outside TIMER_ABSTIME", source = "kernel/time/alarmtimer.c:777-778" },
+    { id = "alarm_flags", errno = "EINVAL", arg = "flags", when = "alarm provider has RTC device but flags contain bits outside TIMER_ABSTIME", source = "kernel/time/alarmtimer.c:777-778", mask = 1, mask_test = "outside" },
     { id = "alarm_capability", errno = "EPERM", arg = "credentials", when = "alarm provider requires CAP_WAKE_ALARM after flags check", source = "kernel/time/alarmtimer.c:780-781" },
-    { id = "remainder", errno = "EFAULT", arg = "rmtp", when = "interrupted relative sleep cannot copy nonnull native remainder; restart handling and other providers are outside this subset", source = "kernel/time/hrtimer.c:2380-2382" },
+    { id = "remainder", errno = "EFAULT", arg = "rmtp", when = "ordinary hrtimer relative sleep is interrupted with positive remaining time and cannot copy nonnull native remainder", source = "kernel/time/hrtimer.c:2380-2382" },
+    { id = "alarm_remainder", errno = "EFAULT", arg = "rmtp", when = "alarm relative sleep is interrupted with positive remaining time and cannot copy nonnull native remainder", source = "kernel/time/hrtimer.c:2380-2382", report_at = "kernel/time/alarmtimer.c:716-726" },
+    { id = "cpu_remainder", errno = "EFAULT", arg = "rmtp", when = "CPU relative sleep reaches its interrupted nonzero-remainder path but cannot copy nonnull native remainder", source = "kernel/time/hrtimer.c:2380-2382", report_at = "kernel/time/posix-cpu-timers.c:1608-1622" },
+    { id = "relative_interrupted", errno = "EINTR", arg = "signals", when = "relative hrtimer, alarm or CPU sleep returns ERESTART_RESTARTBLOCK and x86 delivers a signal handler after any requested remainder copy; SA_RESTART does not restart it", source = "arch/x86/kernel/signal.c:263-270" },
+    { id = "absolute_interrupted", errno = "EINTR", arg = "signals", when = "absolute hrtimer, alarm or CPU sleep returns ERESTARTNOHAND and x86 delivers a signal handler; rmtp is ignored, and no-handler delivery instead restarts the original absolute syscall", source = "arch/x86/kernel/signal.c:263-270" },
 ]
 
 [[cell]]
