@@ -27,8 +27,8 @@ pub use dac::{
     check_sticky_mutation, initial_create_attributes,
 };
 pub use fiemap::{
-    FIEMAP_MAX_EXTENTS, FIEMAP_STREAM_BATCH_EXTENTS, FIEMAP_SUPPORTED_FLAGS, Fiemap, FiemapExtent,
-    FiemapExtentState, FiemapRequestError,
+    FIEMAP_MAX_EXTENTS, FIEMAP_STREAM_BATCH_EXTENTS, FIEMAP_SUPPORTED_FLAGS, Fiemap, FiemapBatch,
+    FiemapExtent, FiemapExtentState, FiemapQuery, FiemapRequestError, FiemapStreamError, stream_fiemap,
 };
 pub use getcwd::{GETCWD_UNREACHABLE_PREFIX, GetcwdError, PATH_MAX, getcwd_user_len};
 pub use linux_abi::{

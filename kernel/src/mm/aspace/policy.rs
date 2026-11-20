@@ -242,26 +242,21 @@ impl AddrSpace {
     }
 
     pub(super) fn collect_relative_policy_ranges(
-        ranges: &BTreeMap<VirtAddr, VirtAddr>,
+        ranges: &PolicyRangeSet,
         source_start: VirtAddr,
         preserve_size: usize,
     ) -> AxResult<Vec<RelativePolicyRange>> {
-        let source_end = source_start
-            .checked_add(preserve_size)
-            .ok_or(AxError::InvalidInput)?;
+        let source = UserRange::new(source_start.as_usize(), preserve_size)
+            .map_err(|_| AxError::InvalidInput)?;
         let mut relative = Vec::new();
         relative
-            .try_reserve(ranges.len())
+            .try_reserve(ranges.intersections(source).count())
             .map_err(|_| AxError::NoMemory)?;
-        for (&range_start, &range_end) in ranges.range(..source_end) {
-            let start = range_start.max(source_start);
-            let end = range_end.min(source_end);
-            if start < end {
-                relative.push(RelativePolicyRange {
-                    offset: start.sub_addr(source_start),
-                    size: end.sub_addr(start),
-                });
-            }
+        for range in ranges.intersections(source) {
+            relative.push(RelativePolicyRange {
+                offset: range.start() - source.start(),
+                size: range.len(),
+            });
         }
         Ok(relative)
     }
@@ -477,48 +472,11 @@ impl AddrSpace {
     }
 
     pub(super) fn insert_locked_range(&mut self, start: VirtAddr, end: VirtAddr) {
-        if start >= end {
-            return;
-        }
-
-        let mut new_start = start;
-        let mut new_end = end;
-        let overlaps: Vec<_> = self
-            .locked_ranges
-            .range(..=end)
-            .filter_map(|(&range_start, &range_end)| {
-                (range_end >= start && range_start <= end).then_some((range_start, range_end))
-            })
-            .collect();
-        for (range_start, range_end) in overlaps {
-            self.locked_ranges.remove(&range_start);
-            new_start = new_start.min(range_start);
-            new_end = new_end.max(range_end);
-        }
-        self.locked_ranges.insert(new_start, new_end);
+        Self::insert_interval(&mut self.locked_ranges, start, end);
     }
 
     pub(crate) fn clear_locked_range(&mut self, start: VirtAddr, size: usize) {
-        if size == 0 {
-            return;
-        }
-        let end = start + size;
-        let overlaps: Vec<_> = self
-            .locked_ranges
-            .range(..end)
-            .filter_map(|(&range_start, &range_end)| {
-                (range_end > start).then_some((range_start, range_end))
-            })
-            .collect();
-        for (range_start, range_end) in overlaps {
-            self.locked_ranges.remove(&range_start);
-            if range_start < start {
-                self.locked_ranges.insert(range_start, start);
-            }
-            if range_end > end {
-                self.locked_ranges.insert(end, range_end);
-            }
-        }
+        Self::clear_interval(&mut self.locked_ranges, start, size);
     }
 
     pub fn set_locked(&mut self, start: VirtAddr, size: usize, enabled: bool) -> AxResult {
@@ -545,13 +503,8 @@ impl AddrSpace {
     }
 
     pub fn range_is_locked(&self, start: VirtAddr, size: usize) -> bool {
-        if size == 0 {
-            return false;
-        }
-        let end = start + size;
-        self.locked_ranges
-            .range(..end)
-            .any(|(&range_start, &range_end)| range_end > start && range_start < end)
+        UserRange::new(start.as_usize(), size)
+            .is_ok_and(|range| self.locked_ranges.overlaps(range))
     }
 
     /// Classifies one PMD-sized private-anonymous range for MADV_COLLAPSE.

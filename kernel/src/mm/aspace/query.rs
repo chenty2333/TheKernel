@@ -4,51 +4,27 @@ use super::*;
 
 impl AddrSpace {
     pub fn locked_bytes(&self) -> usize {
-        self.locked_ranges
-            .iter()
-            .map(|(start, end)| end.sub_addr(*start))
-            .sum()
+        self.locked_ranges.covered_bytes()
     }
 
     pub fn locked_bytes_in_range(&self, start: VirtAddr, size: usize) -> usize {
-        if size == 0 {
-            return 0;
-        }
-        let end = start + size;
-        self.locked_ranges
-            .range(..end)
-            .filter_map(|(&range_start, &range_end)| {
-                if range_end <= start {
-                    return None;
-                }
-                let overlap_start = range_start.max(start);
-                let overlap_end = range_end.min(end);
-                (overlap_start < overlap_end).then_some(overlap_end.sub_addr(overlap_start))
-            })
-            .sum()
+        UserRange::new(start.as_usize(), size)
+            .map_or(0, |range| self.locked_ranges.covered_bytes_in(range))
     }
 
     pub fn locked_segments_in_range(&self, start: VirtAddr, size: usize) -> Vec<(VirtAddr, usize)> {
-        if size == 0 {
+        let Ok(range) = UserRange::new(start.as_usize(), size) else {
             return Vec::new();
-        }
-        let end = start + size;
+        };
         self.locked_ranges
-            .range(..end)
-            .filter_map(|(&range_start, &range_end)| {
-                if range_end <= start {
-                    return None;
-                }
-                let overlap_start = range_start.max(start);
-                let overlap_end = range_end.min(end);
-                (overlap_start < overlap_end)
-                    .then_some((overlap_start, overlap_end.sub_addr(overlap_start)))
-            })
+            .intersections(range)
+            .map(|part| (VirtAddr::from(part.start()), part.len()))
             .collect()
     }
 
     pub fn range_is_fully_locked(&self, start: VirtAddr, size: usize) -> bool {
-        size > 0 && self.locked_bytes_in_range(start, size) == size
+        UserRange::new(start.as_usize(), size)
+            .is_ok_and(|range| self.locked_ranges.covers(range))
     }
 
     pub(crate) fn user_io_pin_owner(&self) -> PinOwner {

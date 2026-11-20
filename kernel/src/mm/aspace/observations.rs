@@ -30,11 +30,6 @@ impl AddrSpace {
     /// start + size)` range is one VMA; each set is consulted by overlap.
     pub(crate) fn proc_vma_observations(&self, start: VirtAddr, size: usize) -> ProcVmaObservations {
         let end = start + size;
-        let overlaps_btree = |ranges: &BTreeMap<VirtAddr, VirtAddr>| {
-            ranges
-                .range(..end)
-                .any(|(&range_start, &range_end)| range_end > start && range_start < end)
-        };
         ProcVmaObservations {
             growsdown: self.growdown_starts.contains(&start),
             locked: size != 0 && self.locked_bytes_in_range(start, size) == size,
@@ -42,8 +37,8 @@ impl AddrSpace {
                 .dontdump_ranges
                 .iter()
                 .any(|&(range_start, range_end)| range_end > start && range_start < end),
-            dontfork: overlaps_btree(&self.dontfork_ranges),
-            wipe_on_fork: overlaps_btree(&self.wipe_on_fork_ranges),
+            dontfork: Self::interval_overlaps(&self.dontfork_ranges, start, end),
+            wipe_on_fork: Self::interval_overlaps(&self.wipe_on_fork_ranges, start, end),
             lazyfree_bytes: self
                 .madvise_free_pages
                 .range(start..end)

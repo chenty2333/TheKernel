@@ -9,7 +9,8 @@ use core::mem::size_of;
 use axerrno::{AxError, AxResult, LinuxError};
 use linux_raw_sys::ioctl::FS_IOC_FIEMAP;
 use linux_vfs::{
-    FIEMAP_STREAM_BATCH_EXTENTS, Fiemap, FiemapExtent, FiemapExtentState, FiemapRequestError,
+    Fiemap, FiemapBatch, FiemapExtent, FiemapExtentState, FiemapRequestError, FiemapStreamError,
+    stream_fiemap,
 };
 
 use super::IoctlContext;
@@ -85,113 +86,51 @@ pub(super) fn ioctl(file: &axfs::File, context: &IoctlContext, address: usize) -
     // Linux rejects an unaddressable flexible array before invoking the
     // filesystem and does not copy the fixed header back in that case.
     validate_extent_count(&header)?;
+    header.fm_mapped_extents = 0;
 
-    let operation = match file.max_extent_bytes() {
-        Err(error) => Err(error),
-        Ok(max_bytes) => match prepare_fiemap_request(&mut header, max_bytes) {
-            Err(error) => Err(error),
-            Ok(query_length) => stream_extents(file, context, address, &header, query_length),
-        },
-    };
-
-    let operation = match operation {
-        Ok(mapped) => {
-            header.fm_mapped_extents = mapped;
-            Ok(())
-        }
-        Err(error) => {
-            header.fm_mapped_extents = 0;
-            Err(error)
-        }
-    };
+    let operation = (|| {
+        let query_length = prepare_fiemap_request(&mut header, file.max_extent_bytes()?)?;
+        stream_fiemap(
+            &mut header,
+            query_length,
+            |query| {
+                let batch =
+                    file.map_extents(query.start, query.length, query.capacity, query.sync)?;
+                Ok(FiemapBatch {
+                    extents: batch.extents,
+                    mapped_extents: batch.mapped_extents,
+                    complete: batch.complete,
+                    reaches_eof: batch.reaches_eof,
+                })
+            },
+            |extent: &axfs_ng_vfs::FileExtent, last| {
+                let state = match extent.state {
+                    axfs_ng_vfs::FileExtentState::Written => FiemapExtentState::Written,
+                    axfs_ng_vfs::FileExtentState::Unwritten => FiemapExtentState::Unwritten,
+                };
+                FiemapExtent::from_mapping(
+                    extent.logical,
+                    extent.physical,
+                    extent.length,
+                    state,
+                    last,
+                )
+            },
+            |index, extent| write_extent(context, address, index as usize, extent),
+        )
+        .map_err(|error| match error {
+            FiemapStreamError::External(error) => error,
+            FiemapStreamError::RangeOverflow | FiemapStreamError::InvalidCountBatch => {
+                AxError::InvalidInput
+            }
+        })
+    })();
 
     // Linux's ioctl adapter always copies the updated fixed header after the
     // filesystem callback, and a header fault takes precedence.
     write_header(context, address, header)?;
     operation?;
     Ok(0)
-}
-
-/// Streams a FIEMAP request through bounded AX extent batches. No batch keeps
-/// more than `FIEMAP_STREAM_BATCH_EXTENTS` entries, regardless of the user
-/// supplied flexible-array capacity.
-fn stream_extents(
-    file: &axfs::File,
-    context: &IoctlContext,
-    address: usize,
-    header: &Fiemap,
-    query_length: u64,
-) -> AxResult<u32> {
-    let query_end = header
-        .fm_start
-        .checked_add(query_length)
-        .ok_or(AxError::InvalidInput)?;
-    let mut cursor = header.fm_start;
-    let mut mapped = 0u32;
-    let mut first_batch = true;
-
-    loop {
-        let batch_capacity = stream_batch_capacity(header.fm_extent_count, mapped);
-        if header.fm_extent_count != 0 && batch_capacity == 0 {
-            return Ok(mapped);
-        }
-        let batch = file.map_extents(
-            cursor,
-            query_end - cursor,
-            batch_capacity,
-            first_batch && header.is_sync(),
-        )?;
-        first_batch = false;
-        if header.fm_extent_count == 0 {
-            mapped = mapped
-                .checked_add(batch.mapped_extents)
-                .ok_or(AxError::InvalidInput)?;
-        } else {
-            let copy_count = batch.extents.len().min(batch_capacity);
-            let last_index = copy_count.saturating_sub(1);
-            for (batch_index, extent) in batch.extents.iter().copied().enumerate().take(copy_count)
-            {
-                let state = match extent.state {
-                    axfs_ng_vfs::FileExtentState::Written => FiemapExtentState::Written,
-                    axfs_ng_vfs::FileExtentState::Unwritten => FiemapExtentState::Unwritten,
-                };
-                let raw = FiemapExtent::from_mapping(
-                    extent.logical,
-                    extent.physical,
-                    extent.length,
-                    state,
-                    batch.complete && batch.reaches_eof && batch_index == last_index,
-                );
-                write_extent(context, address, mapped as usize, raw)?;
-                mapped = mapped.checked_add(1).ok_or(AxError::InvalidInput)?;
-            }
-        }
-        if batch.complete || batch.extents.is_empty() {
-            return Ok(mapped);
-        }
-        let next = batch
-            .extents
-            .last()
-            .and_then(|extent| extent.logical.checked_add(extent.length))
-            .ok_or(AxError::InvalidInput)?;
-        if next <= cursor || next >= query_end {
-            return Ok(mapped);
-        }
-        cursor = next;
-    }
-}
-
-const fn stream_batch_capacity(requested: u32, mapped: u32) -> usize {
-    if requested == 0 {
-        FIEMAP_STREAM_BATCH_EXTENTS
-    } else {
-        let remaining = requested.saturating_sub(mapped) as usize;
-        if remaining < FIEMAP_STREAM_BATCH_EXTENTS {
-            remaining
-        } else {
-            FIEMAP_STREAM_BATCH_EXTENTS
-        }
-    }
 }
 
 #[cfg(test)]
@@ -266,16 +205,5 @@ mod tests {
             ..Fiemap::default()
         };
         assert_eq!(prepare_fiemap_request(&mut clipped, 8), Ok(1));
-    }
-
-    #[test]
-    fn hostile_extent_capacity_never_expands_a_stream_batch() {
-        assert_eq!(
-            stream_batch_capacity(u32::MAX, 0),
-            FIEMAP_STREAM_BATCH_EXTENTS
-        );
-        assert_eq!(stream_batch_capacity(3, 2), 1);
-        assert_eq!(stream_batch_capacity(3, 3), 0);
-        assert_eq!(stream_batch_capacity(0, 0), FIEMAP_STREAM_BATCH_EXTENTS);
     }
 }

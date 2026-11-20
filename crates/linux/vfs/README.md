@@ -14,6 +14,8 @@ walker and thin syscall entry code. It provides:
 - move-only, exact-snapshot `chmod`/`chown` plans that preserve UID/GID
   omission across the inode-hook boundary and produce backend-ready committed
   facts;
+- native FIEMAP request preparation, bounded extent streaming, count-only
+  queries, and successful-copy prefix accounting;
 - atomic quota admission across user, group, and project owners, with checked
   byte/inode counters, explicit grace time, rollback, and settlement against
   actual allocation; and
@@ -49,6 +51,14 @@ selects enabled owners, holds the quota-provider lock while reading and
 publishing records, and owns mount and quota-file discovery, persistence,
 administrative commands, and the decision to commit or roll back after a VFS
 mutation.
+
+FIEMAP takes owned extent batches from an unlocked filesystem provider. The
+Linux layer owns the continuation cursor, retained extent limit, one-shot
+`SYNC` request, and `LAST` projection. Capacity zero requests one provider
+count-only query without an extent array. The kernel still owns capability
+lookup, native usercopy, and final header copyback (including fault precedence).
+After a later extent copy faults, the header retains the number of earlier
+successful copies, as in Linux v7.2.3 `fs/ioctl.c:111–152,199–229`.
 
 ## Error mapping
 

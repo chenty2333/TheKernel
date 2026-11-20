@@ -34,7 +34,7 @@ use tk_linux_mm::{
     AddressSpaceId, ExpectedMapping, FaultDisposition, FaultHandlerId, InvalidationRange,
     InvalidationReason, MappingAccess, MappingGeneration, MappingId, MappingKind, MappingSnapshot,
     MmError, PageRange, PinBudget, PinBudgetCharge, PinOwner, PinQuota, PinRegistry, PinRequest,
-    PinReservation, PinToken, UffdRegisterMode, UffdRegistration,
+    PinReservation, PinToken, PolicyRangeSet, UffdRegisterMode, UffdRegistration, UserRange,
 };
 
 use super::{

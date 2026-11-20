@@ -237,11 +237,11 @@ pub(super) struct LazyFreePage {
 /// before old PTE/VMA withdrawal; publication is a plain field swap.
 pub(super) struct PreparedFixedReplacementSidecars {
     pub(super) growdown_starts: BTreeSet<VirtAddr>,
-    pub(super) madvise_guard_ranges: BTreeMap<VirtAddr, VirtAddr>,
-    pub(super) madvise_hwpoison_ranges: BTreeMap<VirtAddr, VirtAddr>,
+    pub(super) madvise_guard_ranges: PolicyRangeSet,
+    pub(super) madvise_hwpoison_ranges: PolicyRangeSet,
     pub(super) madvise_free_pages: BTreeMap<VirtAddr, LazyFreePage>,
-    pub(super) wipe_on_fork_ranges: BTreeMap<VirtAddr, VirtAddr>,
-    pub(super) dontfork_ranges: BTreeMap<VirtAddr, VirtAddr>,
+    pub(super) wipe_on_fork_ranges: PolicyRangeSet,
+    pub(super) dontfork_ranges: PolicyRangeSet,
     pub(super) dontdump_ranges: Vec<(VirtAddr, VirtAddr)>,
-    pub(super) locked_ranges: BTreeMap<VirtAddr, VirtAddr>,
+    pub(super) locked_ranges: PolicyRangeSet,
 }

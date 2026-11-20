@@ -35,22 +35,22 @@ pub struct AddrSpace {
     /// MADV_GUARD_INSTALL overlays anonymous VMAs with faulting guard ranges
     /// without splitting their ownership/lineage.  PTEs are discarded at
     /// installation and page-fault admission consults this sidecar first.
-    pub(super) madvise_guard_ranges: BTreeMap<VirtAddr, VirtAddr>,
+    pub(super) madvise_guard_ranges: PolicyRangeSet,
     /// Software representation of MADV_HWPOISON pages.  The real hardware
     /// error path and this administrative injection share SIGBUS-class fault
     /// behavior through `BackingUnavailable` below.
-    pub(super) madvise_hwpoison_ranges: BTreeMap<VirtAddr, VirtAddr>,
+    pub(super) madvise_hwpoison_ranges: PolicyRangeSet,
     /// Pages accepted by MADV_FREE.  A generation is assigned at admission
     /// and the leaf is write-protected; a later write fault consumes exactly
     /// that generation before restoring write access.
     pub(super) madvise_free_pages: BTreeMap<VirtAddr, LazyFreePage>,
     pub(super) next_madvise_free_generation: u64,
-    pub(super) wipe_on_fork_ranges: BTreeMap<VirtAddr, VirtAddr>,
-    pub(super) dontfork_ranges: BTreeMap<VirtAddr, VirtAddr>,
+    pub(super) wipe_on_fork_ranges: PolicyRangeSet,
+    pub(super) dontfork_ranges: PolicyRangeSet,
     /// VM_DONTDUMP policy installed by MADV_DONTDUMP. A sidecar preserves
     /// partial-VMA byte ranges without inventing a hardware PTE flag.
     pub(super) dontdump_ranges: Vec<(VirtAddr, VirtAddr)>,
-    pub(super) locked_ranges: BTreeMap<VirtAddr, VirtAddr>,
+    pub(super) locked_ranges: PolicyRangeSet,
     /// File-cache eviction fences published before aliases are write
     /// protected.  The address-space mutex protects this table together with
     /// the VMA/PTE topology, so an alias-publishing mutation can never race a

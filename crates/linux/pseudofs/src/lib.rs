@@ -1,14 +1,16 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Text contracts for Linux procfs and sysfs files.
+//! Linux procfs observations and a provider-backed MM sysfs attribute tree.
 //!
-//! The caller supplies observations and handles access, path lookup, and
-//! updates. Renderers and parsers do not consult a running kernel.
+//! The caller supplies live observations and effects and enforces actor access.
+//! The MM tree owns discovery, attribute modes and write admission; renderers
+//! and parsers do not consult a running kernel.
 
 extern crate alloc;
 
 pub mod inventory;
 pub mod memory;
+pub mod mm_sysfs;
 pub mod sysfs;
 pub mod task_memory;

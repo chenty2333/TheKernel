@@ -40,8 +40,6 @@ pub(crate) enum GlobalEnabled {
 }
 
 impl GlobalEnabled {
-    pub(crate) const NAMES: [&'static str; 3] = ["always", "madvise", "never"];
-
     pub(crate) const fn index(self) -> u8 {
         match self {
             Self::Always => 0,
@@ -64,13 +62,10 @@ impl GlobalEnabled {
 static ENABLED: AtomicU8 = AtomicU8::new(GlobalEnabled::Always.index());
 /// Linux `defrag` default: `TRANSPARENT_HUGEPAGE_DEFRAG_REQ_MADV_FLAG` only.
 pub(crate) static DEFRAG: AtomicU8 = AtomicU8::new(DEFRAG_MADVISE);
-pub(crate) const DEFRAG_NAMES: [&str; 5] = ["always", "defer", "defer+madvise", "madvise", "never"];
 const DEFRAG_MADVISE: u8 = 3;
 pub(crate) static USE_ZERO_PAGE: AtomicBool = AtomicBool::new(true);
 /// Linux `shmem_huge` default: `TRANSPARENT_HUGEPAGE_SHMEM_HUGE_NEVER`.
 pub(crate) static SHMEM_ENABLED: AtomicU8 = AtomicU8::new(3);
-pub(crate) const SHMEM_ENABLED_NAMES: [&str; 6] =
-    ["always", "within_size", "advise", "never", "deny", "force"];
 /// `khugepaged/defrag` default: set.
 pub(crate) static KHUGEPAGED_DEFRAG: AtomicBool = AtomicBool::new(true);
 pub(crate) static PAGES_TO_SCAN: AtomicU32 = AtomicU32::new(HPAGE_PMD_NR * 8);

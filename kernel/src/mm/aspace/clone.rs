@@ -217,7 +217,9 @@ impl AddrSpace {
         // DONTFORK holes have no child VMA.  Do not leave an advisory guard
         // sidecar there: a later child mmap at that address must not inherit
         // a parent's fault policy.
-        for (&start, &end) in &dontfork_ranges {
+        for range in dontfork_ranges.iter() {
+            let start = VirtAddr::from(range.start());
+            let end = VirtAddr::from(range.end());
             Self::clear_interval(&mut guard.madvise_guard_ranges, start, end.sub_addr(start));
             Self::clear_interval(
                 &mut guard.madvise_hwpoison_ranges,

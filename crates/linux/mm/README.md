@@ -39,7 +39,9 @@ Version 0.1.0 provides:
   planners, including canonical low-address rebasing and one whole-remap
   backend anchor pair for every fragment; and
 - decoded mremap options, checked page-rounded lengths, fixed destination
-  admission, and address-space charge ordering.
+  admission, and address-space charge ordering; and
+- an owned canonical `PolicyRangeSet` for address-space policy sidecars, with
+  exact coverage accounting, clipped queries, and remap post-state preparation.
 
 ## Layer boundary
 
@@ -62,6 +64,44 @@ MM/file/syscall adapters to expose a bounded anonymous-private 4-KiB MISSING
 profile. That consumer integration is not part of this crate, does not make it
 available to every embedding kernel, and is not a claim of complete
 `userfaultfd(2)` coverage.
+
+## Address-space policy interval ownership
+
+`PolicyRangeSet` owns the canonical union of checked byte intervals, not a
+borrowed view of a kernel map. Overlapping and adjacent additions coalesce;
+removal preserves both surviving edges. Its private tree and cached union
+size cannot be edited independently. Full coverage and point/overlap queries
+use predecessor lookup, total covered bytes is O(1), and clipped iteration
+visits only overlapping extents after O(log n) positioning. Mutations take
+O((k + 1) log n) tree work for k affected records, without a temporary overlap
+vector or scanning every earlier interval.
+
+TheKernel uses this owner for MADV_GUARD, MADV_HWPOISON, WIPEONFORK, DONTFORK,
+and locked-memory sidecars. Fault admission queries it, fork/THP consult its
+coverage, and memlock/proc accounting uses its union size. The kernel keeps
+only address conversion wrappers; policy interval merging, splitting and
+lookup no longer have separate live-state and replacement-snapshot versions.
+The fallibly pre-reserved DONTDUMP vector and generation-bearing MADV_FREE
+page registry remain distinct: neither has this owner's allocation contract.
+
+`remapped` creates a tentative owned post-state from the frozen source, clears
+the destination (and the source for a move), and copies only the common-size
+prefix. It supports overlapping source and destination without reading its
+own writes; growth does not fabricate guard or poison coverage. Abandoning
+the result leaves the original unchanged. The kernel still checks mremap
+legality and publishes the result at its existing mapping commit boundary.
+
+This is `no_std` with `alloc`. Tree node allocation and clone retain the
+embedding allocator's infallible allocation contract, as the previous kernel
+BTree sidecars did. There is no promise of recoverable OOM or transactional
+VMA/PTE publication inside the component. The caller owns serialization,
+page alignment, access checks, and backing-resource lifetime.
+
+File-fault implications are limited: guard/poison point admission stays
+O(log n), while interval overlap/accounting avoids full-prefix scans. No
+file page-cache lookup, I/O, COW, PTE publication, fault retry, or lock order
+changes. Host model tests establish coverage semantics, not a file-fault
+throughput improvement.
 
 ## Remap admission
 

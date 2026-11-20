@@ -4,10 +4,13 @@
 //! Pure Linux-visible memory-management policy contracts.
 //!
 //! This crate owns checked address ranges, mapping generations, bounded pin
-//! and fault lifecycles, and arithmetic-only mapping planners. It deliberately
+//! and fault lifecycles, canonical policy interval ownership, and mapping
+//! planners. It deliberately
 //! does not own page tables, frames, files, tasks, locks, raw user memory, or
 //! architecture-specific addresses. Consumers freeze those mechanism facts,
 //! call this crate, and execute the resulting plan in their own transaction.
+
+extern crate alloc;
 
 mod brk;
 mod charge;
@@ -24,6 +27,7 @@ mod mremap;
 mod msync;
 mod pin;
 mod plan;
+mod policy_ranges;
 mod range;
 mod release;
 mod uapi;
@@ -96,6 +100,7 @@ pub use plan::{
     AffineRelocation, MemlockLimit, MemlockPlan, PageCoveringPlan, RemapGeometry,
     RemapSegmentGeometry, relocate_affine_origin,
 };
+pub use policy_ranges::PolicyRangeSet;
 pub use range::{PageRange, PageSize, UserRange};
 pub use release::{FreeMemFacts, MreleaseEligible, eligibility, task_dying, task_will_free_mem};
 pub use uapi::IoVec;

@@ -24,8 +24,8 @@ pub(super) type SharedFolioPteRun = ReplacedPteRun<X64PTE, PagingHandlerImpl>;
 /// Fully prepared advisory-sidecar publication for mremap.  Construction
 /// works on detached maps so commit cannot allocate after VMA/PTE mutation.
 pub(crate) struct PreparedMadviseSidecarRemap {
-    pub(super) guard_ranges: BTreeMap<VirtAddr, VirtAddr>,
-    pub(super) hwpoison_ranges: BTreeMap<VirtAddr, VirtAddr>,
+    pub(super) guard_ranges: PolicyRangeSet,
+    pub(super) hwpoison_ranges: PolicyRangeSet,
     pub(super) free_pages: BTreeMap<VirtAddr, LazyFreePage>,
 }
 

@@ -127,6 +127,118 @@ impl Fiemap {
     }
 }
 
+/// One query from a prepared Linux FIEMAP request to a provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FiemapQuery {
+    /// Starting logical byte offset.
+    pub start: u64,
+    /// Number of logical bytes still in range.
+    pub length: u64,
+    /// Maximum retained extent count; zero requests a complete count-only scan.
+    pub capacity: usize,
+    /// Whether the provider must synchronize before this query.
+    pub sync: bool,
+}
+
+/// Owned provider data returned after filesystem locks have been released.
+pub struct FiemapBatch<B> {
+    /// Allocated extents in logical order, bounded by the query capacity.
+    /// Empty for a count-only query; incomplete regular batches must make
+    /// progress and carry a continuation extent.
+    pub extents: B,
+    /// Exact extent count for a count-only query.
+    pub mapped_extents: u32,
+    /// The provider scanned the whole requested logical range.
+    pub complete: bool,
+    /// The scan reached the end of the file, not just the requested boundary.
+    pub reaches_eof: bool,
+}
+
+/// A failed FIEMAP walk after request preparation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FiemapStreamError<E> {
+    /// The request or a continuation extent overflows its logical range.
+    RangeOverflow,
+    /// The provider did not honor a complete count-only query.
+    InvalidCountBatch,
+    /// The provider query or the extent sink failed.
+    External(E),
+}
+
+/// Streams one prepared request in bounded batches, or performs a single
+/// count-only query without issuing extent copies. Only the first provider
+/// query may carry `SYNC`.
+///
+/// `query_length` must be the length returned by [`Fiemap::prepare`]. The
+/// provider must release its locks before `fetch` returns an owned batch,
+/// since `copy` may fault. `encode` converts one neutral extent with the
+/// supplied Linux `LAST` indication. The fixed header is copied elsewhere;
+/// `fm_mapped_extents` tracks the successfully copied prefix even on error.
+pub fn stream_fiemap<T, B: AsRef<[T]>, E>(
+    header: &mut Fiemap,
+    query_length: u64,
+    mut fetch: impl FnMut(FiemapQuery) -> Result<FiemapBatch<B>, E>,
+    encode: impl Fn(&T, bool) -> FiemapExtent,
+    mut copy: impl FnMut(u32, FiemapExtent) -> Result<(), E>,
+) -> Result<(), FiemapStreamError<E>> {
+    header.fm_mapped_extents = 0;
+    let end = header
+        .fm_start
+        .checked_add(query_length)
+        .ok_or(FiemapStreamError::RangeOverflow)?;
+    let mut start = header.fm_start;
+    let mut sync = header.is_sync();
+
+    if header.fm_extent_count == 0 {
+        let batch = fetch(FiemapQuery {
+            start,
+            length: query_length,
+            capacity: 0,
+            sync,
+        })
+        .map_err(FiemapStreamError::External)?;
+        if !batch.complete || !batch.extents.as_ref().is_empty() {
+            return Err(FiemapStreamError::InvalidCountBatch);
+        }
+        header.fm_mapped_extents = batch.mapped_extents;
+        return Ok(());
+    }
+
+    while header.fm_mapped_extents < header.fm_extent_count {
+        let capacity = FIEMAP_STREAM_BATCH_EXTENTS
+            .min((header.fm_extent_count - header.fm_mapped_extents) as usize);
+        let batch = fetch(FiemapQuery {
+            start,
+            length: end - start,
+            capacity,
+            sync,
+        })
+        .map_err(FiemapStreamError::External)?;
+        sync = false;
+        let extents = batch.extents.as_ref();
+        let copy_count = extents.len().min(capacity);
+        for (index, extent) in extents[..copy_count].iter().enumerate() {
+            let last = batch.complete && batch.reaches_eof && index + 1 == extents.len();
+            copy(header.fm_mapped_extents, encode(extent, last))
+                .map_err(FiemapStreamError::External)?;
+            header.fm_mapped_extents += 1;
+        }
+        if batch.complete || copy_count == 0 || header.fm_mapped_extents == header.fm_extent_count {
+            break;
+        }
+        let tail = encode(&extents[copy_count - 1], false);
+        let next = tail
+            .fe_logical
+            .checked_add(tail.fe_length)
+            .ok_or(FiemapStreamError::RangeOverflow)?;
+        if next <= start || next >= end {
+            break;
+        }
+        start = next;
+    }
+    Ok(())
+}
+
 const _: () = assert!(size_of::<Fiemap>() == 32);
 const _: () = assert!(size_of::<FiemapExtent>() == 56);
 
@@ -196,5 +308,157 @@ mod tests {
             ..Fiemap::default()
         };
         assert_eq!(request.unsupported_flags(), 2);
+    }
+
+    #[test]
+    fn stream_count_only_uses_provider_count_without_copying_extents() {
+        let mut request = Fiemap {
+            fm_start: 7,
+            fm_length: 1000,
+            fm_flags: FIEMAP_SUPPORTED_FLAGS,
+            fm_mapped_extents: 99,
+            ..Fiemap::default()
+        };
+        let mut calls = 0;
+        assert_eq!(
+            stream_fiemap(
+                &mut request,
+                500,
+                |query| {
+                    calls += 1;
+                    assert_eq!(
+                        (query.start, query.length, query.capacity, query.sync),
+                        (7, 500, 0, true)
+                    );
+                    Ok(FiemapBatch {
+                        extents: [],
+                        mapped_extents: 375,
+                        complete: true,
+                        reaches_eof: false,
+                    })
+                },
+                encode_extent,
+                |_, _| -> Result<(), ()> { panic!("count-only must not copy extents") },
+            ),
+            Ok(())
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(request.fm_mapped_extents, 375);
+    }
+
+    #[test]
+    fn stream_caps_batches_advances_cursor_and_marks_only_the_actual_last_extent() {
+        let mut request = Fiemap {
+            fm_start: 100,
+            fm_length: 2000,
+            fm_flags: FIEMAP_SUPPORTED_FLAGS,
+            fm_extent_count: 258,
+            ..Fiemap::default()
+        };
+        let mut calls = 0;
+        let mut copies = 0;
+        let mut last = 0;
+        assert_eq!(
+            stream_fiemap(
+                &mut request,
+                2000,
+                |query| {
+                    let mut extents = [(0, 0); 256];
+                    let (count, complete) = if calls == 0 {
+                        assert_eq!(
+                            (query.start, query.length, query.capacity, query.sync),
+                            (100, 2000, 256, true)
+                        );
+                        (256, false)
+                    } else {
+                        assert_eq!(
+                            (query.start, query.length, query.capacity, query.sync),
+                            (611, 1489, 2, false)
+                        );
+                        (2, true)
+                    };
+                    for (index, extent) in extents.iter_mut().take(count).enumerate() {
+                        *extent = (if calls == 0 { 100 } else { 612 } + 2 * index as u64, 1);
+                    }
+                    calls += 1;
+                    Ok(FiemapBatch {
+                        extents: TestExtents { extents, count },
+                        mapped_extents: count as u32,
+                        complete,
+                        reaches_eof: complete,
+                    })
+                },
+                encode_extent,
+                |index, extent| {
+                    assert_eq!(index, copies);
+                    assert_eq!(extent.fe_logical, 100 + 2 * u64::from(index));
+                    if extent.fe_flags & 1 != 0 {
+                        assert_eq!(index, 257);
+                        last += 1;
+                    }
+                    copies += 1;
+                    Ok::<_, ()>(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            (calls, copies, last, request.fm_mapped_extents),
+            (2, 258, 1, 258)
+        );
+    }
+
+    #[test]
+    fn stream_keeps_only_the_successful_prefix_when_extent_copy_faults() {
+        let mut request = Fiemap {
+            fm_length: 100,
+            fm_extent_count: 3,
+            fm_mapped_extents: 42,
+            ..Fiemap::default()
+        };
+        let mut attempts = 0;
+        assert_eq!(
+            stream_fiemap(
+                &mut request,
+                100,
+                |_| Ok(FiemapBatch {
+                    extents: [(0, 16), (24, 16), (88, 8)],
+                    mapped_extents: 3,
+                    complete: true,
+                    reaches_eof: true,
+                }),
+                encode_extent,
+                |index, extent| {
+                    assert_eq!(extent.fe_flags, 0);
+                    assert_eq!(index, attempts);
+                    attempts += 1;
+                    if index == 1 { Err("fault") } else { Ok(()) }
+                },
+            ),
+            Err(FiemapStreamError::External("fault"))
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(request.fm_mapped_extents, 1);
+    }
+
+    struct TestExtents {
+        extents: [(u64, u64); 256],
+        count: usize,
+    }
+
+    impl AsRef<[(u64, u64)]> for TestExtents {
+        fn as_ref(&self) -> &[(u64, u64)] {
+            &self.extents[..self.count]
+        }
+    }
+
+    fn encode_extent(&(logical, length): &(u64, u64), last: bool) -> FiemapExtent {
+        FiemapExtent::from_mapping(
+            logical,
+            logical + 4096,
+            length,
+            FiemapExtentState::Written,
+            last,
+        )
     }
 }

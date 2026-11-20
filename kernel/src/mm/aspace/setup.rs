@@ -322,14 +322,14 @@ impl AddrSpace {
             areas: MemorySet::new(),
             mapping_identities: MappingIdentityIndex::new(),
             growdown_starts: BTreeSet::new(),
-            madvise_guard_ranges: BTreeMap::new(),
-            madvise_hwpoison_ranges: BTreeMap::new(),
+            madvise_guard_ranges: PolicyRangeSet::new(),
+            madvise_hwpoison_ranges: PolicyRangeSet::new(),
             madvise_free_pages: BTreeMap::new(),
             next_madvise_free_generation: 0,
-            wipe_on_fork_ranges: BTreeMap::new(),
-            dontfork_ranges: BTreeMap::new(),
+            wipe_on_fork_ranges: PolicyRangeSet::new(),
+            dontfork_ranges: PolicyRangeSet::new(),
             dontdump_ranges: Vec::new(),
-            locked_ranges: BTreeMap::new(),
+            locked_ranges: PolicyRangeSet::new(),
             file_eviction_fences: Vec::new(),
             next_file_eviction_fence_generation: 0,
             cet_default_shadow_stacks: Vec::new(),
@@ -504,8 +504,7 @@ impl AddrSpace {
             cursor = area.end().min(end);
         }
         self.discard_pages(start, size)?;
-        Self::clear_interval(&mut self.madvise_guard_ranges, start, size);
-        self.madvise_guard_ranges.insert(start, end);
+        Self::insert_interval(&mut self.madvise_guard_ranges, start, end);
         Ok(())
     }
 
@@ -513,62 +512,35 @@ impl AddrSpace {
     /// the ordinary anonymous missing-page path and receives a fresh zeroed
     /// page; removed guards never resurrect discarded data.
     pub fn remove_madvise_guard(&mut self, start: VirtAddr, size: usize) -> AxResult<()> {
-        let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
-        let mut cursor = start;
-        while cursor < end {
-            let Some((&guard_start, &guard_end)) =
-                self.madvise_guard_ranges.range(..=cursor).next_back()
-            else {
-                return Err(AxError::InvalidInput);
-            };
-            if guard_start > cursor || guard_end <= cursor {
-                return Err(AxError::InvalidInput);
-            }
-            cursor = guard_end.min(end);
+        if size == 0 {
+            return Ok(());
         }
-        // A remove request may span adjacent guard records. Split only at
-        // record boundaries; preserving prefix/suffix guards is required for
-        // partial removal.
-        let overlapping: Vec<_> = self
-            .madvise_guard_ranges
-            .range(..end)
-            .filter_map(|(&guard_start, &guard_end)| {
-                (guard_end > start).then_some((guard_start, guard_end))
-            })
-            .collect();
-        for (guard_start, guard_end) in overlapping {
-            self.madvise_guard_ranges.remove(&guard_start);
-            if guard_start < start {
-                self.madvise_guard_ranges.insert(guard_start, start);
-            }
-            if guard_end > end {
-                self.madvise_guard_ranges.insert(end, guard_end);
-            }
+        let range = UserRange::new(start.as_usize(), size).map_err(|_| AxError::InvalidInput)?;
+        if !self.madvise_guard_ranges.covers(range) {
+            return Err(AxError::InvalidInput);
         }
+        self.madvise_guard_ranges.remove(range);
         Ok(())
     }
 
     pub(super) fn is_madvise_guard(&self, address: VirtAddr) -> bool {
         self.madvise_guard_ranges
-            .range(..=address)
-            .next_back()
-            .is_some_and(|(_, &end)| address < end)
+            .end_covering(address.as_usize())
+            .is_some()
     }
 
     pub fn install_madvise_hwpoison(&mut self, start: VirtAddr, size: usize) -> AxResult<()> {
         self.validate_region(start, size)?;
         let end = start.checked_add(size).ok_or(AxError::InvalidInput)?;
         self.discard_pages(start, size)?;
-        Self::clear_interval(&mut self.madvise_hwpoison_ranges, start, size);
-        self.madvise_hwpoison_ranges.insert(start, end);
+        Self::insert_interval(&mut self.madvise_hwpoison_ranges, start, end);
         Ok(())
     }
 
     pub(super) fn is_madvise_hwpoison(&self, address: VirtAddr) -> bool {
         self.madvise_hwpoison_ranges
-            .range(..=address)
-            .next_back()
-            .is_some_and(|(_, &end)| address < end)
+            .end_covering(address.as_usize())
+            .is_some()
     }
 
     /// Relocates advisory fault sidecars after a committed mremap.  These
@@ -582,69 +554,18 @@ impl AddrSpace {
         new_size: usize,
         dont_unmap: bool,
     ) -> PreparedMadviseSidecarRemap {
-        fn relocate(
-            map: &mut BTreeMap<VirtAddr, VirtAddr>,
-            source: VirtAddr,
-            old_size: usize,
-            destination: VirtAddr,
-            new_size: usize,
-            dont_unmap: bool,
-        ) {
-            let Some(source_end) = source.checked_add(old_size) else {
-                return;
-            };
-            let Some(destination_end) = destination.checked_add(new_size) else {
-                return;
-            };
-            let source_records: Vec<_> = map
-                .range(..source_end)
-                .filter_map(|(&start, &end)| (end > source).then_some((start, end)))
-                .collect();
-            let mut moved = Vec::new();
-            for (start, end) in source_records {
-                let clip_start = start.max(source);
-                let clip_end = end.min(source_end);
-                if clip_start >= clip_end {
-                    continue;
-                }
-                let offset = clip_start.sub_addr(source);
-                let Some(new_start) = destination.checked_add(offset) else {
-                    continue;
-                };
-                let new_end = new_start
-                    .checked_add(clip_end.sub_addr(clip_start))
-                    .map(|end| end.min(destination_end));
-                if let Some(new_end) = new_end.filter(|end| *end > new_start) {
-                    moved.push((new_start, new_end));
-                }
+        let remap = |ranges: &PolicyRangeSet| {
+            match (
+                UserRange::new(source.as_usize(), old_size),
+                UserRange::new(destination.as_usize(), new_size),
+            ) {
+                (Ok(source), Ok(destination)) => ranges.remapped(source, destination, dont_unmap),
+                _ => ranges.clone(),
             }
-            if !dont_unmap {
-                AddrSpace::clear_interval(map, source, old_size);
-            }
-            AddrSpace::clear_interval(map, destination, new_size);
-            for (start, end) in moved {
-                map.insert(start, end);
-            }
-        }
-        let mut guard_ranges = self.madvise_guard_ranges.clone();
-        let mut hwpoison_ranges = self.madvise_hwpoison_ranges.clone();
+        };
+        let guard_ranges = remap(&self.madvise_guard_ranges);
+        let hwpoison_ranges = remap(&self.madvise_hwpoison_ranges);
         let mut free_pages = self.madvise_free_pages.clone();
-        relocate(
-            &mut guard_ranges,
-            source,
-            old_size,
-            destination,
-            new_size,
-            dont_unmap,
-        );
-        relocate(
-            &mut hwpoison_ranges,
-            source,
-            old_size,
-            destination,
-            new_size,
-            dont_unmap,
-        );
         let source_end = source.checked_add(old_size);
         let destination_end = destination.checked_add(new_size);
         if let (Some(source_end), Some(destination_end)) = (source_end, destination_end) {
@@ -698,90 +619,47 @@ impl AddrSpace {
         }
     }
 
-    pub(super) fn insert_interval(
-        ranges: &mut BTreeMap<VirtAddr, VirtAddr>,
-        start: VirtAddr,
-        end: VirtAddr,
-    ) {
-        if start >= end {
-            return;
+    pub(super) fn insert_interval(ranges: &mut PolicyRangeSet, start: VirtAddr, end: VirtAddr) {
+        if start < end {
+            ranges.insert(
+                UserRange::from_bounds(start.as_usize(), end.as_usize())
+                    .expect("ordered policy bounds"),
+            );
         }
-
-        let mut new_start = start;
-        let mut new_end = end;
-        let overlaps: Vec<_> = ranges
-            .range(..=end)
-            .filter_map(|(&range_start, &range_end)| {
-                (range_end >= start && range_start <= end).then_some((range_start, range_end))
-            })
-            .collect();
-        for (range_start, range_end) in overlaps {
-            ranges.remove(&range_start);
-            new_start = new_start.min(range_start);
-            new_end = new_end.max(range_end);
-        }
-        ranges.insert(new_start, new_end);
     }
 
-    pub(super) fn clear_interval(
-        ranges: &mut BTreeMap<VirtAddr, VirtAddr>,
-        start: VirtAddr,
-        size: usize,
-    ) {
-        if size == 0 {
-            return;
-        }
-        let end = start + size;
-        let overlaps: Vec<_> = ranges
-            .range(..end)
-            .filter_map(|(&range_start, &range_end)| {
-                (range_end > start).then_some((range_start, range_end))
-            })
-            .collect();
-        for (range_start, range_end) in overlaps {
-            ranges.remove(&range_start);
-            if range_start < start {
-                ranges.insert(range_start, start);
-            }
-            if range_end > end {
-                ranges.insert(end, range_end);
-            }
+    pub(super) fn clear_interval(ranges: &mut PolicyRangeSet, start: VirtAddr, size: usize) {
+        if size != 0 {
+            ranges.remove(
+                UserRange::new(start.as_usize(), size).expect("validated policy extent"),
+            );
         }
     }
 
     pub(super) fn interval_end_covering(
-        ranges: &BTreeMap<VirtAddr, VirtAddr>,
+        ranges: &PolicyRangeSet,
         addr: VirtAddr,
     ) -> Option<VirtAddr> {
-        ranges
-            .range(..=addr)
-            .last()
-            .and_then(|(&range_start, &range_end)| {
-                (range_start <= addr && range_end > addr).then_some(range_end)
-            })
+        ranges.end_covering(addr.as_usize()).map(VirtAddr::from)
     }
 
     pub(super) fn next_interval_start(
-        ranges: &BTreeMap<VirtAddr, VirtAddr>,
+        ranges: &PolicyRangeSet,
         addr: VirtAddr,
         limit: VirtAddr,
     ) -> Option<VirtAddr> {
         ranges
-            .range(addr..)
-            .filter_map(|(&range_start, _)| {
-                (range_start > addr && range_start < limit).then_some(range_start)
-            })
-            .next()
+            .next_start(addr.as_usize(), limit.as_usize())
+            .map(VirtAddr::from)
     }
 
     pub(super) fn interval_overlaps(
-        ranges: &BTreeMap<VirtAddr, VirtAddr>,
+        ranges: &PolicyRangeSet,
         start: VirtAddr,
         end: VirtAddr,
     ) -> bool {
-        ranges
-            .range(..end)
-            .any(|(&range_start, &range_end)| range_end > start && range_start < end)
+        UserRange::from_bounds(start.as_usize(), end.as_usize())
+            .is_ok_and(|range| ranges.overlaps(range))
     }
 
     pub(super) fn try_clone_interval_vec(

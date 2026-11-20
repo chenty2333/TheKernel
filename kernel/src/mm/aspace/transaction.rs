@@ -253,9 +253,9 @@ impl AddrSpace {
         Self::clear_interval(&mut wipe_on_fork_ranges, start, size);
         Self::clear_interval(&mut dontfork_ranges, start, size);
         Self::clear_interval_vec(&mut dontdump_ranges, start, size);
-        Self::clear_locked_interval(&mut locked_ranges, start, size);
+        Self::clear_interval(&mut locked_ranges, start, size);
         if locked {
-            Self::insert_locked_interval(&mut locked_ranges, start, end);
+            Self::insert_interval(&mut locked_ranges, start, end);
         }
         Ok(PreparedFixedReplacementSidecars {
             growdown_starts,
@@ -281,53 +281,6 @@ impl AddrSpace {
         self.dontfork_ranges = sidecars.dontfork_ranges;
         self.dontdump_ranges = sidecars.dontdump_ranges;
         self.locked_ranges = sidecars.locked_ranges;
-    }
-
-    pub(super) fn clear_locked_interval(
-        ranges: &mut BTreeMap<VirtAddr, VirtAddr>,
-        start: VirtAddr,
-        size: usize,
-    ) {
-        if size == 0 {
-            return;
-        }
-        let end = start + size;
-        let overlaps: Vec<_> = ranges
-            .range(..end)
-            .filter_map(|(&range_start, &range_end)| {
-                (range_end > start).then_some((range_start, range_end))
-            })
-            .collect();
-        for (range_start, range_end) in overlaps {
-            ranges.remove(&range_start);
-            if range_start < start {
-                ranges.insert(range_start, start);
-            }
-            if range_end > end {
-                ranges.insert(end, range_end);
-            }
-        }
-    }
-
-    pub(super) fn insert_locked_interval(
-        ranges: &mut BTreeMap<VirtAddr, VirtAddr>,
-        start: VirtAddr,
-        end: VirtAddr,
-    ) {
-        let mut new_start = start;
-        let mut new_end = end;
-        let overlaps: Vec<_> = ranges
-            .range(..=end)
-            .filter_map(|(&range_start, &range_end)| {
-                (range_end >= start && range_start <= end).then_some((range_start, range_end))
-            })
-            .collect();
-        for (range_start, range_end) in overlaps {
-            ranges.remove(&range_start);
-            new_start = new_start.min(range_start);
-            new_end = new_end.max(range_end);
-        }
-        ranges.insert(new_start, new_end);
     }
 
     pub(super) fn preflight_existing_lineage_tail_uffd(
