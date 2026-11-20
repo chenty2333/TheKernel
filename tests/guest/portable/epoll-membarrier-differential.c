@@ -116,6 +116,11 @@ static const char *const assertions[] = {
     "PPOLL_WITHOUT_RESTART_BLOCK",
     "SELECT_REMAINING_WRITE_BACK",
     "POLL_RESTART_BLOCK_DEADLINE",
+    "RESTART_POLL_HRTIMER_PERSIST_ACROSS_GETPID",
+    "RESTART_INVALID_SLEEP_PRESERVES_BLOCK",
+    "RESTART_VALID_SLEEP_RESETS_BLOCK",
+    "RESTART_FUTEX_CONSUMES_BLOCK",
+    "RESTART_SIGRETURN_RESETS_BLOCK",
 };
 
 static volatile sig_atomic_t handler_runs;
@@ -151,9 +156,8 @@ static void alarm_handler(int signo)
     (void)signo;
     ++handler_runs;
     if (handler_restarts) {
-        /* The only syscall a restart-block test may issue from the handler:
-         * every other syscall ends the restart block's life, so the point of
-         * these cases is that restart_syscall() still finds it armed. */
+        /* An explicit restart uses the current block; Linux does not clear
+         * poll/hrtimer blocks merely because an ordinary syscall ran. */
         restart_result = (sig_atomic_t)syscall(SYS_restart_syscall);
     }
 }
@@ -492,8 +496,8 @@ static int check_membarrier(void)
  * syscall here therefore has a handler, and `restart_syscall()` is called from
  * inside it -- which is exactly the lifetime the ledger has to get right. */
 
-/* The ledger is consumed by an explicit restart_syscall(); Linux's rt_sigreturn
- * clears `restart_block.fn` on the way back from the handler, so a restart
+/* Linux's rt_sigreturn clears `restart_block.fn` on the way back from the
+ * handler, so a restart
  * attempted after the handler has returned always reports EINTR. */
 static int check_restart_without_block(void)
 {
@@ -714,6 +718,86 @@ static int check_poll_restart_block(void)
     return 0;
 }
 
+/* A real Linux restart block is a persistent function slot, not a one-shot
+ * ticket: poll/hrtimer retain it, futex_wait_restart clears it. Only the
+ * explicit reset owners below and rt_sigreturn end that lifetime. */
+static volatile sig_atomic_t lifetime_kind;
+static volatile sig_atomic_t lifetime_failed;
+static volatile sig_atomic_t lifetime_runs;
+
+static void lifetime_handler(int signo)
+{
+    (void)signo;
+    int saved_errno = errno;
+    ++lifetime_runs;
+    if (syscall(SYS_getpid) <= 0) lifetime_failed = 1;
+    errno = 0;
+    long first = syscall(SYS_restart_syscall);
+    int first_errno = errno;
+    if (syscall(SYS_getpid) <= 0) lifetime_failed = 1;
+    errno = 0;
+    long second = syscall(SYS_restart_syscall);
+    int second_errno = errno;
+    if (lifetime_kind == 2) {
+        if (first != -1 || first_errno != ETIMEDOUT || second != -1 || second_errno != EINTR)
+            lifetime_failed = 1;
+    } else {
+        if (first != 0 || second != 0) lifetime_failed = 1;
+        struct timespec invalid = { .tv_sec = 0, .tv_nsec = 1000000000L };
+        struct timespec zero = {0};
+        errno = 0;
+        if (syscall(SYS_nanosleep, (void *)1, NULL) != -1 || errno != EFAULT)
+            lifetime_failed = 1;
+        if (syscall(SYS_restart_syscall) != 0) lifetime_failed = 1;
+        errno = 0;
+        if (syscall(SYS_nanosleep, &invalid, NULL) != -1 || errno != EINVAL)
+            lifetime_failed = 1;
+        if (syscall(SYS_restart_syscall) != 0) lifetime_failed = 1;
+        errno = 0;
+        if (syscall(SYS_clock_nanosleep, CLOCK_THREAD_CPUTIME_ID, 0, &zero, NULL) != -1 || errno != EOPNOTSUPP)
+            lifetime_failed = 1;
+        if (syscall(SYS_restart_syscall) != 0) lifetime_failed = 1;
+        // A valid sleep clears the old fn even when it completes immediately.
+        long reset = lifetime_kind == 0
+            ? syscall(SYS_nanosleep, &zero, NULL)
+            : syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, &zero, NULL);
+        if (reset != 0) lifetime_failed = 1;
+        errno = 0;
+        if (syscall(SYS_restart_syscall) != -1 || errno != EINTR) lifetime_failed = 1;
+    }
+    errno = saved_errno;
+}
+
+static int check_restart_block_lifetime(void)
+{
+    struct sigaction action, old_action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = lifetime_handler;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGALRM, &action, &old_action) != 0) return fail("lifetime-handler");
+    for (int kind = 0; kind < 3; kind++) {
+        struct timespec timeout = { .tv_sec = 0, .tv_nsec = 100000000L };
+        int futex_word = 0;
+        lifetime_kind = kind;
+        lifetime_failed = lifetime_runs = 0;
+        if (set_alarm_ms(20, "lifetime-alarm")) return 1;
+        errno = 0;
+        long result;
+        if (kind == 0) result = syscall(SYS_nanosleep, &timeout, NULL);
+        else if (kind == 1) result = syscall(SYS_poll, NULL, 0, 100);
+        else result = syscall(SYS_futex, &futex_word, 128 /* FUTEX_WAIT_PRIVATE */, 0, &timeout, NULL, 0);
+        int saved_errno = errno;
+        clear_alarm();
+        if (result != -1 || saved_errno != EINTR || lifetime_runs != 1 || lifetime_failed)
+            return fail_value("restart-block-lifetime", kind, -1);
+        errno = 0;
+        if (syscall(SYS_restart_syscall) != -1 || errno != EINTR)
+            return fail("restart-block-sigreturn-clears");
+    }
+    if (sigaction(SIGALRM, &old_action, NULL) != 0) return fail("lifetime-restore-handler");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int thekernel_mode = 0;
@@ -745,6 +829,7 @@ int main(int argc, char **argv)
     failed |= check_select_remaining();
     failed |= check_nanosleep_restart_block();
     failed |= check_poll_restart_block();
+    failed |= check_restart_block_lifetime();
     if (failed) {
         fprintf(stderr, "THEKERNEL_EPOLL_MEMBARRIER_FAIL assertions\n");
         return 1;

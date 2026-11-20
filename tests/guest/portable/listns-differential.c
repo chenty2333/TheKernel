@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <linux/capability.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -66,6 +68,167 @@ static int ns_id(const char *path, uint64_t *id)
     return rc;
 }
 
+/* kernel/nstree.c:may_list_ns() admits only a current namespace unless
+ * kernel/nscommon.c:may_see_all_namespaces() finds BOTH initial PID membership
+ * and CAP_SYS_ADMIN in its owner. Merely holding an nsfd grants neither.
+ * Keep these observations in child exit bits: only the parent emits assertions,
+ * and a failed privilege/namespace setup cannot be mistaken for a passing probe.
+ */
+enum visibility_result {
+    VISIBLE_CURRENT = 1,
+    VISIBLE_UTS = 2,
+    VISIBLE_OWNER = 4,
+    VISIBLE_CURSOR = 8,
+    VISIBILITY_SETUP = 16,
+    FUTURE_PID_GLOBAL = 32,
+};
+
+static int effective_caps(uint64_t *caps)
+{
+    struct __user_cap_header_struct header = {
+        .version = _LINUX_CAPABILITY_VERSION_3, .pid = 0,
+    };
+    struct __user_cap_data_struct data[2] = {{0}, {0}};
+    if (syscall(SYS_capget, &header, data) < 0)
+        return -1;
+    *caps = (uint64_t)data[0].effective | ((uint64_t)data[1].effective << 32);
+    return 0;
+}
+
+static int current_namespace_ids(uint64_t ids[8])
+{
+    static const char *names[] = {
+        "ipc", "uts", "user", "pid", "cgroup", "time", "net", "mnt",
+    };
+    for (unsigned i = 0; i < 8; ++i) {
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/self/ns/%s", names[i]);
+        if (ns_id(path, &ids[i]) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int same_namespace_set(const uint64_t *listed, long count,
+                              const uint64_t current[8], int omit_user)
+{
+    if (count != (omit_user ? 7 : 8))
+        return 0;
+    for (long i = 1; i < count; ++i)
+        if (listed[i - 1] >= listed[i])
+            return 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        int expected = !(omit_user && i == 2);
+        if (contains(listed, count, current[i]) != expected)
+            return 0;
+    }
+    return 1;
+}
+
+static unsigned restricted_visibility(uint64_t hidden_uts)
+{
+    uint64_t current_ids[8], ids[32];
+    struct listns_request req = { .size = sizeof(req) };
+    unsigned result = 0;
+    if (current_namespace_ids(current_ids) < 0)
+        return 0;
+    long count = list(&req, ids, 32, 0);
+    if (same_namespace_set(ids, count, current_ids, 0) &&
+        !contains(ids, count, hidden_uts))
+        result |= VISIBLE_CURRENT;
+
+    req.types = CLONE_NEWUTS;
+    count = list(&req, ids, 32, 0);
+    if (count == 1 && ids[0] == current_ids[1] && ids[0] != hidden_uts)
+        result |= VISIBLE_UTS;
+
+    req.types = 0;
+    req.owner = UINT64_MAX;
+    count = list(&req, ids, 32, 0);
+    int current_owner = same_namespace_set(ids, count, current_ids, 1);
+    req.owner = current_ids[2];
+    count = list(&req, ids, 32, 0);
+    if (current_owner && same_namespace_set(ids, count, current_ids, 1) &&
+        !contains(ids, count, hidden_uts))
+        result |= VISIBLE_OWNER;
+
+    /* This live but invisible namespace is the exact seek head. Linux seeks
+     * before visibility filtering, skips it, then returns zero without writing
+     * to the unmapped output pointer; this is neither EPERM nor ENOENT/EFAULT.
+     */
+    req.owner = 0;
+    req.types = CLONE_NEWUTS;
+    req.after = hidden_uts - 1;
+    if (list(&req, (void *)1, 1, 0) == 0)
+        result |= VISIBLE_CURSOR;
+    return result;
+}
+
+static unsigned wait_visibility(pid_t pid)
+{
+    int status;
+    if (pid <= 0)
+        return 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited == pid && WIFEXITED(status) ? (unsigned)WEXITSTATUS(status) : 0;
+}
+
+static void check_restricted_visibility(uint64_t hidden_uts)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        uint64_t caps;
+        if (setgroups(0, NULL) < 0 || setresgid(65534, 65534, 65534) < 0 ||
+            setresuid(65534, 65534, 65534) < 0 ||
+            geteuid() != 65534 || effective_caps(&caps) < 0 || caps != 0)
+            _exit(0);
+        _exit((int)(VISIBILITY_SETUP | restricted_visibility(hidden_uts)));
+    }
+    unsigned unprivileged = wait_visibility(child);
+#define VISIBILITY_CHECK(name, result, bit) \
+    check((name), ((result) & (VISIBILITY_SETUP | (bit))) == (VISIBILITY_SETUP | (bit)))
+    VISIBILITY_CHECK("unprivileged-current-only", unprivileged, VISIBLE_CURRENT);
+    VISIBILITY_CHECK("unprivileged-type-filter", unprivileged, VISIBLE_UTS);
+    VISIBILITY_CHECK("unprivileged-owner-filter", unprivileged, VISIBLE_OWNER);
+    VISIBILITY_CHECK("unprivileged-invisible-cursor", unprivileged, VISIBLE_CURSOR);
+
+    uint64_t initial_pid_id = 0;
+    int have_initial_pid = ns_id("/proc/self/ns/pid", &initial_pid_id) == 0;
+    child = have_initial_pid ? fork() : -1;
+    if (child == 0) {
+        if (unshare(CLONE_NEWPID) < 0)
+            _exit(0);
+        /* unshare changes only pid_for_children: this root task must retain
+         * its initial-PID visibility until a child actually enters the new ns.
+         */
+        uint64_t ids[512];
+        struct listns_request req = { .size = sizeof(req), .types = CLONE_NEWUTS };
+        long count = list(&req, ids, 512, 0);
+        unsigned parent = contains(ids, count, hidden_uts) ? FUTURE_PID_GLOBAL : 0;
+        pid_t nested = fork();
+        if (nested == 0) {
+            uint64_t caps, active_pid_id;
+            if (getpid() != 1 || geteuid() != 0 || effective_caps(&caps) < 0 ||
+                !(caps & (UINT64_C(1) << CAP_SYS_ADMIN)) ||
+                ns_id("/proc/self/ns/pid", &active_pid_id) < 0 ||
+                active_pid_id == initial_pid_id)
+                _exit(0);
+            _exit((int)(VISIBILITY_SETUP | restricted_visibility(hidden_uts)));
+        }
+        _exit((int)(parent | wait_visibility(nested)));
+    }
+    unsigned nested = wait_visibility(child);
+    check("pid-for-children-keeps-global-visibility", (nested & FUTURE_PID_GLOBAL) != 0);
+    VISIBILITY_CHECK("nested-pid-root-current-only", nested, VISIBLE_CURRENT);
+    VISIBILITY_CHECK("nested-pid-root-type-filter", nested, VISIBLE_UTS);
+    VISIBILITY_CHECK("nested-pid-root-owner-filter", nested, VISIBLE_OWNER);
+    VISIBILITY_CHECK("nested-pid-root-invisible-cursor", nested, VISIBLE_CURSOR);
+#undef VISIBILITY_CHECK
+}
+
 static void check_fd_lifetime(void)
 {
     int p[2], fd = -1, status;
@@ -103,6 +266,7 @@ static void check_fd_lifetime(void)
         .size = sizeof(req), .types = CLONE_NEWUTS, .after = id - 1,
     };
     check("nsfd-retains-dead-task-namespace", list(&req, &listed, 1, 0) == 1 && listed == id);
+    check_restricted_visibility(id);
     close(fd);
     listed = 0;
     long n = list(&req, &listed, 1, 0);

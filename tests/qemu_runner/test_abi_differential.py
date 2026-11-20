@@ -24,6 +24,48 @@ def transcript():
 
 
 class AbiDifferentialTests(unittest.TestCase):
+    def test_every_handler_number_has_a_registered_behavioral_case(self):
+        import tomllib
+        from tools.qemu_runner.abi_differential import SYSCALL_CASES
+        root = Path(__file__).resolve().parents[2]
+        ledger = tomllib.loads((root / "config/linux-contracts.toml").read_text())
+        for cell in ledger["cell"]:
+            if cell["status"] == "explicit-enosys":
+                continue
+            with self.subTest(number=cell["number"], name=cell["name"]):
+                self.assertIn(cell["number"], SYSCALL_CASES)
+                program, case = SYSCALL_CASES[cell["number"]]
+                self.assertIn(program, PROGRAM_CASES)
+                self.assertIn(case, PROGRAM_CASES[program])
+
+    def test_existing_behavioral_cases_bind_the_syscalls_they_exercise(self):
+        from tools.qemu_runner.abi_differential import SYSCALL_CASES
+        expected = {
+            56: ("ptrace-fork", "ptrace-fork"),
+            57: ("ptrace-fork", "ptrace-fork"),
+            58: ("ptrace-fork", "ptrace-fork"),
+            231: ("ptrace-fork", "ptrace-fork"),
+            59: ("ptrace-exec", "ptrace-exec"),
+            322: ("memfd-create", "memfd-create"),
+            426: ("io-uring-setup-batch", "io-uring-setup-batch"),
+            67: ("sysv-ipc", "sysvipc-shm-dest"),
+        }
+        for number, binding in expected.items():
+            with self.subTest(number=number):
+                self.assertEqual(SYSCALL_CASES.get(number), binding)
+
+    def test_io_multiplexing_syscalls_have_required_raw_cases(self):
+        from tools.qemu_runner.abi_differential import SYSCALL_CASES
+        for number, name in {
+            7: "poll", 23: "select", 270: "pselect6", 271: "ppoll",
+            213: "epoll_create", 291: "epoll_create1", 232: "epoll_wait",
+            281: "epoll_pwait", 441: "epoll_pwait2",
+        }.items():
+            with self.subTest(number=number):
+                self.assertEqual(SYSCALL_CASES.get(number), ("io-mpx", name))
+                self.assertIn(name, PROGRAM_CASES["io-mpx"])
+                self.assertTrue(CONTRACTS[name][2])
+
     def test_registered_programs_own_every_case_and_completion_once(self):
         cases = [case for group in PROGRAM_CASES.values() for case in group]
         self.assertEqual(len(cases), len(set(cases)))

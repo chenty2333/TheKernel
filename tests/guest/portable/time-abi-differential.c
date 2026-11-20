@@ -643,7 +643,23 @@ static int case_clock_settime(void) {
         if (raw_clock_settime(cpu_clocks[i], &ts) != -1 || errno != EPERM) {
             return fail("clock_settime-cpu-eperm");
         }
+        const struct timespec invalid[] = {{-1, 0}, {0, -1}, {0, 1000000000L}};
+        for (unsigned j = 0; j < sizeof(invalid) / sizeof(invalid[0]); j++) {
+            errno = 0;
+            if (raw_clock_settime(cpu_clocks[i], &invalid[j]) != -1 || errno != EPERM) {
+                return fail("clock_settime-cpu-does-not-validate-time");
+            }
+        }
     }
+    errno = 0;
+    if (raw_clock_settime((clockid_t)-1, (void *)1) != -1 || errno != EFAULT) {
+        return fail("clock_settime-invalid-encoded-copy-first");
+    }
+    errno = 0;
+    if (raw_clock_settime((clockid_t)-1, &ts) != -1 || errno != EINVAL) {
+        return fail("clock_settime-invalid-encoded-after-copy");
+    }
+    ASSERT("clock_settime", "CPU_SETTER_IGNORES_TIME_FIELDS");
     /* A pid that names no task is EINVAL, and that lookup happens after the
      * copy-in as well. */
     errno = 0;
@@ -1559,15 +1575,18 @@ static int case_time_timer(void) {
         return fail("timer_gettime-armed-zero");
     }
     memset(&its, 0, sizeof(its));
-    if (syscall(SYS_timer_settime, id, 0, &its, NULL) != 0) {
+    its.it_interval.tv_sec = 30;
+    if (syscall(SYS_timer_settime, id, 0x80, &its, NULL) != 0) {
         return fail("timer_settime-disarm");
     }
     if (syscall(SYS_timer_gettime, id, &got) != 0) {
         return fail("timer_gettime-disarmed");
     }
-    if (got.it_value.tv_sec != 0 || got.it_value.tv_nsec != 0) {
+    if (got.it_value.tv_sec != 0 || got.it_value.tv_nsec != 0 ||
+        got.it_interval.tv_sec != 0 || got.it_interval.tv_nsec != 0) {
         return fail("timer_gettime-disarmed-armed");
     }
+    ASSERT("time-timer", "TIMER_UNKNOWN_FLAGS_IGNORED_DISARM_CLEARS_INTERVAL");
     if (syscall(SYS_timer_delete, id) != 0) {
         return fail("timer_delete");
     }
@@ -1729,11 +1748,73 @@ static int case_timer_getoverrun(void) {
     return 0;
 }
 
-/* `do_sys_settimeofday64()` validates the wall-clock bound *before* the
- * CAP_SYS_TIME test and the timezone range *after* it
- * (`kernel/time/time.c:174-197`), an ordering that is only observable without
- * privilege.  This case therefore runs last and leaves the process
- * unprivileged; nothing after it depends on credentials. */
+/* Linux fs/timerfd.c:480-494 validates input and the retained fd before
+ * rechecking the current caller's CAP_WAKE_ALARM, even for a disarm. */
+static int timerfd_alarm_without_capability(const int fds[3]) {
+    if (setgid(65534) != 0 || setuid(65534) != 0) return fail("timerfd-alarm-drop-credentials");
+    struct itimerspec value = {0}, observed;
+    for (unsigned i = 0; i < 2; i++) {
+        errno = 0;
+        if (syscall(SYS_timerfd_settime, fds[i], 0x80, (void *)1, NULL) != -1 || errno != EFAULT)
+            return fail("timerfd-alarm-copy-before-flags-capability");
+        errno = 0;
+        if (syscall(SYS_timerfd_settime, fds[i], 0x80, &value, NULL) != -1 || errno != EINVAL)
+            return fail("timerfd-alarm-flags-before-capability");
+        value.it_value.tv_nsec = 1000000000L;
+        errno = 0;
+        if (syscall(SYS_timerfd_settime, fds[i], 0, &value, NULL) != -1 || errno != EINVAL)
+            return fail("timerfd-alarm-value-before-capability");
+        value.it_value.tv_nsec = 0;
+        errno = 0;
+        if (syscall(SYS_timerfd_settime, fds[i], 0, &value, (void *)1) != -1 || errno != EPERM)
+            return fail("timerfd-alarm-disarm-permission-before-copyout");
+        value.it_value.tv_sec = 3600;
+        errno = 0;
+        if (syscall(SYS_timerfd_settime, fds[i], 0, &value, NULL) != -1 || errno != EPERM)
+            return fail("timerfd-alarm-inherited-arm-permission");
+        value.it_value.tv_sec = 0;
+        if (syscall(SYS_timerfd_gettime, fds[i], &observed) != 0 ||
+            observed.it_value.tv_sec || observed.it_value.tv_nsec ||
+            observed.it_interval.tv_sec || observed.it_interval.tv_nsec)
+            return fail("timerfd-alarm-denied-settime-mutated-state");
+    }
+    /* The same unprivileged caller may arm an ordinary inherited timerfd. */
+    value.it_value.tv_sec = 3600;
+    if (syscall(SYS_timerfd_settime, fds[2], 0, &value, NULL) != 0 ||
+        syscall(SYS_timerfd_gettime, fds[2], &observed) != 0 || observed.it_value.tv_sec == 0)
+        return fail("timerfd-ordinary-inherited-arm");
+    value.it_value.tv_sec = 0;
+    if (syscall(SYS_timerfd_settime, fds[2], 0, &value, NULL) != 0)
+        return fail("timerfd-ordinary-inherited-disarm");
+    return 0;
+}
+
+static int case_timerfd_alarm(void) {
+    const clockid_t clocks[] = {CLOCK_REALTIME_ALARM, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC};
+    int fds[3];
+    CASE("timerfd-alarm");
+    for (unsigned i = 0; i < 3; i++) {
+        fds[i] = (int)syscall(SYS_timerfd_create, clocks[i], TFD_CLOEXEC | TFD_NONBLOCK);
+        if (fds[i] < 0) return fail("timerfd-alarm-privileged-create");
+    }
+    pid_t child = fork();
+    if (child < 0) return fail("timerfd-alarm-fork");
+    if (!child) _exit(timerfd_alarm_without_capability(fds));
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status))
+        return fail("timerfd-alarm-child");
+    for (unsigned i = 0; i < 3; i++) if (close(fds[i])) return fail("timerfd-alarm-close");
+    ASSERT("timerfd-alarm", "INHERITED_ALARM_RECHECKS_CAPABILITY");
+    ASSERT("timerfd-alarm", "INPUT_ERRORS_PRECEDE_CAPABILITY");
+    ASSERT("timerfd-alarm", "DENIAL_PRESERVES_DISARMED_STATE");
+    ASSERT("timerfd-alarm", "ORDINARY_INHERITED_TIMER_REMAINS_USABLE");
+    RESULT("timerfd-alarm");
+    return 0;
+}
+
+/* `do_sys_settimeofday64()` validates the wall-clock bound before CAP_SYS_TIME
+ * and the timezone range afterwards (Linux kernel/time/time.c:174-197).
+ * Leave the parent unprivileged only after the alarm-fd inheritance case. */
 static int case_settimeofday_unprivileged(void) {
     struct timeval tv;
     struct timezone tz;
@@ -1815,7 +1896,7 @@ int main(void) {
     if (case_gettimeofday() || case_settimeofday() || case_clock_settime() ||
         case_clock_getres() || case_clock_nanosleep() || case_adjtimex() ||
         case_clock_adjtime() || case_timer_create() ||
-        case_timer_getoverrun() || case_settimeofday_unprivileged() ||
+        case_timer_getoverrun() || case_timerfd_alarm() || case_settimeofday_unprivileged() ||
         case_time_timer()) {
         return 1;
     }

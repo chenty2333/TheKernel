@@ -959,19 +959,20 @@ static void case_pidfd_open(void) {
     pid_t zombie = fork();
     if (zombie < 0) check(0, "pidfd-zombie-fork");
     if (zombie == 0) _exit(0);
+    siginfo_t zombie_info = {0};
+    check(waitid(P_PID, zombie, &zombie_info, WEXITED | WNOWAIT) == 0 &&
+          zombie_info.si_pid == zombie && zombie_info.si_code == CLD_EXITED &&
+          zombie_info.si_status == 0, "pidfd-zombie-exited-unreaped");
     int zfd = (int)nr_pidfd_open(zombie, 0);
     check(zfd >= 0, "pidfd-zombie");
     struct pollfd watch = { .fd = zfd, .events = POLLIN, .revents = 0 };
-    int ready = 0;
-    for (int attempt = 0; attempt < 20000 && !ready; attempt++) {
-        int r = poll(&watch, 1, 1);
-        if (r > 0 && (watch.revents & POLLIN) != 0) ready = 1;
-    }
-    check(ready == 1, "pidfd-zombie-poll");
+    check(poll(&watch, 1, 0) == 1 && (watch.revents & POLLIN) != 0,
+          "pidfd-zombie-poll");
     mark("ZOMBIE_PIDFD_POLL_READY");
     (void)close(zfd);
     int status = 0;
-    check(waitpid(zombie, &status, 0) == zombie, "pidfd-zombie-reap");
+    check(waitpid(zombie, &status, 0) == zombie && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "pidfd-zombie-reap");
     ERROR(nr_pidfd_open(zombie, 0), ESRCH, "pidfd-reaped");
     mark("REAPED_PIDFD_ESRCH");
 
@@ -1072,19 +1073,22 @@ static void case_pidfd_getfd(void) {
     pid_t zombie = fork();
     if (zombie < 0) check(0, "getfd-zombie-fork");
     if (zombie == 0) _exit(0);
+    siginfo_t zombie_info = {0};
+    check(waitid(P_PID, zombie, &zombie_info, WEXITED | WNOWAIT) == 0 &&
+          zombie_info.si_pid == zombie && zombie_info.si_code == CLD_EXITED &&
+          zombie_info.si_status == 0, "getfd-zombie-exited-unreaped");
     int zfd = (int)nr_pidfd_open(zombie, 0);
     check(zfd >= 0, "getfd-zombie-pidfd");
     struct pollfd watch = { .fd = zfd, .events = POLLIN, .revents = 0 };
-    int ready = 0;
-    for (int attempt = 0; attempt < 20000 && !ready; attempt++) {
-        int r = poll(&watch, 1, 1);
-        if (r > 0 && (watch.revents & POLLIN) != 0) ready = 1;
-    }
-    check(ready == 1, "getfd-zombie-ready");
+    check(poll(&watch, 1, 0) == 1 && (watch.revents & POLLIN) != 0,
+          "getfd-zombie-ready");
     ERROR(nr_pidfd_getfd(zfd, 0, 0), ESRCH, "getfd-zombie-target");
-    (void)close(zfd);
     int status = 0;
-    check(waitpid(zombie, &status, 0) == zombie, "getfd-zombie-reap");
+    check(waitpid(zombie, &status, 0) == zombie && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "getfd-zombie-reap");
+    ERROR(nr_pidfd_getfd(zfd, 0, 0), ESRCH, "getfd-reaped-target");
+    ERROR(nr_pidfd_open(zombie, 0), ESRCH, "getfd-reaped-pid");
+    (void)close(zfd);
     mark("ZOMBIE_TARGET_ESRCH");
 
     (void)close(self);

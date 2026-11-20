@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failed;
@@ -30,6 +31,49 @@ static void check(const char *name, int good)
     }
 }
 #define EXPECT_ERR(name, call, error) do { errno = 0; long rc = (call); check(name, rc == -1 && errno == (error)); } while (0)
+/* Wait without reaping: the test must query a real terminal task, not win
+ * a race against a child that still happens to be alive. Linux retains its
+ * last affinity until release_task(), including on repeated WNOWAIT waits. */
+static void check_zombie_affinity(const unsigned long *allowed, long bytes)
+{
+    unsigned long single[128] = {0}, actual[128];
+    size_t selected = 0;
+    for (; selected < sizeof(single) * 8; selected++) {
+        if (((const unsigned char *)allowed)[selected / 8] & (1u << (selected % 8))) {
+            ((unsigned char *)single)[selected / 8] = 1u << (selected % 8);
+            break;
+        }
+    }
+    check("zombie-one-active-cpu", selected < sizeof(single) * 8);
+    if (selected == sizeof(single) * 8) return;
+    pid_t child = fork();
+    if (child == 0) {
+        _exit(syscall(SYS_sched_setaffinity, 0, sizeof(single), single) == 0 ? 0 : 1);
+    }
+    check("zombie-fork", child > 0);
+    if (child < 0) return;
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    check("zombie-wait-without-reap",
+          waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT) == 0 &&
+          info.si_pid == child && info.si_code == CLD_EXITED && info.si_status == 0);
+    memset(actual, 0xa5, sizeof(actual));
+    long result = syscall(SYS_sched_getaffinity, child, sizeof(actual), actual);
+    check("zombie-last-affinity", result == bytes && memcmp(actual, single, (size_t)bytes) == 0);
+    check("zombie-copy-keeps-tail", bytes < (long)sizeof(actual) && ((unsigned char *)actual)[bytes] == 0xa5);
+    EXPECT_ERR("zombie-copy-fault", syscall(SYS_sched_getaffinity, child, sizeof(actual), (void *)1), EFAULT);
+    EXPECT_ERR("zombie-length-before-copy", syscall(SYS_sched_getaffinity, child, 0, (void *)1), EINVAL);
+    memset(&info, 0, sizeof(info));
+    check("zombie-repeat-wnowait", waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT) == 0 && info.si_pid == child);
+    memset(actual, 0, sizeof(actual));
+    check("zombie-repeat-affinity",
+          syscall(SYS_sched_getaffinity, child, sizeof(actual), actual) == bytes &&
+          memcmp(actual, single, (size_t)bytes) == 0);
+    int status = 0;
+    check("zombie-reap", waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    EXPECT_ERR("reaped-affinity-esrch", syscall(SYS_sched_getaffinity, child, sizeof(actual), (void *)1), ESRCH);
+}
+
 int main(void)
 {
     unsigned long mask[128] = {0}, copy[128] = {0};
@@ -50,6 +94,7 @@ int main(void)
     long wrapped_bytes = syscall(SYS_sched_getaffinity, 0, (1UL << 29) + sizeof(mask), copy);
     check("get-wrap-nonzero-length", wrapped_bytes == bytes && memcmp(mask, copy, (size_t)bytes) == 0);
     check("get-wrap-leaves-tail", bytes < (long)sizeof(copy) && ((unsigned char *)copy)[bytes] == 0xa5);
+    check_zombie_affinity(mask, bytes);
     done();
     begin("sched_setaffinity.raw-differential");
     EXPECT_ERR("set-negative-pid", syscall(SYS_sched_setaffinity, -1, sizeof(mask), mask), ESRCH);

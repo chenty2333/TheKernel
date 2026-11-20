@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <signal.h>
+#include <sched.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -21,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -174,6 +176,7 @@ static void cleanup(void) {
         (void)unlinkat(dirfd, "file", 0);
         (void)unlinkat(dirfd, "fifo", 0);
         (void)unlinkat(dirfd, "basic", 0);
+        (void)unlinkat(dirfd, "setfl-atime", 0);
         (void)unlinkat(dirfd, "pdir/pfile", 0);
         (void)unlinkat(dirfd, "pdir/plink", 0);
         (void)unlinkat(dirfd, "pdir/phard", 0);
@@ -273,6 +276,82 @@ static void *replace_metadata_fd(void *arg)
     return NULL;
 }
 
+/* fs/fcntl.c f_setown[_ex] resolves find_vpid in the setter's active
+ * namespace; f_getown[_ex] projects the retained identity into the reader's.
+ * An inherited OFD must not cache or deliver to either local number. */
+static void check_async_owner_pid_namespace(void) {
+    int channel[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, channel) == 0, "fown socketpair");
+    check(fcntl(channel[0], F_SETOWN, getpid()) == 0, "fown current pid");
+    check(fcntl(channel[0], F_GETOWN) == getpid(), "fown current pid round trip");
+
+    struct f_owner_ex owner = {.type = F_OWNER_TID, .pid = (pid_t)syscall(SYS_gettid)};
+    check(fcntl(channel[0], F_SETOWN_EX, &owner) == 0, "fown current tid");
+    owner = (struct f_owner_ex){0};
+    check(fcntl(channel[0], F_GETOWN_EX, &owner) == 0 &&
+          owner.type == F_OWNER_TID && owner.pid == syscall(SYS_gettid), "fown tid readback");
+    /* The initramfs shell can inherit the boot process group (PGID 0).
+     * Use a fresh positive PGID, not F_SETOWN(0), without changing the
+     * process group of this probe or of its launcher. */
+    int group_release[2];
+    check(pipe(group_release) == 0, "fown pgrp pipe");
+    pid_t group = fork();
+    check(group >= 0, "fown pgrp fork");
+    if (group == 0) {
+        char token;
+        close(group_release[1]);
+        _exit(read(group_release[0], &token, 1) == 1 ? 0 : 1);
+    }
+    close(group_release[0]);
+    check(setpgid(group, group) == 0, "fown positive pgrp setup");
+    check(fcntl(channel[0], F_SETOWN, -group) == 0, "fown pgrp");
+    owner = (struct f_owner_ex){0};
+    check(fcntl(channel[0], F_GETOWN_EX, &owner) == 0 &&
+          owner.type == F_OWNER_PGRP && owner.pid == group, "fown pgrp readback");
+    check(write(group_release[1], "G", 1) == 1, "fown pgrp release");
+    close(group_release[1]);
+    int status;
+    check(waitpid(group, &status, 0) == group && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "fown pgrp wait");
+    check(fcntl(channel[0], F_SETOWN, getpid()) == 0, "fown process before nested read");
+
+    pid_t outer = fork();
+    check(outer >= 0, "fown namespace launcher");
+    if (outer == 0) {
+        int ready[2], release[2], status;
+        char token;
+        if (unshare(CLONE_NEWPID) || pipe(ready) || pipe(release)) _exit(1);
+        pid_t nested = fork();
+        if (nested == 0) {
+            close(ready[0]);
+            close(release[1]);
+            owner = (struct f_owner_ex){0};
+            if (getpid() != 1 || fcntl(channel[0], F_GETOWN_EX, &owner) ||
+                owner.type != F_OWNER_PID || owner.pid != 0 ||
+                fcntl(channel[0], F_SETOWN, getpid()) || fcntl(channel[0], F_GETOWN) != getpid())
+                _exit(2);
+            if (write(ready[1], "R", 1) != 1 || read(release[0], &token, 1) != 1) _exit(3);
+            _exit(0);
+        }
+        if (nested < 0) _exit(4);
+        close(ready[1]);
+        close(release[0]);
+        int ready_ok = read(ready[0], &token, 1) == 1;
+        owner = (struct f_owner_ex){0};
+        int projected = ready_ok && !fcntl(channel[0], F_GETOWN_EX, &owner) &&
+                        owner.type == F_OWNER_PID && owner.pid == nested;
+        if (ready_ok && write(release[1], "G", 1) != 1) projected = 0;
+        close(release[1]);
+        if (waitpid(nested, &status, 0) != nested || !WIFEXITED(status) || WEXITSTATUS(status))
+            _exit(5);
+        _exit(projected ? 0 : 6);
+    }
+    check(waitpid(outer, &status, 0) == outer && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "fown retained owner projected across pid namespaces");
+    close(channel[0]);
+    close(channel[1]);
+}
+
 int main(void) {
     /* Diagnostics must reach the console in one write.  A stdio buffer that
      * `exit()` flushes afterwards can still be interleaved by a kernel warning
@@ -333,8 +412,8 @@ int main(void) {
      * fcntl(2) F_SETFL -- fs/fcntl.c setfl():
      *     #define SETFL_MASK (O_APPEND | O_NONBLOCK | O_NDELAY | O_DIRECT |
      *                          O_NOATIME)
-     *     if (arg & O_APPEND && IS_APPEND(inode))       return -EPERM;
-     *     if (arg & O_NOATIME && !inode_owner_or_capable(...))
+     *     if (((arg ^ old) & O_APPEND) && IS_APPEND(inode)) return -EPERM;
+     *     if ((arg & O_NOATIME) && !(old & O_NOATIME) && !inode_owner_or_capable(...))
      *                                                   return -EPERM;
      *     if (arg & O_DIRECT && !S_ISFIFO && !FMODE_CAN_ODIRECT)
      *                                                   return -EINVAL;
@@ -343,6 +422,8 @@ int main(void) {
      * ------------------------------------------------------------------ */
     begin("fcntl.raw-differential");
     {
+        check_async_owner_pid_namespace();
+        mark("FOWN_VISIBLE_PID_ROUNDTRIP");
         long base = fcntl(file, F_GETFL);
         check(base >= 0, "getfl");
         check(fcntl(file, F_SETFL, base | O_CREAT | O_TRUNC) == 0, "outside-mask");
@@ -380,6 +461,57 @@ int main(void) {
         check(waitpid(child, &status, 0) == child, "waitpid");
         check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "noatime-nonowner");
         mark("SETFL_NOATIME_NONOWNER_EPERM");
+        {
+            int atfd = openat(dirfd, "setfl-atime", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            check(atfd >= 0, "setfl-atime-fixture-create");
+            int alias = dup(atfd);
+            check(alias >= 0, "setfl-atime-dup");
+            check(unlinkat(dirfd, "setfl-atime", 0) == 0, "setfl-atime-retain-fds");
+            _Alignas(4096) unsigned char page[4096];
+            memset(page, 0x74, sizeof(page));
+            check(write(atfd, page, sizeof(page)) == (ssize_t)sizeof(page), "setfl-atime-payload");
+            long plain = fcntl(atfd, F_GETFL);
+            check(plain >= 0 && !(plain & O_NOATIME), "setfl-atime-baseline");
+            struct timespec old[2] = {
+                { .tv_sec = 946684800, .tv_nsec = 123456789 },
+                { .tv_sec = 0, .tv_nsec = UTIME_OMIT },
+            };
+            struct stat times;
+            check(futimens(atfd, old) == 0 && fstat(alias, &times) == 0 &&
+                  times.st_atim.tv_sec == old[0].tv_sec && times.st_atim.tv_nsec == old[0].tv_nsec,
+                  "setfl-atime-reset-for-relatime");
+            check(fcntl(atfd, F_SETFL, plain | O_NOATIME) == 0, "setfl-atime-enable");
+            long enabled = fcntl(alias, F_GETFL);
+            check(enabled >= 0 && (enabled & O_NOATIME), "setfl-atime-enable-shared");
+            unsigned char byte = 0;
+            check(lseek(alias, 0, SEEK_SET) == 0 && read(alias, &byte, 1) == 1 && byte == 0x74,
+                  "setfl-atime-read-through-alias");
+            page[0] = 0;
+            check(pread(alias, page, sizeof(page), 0) == (ssize_t)sizeof(page) && page[0] == 0x74,
+                  "setfl-atime-full-page-pread-through-alias");
+            check(fstat(atfd, &times) == 0 && times.st_atim.tv_sec == old[0].tv_sec &&
+                  times.st_atim.tv_nsec == old[0].tv_nsec, "setfl-atime-unchanged-while-enabled");
+
+            check(futimens(atfd, old) == 0, "setfl-atime-reset-before-clear");
+            child = fork();
+            check(child >= 0, "setfl-atime-fork");
+            if (!child) {
+                drops_to();
+                if (fcntl(alias, F_SETFL, plain | O_NOATIME) != 0 ||
+                    fcntl(alias, F_SETFL, plain) != 0) _exit(1);
+                errno = 0;
+                _exit(fcntl(alias, F_SETFL, plain | O_NOATIME) == -1 && errno == EPERM ? 0 : 1);
+            }
+            check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "setfl-atime-gates-only-enable-transition");
+            long cleared = fcntl(atfd, F_GETFL);
+            check(cleared >= 0 && !(cleared & O_NOATIME), "setfl-atime-clear-shared");
+            byte = 0;
+            check(pread(atfd, &byte, 1, 0) == 1 && byte == 0x74 && fstat(alias, &times) == 0 &&
+                  times.st_atim.tv_sec > old[0].tv_sec, "setfl-atime-resumes-after-clear");
+            check(close(alias) == 0 && close(atfd) == 0, "setfl-atime-cleanup");
+            mark("SETFL_NOATIME_DUP_ATIME");
+        }
         /* The capability half of `inode_owner_or_capable()` is asked of the
          * inode, not of a path: every inode created by `inode_init_always()`
          * starts at GLOBAL_ROOT_UID/GLOBAL_ROOT_GID (fs/inode.c:206-208), so
@@ -2107,6 +2239,11 @@ int main(void) {
         /* read_write.c vfs_llseek(): an unknown whence is -EINVAL.  SEEK_DATA
          * and SEEK_HOLE are 3 and 4, so the first unsupported value is 5. */
         ERROR(lseek(fd, 0, 5), EINVAL, "seek-bad-whence");
+        ERROR(syscall(SYS_lseek, -1, 0, 5), EBADF, "seek-fd-before-whence");
+        int path_fd = openat(dirfd, "basic", O_PATH | O_CLOEXEC);
+        check(path_fd >= 0, "path-fd-open");
+        ERROR(syscall(SYS_lseek, path_fd, 0, 5), EBADF, "seek-path-before-whence");
+        close(path_fd);
         check(read(fd, buf, 0) == 0, "read-zero-count");
         check(write(fd, buf, 0) == 0, "write-zero-count");
         mark("DESCRIPTOR_IO_AND_SEEK");
@@ -2130,7 +2267,59 @@ int main(void) {
          * kernel reads the whole array before rejecting the count. */
         ERROR(syscall(SYS_readv, fd, iov, 1025), EINVAL, "readv-too-many-iov");
         ERROR(syscall(SYS_writev, fd, iov, 1025), EINVAL, "writev-too-many-iov");
+        ERROR(syscall(SYS_readv, -1, (void *)1, 1025), EBADF, "readv-fd-before-count");
+        ERROR(syscall(SYS_writev, -1, (void *)1, 1025), EBADF, "writev-fd-before-count");
+        ERROR(syscall(SYS_writev, -1, (void *)1, 1), EBADF, "writev-fd-before-copy");
+        int read_only = openat(dirfd, "basic", O_RDONLY | O_CLOEXEC);
+        check(read_only >= 0, "readonly-fd-open");
+        ERROR(syscall(SYS_writev, read_only, (void *)1, 1025), EBADF, "writev-access-before-count");
+        ERROR(syscall(SYS_write, read_only, (void *)-1, 0), EBADF, "write-access-before-range");
+        close(read_only);
         mark("VECTORED_IO_BOUNDS");
+
+        /* access_ok is only a virtual-address range check, not a prefault.
+         * It precedes EOF/zero-byte provider shortcuts and MAX_RW_COUNT
+         * clamping, but follows descriptor/access admission. */
+        check(lseek(fd, 0, SEEK_END) == 6, "range-eof-position");
+        ERROR(syscall(SYS_read, fd, (void *)-1, 1), EFAULT, "read-range-before-eof");
+        check(syscall(SYS_read, fd, (void *)1, 1) == 0, "read-eof-no-prefault");
+        ERROR(syscall(SYS_read, fd, (void *)-1, 0), EFAULT, "read-range-zero");
+        ERROR(syscall(SYS_write, fd, (void *)-1, 0), EFAULT, "write-range-zero");
+        ERROR(syscall(SYS_pread64, fd, (void *)-1, 1, 6L), EFAULT, "pread-range-before-eof");
+        check(syscall(SYS_pread64, fd, (void *)1, 1, 6L) == 0, "pread-eof-no-prefault");
+        ERROR(syscall(SYS_pwrite64, fd, (void *)-1, 0, 0L), EFAULT, "pwrite-range-zero");
+        ERROR(syscall(SYS_read, -1, (void *)-1, 1), EBADF, "read-fd-before-range");
+        ERROR(syscall(SYS_pread64, -1, (void *)-1, 1, -1L), EINVAL, "pread-offset-before-fd-range");
+        ERROR(syscall(SYS_pwrite64, -1, (void *)-1, 1, -1L), EINVAL, "pwrite-offset-before-fd-range");
+        mark("FD_BEFORE_SEEK_AND_VECTOR_ADMISSION");
+        mark("SCALAR_USER_RANGE_BEFORE_EOF");
+
+        long iov_page = sysconf(_SC_PAGESIZE);
+        check(iov_page > 0, "iovec-page-size");
+        char *iov_memory = mmap(NULL, (size_t)iov_page * 2, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        check(iov_memory != MAP_FAILED, "iovec-descriptor-map");
+        struct iovec *edge_iov = (void *)(iov_memory + iov_page - sizeof(*edge_iov));
+        *edge_iov = (struct iovec){ .iov_base = buf, .iov_len = (size_t)-1 };
+        check(mprotect(iov_memory + iov_page, (size_t)iov_page, PROT_NONE) == 0,
+              "iovec-descriptor-protect");
+        ERROR(syscall(SYS_readv, fd, edge_iov, 2), EINVAL, "iovec-negative-before-later-fault");
+        ERROR(syscall(SYS_writev, fd, edge_iov, 2), EINVAL, "write-iovec-negative-before-later-fault");
+        edge_iov->iov_len = 0;
+        ERROR(syscall(SYS_readv, fd, edge_iov, 2), EFAULT, "iovec-later-descriptor-fault");
+        check(munmap(iov_memory, (size_t)iov_page * 2) == 0, "iovec-descriptor-unmap");
+        mark("IOVEC_DESCRIPTOR_FAULT_ORDER");
+
+        struct iovec ranges[2] = {
+            { .iov_base = (void *)-1, .iov_len = 1 },
+            { .iov_base = buf, .iov_len = (size_t)-1 },
+        };
+        ERROR(syscall(SYS_readv, fd, ranges, 2), EINVAL, "all-iovec-lengths-before-payload-range");
+        ranges[1].iov_len = 0;
+        ERROR(syscall(SYS_readv, fd, ranges, 2), EFAULT, "iovec-range-before-eof");
+        ranges[0].iov_base = (void *)1;
+        check(syscall(SYS_readv, fd, ranges, 2) == 0, "iovec-eof-no-prefault");
+        mark("IOVEC_RANGE_ADMISSION");
 
         /* fs/file.c: dup() takes the lowest free descriptor, dup2() onto
          * itself is a no-op, dup3() rejects equal descriptors. */
@@ -2152,6 +2341,13 @@ int main(void) {
         check(fstat(fd, &st) == 0 && st.st_size == 6, "truncate-path-size");
         check(fsync(fd) == 0, "fsync");
         check(fdatasync(fd) == 0, "fdatasync");
+        ERROR(syscall(SYS_truncate, BAD, -1L), EINVAL, "truncate-length-before-path");
+        int metadata_fd = openat(dirfd, "basic", O_PATH | O_CLOEXEC);
+        check(metadata_fd >= 0, "sync-path-fd");
+        ERROR(syscall(SYS_fsync, metadata_fd), EBADF, "fsync-path-fd");
+        ERROR(syscall(SYS_fdatasync, metadata_fd), EBADF, "fdatasync-path-fd");
+        ERROR(syscall(SYS_syncfs, metadata_fd), EBADF, "syncfs-path-fd");
+        check(close(metadata_fd) == 0, "sync-path-close");
         mark("TRUNCATE_AND_SYNC");
 
         /* fs/read_write.c: a pipe is not seekable, fs/open.c rejects
@@ -2233,6 +2429,14 @@ int main(void) {
               "renameat2-move");
         ERROR(unlinkat(pdir, "pren2", AT_REMOVEDIR), ENOTDIR, "unlinkat-dir-as-file");
         ERROR(renameat2(pdir, "pren2", pdir, "pren", 0x8), EINVAL, "renameat2-bad-flag");
+        /* A rename moves the link, even if its target never existed. */
+        check(symlinkat("../absent-target", pdir, "move-link") == 0, "rename-symlink-create");
+        check(renameat(pdir, "move-link", pdir, "moved-link") == 0, "rename-dangling-symlink");
+        char moved_target[32] = {0};
+        check(readlinkat(pdir, "moved-link", moved_target, sizeof(moved_target)) == 16 &&
+              memcmp(moved_target, "../absent-target", 16) == 0, "rename-symlink-target");
+        ERROR(fstatat(pdir, "move-link", &st, AT_SYMLINK_NOFOLLOW), ENOENT, "rename-symlink-removed");
+        check(unlinkat(pdir, "moved-link", 0) == 0, "rename-symlink-cleanup");
         mark("RENAME_RULES");
 
         /* fs/open.c chmod_common()/chown_common(): the mode and owner
@@ -2472,7 +2676,8 @@ int main(void) {
         check(syscall(NR_PREADV, vfd, iov, 2, 0, 0) == 16, "preadv-halves");
         mark("OFFSET_HALVES_ARE_COMBINED");
 
-        /* iovcnt is bounded before the descriptor is touched. */
+        /* On a valid descriptor, import_iovec rejects a count above 1024;
+         * descriptor and access admission precede this bound check. */
         ERROR(syscall(NR_PREADV, vfd, iov, 1025, 0, 0), EINVAL, "preadv-iovcnt");
         ERROR(syscall(NR_PWRITEV, vfd, iov, 1025, 0, 0), EINVAL, "pwritev-iovcnt");
         mark("IOVCNT_UIO_MAXIOV_BOUND");

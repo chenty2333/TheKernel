@@ -87,6 +87,11 @@ required_settings=(
     'CONFIG_SYSFS=y' 'CONFIG_PROC_FS=y' 'CONFIG_INOTIFY_USER=y' \
     'CONFIG_DEBUG_FS=y' '# CONFIG_MODULES is not set'
 )
+# The ABI lane must execute enabled providers, not mistake a stub for a
+# successful differential. The separate graphics config has no such contract.
+if [[ "$CONFIG" -ef "$REPO_ROOT/config/linux/7.2.3-q35-abi.config" ]]; then
+    required_settings+=('CONFIG_SYSFS_SYSCALL=y' 'CONFIG_KEXEC_FILE=y' 'CONFIG_X86_USER_SHADOW_STACK=y')
+fi
 check_settings() {
     local path=$1 setting
     for setting in "${required_settings[@]}"; do

@@ -1,5 +1,5 @@
 /*
- * POSIX message queue ABI differential (syscalls 240..244).
+ * POSIX message queue ABI differential (syscalls 240..245).
  *
  * Every record printed here is produced by both TheKernel and a real Linux
  * 7.2.3 guest, so the program only asserts behaviour that is identical on the
@@ -1202,6 +1202,61 @@ static int setup(void) {
     return 0;
 }
 
+/* Linux v7.2.3 ipc/mqueue.c:1387-1448: input/flag admission precedes
+ * descriptor lookup, and an output fault does not roll back the flag change. */
+static int case_mq_getsetattr(void) {
+    struct mq_attr attr = attr_of(2, 32), before, after;
+    const struct mq_attr *bad_input = (const struct mq_attr *)1;
+    struct mq_attr *bad_output = (struct mq_attr *)1;
+    errno = 0;
+    if (raw_mq_setattr(-1, bad_input, bad_output) != -1 || errno != EFAULT)
+        return fail("getsetattr-input-before-fd");
+    attr.mq_flags = O_CLOEXEC;
+    errno = 0;
+    if (raw_mq_setattr(-1, &attr, bad_output) != -1 || errno != EINVAL)
+        return fail("getsetattr-flags-before-fd");
+    errno = 0;
+    if (raw_mq_getattr(-1, bad_output) != -1 || errno != EBADF)
+        return fail("getsetattr-fd-before-output");
+    puts("THEKERNEL_ABI_ASSERT mq_getsetattr.raw-differential INPUT_FLAGS_FD_ORDER pass");
+
+    attr.mq_flags = 0;
+    int fd = raw_mq_open(queue_names[5], O_CREAT | O_EXCL | O_RDWR, 0600, &attr);
+    if (fd < 0) return fail("getsetattr-create");
+    int alias = dup(fd);
+    int independent = raw_mq_open(queue_names[5], O_RDWR, 0, NULL);
+    if (alias < 0 || independent < 0 || raw_mq_unlink(queue_names[5]))
+        return fail("getsetattr-retained-fds");
+    memset(&before, 0xa5, sizeof(before));
+    if (raw_mq_getattr(fd, &before) || before.mq_flags != 0 ||
+        before.mq_maxmsg != 2 || before.mq_msgsize != 32 || before.mq_curmsgs != 0)
+        return fail("getsetattr-initial-snapshot");
+    for (size_t i = 4 * sizeof(long); i < sizeof(before); ++i)
+        if (((unsigned char *)&before)[i] != 0) return fail("getsetattr-zero-padding");
+    puts("THEKERNEL_ABI_ASSERT mq_getsetattr.raw-differential ATTRIBUTES_AND_PADDING pass");
+
+    /* Only mq_flags is input: invalid geometry is ignored by this syscall. */
+    attr = (struct mq_attr){.mq_flags = O_NONBLOCK, .mq_maxmsg = -1,
+                            .mq_msgsize = -1, .mq_curmsgs = -1};
+    errno = 0;
+    if (raw_mq_setattr(fd, &attr, bad_output) != -1 || errno != EFAULT)
+        return fail("getsetattr-output-fault");
+    if (raw_mq_getattr(alias, &after) || after.mq_flags != O_NONBLOCK ||
+        after.mq_maxmsg != 2 || after.mq_msgsize != 32 || after.mq_curmsgs != 0)
+        return fail("getsetattr-commit-before-output-fault");
+    if (raw_mq_getattr(independent, &before) || before.mq_flags != 0)
+        return fail("getsetattr-separate-ofd-flags");
+    puts("THEKERNEL_ABI_ASSERT mq_getsetattr.raw-differential COMMIT_BEFORE_COPYOUT_OFD_SCOPE pass");
+    attr.mq_flags = 0;
+    if (raw_mq_setattr(alias, &attr, &before) || before.mq_flags != O_NONBLOCK ||
+        raw_mq_getattr(fd, &after) || after.mq_flags != 0)
+        return fail("getsetattr-returns-previous-flags");
+    if (raw_mq_setattr(fd, NULL, NULL) || close(alias) || close(independent) || close(fd))
+        return fail("getsetattr-cleanup");
+    puts("THEKERNEL_ABI_ASSERT mq_getsetattr.raw-differential PREVIOUS_FLAGS_AND_TEARDOWN pass");
+    return 0;
+}
+
 int main(void) {
     if (setup() != 0) {
         return fail("setup");
@@ -1236,6 +1291,10 @@ int main(void) {
         return 1;
     }
     puts("THEKERNEL_ABI_RESULT mq_notify.raw-differential pass");
+
+    puts("THEKERNEL_ABI_CASE mq_getsetattr.raw-differential");
+    if (case_mq_getsetattr() != 0) return 1;
+    puts("THEKERNEL_ABI_RESULT mq_getsetattr.raw-differential pass");
 
     puts("THEKERNEL_POSIX_MQUEUE_OK");
     return 0;
