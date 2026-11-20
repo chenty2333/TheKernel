@@ -15,17 +15,23 @@ pub(crate) const TRACE_SYSCALL: u8 = 1;
 pub(crate) const EMULATE_SYSCALL: u8 = 2;
 
 fn mode_for_session(
-    stored: Option<(super::PtraceSession, u8)>,
     active: Option<super::PtraceSession>,
+    stored: impl FnOnce() -> Option<(super::PtraceSession, u8)>,
 ) -> u8 {
-    stored
-        .filter(|(session, _)| Some(*session) == active)
+    // Without a live relationship this sample is already resolved. In
+    // particular an old generation's resume mode cannot affect the result.
+    let Some(active) = active else {
+        return 0;
+    };
+    stored()
+        .filter(|(session, _)| *session == active)
         .map_or(0, |(_, mode)| mode)
 }
 
 fn mode(thr: &Thread) -> u8 {
-    let active = thr.ptrace_active_session();
-    mode_for_session(*thr.ptrace_syscall_mode.lock(), active)
+    mode_for_session(thr.ptrace_active_session(), || {
+        *thr.ptrace_syscall_mode.lock()
+    })
 }
 
 /// Opcode facts only: x86 POPF/IRET can change TF themselves. Prefixes do not
@@ -235,15 +241,19 @@ mod tests {
             ..session
         };
         assert_eq!(
-            mode_for_session(Some((session, TRACE_SYSCALL)), Some(session)),
+            mode_for_session(Some(session), || Some((session, TRACE_SYSCALL))),
             TRACE_SYSCALL
         );
         assert_eq!(
-            mode_for_session(Some((session, TRACE_SYSCALL)), Some(replacement)),
+            mode_for_session(Some(replacement), || Some((session, TRACE_SYSCALL))),
             0
         );
-        assert_eq!(mode_for_session(Some((session, TRACE_SYSCALL)), None), 0);
-        assert_eq!(mode_for_session(None, Some(session)), 0);
+        assert_eq!(mode_for_session(Some(session), || None), 0);
+    }
+
+    #[test]
+    fn an_untraced_boundary_does_not_read_the_resume_mode() {
+        assert_eq!(mode_for_session(None, || panic!("no active ptrace session")), 0);
     }
 
     #[test]
