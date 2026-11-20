@@ -143,7 +143,7 @@ CONTRACTS.update({
 
 CONTRACTS.update({
     "inotify_add_watch": ("raw-differential", "pass", "FD_BEFORE_MASK_CONFLICT MASK_BITS_BEFORE_FD MASK_CONFLICT_BEFORE_PATH"),
-    "signalfd4": ("raw-differential", "pass", "COPY_BEFORE_FLAGS_FD SIZE_BEFORE_COPY FLAGS_BEFORE_FD VALID_MASK_FLAGS_BAD_FD"),
+    "signalfd4": ("raw-differential", "pass", "COPY_BEFORE_FLAGS_FD SIZE_BEFORE_COPY FLAGS_BEFORE_FD VALID_MASK_FLAGS_BAD_FD CREATE_UPDATE_NONBLOCK"),
     "timerfd_settime": ("raw-differential", "pass", "COPY_BEFORE_FLAGS_FD FLAGS_BEFORE_FD VALUE_BEFORE_FD VALID_VALUE_FLAGS_BAD_FD"),
     "mlock": ("raw-differential", "pass", "HOLE_COMMITS_PREFIX"),
     "mlock2": ("raw-differential", "pass", "HOLE_COMMITS_PREFIX"),

@@ -303,7 +303,19 @@ int main(void) {
     ERROR(syscall(SYS_signalfd4,-2,BAD,8,~0U),EFAULT,"mask-before-flags"); mark("COPY_BEFORE_FLAGS_FD");
     ERROR(syscall(SYS_signalfd4,-2,BAD,0,~0U),EINVAL,"size-before-mask"); mark("SIZE_BEFORE_COPY");
     ERROR(syscall(SYS_signalfd4,-2,&mask,8,~0U),EINVAL,"flags-before-fd"); mark("FLAGS_BEFORE_FD");
-    ERROR(syscall(SYS_signalfd4,-2,&mask,8,0),EBADF,"signalfd-bad-fd"); mark("VALID_MASK_FLAGS_BAD_FD"); done();
+    ERROR(syscall(SYS_signalfd4,-2,&mask,8,0),EBADF,"signalfd-bad-fd"); mark("VALID_MASK_FLAGS_BAD_FD");
+    int s4 = syscall(SYS_signalfd4, -1, &mask, 8, O_NONBLOCK | O_CLOEXEC);
+    check(s4 >= 0, "s4-create");
+    int s4flags = fcntl(s4, F_GETFL);
+    check(s4flags >= 0 && (s4flags & (O_ACCMODE | O_NONBLOCK)) == (O_RDWR | O_NONBLOCK),
+          "s4-status");
+    check(fcntl(s4, F_GETFD) == FD_CLOEXEC, "s4-cloexec");
+    check(syscall(SYS_signalfd4, s4, &mask, 8, 0) == s4 && fcntl(s4, F_GETFL) == s4flags,
+          "s4-update-keeps-status");
+    unsigned char empty_siginfo[128];
+    ERROR(read(s4, empty_siginfo, sizeof empty_siginfo), EAGAIN, "s4-empty-nonblock");
+    check(close(s4) == 0, "s4-close"); mark("CREATE_UPDATE_NONBLOCK");
+    done();
 
     /* signalfd(2) is signalfd4(2) with flags == 0, but with its own syscall
      * entry point: it validates sizemask, copies the set and only then enters
