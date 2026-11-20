@@ -222,6 +222,7 @@ fn landlock_make_access(node_type: NodeType) -> AxResult<u64> {
         NodeType::BlockDevice => Ok(LANDLOCK_ACCESS_FS_MAKE_BLOCK),
         NodeType::Fifo => Ok(LANDLOCK_ACCESS_FS_MAKE_FIFO),
         NodeType::Socket => Ok(LANDLOCK_ACCESS_FS_MAKE_SOCK),
+        NodeType::Symlink => Ok(LANDLOCK_ACCESS_FS_MAKE_SYM),
         _ => Err(AxError::InvalidInput),
     }
 }
