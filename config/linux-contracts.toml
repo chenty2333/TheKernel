@@ -8,11 +8,11 @@ linux_manifest = "linux-abi.toml"
 
 [progress]
 reviewed = 385
-resolved = 238
-implemented = 220
+resolved = 241
+implemented = 223
 explicit_enosys = 18
 fallback = 0
-partial = 147
+partial = 144
 unknown = 0
 
 [[contract]]
@@ -10397,7 +10397,7 @@ handler = "kernel/src/syscall/fs/inotify.rs:sys_inotify_add_watch"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/fs-boundary-differential.c:main"]
 validation_gaps = ["Existing source/helper coverage does not establish the full inotify_add_watch raw syscall contract in current paired Linux7.2.3 and TheKernel guest execution"]
-limitations = ["missing final-inode read/notification authorization; O_PATH reports wrong descriptor type rather than EBADF; fixed per-instance watch ceiling replaces Linux user accounting"]
+limitations = ["missing final-inode read/notification authorization; fixed per-instance watch ceiling replaces Linux user accounting"]
 
 [[contract]]
 id = "linux-inotify_rm_watch"
@@ -10423,13 +10423,13 @@ checks = [
 [[cell]]
 number = 255
 name = "inotify_rm_watch"
-status = "partial"
+status = "implemented"
 contract = "linux-inotify_rm_watch"
 handler = "kernel/src/syscall/fs/inotify.rs:sys_inotify_rm_watch"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/fs-boundary-differential.c:main"]
 validation_gaps = ["explicit-none"]
-limitations = ["O_PATH reports EINVAL instead of EBADF"]
+limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-inotify_init1"
@@ -10491,13 +10491,13 @@ checks = [
 [[cell]]
 number = 282
 name = "signalfd"
-status = "partial"
+status = "implemented"
 contract = "linux-signalfd"
 handler = "kernel/src/syscall/dispatch.rs:compat_signalfd"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/errno-priority-differential.c:main", "tests/guest/portable/fs-boundary-differential.c:main"]
 validation_gaps = ["explicit-none"]
-limitations = ["O_PATH reports EINVAL instead of EBADF; creation uses an infallible signalfd allocation rather than Linux's explicit ENOMEM path"]
+limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-signalfd4"
@@ -10527,13 +10527,13 @@ checks = [
 [[cell]]
 number = 289
 name = "signalfd4"
-status = "partial"
+status = "implemented"
 contract = "linux-signalfd4"
 handler = "kernel/src/syscall/fs/signalfd.rs:sys_signalfd4"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/errno-priority-differential.c:main", "tests/guest/portable/fs-boundary-differential.c:main"]
-validation_gaps = ["Existing source/helper coverage does not establish the full signalfd4 raw syscall contract in current paired Linux7.2.3 and TheKernel guest execution"]
-limitations = ["O_PATH reports EINVAL instead of EBADF; creation uses an infallible signalfd allocation rather than Linux's explicit ENOMEM path"]
+validation_gaps = ["explicit-none"]
+limitations = ["explicit-none"]
 
 [[contract]]
 id = "linux-timerfd_create"
@@ -12351,7 +12351,7 @@ contract = "linux-capget"
 handler = "kernel/src/syscall/task/ctl.rs:sys_capget"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/identity-differential.c:main", "tests/guest/portable/identity-differential.c:capget_header_boundary"]
-validation_gaps = ["New version-only header boundary assertions await paired Linux 7.2.3/TheKernel guest execution"]
+validation_gaps = ["explicit-none"]
 limitations = ["Target lookup calls get_visible_task(), which excludes tasks with pending_exit even while still published; Linux cap_get_target_pid uses find_task_by_vpid and retains the target under RCU without that exclusion (kernel/src/task/ops.rs:get_visible_task; Linux kernel/capability.c:110-125)."]
 
 [[contract]]
@@ -12391,7 +12391,7 @@ contract = "linux-capset"
 handler = "kernel/src/syscall/task/ctl.rs:sys_capset"
 conditional = "explicit-none"
 tests = ["tests/guest/portable/task-control-differential.c:main", "tests/guest/portable/task-control-differential.c:capset_case"]
-validation_gaps = ["New version-only header boundary assertions await paired Linux 7.2.3/TheKernel guest execution"]
+validation_gaps = ["explicit-none"]
 limitations = ["prepare_capset_update checks transition policy before allocating the replacement credential and skips allocation entirely for unchanged capability sets; Linux prepare_creds can report ENOMEM before security_capset even for an unchanged request (kernel/src/task/thread_cred.rs:prepare_capset_update; Linux kernel/capability.c:247-254)."]
 
 [[contract]]
