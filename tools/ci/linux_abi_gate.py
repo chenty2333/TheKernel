@@ -623,6 +623,12 @@ def contract_cells(contracts_path: Path, entries: dict[int, str], dispatch: Path
         except (ValueError, OSError) as error:
             raise GateError(f"invalid structured errno: {error}") from error
         definitions[item["id"]] = item
+    models = [item["errno_model"] for item in definitions.values()]
+    scopes = Counter(model["scope"] for model in models)
+    print("linux-abi structured errno: "
+          f"{len(models)} models, {sum(len(model['checks']) for model in models)} checks; "
+          + ", ".join(f"{scope}={scopes[scope]}" for scope in sorted(scopes))
+          + "; entry_subset is not a complete errno audit")
     record_ratchet(definitions, ratchet)
     if linux_tree is not None:
         count = validate_citations(definitions, linux_tree)

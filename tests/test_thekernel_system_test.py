@@ -833,8 +833,9 @@ class SystemTestGateTests(unittest.TestCase):
             programs, cases = product_suites.abi_selection()
             summary = product_suites.abi_summary(programs, cases, Path("/logs/abi-run"))
         self.assertEqual(programs, ("wait-abi",))
-        self.assertEqual(len(cases), 21)
-        self.assertIn(f"PARTIAL 21/{len(CONTRACTS)}", summary)
+        self.assertEqual(len(cases), 23)
+        self.assertTrue({"getpriority", "exit_group"} <= set(cases))
+        self.assertIn(f"PARTIAL 23/{len(CONTRACTS)}", summary)
         self.assertIn("programs=wait-abi", summary)
 
     def test_abi_summary_keeps_the_full_registry_unlabelled(self) -> None:
@@ -870,7 +871,7 @@ class SystemTestGateTests(unittest.TestCase):
             with redirect_stdout(stdout):
                 self.assertEqual(product_suites.abi_test_cmd(args), 0)
         self.assertEqual(differential.call_count, 1)
-        self.assertIn(f"PARTIAL 21/{len(CONTRACTS)}", stdout.getvalue())
+        self.assertIn(f"PARTIAL 23/{len(CONTRACTS)}", stdout.getvalue())
         self.assertIn("programs=wait-abi", stdout.getvalue())
 
     def test_product_state_defaults_to_the_host_cache(self) -> None:

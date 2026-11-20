@@ -1,5 +1,25 @@
 # Module coupling inside the kernel crate, and why `drm` is not a crate
 
+**Current ownership.** The integration crate composes these production objects:
+
+| Component | State it owns | What still lives in the kernel adapter |
+|---|---|---|
+| `tk-linux-mm` | VMA tree, lineage index, topology revisions and prepared commit/rollback tokens | hardware mappings, TLB retirement, userfault and file backend connections |
+| `tk-linux-fd` / `tk-linux-vfs` | descriptor table and reservations, OFD lifecycle ordering, in-flight rights graph; reusable VFS policy | concrete file providers, mount namespace and portions of path resolution |
+| `tk-linux-pseudofs` | VFS nodes, directory caching, inode/xattr state | live proc/sys data collection and authority checks |
+| `tk-linux-process` | process domains, exact-task parent/child topology, retained reaper chain and parent-death notification state | thread execution, scheduler attachment and exec/ptrace orchestration |
+| `tk-linux-ipc` | SysV message queues and ID registry; semaphore sets, IDs and semop/undo transactions | wait queues, usercopy, credentials, SHM attachment and POSIX mqueue integration |
+
+These are real host-testable owners, not kernel source included by path. They
+are not yet a complete split: for example a number of io_uring continuations
+and mqueuefs data sources still call into the syscall adapter. The default
+module-edge check counts imports and inline paths separately and also reports
+reciprocity in their union. Baseline additions require review; retired edges
+must be removed, rather than authorizing their future return. A passing ratchet
+does **not** imply that the kernel module graph is acyclic.
+
+**Historical measurement follows.**
+
 > **Status (2026-10-16):** the measurement below was taken on the legacy kernel DRM core, which `bc5bc89a` deleted (`kernel/src/drm/{device,file,ioctl,gem,fbdev,kms,syncobj,...}.rs`). The `kernel/src/drm` figures and the `drm` edges listed here no longer describe the tree; they are kept as the historical record.
 
 `kernel/src` is 408 521 lines of Rust in one package, and the layer rules in

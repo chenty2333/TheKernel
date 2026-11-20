@@ -608,7 +608,7 @@ SYSCALL_CASES = {
     # incidental setup: ptrace child return/exit status, replaced exec image,
     # SQ consumption/CQEs, and final detached SHM destruction respectively.
     56: ("ptrace-fork", "ptrace-fork"), 57: ("ptrace-fork", "ptrace-fork"),
-    58: ("ptrace-fork", "ptrace-fork"), 231: ("ptrace-fork", "ptrace-fork"),
+    58: ("ptrace-fork", "ptrace-fork"),
     59: ("ptrace-exec", "ptrace-exec"), 322: ("memfd-create", "memfd-create"),
     426: ("io-uring-setup-batch", "io-uring-setup-batch"),
     67: ("sysv-ipc", "sysvipc-shm-dest"),

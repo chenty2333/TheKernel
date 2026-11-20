@@ -12326,7 +12326,7 @@ multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
 errno_order = ["errno:Read version only EFAULT; unrecognized version writes supported version and returns EINVAL or write EFAULT, except null data converts EINVAL to success. Null data returns before pid read; otherwise pid EFAULT/negative EINVAL, target ESRCH/security, then data copyout EFAULT (Linux kernel/capability.c:75-100, Linux kernel/capability.c:137-191)."]
 usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
-state = ["state:snapshot and update real/effective/saved credentials or capability sets under namespace-relative authority", "state:Errno source comparison: ctl.rs validate_cap_version imports and, for unrecognized versions, rewrites the entire header. It therefore requires readable pid bytes even on null-data version probes and can return EFAULT where Linux reads/writes only version. Target lookup is live-only rather than Linux retained-task lookup."]
+state = ["state:snapshot and update real/effective/saved credentials or capability sets under namespace-relative authority", "state:Version negotiation now reads/writes only version, with pid imported separately only when data is nonnull. Target lookup still excludes pending-exit tasks rather than retaining every task found by Linux find_task_by_vpid."]
 concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
 teardown = ["teardown:release temporary references; persistent file and context resources follow final-owner teardown"]
 
@@ -12350,9 +12350,9 @@ status = "partial"
 contract = "linux-capget"
 handler = "kernel/src/syscall/task/ctl.rs:sys_capget"
 conditional = "explicit-none"
-tests = ["tests/guest/portable/identity-differential.c:main"]
-validation_gaps = ["explicit-none"]
-limitations = ["Version negotiation reads and rewrites the entire header, requiring accessible pid bytes even for a null-data version probe; Linux reads/writes only version and returns before reading pid when data is null. A split-page header can therefore return EFAULT here instead of Linux success or EINVAL (Linux kernel/capability.c:75-100, Linux kernel/capability.c:137-159)."]
+tests = ["tests/guest/portable/identity-differential.c:main", "tests/guest/portable/identity-differential.c:capget_header_boundary"]
+validation_gaps = ["New version-only header boundary assertions await paired Linux 7.2.3/TheKernel guest execution"]
+limitations = ["Target lookup calls get_visible_task(), which excludes tasks with pending_exit even while still published; Linux cap_get_target_pid uses find_task_by_vpid and retains the target under RCU without that exclusion (kernel/src/task/ops.rs:get_visible_task; Linux kernel/capability.c:110-125)."]
 
 [[contract]]
 id = "linux-capset"
@@ -12362,7 +12362,7 @@ multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
 errno_order = ["errno:Version read/negotiation precedes pid read; pid other than zero/current TID EPERM before data copy EFAULT; mask supported capability bits, prepare_creds ENOMEM, capset security/subset checks then commit (Linux kernel/capability.c:75-100, Linux kernel/capability.c:216-270)."]
 usercopy = ["usercopy:checked input and output accesses with the syscall transfer or metadata commit rules"]
-state = ["state:snapshot and update real/effective/saved credentials or capability sets under namespace-relative authority", "state:Errno source comparison: ctl.rs matches the self-TID-before-data rule, but validate_cap_version reads/writes the entire header rather than only version first; inaccessible pid bytes can mask Linux unrecognized-version EINVAL. Credential-allocation/security failure order is not fully established."]
+state = ["state:snapshot and update real/effective/saved credentials or capability sets under namespace-relative authority", "state:Version-only negotiation now precedes the separate pid read, followed by the self-TID-before-data rule. Credential policy/allocation ordering remains distinct: unchanged requests skip credential allocation."]
 concurrency = ["concurrency:retain descriptor/provider identity and serialize namespace, cursor or context mutation as applicable"]
 teardown = ["teardown:release temporary references; persistent file and context resources follow final-owner teardown"]
 
@@ -12390,9 +12390,9 @@ status = "partial"
 contract = "linux-capset"
 handler = "kernel/src/syscall/task/ctl.rs:sys_capset"
 conditional = "explicit-none"
-tests = ["tests/guest/portable/task-control-differential.c:main"]
-validation_gaps = ["explicit-none"]
-limitations = ["Version negotiation imports/rewrites the entire header before handling an unrecognized version; Linux accesses only version first, so inaccessible pid bytes can mask its version EINVAL with EFAULT here (Linux kernel/capability.c:75-100, Linux kernel/capability.c:216-242)."]
+tests = ["tests/guest/portable/task-control-differential.c:main", "tests/guest/portable/task-control-differential.c:capset_case"]
+validation_gaps = ["New version-only header boundary assertions await paired Linux 7.2.3/TheKernel guest execution"]
+limitations = ["prepare_capset_update checks transition policy before allocating the replacement credential and skips allocation entirely for unchanged capability sets; Linux prepare_creds can report ENOMEM before security_capset even for an unchanged request (kernel/src/task/thread_cred.rs:prepare_capset_update; Linux kernel/capability.c:247-254)."]
 
 [[contract]]
 id = "linux-mbind"

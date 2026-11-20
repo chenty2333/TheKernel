@@ -51,7 +51,7 @@ class AbiDifferentialTests(unittest.TestCase):
             56: ("ptrace-fork", "ptrace-fork"),
             57: ("ptrace-fork", "ptrace-fork"),
             58: ("ptrace-fork", "ptrace-fork"),
-            231: ("ptrace-fork", "ptrace-fork"),
+            231: ("wait-abi", "exit_group"),
             59: ("ptrace-exec", "ptrace-exec"),
             322: ("memfd-create", "memfd-create"),
             426: ("io-uring-setup-batch", "io-uring-setup-batch"),
@@ -60,6 +60,15 @@ class AbiDifferentialTests(unittest.TestCase):
         for number, binding in expected.items():
             with self.subTest(number=number):
                 self.assertEqual(SYSCALL_CASES.get(number), binding)
+
+        # The primary binding is now the direct multithreaded exit_group test.
+        # Its previous fork/ptrace evidence must remain independently runnable.
+        import tomllib
+        ledger = Path(__file__).resolve().parents[2] / "config/linux-contracts.toml"
+        row = next(c for c in tomllib.loads(ledger.read_text())["cell"] if c["number"] == 231)
+        for program in ("ptrace-fork", "wait-abi"):
+            self.assertIn(program, PROGRAMS)
+            self.assertIn(f"tests/guest/portable/{program}-differential.c:main", row["tests"])
 
     def test_io_multiplexing_syscalls_have_required_raw_cases(self):
         from tools.qemu_runner.abi_differential import SYSCALL_CASES
