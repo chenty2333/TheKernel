@@ -1651,32 +1651,45 @@ fn cap_data_words(version: u32) -> usize {
 fn validate_cap_version<M: UserMemory + ?Sized>(
     memory: &mut UserMemoryContext<'_, M>,
     header_ptr: *mut __user_cap_header_struct,
-) -> AxResult<__user_cap_header_struct> {
-    let mut header = header_ptr
-            .vm_read_abi(memory)
-            .map_err(map_usercopy_error)?;
+) -> AxResult<u32> {
+    // cap_validate_magic() touches only version. In particular, capget's
+    // null-data ABI probe does not require the adjacent pid to be accessible.
+    let version_ptr = header_ptr.cast::<u32>();
+    let version = version_ptr.vm_read_abi(memory).map_err(map_usercopy_error)?;
     if !matches!(
-        header.version,
+        version,
         _LINUX_CAPABILITY_VERSION_1 | _LINUX_CAPABILITY_VERSION_2 | _LINUX_CAPABILITY_VERSION_3
     ) {
-        header.version = _LINUX_CAPABILITY_VERSION_3;
-        VmMutPtr::vm_write_abi(header_ptr, memory, header).map_err(map_usercopy_error)?;
+        VmMutPtr::vm_write_abi(version_ptr, memory, _LINUX_CAPABILITY_VERSION_3)
+            .map_err(map_usercopy_error)?;
         return Err(AxError::InvalidInput);
     }
-    Ok(header)
+    Ok(version)
 }
 
-fn resolve_cap_task(header: __user_cap_header_struct) -> AxResult<AxTaskRef> {
-    if header.pid < 0 {
+fn read_cap_pid<M: UserMemory + ?Sized>(
+    memory: &mut UserMemoryContext<'_, M>,
+    header: *mut __user_cap_header_struct,
+) -> AxResult<i32> {
+    header
+        .cast::<u8>()
+        .wrapping_add(mem::offset_of!(__user_cap_header_struct, pid))
+        .cast::<i32>()
+        .vm_read_abi(memory)
+        .map_err(map_usercopy_error)
+}
+
+fn resolve_cap_task(pid: i32) -> AxResult<AxTaskRef> {
+    if pid < 0 {
         return Err(AxError::InvalidInput);
     }
-    if header.pid == 0 {
+    if pid == 0 {
         Ok(current().clone())
     } else {
         let target_pid = current()
             .as_thread()
             .pid_ns()
-            .resolve_visible_pid(header.pid as u32)
+            .resolve_visible_pid(pid as u32)
             .ok_or(AxError::NoSuchProcess)?;
         get_visible_task(target_pid)
     }
@@ -1732,8 +1745,8 @@ pub fn sys_capget<M: UserMemory + ?Sized>(
     header: *mut __user_cap_header_struct,
     data: *mut __user_cap_data_struct,
 ) -> AxResult<isize> {
-    let header = match validate_cap_version(memory, header) {
-        Ok(header) => header,
+    let version = match validate_cap_version(memory, header) {
+        Ok(version) => version,
         Err(err) if data.is_null() && err == AxError::InvalidInput => return Ok(0),
         Err(err) => return Err(err),
     };
@@ -1741,9 +1754,10 @@ pub fn sys_capget<M: UserMemory + ?Sized>(
         return Ok(0);
     }
 
-    let task = resolve_cap_task(header)?;
+    let pid = read_cap_pid(memory, header)?;
+    let task = resolve_cap_task(pid)?;
     let cred = task.as_thread().current_cred();
-    write_cap_data(memory, data, header.version, cred.capabilities())?;
+    write_cap_data(memory, data, version, cred.capabilities())?;
     Ok(0)
 }
 
@@ -1752,21 +1766,22 @@ pub fn sys_capset<M: UserMemory + ?Sized>(
     header: *mut __user_cap_header_struct,
     data: *mut __user_cap_data_struct,
 ) -> AxResult<isize> {
+    let version = validate_cap_version(memory, header)?;
+    let pid = read_cap_pid(memory, header)?;
     let curr = current();
     let thread = curr.as_thread();
-    let header = validate_cap_version(memory, header)?;
     // Linux's SYSCALL_DEFINE2(capset, ...) in kernel/capability.c reads the
     // header pid and rejects every value that is neither 0 nor
     // task_pid_vnr(current) with -EPERM *before* it looks the pid up. Probing
     // a foreign or nonexistent pid must therefore never surface as -ESRCH or
     // -EINVAL, and a negative pid is -EPERM rather than capget(2)'s -EINVAL.
     let visible_tid = thread.pid_ns().visible_pid(thread.tid());
-    if !CapabilityHeaderPid::new(header.pid).authorizes_capset(visible_tid) {
+    if !CapabilityHeaderPid::new(pid).authorizes_capset(visible_tid) {
         return Err(AxError::OperationNotPermitted);
     }
     // After the pid rule above, the only pid that can still reach the lookup
     // is the caller's own, so resolving it again can only confirm the target.
-    let request = read_cap_data(memory, data, header.version)?;
+    let request = read_cap_data(memory, data, version)?;
     thread.apply_capset(request)?;
 
     Ok(0)
@@ -3018,6 +3033,145 @@ mod tests {
 
     use super::*;
     use crate::task::{Cred, Kgid, Kuid, UserNamespace};
+
+    struct CapabilityVersionMemory {
+        version: u32,
+        writable: bool,
+        accesses: Vec<(bool, usize, usize)>,
+    }
+
+    // SAFETY: this provider only exposes the initialized four-byte version
+    // field at 0x1000; the adjacent pid field is deliberately unmapped.
+    unsafe impl UserMemory for CapabilityVersionMemory {
+        fn read(
+            &mut self,
+            start: usize,
+            dst: &mut [MaybeUninit<u8>],
+        ) -> Result<(), tk_linux_usercopy::UserCopyError> {
+            self.accesses.push((false, start, dst.len()));
+            if start != 0x1000 || dst.len() != 4 {
+                return Err(tk_linux_usercopy::UserCopyError::BadAddress);
+            }
+            for (slot, byte) in dst.iter_mut().zip(self.version.to_ne_bytes()) {
+                slot.write(byte);
+            }
+            Ok(())
+        }
+
+        fn write(
+            &mut self,
+            start: usize,
+            src: &[u8],
+        ) -> Result<(), tk_linux_usercopy::UserCopyError> {
+            self.accesses.push((true, start, src.len()));
+            if !self.writable || start != 0x1000 || src.len() != 4 {
+                return Err(tk_linux_usercopy::UserCopyError::BadAddress);
+            }
+            self.version = u32::from_ne_bytes(src.try_into().unwrap());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn capability_version_probe_never_touches_pid() {
+        for version in [
+            _LINUX_CAPABILITY_VERSION_1,
+            _LINUX_CAPABILITY_VERSION_2,
+            _LINUX_CAPABILITY_VERSION_3,
+            0,
+        ] {
+            let mut provider = CapabilityVersionMemory {
+                version,
+                writable: version == 0,
+                accesses: Vec::new(),
+            };
+            assert_eq!(
+                sys_capget(
+                    &mut UserMemoryContext::new(&mut provider),
+                    0x1000 as *mut __user_cap_header_struct,
+                    core::ptr::null_mut(),
+                ),
+                Ok(0)
+            );
+            let mut expected = vec![(false, 0x1000, 4)];
+            if version == 0 {
+                expected.push((true, 0x1000, 4));
+                assert_eq!(provider.version, _LINUX_CAPABILITY_VERSION_3);
+            } else {
+                assert_eq!(provider.version, version);
+            }
+            assert_eq!(provider.accesses, expected);
+        }
+    }
+
+    #[test]
+    fn capability_version_negotiates_before_pid_and_data_access() {
+        for writable in [false, true] {
+            let mut provider = CapabilityVersionMemory {
+                version: 0,
+                writable,
+                accesses: Vec::new(),
+            };
+            assert_eq!(
+                sys_capget(
+                    &mut UserMemoryContext::new(&mut provider),
+                    0x1000 as *mut __user_cap_header_struct,
+                    1 as *mut __user_cap_data_struct,
+                ),
+                Err(if writable { AxError::InvalidInput } else { AxError::BadAddress })
+            );
+            assert_eq!(provider.accesses, vec![(false, 0x1000, 4), (true, 0x1000, 4)]);
+        }
+    }
+
+    #[test]
+    fn capability_valid_version_reads_pid_only_for_nonnull_data() {
+        let mut provider = CapabilityVersionMemory {
+            version: _LINUX_CAPABILITY_VERSION_3,
+            writable: false,
+            accesses: Vec::new(),
+        };
+        assert_eq!(
+            sys_capget(
+                &mut UserMemoryContext::new(&mut provider),
+                0x1000 as *mut __user_cap_header_struct,
+                1 as *mut __user_cap_data_struct,
+            ),
+            Err(AxError::BadAddress)
+        );
+        assert_eq!(provider.accesses, vec![(false, 0x1000, 4), (false, 0x1004, 4)]);
+    }
+
+    #[test]
+    fn capability_capset_negotiates_version_before_reading_pid() {
+        for (version, writable, expected) in [
+            (0, true, AxError::InvalidInput),
+            (0, false, AxError::BadAddress),
+            (_LINUX_CAPABILITY_VERSION_3, false, AxError::BadAddress),
+        ] {
+            let mut provider = CapabilityVersionMemory {
+                version,
+                writable,
+                accesses: Vec::new(),
+            };
+            assert_eq!(
+                sys_capset(
+                    &mut UserMemoryContext::new(&mut provider),
+                    0x1000 as *mut __user_cap_header_struct,
+                    1 as *mut __user_cap_data_struct,
+                ),
+                Err(expected)
+            );
+            assert_eq!(
+                provider.accesses,
+                if version == 0 {
+                    vec![(false, 0x1000, 4), (true, 0x1000, 4)]
+                } else {
+                    vec![(false, 0x1000, 4), (false, 0x1004, 4)]
+                }
+            );
+        }
+    }
 
     #[test]
     fn namespace_admin_keeps_target_and_installed_domains_distinct() {

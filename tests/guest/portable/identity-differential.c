@@ -1334,6 +1334,38 @@ struct cap_user_data {
 #define CAP_VERSION_3 0x20080522U
 #define CAP_VERSION_PREFERRED 0x20080522U
 
+static void capget_header_boundary(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    check(page > 0, "capget-page-size");
+    unsigned char *region = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(region != MAP_FAILED, "capget-header-map");
+    check(mprotect(region + page, (size_t)page, PROT_NONE) == 0, "capget-pid-guard");
+    uint32_t *version = (uint32_t *)(void *)(region + page - sizeof(uint32_t));
+    const uint32_t versions[] = {CAP_VERSION_1, 0x20071026U, CAP_VERSION_3};
+    for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); i++) {
+        *version = versions[i];
+        check(mprotect(region, (size_t)page, PROT_READ) == 0, "capget-version-readonly");
+        check(syscall(SYS_capget, version, NULL) == 0, "capget-version-only-probe");
+        check(*version == versions[i], "capget-known-version-unchanged");
+        check(mprotect(region, (size_t)page, PROT_READ | PROT_WRITE) == 0,
+              "capget-version-writable");
+    }
+    *version = 0;
+    check(syscall(SYS_capget, version, NULL) == 0, "capget-version-only-negotiate");
+    check(*version == CAP_VERSION_PREFERRED, "capget-version-only-preferred");
+    *version = 0;
+    ERROR(syscall(SYS_capget, version, (void *)1), EINVAL, "capget-version-before-pid-data");
+    check(*version == CAP_VERSION_PREFERRED, "capget-error-still-writes-version");
+    ERROR(syscall(SYS_capget, version, (void *)1), EFAULT, "capget-required-pid-fault");
+    *version = 0;
+    check(mprotect(region, (size_t)page, PROT_READ) == 0, "capget-negotiation-readonly");
+    ERROR(syscall(SYS_capget, version, NULL), EFAULT, "capget-version-write-fault");
+    check(*version == 0, "capget-failed-version-write-unchanged");
+    ERROR(syscall(SYS_capget, region + page, NULL), EFAULT, "capget-version-read-fault");
+    check(munmap(region, (size_t)page * 2) == 0, "capget-header-unmap");
+}
+
 /* cap_validate_magic() writes the preferred version back before reporting
  * EINVAL, and SYSCALL_DEFINE2(capget) answers 0 when the version is invalid
  * *and* the data pointer is NULL (kernel/capability.c:71-93,137-147). */
@@ -1399,6 +1431,9 @@ static void capget_case(void) {
     header.pid = 0x7ffffff0;
     check(syscall(SYS_capget, &header, data) == -1 && errno == ESRCH, "capget-unknown-pid");
     mark("PID_SELECTOR_AND_ERRORS");
+
+    capget_header_boundary();
+    mark("VERSION_ONLY_HEADER_BOUNDARY");
 
     done();
 }

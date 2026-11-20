@@ -455,6 +455,33 @@ static void capset_case(void) {
     ERROR(syscall(SYS_capset, &header, data), EINVAL, "unknown-version");
     check(header.version == CAP_VERSION_3, "version-rewritten");
     mark("PID_BEFORE_COPY");
+
+    long page = sysconf(_SC_PAGESIZE);
+    check(page > 0, "capset-page-size");
+    unsigned char *region = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(region != MAP_FAILED, "capset-header-map");
+    check(mprotect(region + page, (size_t)page, PROT_NONE) == 0, "capset-pid-guard");
+    uint32_t *version = (uint32_t *)(void *)(region + page - sizeof(uint32_t));
+    *version = 0;
+    ERROR(syscall(SYS_capset, version, (void *)0), EINVAL, "capset-version-before-pid-data");
+    check(*version == CAP_VERSION_3, "capset-version-only-rewritten");
+    ERROR(syscall(SYS_capset, version, (void *)0), EFAULT, "capset-required-pid-fault");
+    *version = 0;
+    check(mprotect(region, (size_t)page, PROT_READ) == 0, "capset-version-readonly");
+    ERROR(syscall(SYS_capset, version, data), EFAULT, "capset-version-write-fault");
+    check(*version == 0, "capset-failed-version-write-unchanged");
+    ERROR(syscall(SYS_capset, region + page, data), EFAULT, "capset-version-read-fault");
+    check(mprotect(region, (size_t)page, PROT_READ | PROT_WRITE) == 0,
+          "capset-header-writable");
+    struct cap_header_wire *full = (struct cap_header_wire *)(void *)(
+        region + page - sizeof(struct cap_header_wire));
+    full->version = CAP_VERSION_3;
+    full->pid = 0;
+    check(mprotect(region, (size_t)page, PROT_READ) == 0, "capset-full-header-readonly");
+    check(syscall(SYS_capset, full, data) == 0, "capset-known-header-needs-no-write");
+    check(munmap(region, (size_t)page * 2) == 0, "capset-header-unmap");
+    mark("VERSION_ONLY_HEADER_BOUNDARY");
     done();
 }
 
