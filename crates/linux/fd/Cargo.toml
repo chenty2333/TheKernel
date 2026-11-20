@@ -14,11 +14,12 @@ keywords = ["kernel", "linux", "no-std", "epoll"]
 categories = ["no-std", "os"]
 
 [dependencies]
+spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex", "rwlock"], optional = true }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["general", "no_std"] }
 
 [features]
 default = ["alloc"]
-alloc = []
+alloc = ["dep:spin"]
 
 [package.metadata.docs.rs]
 all-features = true

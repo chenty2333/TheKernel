@@ -1,24 +1,16 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{
-    ffi::c_int,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use alloc::{boxed::Box, sync::Arc};
+use core::ffi::c_int;
 
 use axerrno::{AxError, AxResult};
 use axtask::current;
 use linux_raw_sys::general::RLIMIT_NOFILE;
-use spin::{Mutex, RwLock};
 pub(crate) use tk_linux_fd::FdTableId;
-use tk_linux_fd::{
-    CloseBatch as LinuxCloseBatch, DescriptorFlags, FdNumber, FdTable as LinuxFdTable,
-    FdTableError, PreparedCloseOnExec as LinuxPreparedCloseOnExec,
-    PreparedPublication as LinuxPreparedPublication, ReservationToken,
-};
+use tk_linux_fd::{FdLifecycle, FdTableError};
 
 use super::{
     desc::{
-        DescriptionResource, DescriptorPublication, FileDescription, FileDescriptor, FileHandle,
-        ScmDescriptorCustody,
+        DescriptionResource, DescriptorPublication, FileDescription, FileDescriptionId,
+        FileDescriptor, FileHandle, ScmDescriptorCustody,
     },
     executable::ExecutableKey,
     flock,
@@ -26,728 +18,93 @@ use super::{
 };
 use crate::task::{AX_FILE_LIMIT, AsThread};
 
-static NEXT_FD_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+pub(crate) type FdTable = tk_linux_fd::ManagedFdTable<KernelFdResources, AX_FILE_LIMIT>;
+pub(crate) type ReservedFd = tk_linux_fd::ManagedReservation<KernelFdResources, AX_FILE_LIMIT>;
+pub(crate) type PreparedFdPublication =
+    tk_linux_fd::ManagedPublication<KernelFdResources, AX_FILE_LIMIT>;
+pub(crate) type PreparedCloexec = tk_linux_fd::ManagedCloseOnExec<KernelFdResources, AX_FILE_LIMIT>;
+pub(crate) type CloseBatch = tk_linux_fd::ManagedCloseBatch<KernelFdResources>;
 
 pub(crate) fn try_new_process_scope() -> AxResult<scope_local::Scope> {
     scope_local::Scope::try_new().map_err(|_| AxError::NoMemory)
 }
 
-fn allocate_fd_table_id() -> AxResult<FdTableId> {
-    let raw = NEXT_FD_TABLE_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-            next.checked_add(1)
-        })
-        .map_err(|_| AxError::TooManyOpenFiles)?;
-    FdTableId::new(raw).ok_or(AxError::BadState)
-}
+/// External OFD/filesystem resources only. Table state, synchronization,
+/// publication ordering and all rollback ownership live in tk-linux-fd.
+pub(crate) struct KernelFdResources;
+impl FdLifecycle for KernelFdResources {
+    type Description = FileDescription;
+    type DescriptionId = FileDescriptionId;
+    type Publication = DescriptorPublication;
+    type Closed = FileDescriptor;
+    type Detached = super::dnotify::DetachedMark;
+    type TableCleanup = Box<super::dnotify::TableCleanupWork>;
+    type Custody = ScmDescriptorCustody;
+    type File = Arc<dyn FileLike>;
+    type Error = AxError;
 
-fn map_fd_table_error(error: FdTableError) -> AxError {
-    match error {
-        FdTableError::BadDescriptor => AxError::BadFileDescriptor,
-        FdTableError::TableFull => AxError::TooManyOpenFiles,
-        FdTableError::Busy => AxError::ResourceBusy,
-        FdTableError::StaleToken => AxError::BadState,
-        FdTableError::GenerationExhausted => AxError::TooManyOpenFiles,
-        FdTableError::InsufficientCloseStorage => AxError::BadState,
-        FdTableError::NoMemory => AxError::NoMemory,
-        FdTableError::Unbounded => AxError::InvalidInput,
-        _ => AxError::BadState,
-    }
-}
-
-fn descriptor_flags(cloexec: bool) -> DescriptorFlags {
-    if cloexec {
-        DescriptorFlags::CLOSE_ON_EXEC
-    } else {
-        DescriptorFlags::EMPTY
-    }
-}
-
-fn fd_number(fd: c_int) -> AxResult<FdNumber> {
-    FdNumber::from_i32(fd).ok_or(AxError::BadFileDescriptor)
-}
-
-/// Linux `files_struct` equivalent.
-///
-/// Its stable identity is shared by `CLONE_FILES` and replaced by ordinary
-/// fork/unshare.  Keeping the entries lock inside this type also gives fd
-/// lifecycle observers one place to linearize against close and replace.
-pub struct FdTable {
-    id: FdTableId,
-    dnotify_cleanup: Mutex<Option<Box<super::dnotify::TableCleanupWork>>>,
-    entries: RwLock<LinuxFdTable<Arc<FileDescription>, AX_FILE_LIMIT>>,
-}
-
-/// Linux-style fd-number reservation. The slot is unavailable to concurrent
-/// open/dup operations but remains invisible to lookup until the caller has
-/// finished constructing the open file description and publishes it.
-pub(crate) struct ReservedFd {
-    table: Arc<FdTable>,
-    fd: c_int,
-    reservation: Option<ReservationToken>,
-}
-
-/// Fully prepared publication of one exact descriptor into one exact table.
-///
-/// All fallible admission, allocation, and table validation is complete before
-/// this value is returned. The final commit does not accept a caller-selected
-/// table and performs only exact descriptor accounting followed by the core
-/// visibility linearization.
-#[must_use = "a prepared fd publication must be committed or rolled back"]
-pub(crate) struct PreparedFdPublication {
-    table: Arc<FdTable>,
-    fd: c_int,
-    description: Arc<FileDescription>,
-    table_publication: Option<LinuxPreparedPublication>,
-    descriptor_publication: Option<DescriptorPublication>,
-}
-
-/// Fallibly reserved storage for descriptors detached under one table lock.
-/// Keeping the allocation outside the lock prevents allocator re-entry and
-/// makes every subsequent push infallible for the fixed fd-table ceiling.
-pub(crate) struct CloseBatch {
-    table_entries: Option<LinuxCloseBatch<Arc<FileDescription>>>,
-    descriptors: Vec<FileDescriptor>,
-    dnotify: Vec<super::dnotify::DetachedMark>,
-}
-
-/// Full-capacity close-on-exec ownership bound to one exact files table.
-///
-/// Preparation reserves storage for every possible descriptor and every
-/// lock-external cleanup owner. Commit therefore remains valid even if a flag
-/// or descriptor changes before exec reaches its serialized table transition.
-#[must_use = "prepared close-on-exec ownership should be committed or dropped"]
-pub(crate) struct PreparedCloexec {
-    table: Arc<FdTable>,
-    table_entries: LinuxPreparedCloseOnExec<Arc<FileDescription>, AX_FILE_LIMIT>,
-    descriptors: Vec<FileDescriptor>,
-    dnotify: Vec<super::dnotify::DetachedMark>,
-}
-
-impl CloseBatch {
-    fn with_capacity(capacity: usize) -> AxResult<Self> {
-        let table_entries =
-            LinuxCloseBatch::try_with_capacity(capacity).map_err(map_fd_table_error)?;
-        let mut descriptors = Vec::new();
-        descriptors
-            .try_reserve_exact(capacity)
-            .map_err(|_| AxError::NoMemory)?;
-        let mut dnotify = Vec::new();
-        dnotify
-            .try_reserve_exact(capacity)
-            .map_err(|_| AxError::NoMemory)?;
-        Ok(Self {
-            table_entries: Some(table_entries),
-            descriptors,
-            dnotify,
-        })
-    }
-
-    fn finish_dnotify(&mut self) {
-        let detached = core::mem::take(&mut self.dnotify);
-        drop(detached);
-    }
-
-    fn table_entries_mut(&mut self) -> AxResult<&mut LinuxCloseBatch<Arc<FileDescription>>> {
-        self.table_entries.as_mut().ok_or(AxError::BadState)
-    }
-
-    fn finish_table_entries(&mut self) -> AxResult<()> {
-        let entries = self.table_entries.take().ok_or(AxError::BadState)?;
-        for entry in entries.into_entries() {
-            let (description, _) = entry.into_parts();
-            self.descriptors.push(FileDescriptor { description });
-        }
-        Ok(())
-    }
-}
-
-impl ReservedFd {
-    pub(crate) const fn fd(&self) -> c_int {
-        self.fd
-    }
-
-    /// Completes every fallible admission needed to publish this exact number.
-    pub(crate) fn prepare_publication(
-        mut self,
-        description: Arc<FileDescription>,
-    ) -> AxResult<PreparedFdPublication> {
-        let descriptor_publication = description.begin_descriptor_publication()?;
-        let reservation = self.reservation.take().ok_or(AxError::BadState)?;
-        let table_publication = match self
-            .table
-            .entries
-            .write()
-            .prepare_publication(reservation, description.clone())
-        {
-            Ok(publication) => publication,
-            Err(error) => {
-                self.reservation = Some(error.reservation);
-                drop(descriptor_publication);
-                return Err(map_fd_table_error(error.error));
+    fn map_error(error: FdTableError) -> AxError {
+        match error {
+            FdTableError::BadDescriptor => AxError::BadFileDescriptor,
+            FdTableError::TableFull | FdTableError::GenerationExhausted => {
+                AxError::TooManyOpenFiles
             }
-        };
-        Ok(PreparedFdPublication {
-            table: Arc::clone(&self.table),
-            fd: self.fd,
-            description,
-            table_publication: Some(table_publication),
-            descriptor_publication: Some(descriptor_publication),
-        })
-    }
-
-    /// Publishes the fully constructed description into this reserved number.
-    /// Compatibility callers still receive `AxResult`, but every failure now
-    /// occurs in preparation and the final visibility transition is infallible.
-    pub(crate) fn publish(self, description: Arc<FileDescription>) -> AxResult<c_int> {
-        Ok(self.prepare_publication(description)?.commit())
-    }
-}
-
-impl PreparedFdPublication {
-    pub(crate) const fn fd(&self) -> c_int {
-        self.fd
-    }
-
-    /// Makes the exact prepared slot visible. No allocation, table selection,
-    /// validation, or fallible operation remains at this point.
-    pub(crate) fn commit(mut self) -> c_int {
-        if let Some(publication) = self.descriptor_publication.take() {
-            publication.commit();
-        }
-        self.description.mark_open_committed();
-        if let Some(publication) = self.table_publication.take() {
-            // The exact table lock makes the Pending -> Visible linearization
-            // mutually exclusive with fork snapshots, close-on-exec scans,
-            // and every other whole-table operation.
-            let entries = self.table.entries.write();
-            let _token = publication.commit();
-            drop(entries);
-        }
-        self.fd
-    }
-}
-
-impl Drop for PreparedFdPublication {
-    fn drop(&mut self) {
-        let Some(publication) = self.table_publication.take() else {
-            return;
-        };
-        let detached = self.table.entries.write().cancel_prepared(publication);
-        match detached {
-            Ok(entry) => drop(entry),
-            Err(error) => {
-                error!(
-                    "prepared fd rollback lost exact table ownership: {:?}",
-                    error.error
-                );
-                drop(error.publication);
-            }
+            FdTableError::Busy => AxError::ResourceBusy,
+            FdTableError::NoMemory => AxError::NoMemory,
+            FdTableError::Unbounded => AxError::InvalidInput,
+            _ => AxError::BadState,
         }
     }
-}
-
-impl Drop for ReservedFd {
-    fn drop(&mut self) {
-        if let Some(reservation) = self.reservation.take()
-            && let Err(error) = self.table.entries.write().cancel_reservation(reservation)
-        {
-            error!("fd reservation rollback failed: {error:?}");
-        }
+    fn invariant_error(error: FdTableError) {
+        error!("fd lifecycle invariant failed: {error:?}");
     }
-}
-
-impl FdTable {
-    pub fn new() -> AxResult<Self> {
-        let id = allocate_fd_table_id()?;
-        Ok(Self {
-            id,
-            dnotify_cleanup: Mutex::new(None),
-            entries: RwLock::new(LinuxFdTable::try_new(id).map_err(map_fd_table_error)?),
-        })
+    fn new_description(file: Self::File) -> AxResult<Arc<FileDescription>> {
+        FileDescription::new(file)
     }
-
-    pub fn fork_copy(&self) -> AxResult<Self> {
-        let id = allocate_fd_table_id()?;
-        let source = self.entries.read();
-        let entries = source.fork_copy(id).map_err(map_fd_table_error)?;
-        let mut committed = 0;
-        let mut publication_error = None;
-        for (_, entry) in entries.iter() {
-            let publication = match entry.description().begin_descriptor_publication() {
-                Ok(publication) => publication,
-                Err(error) => {
-                    publication_error = Some(error);
-                    break;
-                }
-            };
-            publication.commit();
-            committed += 1;
-        }
-        if let Some(error) = publication_error {
-            for (_, committed_entry) in entries.iter().take(committed) {
-                committed_entry.description().descriptor_closed();
-            }
-            drop(entries);
-            drop(source);
-            return Err(error);
-        }
-        drop(source);
-        Ok(Self {
-            id,
-            dnotify_cleanup: Mutex::new(None),
-            entries: RwLock::new(entries),
-        })
+    fn description_id(description: &Arc<FileDescription>) -> FileDescriptionId {
+        description.id()
     }
-
-    pub(crate) const fn id(&self) -> FdTableId {
-        self.id
+    fn begin_publication(description: &Arc<FileDescription>) -> AxResult<DescriptorPublication> {
+        description.begin_descriptor_publication()
     }
-
-    /// Ensures final table teardown can be published without allocating from
-    /// `Drop`. Only tables that have attempted to install dnotify state pay for
-    /// this preallocated ownership node.
-    pub(crate) fn prepare_dnotify_cleanup(&self) -> AxResult<()> {
-        if self.dnotify_cleanup.lock().is_some() {
-            return Ok(());
-        }
-        let work = super::dnotify::TableCleanupWork::try_new(self.id())?;
-        let mut slot = self.dnotify_cleanup.lock();
-        if slot.is_none() {
-            *slot = Some(work);
-            return Ok(());
-        }
-        drop(slot);
-        drop(work);
-        Ok(())
+    fn commit_publication(publication: DescriptorPublication) {
+        publication.commit();
     }
-
-    /// Revalidates that an fd still names the OFD observed before doing
-    /// potentially blocking filesystem metadata work. The callback runs under
-    /// only the short table read lock needed to linearize a registry update
-    /// against close or replacement.
-    pub(crate) fn with_same_description<R>(
-        &self,
-        fd: c_int,
-        expected: super::desc::FileDescriptionId,
-        f: impl FnOnce(FdTableId, c_int, &Arc<FileDescription>) -> AxResult<R>,
-    ) -> AxResult<R> {
-        let fd_number = fd_number(fd)?;
-        let id = self.id();
-        let entries = self.entries.read();
-        let description = entries
-            .get(fd_number)
-            .map_err(map_fd_table_error)?
-            .description();
-        if description.id() != expected {
-            return Err(AxError::BadFileDescriptor);
-        }
-        f(id, fd, description)
+    fn mark_open_committed(description: &Arc<FileDescription>) {
+        description.mark_open_committed();
     }
-
-    pub(crate) fn add_at_least(
-        &self,
-        description: Arc<FileDescription>,
-        min_fd: usize,
-        limit: usize,
-        cloexec: bool,
-    ) -> AxResult<c_int> {
-        let publication = description.begin_descriptor_publication()?;
-        let mut entries = self.entries.write();
-        let reservation = entries
-            .reserve(min_fd, limit, descriptor_flags(cloexec))
-            .map_err(map_fd_table_error)?;
-        let fd = reservation.fd();
-        let published = entries.publish(reservation, description.clone());
-        if published.is_ok() {
-            publication.commit();
-            description.mark_open_committed();
-        } else {
-            drop(entries);
-            drop(publication);
-            return match published {
-                Ok(_) => Err(AxError::BadState),
-                Err(error) => Err(map_fd_table_error(error.error)),
-            };
-        }
-        drop(entries);
-        match published {
-            Ok(_) => Ok(fd.get() as c_int),
-            Err(error) => Err(map_fd_table_error(error.error)),
-        }
+    fn descriptor_closed(description: &Arc<FileDescription>) {
+        description.descriptor_closed();
     }
-
-    pub(crate) fn get_description(&self, fd: c_int) -> AxResult<Arc<FileDescription>> {
-        let fd = fd_number(fd)?;
-        self.entries
-            .read()
-            .get(fd)
-            .map(|entry| Arc::clone(entry.description()))
-            .map_err(map_fd_table_error)
+    fn flush_on_close(description: &Arc<FileDescription>) {
+        description.flush_on_close();
     }
-
-    /// Takes queued-SCM custody while the source fd-table read lock still
-    /// proves a live descriptor root. A concurrent close therefore cannot run
-    /// `pre_close` in the gap between SCM fd lookup and queue publication.
-    pub(crate) fn get_description_for_scm(&self, fd: c_int) -> AxResult<ScmDescriptorCustody> {
-        let fd = fd_number(fd)?;
-        let entries = self.entries.read();
-        let description = entries
-            .get(fd)
-            .map(|entry| Arc::clone(entry.description()))
-            .map_err(map_fd_table_error)?;
-        Ok(description.acquire_scm_custody())
+    fn closed(description: Arc<FileDescription>) -> FileDescriptor {
+        FileDescriptor { description }
     }
-
-    /// Publishes one file-like object into this exact files table.
-    ///
-    /// This is the table-bound counterpart of the scope-local convenience
-    /// function below and is used by ioctl paths which captured a files
-    /// snapshot at syscall entry.
-    pub(crate) fn add_file_like(
-        &self,
-        file: Arc<dyn FileLike>,
-        cloexec: bool,
-        max_nofile: usize,
-    ) -> AxResult<c_int> {
-        let description = FileDescription::new(file)?;
-        self.add_at_least(description, 0, max_nofile, cloexec)
+    fn closed_description(closed: &FileDescriptor) -> &Arc<FileDescription> {
+        &closed.description
     }
-
-    pub(crate) fn get_description_number(&self, fd: u32) -> AxResult<Arc<FileDescription>> {
-        if fd as usize >= AX_FILE_LIMIT {
-            return Err(AxError::BadFileDescriptor);
-        }
-        self.entries
-            .read()
-            .get(FdNumber::new(fd))
-            .map(|entry| Arc::clone(entry.description()))
-            .map_err(map_fd_table_error)
+    fn acquire_custody(description: &Arc<FileDescription>) -> ScmDescriptorCustody {
+        description.acquire_scm_custody()
     }
-
-    /// Produces an ordered, allocation-admitted snapshot for procfs without
-    /// exposing the table lock or a second descriptor registry.
-    pub(crate) fn try_fd_numbers(&self) -> AxResult<Vec<u32>> {
-        loop {
-            let required = self.entries.read().len();
-            let mut numbers = Vec::new();
-            numbers
-                .try_reserve_exact(required)
-                .map_err(|_| AxError::NoMemory)?;
-            let entries = self.entries.read();
-            if entries.len() > numbers.capacity() {
-                drop(entries);
-                continue;
-            }
-            numbers.extend(entries.iter().map(|(fd, _)| fd.get()));
-            return Ok(numbers);
-        }
+    fn prepare_table_cleanup(table: FdTableId) -> AxResult<Self::TableCleanup> {
+        super::dnotify::TableCleanupWork::try_new(table)
     }
-
-    pub(crate) fn get_cloexec(&self, fd: c_int) -> AxResult<bool> {
-        let fd = fd_number(fd)?;
-        self.entries
-            .read()
-            .get(fd)
-            .map(|entry| entry.flags().contains(DescriptorFlags::CLOSE_ON_EXEC))
-            .map_err(map_fd_table_error)
+    fn publish_table_cleanup(cleanup: Self::TableCleanup) {
+        super::dnotify::publish_table_cleanup(cleanup);
     }
-
-    pub(crate) fn set_cloexec(&self, fd: c_int, cloexec: bool) -> AxResult<()> {
-        let fd = fd_number(fd)?;
-        self.entries
-            .write()
-            .set_close_on_exec(fd, cloexec)
-            .map_err(map_fd_table_error)
+    fn detach_watch(table: FdTableId, description: FileDescriptionId) -> Option<Self::Detached> {
+        super::dnotify::detach_watch(table, description)
     }
-
-    pub(crate) fn mark_cloexec_range(&self, first: u32, last: u32) {
-        self.entries
-            .write()
-            .mark_close_on_exec_range(FdNumber::new(first), FdNumber::new(last));
+    fn release_description_locks(description: &Arc<FileDescription>, table: FdTableId) {
+        release_posix_locks_on_close(description, table);
     }
-
-    fn finish_close(&self, removed: &FileDescriptor) {
-        release_posix_locks_on_close(&removed.description, self.id);
-        // Linux `filp_close()` runs `file->f_op->flush` before it drops the
-        // last reference, and every descriptor-level close path below (plus
-        // `PreparedCloexec::commit()`) reaches this function exactly once per
-        // retired descriptor.
-        removed.description.flush_on_close();
-        removed.description.descriptor_closed();
+    fn release_table_locks(table: FdTableId) {
+        flock::release_posix_owner(table);
+    }
+    fn collect_cycles() {
         crate::syscall::collect_scm_rights_cycles();
-    }
-
-    pub(crate) fn close(&self, fd: c_int) -> AxResult<FileDescriptor> {
-        let fd = fd_number(fd)?;
-        let (entry, dnotify) = {
-            let mut entries = self.entries.write();
-            let entry = entries.close(fd).map_err(map_fd_table_error)?;
-            let dnotify = crate::file::dnotify::detach_watch(self.id, entry.description().id());
-            (entry, dnotify)
-        };
-        drop(dnotify);
-        let (description, _) = entry.into_parts();
-        let removed = FileDescriptor { description };
-        self.finish_close(&removed);
-        Ok(removed)
-    }
-
-    pub(crate) fn close_if_same(
-        &self,
-        fd: c_int,
-        expected: super::desc::FileDescriptionId,
-    ) -> Option<FileDescriptor> {
-        let fd = FdNumber::from_i32(fd)?;
-        let (entry, dnotify) = {
-            let mut entries = self.entries.write();
-            if !matches!(
-                entries.get(fd),
-                Ok(entry) if entry.description().id() == expected
-            ) {
-                return None;
-            }
-            let entry = entries.close(fd).ok()?;
-            let dnotify = crate::file::dnotify::detach_watch(self.id, entry.description().id());
-            (entry, dnotify)
-        };
-        drop(dnotify);
-        let (description, _) = entry.into_parts();
-        let removed = FileDescriptor { description };
-        self.finish_close(&removed);
-        Some(removed)
-    }
-
-    pub(crate) fn close_range(&self, first: u32, last: u32) -> AxResult<CloseBatch> {
-        let mut removed = CloseBatch::with_capacity(AX_FILE_LIMIT)?;
-        {
-            let mut entries = self.entries.write();
-            entries
-                .close_range(
-                    FdNumber::new(first),
-                    FdNumber::new(last),
-                    removed.table_entries_mut()?,
-                )
-                .map_err(map_fd_table_error)?;
-            for entry in removed
-                .table_entries
-                .as_ref()
-                .ok_or(AxError::BadState)?
-                .entries()
-            {
-                if let Some(mark) =
-                    crate::file::dnotify::detach_watch(self.id, entry.description().id())
-                {
-                    removed.dnotify.push(mark);
-                }
-            }
-        }
-        removed.finish_dnotify();
-        removed.finish_table_entries()?;
-        for descriptor in &removed.descriptors {
-            self.finish_close(descriptor);
-        }
-        Ok(removed)
-    }
-
-    /// Prepares a table-bound, full-capacity close-on-exec transaction.
-    pub(crate) fn prepare_cloexec(self: &Arc<Self>) -> AxResult<PreparedCloexec> {
-        let table_entries = self
-            .entries
-            .read()
-            .prepare_close_on_exec()
-            .map_err(map_fd_table_error)?;
-        let mut descriptors = Vec::new();
-        descriptors
-            .try_reserve_exact(AX_FILE_LIMIT)
-            .map_err(|_| AxError::NoMemory)?;
-        let mut dnotify = Vec::new();
-        dnotify
-            .try_reserve_exact(AX_FILE_LIMIT)
-            .map_err(|_| AxError::NoMemory)?;
-        Ok(PreparedCloexec {
-            table: Arc::clone(self),
-            table_entries,
-            descriptors,
-            dnotify,
-        })
-    }
-
-    pub(crate) fn close_all(&self) -> AxResult<CloseBatch> {
-        let mut removed = CloseBatch::with_capacity(AX_FILE_LIMIT)?;
-        {
-            let mut entries = self.entries.write();
-            entries
-                .close_all(removed.table_entries_mut()?)
-                .map_err(map_fd_table_error)?;
-            for entry in removed
-                .table_entries
-                .as_ref()
-                .ok_or(AxError::BadState)?
-                .entries()
-            {
-                if let Some(mark) =
-                    crate::file::dnotify::detach_watch(self.id, entry.description().id())
-                {
-                    removed.dnotify.push(mark);
-                }
-            }
-        }
-        removed.finish_dnotify();
-        removed.finish_table_entries()?;
-        for descriptor in &removed.descriptors {
-            self.finish_close(descriptor);
-        }
-        Ok(removed)
-    }
-
-    pub(crate) fn dup_replace(
-        &self,
-        old_fd: c_int,
-        new_fd: c_int,
-        cloexec: bool,
-    ) -> AxResult<Option<FileDescriptor>> {
-        let old_fd = fd_number(old_fd)?;
-        let new_fd = fd_number(new_fd)?;
-        if new_fd.index() >= AX_FILE_LIMIT {
-            return Err(AxError::BadFileDescriptor);
-        }
-        if old_fd == new_fd {
-            self.entries
-                .read()
-                .get(old_fd)
-                .map_err(map_fd_table_error)?;
-            return Ok(None);
-        }
-        let (entry, dnotify) = {
-            let mut entries = self.entries.write();
-            let source = Arc::clone(
-                entries
-                    .get(old_fd)
-                    .map_err(map_fd_table_error)?
-                    .description(),
-            );
-            let publication = source.begin_descriptor_publication()?;
-            let duplicated = entries.duplicate_replace(old_fd, new_fd, descriptor_flags(cloexec));
-            let (_, removed) = match duplicated {
-                Ok(result) => result,
-                Err(error) => {
-                    drop(entries);
-                    drop(publication);
-                    return Err(map_fd_table_error(error));
-                }
-            };
-            publication.commit();
-            let dnotify = if let Some(removed) = removed.as_ref() {
-                crate::file::dnotify::detach_watch(self.id, removed.description().id())
-            } else {
-                None
-            };
-            (removed, dnotify)
-        };
-        drop(dnotify);
-        let removed = entry.map(|entry| {
-            let (description, _) = entry.into_parts();
-            FileDescriptor { description }
-        });
-        if let Some(descriptor) = removed.as_ref() {
-            self.finish_close(descriptor);
-        }
-        Ok(removed)
-    }
-
-    /// Installs an externally retained OFD at one exact descriptor number.
-    /// Seccomp ADDFD uses this to inject a supervisor-owned description into
-    /// a stopped task without resolving a numeric source in the target table.
-    pub(crate) fn replace_description_at(
-        &self,
-        description: Arc<FileDescription>,
-        new_fd: c_int,
-        cloexec: bool,
-    ) -> AxResult<Option<FileDescriptor>> {
-        let new_fd = fd_number(new_fd)?;
-        if new_fd.index() >= AX_FILE_LIMIT {
-            return Err(AxError::BadFileDescriptor);
-        }
-        let (entry, dnotify) = {
-            let publication = description.begin_descriptor_publication()?;
-            let mut entries = self.entries.write();
-            let (_, removed) = match entries.replace(new_fd, description, descriptor_flags(cloexec))
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    drop(entries);
-                    drop(publication);
-                    return Err(map_fd_table_error(error));
-                }
-            };
-            publication.commit();
-            let dnotify = removed.as_ref().and_then(|removed| {
-                crate::file::dnotify::detach_watch(self.id, removed.description().id())
-            });
-            (removed, dnotify)
-        };
-        drop(dnotify);
-        let removed = entry.map(|entry| {
-            let (description, _) = entry.into_parts();
-            FileDescriptor { description }
-        });
-        if let Some(descriptor) = removed.as_ref() {
-            self.finish_close(descriptor);
-        }
-        Ok(removed)
-    }
-}
-
-impl PreparedCloexec {
-    /// Detaches and finishes all descriptors currently marked close-on-exec.
-    /// The exact table lock serializes this commit with descriptor publication,
-    /// fork snapshots, flag changes, and other whole-table operations.
-    pub(crate) fn commit(mut self) {
-        let committed = {
-            let mut entries = self.table.entries.write();
-            let committed = entries.commit_close_on_exec(self.table_entries);
-            for entry in committed.entries() {
-                if let Some(mark) =
-                    crate::file::dnotify::detach_watch(self.table.id, entry.description().id())
-                {
-                    self.dnotify.push(mark);
-                }
-            }
-            committed
-        };
-        drop(self.dnotify);
-        for entry in committed.into_entries() {
-            let (description, _) = entry.into_parts();
-            self.descriptors.push(FileDescriptor { description });
-        }
-        for descriptor in &self.descriptors {
-            self.table.finish_close(descriptor);
-        }
-    }
-}
-
-impl Drop for FdTable {
-    fn drop(&mut self) {
-        // Also cover unpublished/test tables with no task slot. Drop the
-        // files_struct lock ownership before any final close notifications.
-        flock::release_posix_owner(self.id);
-        let entries = self.entries.get_mut();
-        for fd in 0..AX_FILE_LIMIT {
-            if let Ok(entry) = entries.close(FdNumber::new(fd as u32)) {
-                // `get_mut()` above proves the table lock is unheld (Drop owns
-                // the only reference), so `flush_on_close()` may take its own
-                // subsystem locks — the mqueue hook locks the queue — without
-                // deadlock, exactly like `finish_close()` does for a published
-                // table.
-                entry.description().flush_on_close();
-                entry.description().descriptor_closed();
-                drop(entry);
-            }
-        }
-        if let Some(work) = self.dnotify_cleanup.get_mut().take() {
-            crate::file::dnotify::publish_table_cleanup(work);
-        }
     }
 }
 
@@ -812,22 +169,11 @@ pub(crate) fn try_reserve_fd(cloexec: bool) -> AxResult<Option<ReservedFd>> {
     let limit = current().as_thread().proc_data.rlim.read()[RLIMIT_NOFILE]
         .current
         .min(AX_FILE_LIMIT as u64) as usize;
-    let reservation = match fd_table
-        .entries
-        .write()
-        .reserve(0, limit, descriptor_flags(cloexec))
-    {
-        Ok(reservation) => reservation,
-        Err(FdTableError::TableFull) => return Ok(None),
-        Err(error) => return Err(map_fd_table_error(error)),
-    };
-    let fd = reservation.fd().get() as c_int;
-
-    Ok(Some(ReservedFd {
-        table: fd_table,
-        fd,
-        reservation: Some(reservation),
-    }))
+    match fd_table.reserve(0, limit, cloexec) {
+        Ok(reserved) => Ok(Some(reserved)),
+        Err(AxError::TooManyOpenFiles) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Reserves the lowest available fd number or reports the process fd limit.
@@ -845,16 +191,7 @@ pub(crate) fn reserve_fd_in(
     limit: usize,
     cloexec: bool,
 ) -> AxResult<ReservedFd> {
-    let reservation = table
-        .entries
-        .write()
-        .reserve(0, limit.min(AX_FILE_LIMIT), descriptor_flags(cloexec))
-        .map_err(map_fd_table_error)?;
-    Ok(ReservedFd {
-        fd: reservation.fd().get() as c_int,
-        table,
-        reservation: Some(reservation),
-    })
+    table.reserve(0, limit, cloexec)
 }
 
 /// Add a file to the file descriptor table.
@@ -1120,13 +457,13 @@ mod tests {
         table
             .add_at_least(descriptor_for(&drops).description, 7, 8, false)
             .unwrap();
-        assert_eq!(table.entries.read().len(), 2);
+        assert_eq!(table.try_fd_numbers().unwrap().len(), 2);
 
         let closed = close_fd_table(&table).unwrap();
 
-        assert_eq!(table.entries.read().len(), 0);
-        assert!(table.entries.read().get(FdNumber::new(0)).is_err());
-        assert!(table.entries.read().get(FdNumber::new(7)).is_err());
+        assert_eq!(table.try_fd_numbers().unwrap().len(), 0);
+        assert!(table.get_description(0).is_err());
+        assert!(table.get_description(7).is_err());
         drop(closed);
         assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
@@ -1461,16 +798,7 @@ mod tests {
         let second = descriptor_for(&drops);
         let second_description = second.description.clone();
 
-        let reservation = table
-            .entries
-            .write()
-            .reserve(3, 4, DescriptorFlags::CLOSE_ON_EXEC)
-            .unwrap();
-        let token = ReservedFd {
-            table: table.clone(),
-            fd: 3,
-            reservation: Some(reservation),
-        };
+        let token = table.reserve(3, 4, true).unwrap();
         assert!(matches!(
             table.get_description(3),
             Err(AxError::BadFileDescriptor)
@@ -1487,16 +815,7 @@ mod tests {
         ));
         assert!(table.get_cloexec(3).unwrap());
         drop(table.close(3).unwrap());
-        let reservation = table
-            .entries
-            .write()
-            .reserve(3, 4, DescriptorFlags::EMPTY)
-            .unwrap();
-        let unpublished = ReservedFd {
-            table: table.clone(),
-            fd: 3,
-            reservation: Some(reservation),
-        };
+        let unpublished = table.reserve(3, 4, false).unwrap();
         drop(unpublished);
 
         assert_eq!(
@@ -1506,16 +825,7 @@ mod tests {
     }
 
     fn reserve_test_fd(table: &Arc<FdTable>, cloexec: bool) -> ReservedFd {
-        let reservation = table
-            .entries
-            .write()
-            .reserve(3, 4, descriptor_flags(cloexec))
-            .unwrap();
-        ReservedFd {
-            table: Arc::clone(table),
-            fd: 3,
-            reservation: Some(reservation),
-        }
+        table.reserve(3, 4, cloexec).unwrap()
     }
 
     #[test]
@@ -1602,15 +912,10 @@ mod tests {
             .unwrap();
         let observer = Arc::clone(&table);
 
-        let blocked = std::thread::spawn(move || {
-            observer
-                .entries
-                .write()
-                .reserve(3, 4, DescriptorFlags::EMPTY)
-        })
-        .join()
-        .unwrap();
-        assert_eq!(blocked, Err(FdTableError::TableFull));
+        let blocked = std::thread::spawn(move || observer.reserve(3, 4, false).err())
+            .join()
+            .unwrap();
+        assert_eq!(blocked, Some(AxError::TooManyOpenFiles));
         assert_eq!(prepared.commit(), 3);
 
         let observed = std::thread::spawn(move || table.get_description(3).unwrap())
@@ -1651,82 +956,6 @@ mod tests {
         start.wait();
         assert_eq!(prepared.commit(), 3);
         assert_eq!(observer.join().unwrap(), (true, 1));
-    }
-
-    #[test]
-    fn prepared_fd_commit_linearizes_after_an_inflight_cloexec_scan() {
-        use std::{sync::mpsc, time::Duration};
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        let table = Arc::new(FdTable::new().unwrap());
-        let description = descriptor_for(&drops).description;
-        let prepared = reserve_test_fd(&table, true)
-            .prepare_publication(description.clone())
-            .unwrap();
-        let mut entries = table.entries.write();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (finished_tx, finished_rx) = mpsc::channel();
-        let committer = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let fd = prepared.commit();
-            finished_tx.send(fd).unwrap();
-        });
-        started_rx.recv().unwrap();
-        assert!(matches!(
-            finished_rx.recv_timeout(Duration::from_millis(20)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-
-        let mut removed = LinuxCloseBatch::try_with_capacity(1).unwrap();
-        entries.close_on_exec(&mut removed).unwrap();
-        assert!(removed.entries().is_empty());
-        drop(entries);
-
-        assert_eq!(finished_rx.recv().unwrap(), 3);
-        committer.join().unwrap();
-        assert!(Arc::ptr_eq(
-            &table.get_description(3).unwrap(),
-            &description
-        ));
-    }
-
-    #[test]
-    fn prepared_fd_commit_linearizes_after_an_inflight_fork_snapshot() {
-        use std::{sync::mpsc, time::Duration};
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        let table = Arc::new(FdTable::new().unwrap());
-        let description = descriptor_for(&drops).description;
-        let prepared = reserve_test_fd(&table, true)
-            .prepare_publication(description.clone())
-            .unwrap();
-        let entries = table.entries.read();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (finished_tx, finished_rx) = mpsc::channel();
-        let committer = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let fd = prepared.commit();
-            finished_tx.send(fd).unwrap();
-        });
-        started_rx.recv().unwrap();
-        assert!(matches!(
-            finished_rx.recv_timeout(Duration::from_millis(20)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-
-        let fork = entries.fork_copy(allocate_fd_table_id().unwrap()).unwrap();
-        assert!(matches!(
-            fork.get(FdNumber::new(3)),
-            Err(FdTableError::BadDescriptor)
-        ));
-        drop(entries);
-
-        assert_eq!(finished_rx.recv().unwrap(), 3);
-        committer.join().unwrap();
-        assert!(Arc::ptr_eq(
-            &table.get_description(3).unwrap(),
-            &description
-        ));
     }
 
     #[test]

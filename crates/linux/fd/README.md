@@ -2,10 +2,15 @@
 
 `tk-linux-fd` is a `no_std` Linux-visible policy core for descriptor,
 open-file-description, retained readiness, and epoll lifecycles. It deliberately
-does not obtain a global current task, copy userspace memory, choose a kernel
-lock, or expose raw generic-driver event bits as Linux ABI values.
+does not obtain a global current task or table, copy userspace memory, or expose
+raw generic-driver event bits as Linux ABI values.
 
 Version 0.1.0 provides:
+
+- a synchronized `ManagedFdTable` owning the real files-table identity,
+  reservations, publication rollback, fork reference accounting, replacement,
+  close/exec cleanup ordering and final teardown; typed resource hooks supply
+  OFD admission, file flush, dnotify and POSIX-lock primitives, not table policy;
 
 - a caller-owned fixed-capacity `FdTable` with separate descriptor-local flags
   and shared OFD handles; alloc-enabled tables reserve their complete slot
@@ -31,7 +36,7 @@ Version 0.1.0 provides:
 
 Generic wake-source slot ownership belongs in `tk-axpoll`. This crate
 owns Linux FD/OFD identity and readiness rules over those source registrations.
-The kernel adapter supplies stable handles, synchronization, source planning,
+The kernel adapter supplies stable handles, external resource operations, source planning,
 check-arm-check orchestration, userspace copyout, timeout/signal handling, and
 typed error-to-errno mapping. Syscall entry code should only decode arguments,
 freeze a context/table snapshot, invoke the adapter, and copy results.

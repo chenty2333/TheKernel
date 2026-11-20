@@ -1,9 +1,9 @@
 //! Bounded Linux file-descriptor, open-file-description, and readiness state.
 //!
 //! The crate owns no current task and performs no syscall usercopy. A kernel
-//! supplies stable object handles and external synchronization. Descriptor
-//! tables require exclusive access for mutation, making the lock and sleep
-//! policy explicit in the consumer instead of hiding it in a global singleton.
+//! supplies stable object handles and resource operations. `ManagedFdTable`
+//! owns synchronized table lifecycles; the lower-level `FdTable` and readiness
+//! cores also support callers that supply their own external synchronization.
 
 #![no_std]
 #![warn(missing_docs)]
@@ -68,4 +68,12 @@ pub use subscription::{
 pub use table::{
     CancelPreparedError, CloseBatch, CommittedCloseOnExec, PreparePublicationError,
     PreparedCloseOnExec, PreparedPublication,
+};
+
+#[cfg(feature = "alloc")]
+mod managed;
+#[cfg(feature = "alloc")]
+pub use managed::{
+    FdLifecycle, ManagedCloseBatch, ManagedCloseOnExec, ManagedFdTable, ManagedPublication,
+    ManagedReservation,
 };

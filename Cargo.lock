@@ -3964,6 +3964,7 @@ name = "tk-linux-fd"
 version = "0.1.0"
 dependencies = [
  "linux-raw-sys",
+ "spin 0.10.1",
 ]
 
 [[package]]
