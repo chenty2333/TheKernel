@@ -363,6 +363,72 @@ static void case_close_range(void) {
 /* ==================================================================== */
 /* openat2(2) -- fs/open.c:1133-1306,1393-1418                          */
 /* ==================================================================== */
+static void case_legacy_open(void) {
+    begin("legacy-open.raw-differential");
+    const int unknown = (int)0xc2000000U;
+    int fd = (int)syscall(SYS_open, root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | unknown, 0);
+    check(fd >= 0 && fd_cloexec(fd), "legacy-open-unknown-flags");
+    int flags = fcntl(fd, F_GETFL);
+    check((flags & unknown) == 0 && (flags & LINUX_O_LARGEFILE) != 0 &&
+          (flags & O_DIRECTORY) != 0, "legacy-open-normalized-status");
+    check(close(fd) == 0, "legacy-open-close");
+    fd = (int)syscall(SYS_openat, dirfd, "file", O_RDONLY | unknown, 0);
+    check(fd >= 0 && (fcntl(fd, F_GETFL) & unknown) == 0 &&
+          (fcntl(fd, F_GETFL) & LINUX_O_LARGEFILE) != 0, "legacy-openat-normalized-status");
+    check(close(fd) == 0, "legacy-openat-close");
+    fd = (int)syscall(SYS_openat, dirfd, "file", O_PATH | O_TRUNC | O_RDWR | unknown, 0);
+    check(fd >= 0 && fcntl(fd, F_GETFL) == O_PATH, "legacy-path-masks-status");
+    check(close(fd) == 0, "legacy-path-close");
+    mark("UNKNOWN_BITS_AND_NATIVE_LARGEFILE");
+
+    check(lseek(filefd, 3, SEEK_SET) == 3, "legacy-empty-source-offset");
+    fd = (int)syscall(SYS_openat, filefd, "", O_RDONLY | O_EMPTYPATH | O_CLOEXEC, 0);
+    char byte;
+    struct stat source, target;
+    check(fd >= 0 && fd_cloexec(fd) && lseek(fd, 0, SEEK_CUR) == 0 &&
+          (fcntl(fd, F_GETFL) & (O_ACCMODE | O_EMPTYPATH)) == O_EMPTYPATH,
+          "legacy-empty-file-flags");
+    check(fstat(filefd, &source) == 0 && fstat(fd, &target) == 0 &&
+          source.st_dev == target.st_dev && source.st_ino == target.st_ino,
+          "legacy-empty-file-identity");
+    check(read(fd, &byte, 1) == 1 && byte == 'p' && lseek(filefd, 0, SEEK_CUR) == 3,
+          "legacy-empty-file-independent-offset");
+    ERROR(write(fd, "x", 1), EBADF, "legacy-empty-file-readonly");
+    check(close(fd) == 0, "legacy-empty-file-close");
+    mark("EMPTY_FILE_INDEPENDENT_OFD");
+
+    char entries[512];
+    check(lseek(dirfd, 0, SEEK_SET) == 0 && syscall(SYS_getdents64, dirfd, entries, sizeof(entries)) > 0,
+          "legacy-empty-directory-seed-position");
+    off_t position = lseek(dirfd, 0, SEEK_CUR);
+    fd = (int)syscall(SYS_openat, dirfd, "", O_RDONLY | O_DIRECTORY | O_EMPTYPATH, 0);
+    check(fd >= 0 && position != 0 && lseek(fd, 0, SEEK_CUR) == 0 &&
+          lseek(dirfd, 0, SEEK_CUR) == position, "legacy-empty-directory-independent-position");
+    check(fstat(dirfd, &source) == 0 && fstat(fd, &target) == 0 &&
+          source.st_dev == target.st_dev && source.st_ino == target.st_ino,
+          "legacy-empty-directory-identity");
+    check(close(fd) == 0 && lseek(dirfd, 0, SEEK_SET) == 0, "legacy-empty-directory-close");
+    mark("EMPTY_DIRECTORY_INDEPENDENT_OFD");
+
+    fd = (int)syscall(SYS_open, "", O_RDONLY | O_DIRECTORY | O_EMPTYPATH, 0);
+    check(fd >= 0 && stat(".", &source) == 0 && fstat(fd, &target) == 0 &&
+          source.st_dev == target.st_dev && source.st_ino == target.st_ino,
+          "legacy-empty-cwd");
+    check(close(fd) == 0, "legacy-empty-cwd-close");
+    ERROR(syscall(SYS_openat, -1, "", O_RDONLY | O_EMPTYPATH, 0), EBADF, "legacy-empty-badfd");
+    ERROR(syscall(SYS_openat, filefd, "", O_RDONLY, 0), ENOENT, "legacy-empty-flag-required");
+    ERROR(syscall(SYS_openat, filefd, "", O_DIRECTORY | O_EMPTYPATH, 0), ENOTDIR, "legacy-empty-not-dir");
+    ERROR(syscall(SYS_openat, dirfd, "", O_WRONLY | O_EMPTYPATH, 0), EISDIR, "legacy-empty-dir-write");
+    mark("EMPTY_CWD_AND_TYPE_ERRORS");
+
+    fd = (int)syscall(SYS_openat, dirfd, "", O_TMPFILE | O_RDWR | O_EMPTYPATH | O_CLOEXEC, 0600);
+    check(fd >= 0 && fstat(fd, &target) == 0 && S_ISREG(target.st_mode) &&
+          target.st_nlink == 0 && fd_cloexec(fd), "legacy-empty-tmpfile");
+    check(close(fd) == 0, "legacy-empty-tmpfile-close");
+    mark("EMPTY_TMPFILE_DIRECTORY");
+    done();
+}
+
 static void case_openat2(void) {
     begin("openat2.raw-differential");
 
@@ -514,6 +580,19 @@ static void case_openat2(void) {
     (void)close(fd);
     mark("EMPTYPATH_EMPTY_PATH_OPENS_DIRFD");
 
+    check(lseek(filefd, 3, SEEK_SET) == 3, "openat2-empty-source-offset");
+    fd = (int)openat2_flags(filefd, "", O_RDONLY | O_EMPTYPATH | O_CLOEXEC, 0, 0);
+    char first;
+    check(fd >= 0 && fstat(fd, &empty_st) == 0 && fstat(filefd, &st) == 0 &&
+          empty_st.st_ino == st.st_ino && empty_st.st_dev == st.st_dev &&
+          lseek(fd, 0, SEEK_CUR) == 0 && fd_cloexec(fd), "openat2-empty-file-ofd");
+    check(read(fd, &first, 1) == 1 && first == 'p' && lseek(filefd, 0, SEEK_CUR) == 3,
+          "openat2-empty-file-independent-offset");
+    (void)close(fd);
+    ERROR(openat2_flags(filefd, "", O_RDONLY | O_EMPTYPATH | O_DIRECTORY, 0, 0), ENOTDIR,
+          "openat2-empty-file-not-directory");
+    mark("EMPTYPATH_EMPTY_FILE_OFD");
+
     /* fs/namei.c:2040-2042 */
     check(symlinkat("file", dirfd, "slink") == 0 || errno == EEXIST, "openat2-symlink");
     ERROR(openat2_flags(dirfd, "slink", O_RDONLY, 0, RESOLVE_NO_SYMLINKS), ELOOP,
@@ -524,6 +603,16 @@ static void case_openat2(void) {
     check(fd >= 0, "openat2-symlink-default");
     (void)close(fd);
     mark("NO_SYMLINKS_ELOOP");
+
+    int linkfd = (int)openat2_flags(dirfd, "slink", O_PATH | O_NOFOLLOW, 0, 0);
+    check(linkfd >= 0, "openat2-empty-symlink-source");
+    ERROR(openat2_flags(linkfd, "", O_RDONLY | O_EMPTYPATH, 0, 0), ELOOP,
+          "openat2-empty-symlink-data-open");
+    fd = (int)openat2_flags(linkfd, "", O_PATH | O_EMPTYPATH, 0, 0);
+    check(fd >= 0 && fstat(fd, &st) == 0 && S_ISLNK(st.st_mode), "openat2-empty-symlink-path");
+    check(close(fd) == 0 && close(linkfd) == 0, "openat2-empty-symlink-close");
+    mark("EMPTYPATH_SYMLINK_IDENTITY");
+
 
     /* fs/namei.c:1168-1174 rejects procfs magic links; fs/proc/fd.c:177-189
      * returns ENOENT for a closed descriptor before the magic link is
@@ -1117,6 +1206,7 @@ int main(int argc, char **argv) {
     check(symlinkat("sub", dirfd, "sub/slink") == 0, "subdir-symlink");
 
     case_close_range();
+    case_legacy_open();
     case_openat2();
     case_name_to_handle();
     case_open_by_handle();

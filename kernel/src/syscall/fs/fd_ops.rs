@@ -422,7 +422,7 @@ fn enforce_special_open_rules(
     if !noatime_allowed(flags, owner_match, fowner_capable) {
         return Err(AxError::OperationNotPermitted);
     }
-    if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 && metadata.node_type == NodeType::Symlink {
+    if flags & O_PATH == 0 && metadata.node_type == NodeType::Symlink {
         return Err(AxError::from(LinuxError::ELOOP));
     }
     if flags & O_PATH == 0
@@ -592,7 +592,8 @@ fn validate_openat2_how(how: &open_how) -> AxResult<u32> {
 }
 
 fn normalize_legacy_open_flags(flags: i32) -> AxResult<i32> {
-    let mut flags = flags as u32;
+    // build_open_how() strips unknown legacy bits before all flag admission.
+    let mut flags = flags as u32 & OPENAT2_ALLOWED_FLAGS as u32;
 
     // Linux masks non-O_PATH status bits for legacy open/openat before
     // interpreting creative flags. In particular O_PATH|O_TMPFILE opens the
@@ -622,9 +623,10 @@ fn openat2_dirfd_base(
     retained_dirfd: Option<&Arc<FileDescription>>,
     path: &FsPath,
 ) -> AxResult<Location> {
-    let description = retained_dirfd
-        .cloned()
-        .unwrap_or(files.get_description(dirfd)?);
+    let description = match retained_dirfd {
+        Some(description) => Arc::clone(description),
+        None => files.get_description(dirfd)?,
+    };
     // An empty name is only admissible with O_EMPTYPATH (checked during
     // copied-input validation), where LOOKUP_EMPTY targets the descriptor
     // itself via `fdget_raw()` (fs/namei.c:2771-2780); it need not name a
@@ -635,6 +637,21 @@ fn openat2_dirfd_base(
         }
     }
     Ok(Directory::from_description(description)?.inner().clone())
+}
+
+/// LOOKUP_EMPTY targets an existing inode without constructing a directory
+/// pathwalk context. In particular, an ordinary file is a valid empty dirfd.
+fn empty_open_location(
+    files: &Arc<crate::file::FdTable>,
+    fs: &FsContext,
+    dirfd: c_int,
+    retained_dirfd: Option<&Arc<FileDescription>>,
+) -> AxResult<Location> {
+    if dirfd == AT_FDCWD {
+        Ok(fs.current_dir().clone())
+    } else {
+        openat2_dirfd_base(files, dirfd, retained_dirfd, FsPath::new(b""))
+    }
 }
 
 fn openat2_context(
@@ -1821,22 +1838,64 @@ fn openat_with_reservation(
     // guard keeps writable-mount admission stable through inode publication.
     let _mount_namespace =
         open_requires_namespace_operation(flags as u32, 0).then(crate::mounts::namespace_operation);
+    let snapshot;
+    let fd_allocation = match reservation {
+        Some(reservation) => OpenFdAllocation::Reserved(reservation),
+        None => {
+            snapshot = current_open_fd_snapshot();
+            OpenFdAllocation::Deferred(&snapshot)
+        }
+    };
+    let mut policy = Openat2PathwalkPolicy::legacy()?;
+    if path.as_bytes().is_empty() && flags as u32 & O_EMPTYPATH != 0 {
+        let target = empty_open_location(
+            &thread.fd_table(),
+            &task_snapshot.fs_snapshot,
+            dirfd,
+            retained_dirfd.as_ref(),
+        )?;
+        return open_empty_location(target, flags, mode, &security, fd_allocation, &mut policy);
+    }
     crate::file::fs::with_path_fs_at_description(dirfd, path, retained_dirfd.as_ref(), |fs| {
-        let mut policy = Openat2PathwalkPolicy::legacy()?;
-        let snapshot;
-        let fd_allocation = match reservation {
-            Some(reservation) => OpenFdAllocation::Reserved(reservation),
-            None => {
-                snapshot = current_open_fd_snapshot();
-                OpenFdAllocation::Deferred(&snapshot)
-            }
-        };
         if (flags as u32 & O_TMPFILE) == O_TMPFILE {
             open_tmpfile_in_fs(fs, path, flags, mode, &security, fd_allocation, &mut policy)
         } else {
             open_in_fs_with_policy(fs, path, flags, mode, &security, fd_allocation, &mut policy)
         }
     })
+}
+
+fn open_empty_location<P: PathwalkPolicy + ?Sized>(
+    target: Location,
+    flags: i32,
+    mode: __kernel_mode_t,
+    security: &OpenPathSecurityContext,
+    fd_allocation: OpenFdAllocation<'_>,
+    policy: &mut P,
+) -> AxResult<isize> {
+    let path = FsPath::new(b"");
+    if (flags as u32 & O_TMPFILE) == O_TMPFILE {
+        target.check_is_dir()?;
+        open_tmpfile_in_fs(
+            &mut FsContext::new(target),
+            path,
+            flags,
+            mode,
+            security,
+            fd_allocation,
+            policy,
+        )
+    } else {
+        open_resolved_location_with_policy(
+            path,
+            target,
+            false,
+            flags,
+            mode,
+            security,
+            fd_allocation,
+        )
+    }
 }
 
 fn open_tmpfile_in_fs<P: PathwalkPolicy + ?Sized>(
@@ -1853,12 +1912,14 @@ fn open_tmpfile_in_fs<P: PathwalkPolicy + ?Sized>(
     }
 
     validate_pathname(path)?;
-    if path.as_bytes().is_empty() {
+    if path.as_bytes().is_empty() && flags as u32 & O_EMPTYPATH == 0 {
         return Err(AxError::NotFound);
     }
     let credentials = security.credentials();
     let reservation = fd_allocation.into_reservation(flags)?;
-    let dir_loc = if flags as u32 & O_NOFOLLOW != 0 {
+    let dir_loc = if path.as_bytes().is_empty() {
+        Ok(fs.current_dir().clone())
+    } else if flags as u32 & O_NOFOLLOW != 0 {
         fs.resolve_no_follow_with_policy(
             path,
             &mut |dir| {
@@ -1958,7 +2019,8 @@ pub fn sys_openat(
     flags: i32,
     mode: __kernel_mode_t,
 ) -> AxResult<isize> {
-    let flags = normalize_legacy_open_flags(flags)?;
+    // Native x86_64 open/openat force this bit before O_PATH normalization.
+    let flags = normalize_legacy_open_flags(flags | O_LARGEFILE as i32)?;
     let filename = load_open_filename(&capability, path, flags);
     let (path, reservation) = reserve_open_filename(&current_open_fd_snapshot(), filename, flags)?;
     openat_with_reservation(dirfd, &path, flags, mode, Some(reservation))
@@ -2153,6 +2215,17 @@ fn openat2_copied(
     // reentrant namespace mutex when openat2 requests both.
     let mount_namespace = open_requires_namespace_operation(flags as u32, how.resolve)
         .then(crate::mounts::namespace_operation);
+    if path.as_bytes().is_empty() {
+        let target = empty_open_location(
+            fd_snapshot.files(), &task_snapshot.fs_snapshot, dirfd, retained_dirfd,
+        )?;
+        let mut policy = Openat2PathwalkPolicy::from_parts(
+            Openat2Policy::new(ResolveFlags::from_bits(how.resolve).map_err(|_| AxError::InvalidInput)?),
+            PathLimits::LINUX_DEFAULT,
+        )?;
+        return open_empty_location(target, flags, how.mode as __kernel_mode_t,
+            &security, fd_allocation, &mut policy);
+    }
     let mut fs = openat2_context(
         fd_snapshot.files(),
         &task_snapshot.fs_snapshot,
@@ -2185,18 +2258,6 @@ fn openat2_copied(
             context.credentials(),
             fd_allocation,
             &mut policy,
-        )
-    } else if how.flags & O_EMPTYPATH as u64 != 0 && path.as_bytes().is_empty() {
-        // LOOKUP_EMPTY performs no component walk: the descriptor named by
-        // dirfd is itself the target (fs/namei.c:2744,2771-2780).
-        open_resolved_location_with_policy(
-            &path,
-            fs.current_dir().clone(),
-            false,
-            flags,
-            how.mode as __kernel_mode_t,
-            context.credentials(),
-            fd_allocation,
         )
     } else {
         open_in_fs_with_policy(
@@ -2888,6 +2949,77 @@ mod namespace_operation_tests {
         assert_eq!(flags as u32 & O_PATH, O_PATH);
         assert_eq!(flags as u32 & O_CLOEXEC, O_CLOEXEC);
         assert_eq!(flags as u32 & O_TRUNC, 0);
+    }
+
+    #[test]
+    fn legacy_open_discards_unknown_bits_before_admission() {
+        let unknown = (1u32 << 31) | (1u32 << 30) | (1u32 << 25);
+        assert_eq!(
+            normalize_legacy_open_flags((O_RDONLY | O_CLOEXEC | unknown) as i32),
+            Ok(O_CLOEXEC as i32),
+        );
+        assert_eq!(
+            normalize_legacy_open_flags((O_PATH | O_TRUNC | O_EMPTYPATH | unknown) as i32),
+            Ok((O_PATH | O_EMPTYPATH) as i32),
+        );
+    }
+
+    #[test]
+    fn captured_openat2_dirfd_survives_numeric_close_and_reuse() {
+        let _context = crate::test_support::scheduler_test_context();
+        let fs = MemoryFs::new().unwrap();
+        let original = Mountpoint::new_root(&fs).root_location();
+        let description = FileDescription::new(Arc::new(Directory::new(original.clone()))).unwrap();
+        let files = Arc::new(crate::file::FdTable::new().unwrap());
+        let fd = files
+            .add_at_least(description.clone(), 3, 4, false)
+            .unwrap();
+        drop(files.close(fd).unwrap());
+        // io_uring owns the copied dirfd OFD even after its numeric slot closes.
+        let absent = openat2_dirfd_base(&files, fd, Some(&description), FsPath::new(b"child")).unwrap();
+        assert!(absent.ptr_eq(&original));
+        let other_fs = MemoryFs::new().unwrap();
+        let replacement = Mountpoint::new_root(&other_fs).root_location();
+        let other = FileDescription::new(Arc::new(Directory::new(replacement.clone()))).unwrap();
+        files.add_at_least(other, 3, 4, false).unwrap();
+        let captured =
+            openat2_dirfd_base(&files, fd, Some(&description), FsPath::new(b"child")).unwrap();
+        assert!(captured.ptr_eq(&original));
+        let numeric = openat2_dirfd_base(&files, fd, None, FsPath::new(b"child")).unwrap();
+        assert!(numeric.ptr_eq(&replacement));
+    }
+
+    #[test]
+    fn empty_open_target_accepts_regular_file_without_directory_projection() {
+        let _context = crate::test_support::scheduler_test_context();
+        let fs = MemoryFs::new().unwrap();
+        let root = Mountpoint::new_root(&fs).root_location();
+        let location = root
+            .create(
+                axfs_ng_vfs::FsName::new(b"file"),
+                NodeType::RegularFile,
+                NodePermission::from_bits_truncate(0o600),
+            )
+            .unwrap();
+        let file = flags_to_options(O_RDWR as i32, 0, (0, 0))
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        let description = FileDescription::new(Arc::new(File::new(file))).unwrap();
+        let files = Arc::new(crate::file::FdTable::new().unwrap());
+        let fd = files.add_at_least(description, 3, 4, false).unwrap();
+        let context = FsContext::new(root.clone());
+        assert!(
+            empty_open_location(&files, &context, fd, None)
+                .unwrap()
+                .ptr_eq(&location)
+        );
+        assert!(
+            empty_open_location(&files, &context, AT_FDCWD, None)
+                .unwrap()
+                .ptr_eq(&root)
+        );
     }
 
     #[test]
