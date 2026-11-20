@@ -105,12 +105,7 @@ pub(crate) fn reserve_memory(bytes: usize) -> AxResult<Arc<BpfMemoryCharge>> {
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BpfAuthority {
-    Unprivileged,
-    Bpf,
-    BpfAndPerfmon,
-}
+pub(crate) use tk_linux_bpf::ObjectAuthority as BpfAuthority;
 
 /// Authority captured by `BPF_TOKEN_CREATE`.
 ///
@@ -150,30 +145,17 @@ impl BpfTokenGrant {
     }
 }
 
-impl BpfAuthority {
-    pub(crate) fn current() -> Self {
-        let current = current();
-        let thread = current.as_thread();
-        if thread.has_effective_capability(CAP_SYS_ADMIN) {
-            return Self::BpfAndPerfmon;
-        }
-        if thread.has_effective_capability(CAP_BPF) {
-            if thread.has_effective_capability(CAP_PERFMON) {
-                Self::BpfAndPerfmon
-            } else {
-                Self::Bpf
-            }
-        } else {
-            Self::Unprivileged
-        }
-    }
-
-    pub(crate) fn bpf_capable(self) -> bool {
-        !matches!(self, Self::Unprivileged)
-    }
-
-    pub(crate) fn perfmon_capable(self) -> bool {
-        matches!(self, Self::BpfAndPerfmon)
+pub(crate) fn current_bpf_authority() -> BpfAuthority {
+    let current = current();
+    let thread = current.as_thread();
+    if thread.has_effective_capability(CAP_SYS_ADMIN) {
+        BpfAuthority::BpfAndPerfmon
+    } else if !thread.has_effective_capability(CAP_BPF) {
+        BpfAuthority::Unprivileged
+    } else if thread.has_effective_capability(CAP_PERFMON) {
+        BpfAuthority::BpfAndPerfmon
+    } else {
+        BpfAuthority::Bpf
     }
 }
 
@@ -205,24 +187,14 @@ pub(crate) fn set_unprivileged_bpf_disabled(value: u32) -> AxResult<()> {
 }
 
 fn authorize_map_create_as(authority: BpfAuthority, map_type: u32) -> AxResult<()> {
-    if authority.bpf_capable() {
-        return Ok(());
-    }
-    if unprivileged_bpf_disabled() != 0 {
-        return Err(AxError::OperationNotPermitted);
-    }
-    // PERF_EVENT_ARRAY transports references to a privileged observation
-    // source; all other currently implemented map kinds have verifier-bound
-    // userspace-only semantics and remain available to the unprivileged
-    // socket-filter subset.
-    if map_type == crate::bpf::defs::BPF_MAP_TYPE_PERF_EVENT_ARRAY {
-        return Err(AxError::OperationNotPermitted);
-    }
-    Ok(())
+    authority
+        .allows_map(map_type, unprivileged_bpf_disabled() != 0)
+        .then_some(())
+        .ok_or(AxError::OperationNotPermitted)
 }
 
 pub(crate) fn authorize_map_create(map_type: u32) -> AxResult<()> {
-    authorize_map_create_as(BpfAuthority::current(), map_type)
+    authorize_map_create_as(current_bpf_authority(), map_type)
 }
 
 /// Token admission is intentionally separate from the ambient path.  The
@@ -233,33 +205,14 @@ pub(crate) fn authorize_token_map_create(token: &BpfTokenGrant, map_type: u32) -
 }
 
 fn authorize_program_load_as(authority: BpfAuthority, prog_type: u32) -> AxResult<()> {
-    if authority.bpf_capable() {
-        // Programs able to observe kernel execution require both independent
-        // capabilities. CAP_BPF alone is deliberately insufficient.
-        if matches!(
-            prog_type,
-            crate::bpf::defs::BPF_PROG_TYPE_KPROBE
-                | crate::bpf::defs::BPF_PROG_TYPE_TRACEPOINT
-                | crate::bpf::defs::BPF_PROG_TYPE_PERF_EVENT
-                | crate::bpf::defs::BPF_PROG_TYPE_RAW_TRACEPOINT
-                | crate::bpf::prog::BPF_PROG_TYPE_TRACING
-                | crate::bpf::prog::BPF_PROG_TYPE_LSM
-        ) && !authority.perfmon_capable()
-        {
-            return Err(AxError::OperationNotPermitted);
-        }
-        return Ok(());
-    }
-    if unprivileged_bpf_disabled() != 0
-        || prog_type != crate::bpf::defs::BPF_PROG_TYPE_SOCKET_FILTER
-    {
-        return Err(AxError::OperationNotPermitted);
-    }
-    Ok(())
+    authority
+        .allows_program(prog_type, unprivileged_bpf_disabled() != 0)
+        .then_some(())
+        .ok_or(AxError::OperationNotPermitted)
 }
 
 pub(crate) fn authorize_program_load(prog_type: u32) -> AxResult<()> {
-    authorize_program_load_as(BpfAuthority::current(), prog_type)
+    authorize_program_load_as(current_bpf_authority(), prog_type)
 }
 
 pub(crate) fn authorize_token_program_load(token: &BpfTokenGrant, prog_type: u32) -> AxResult<()> {
@@ -267,7 +220,7 @@ pub(crate) fn authorize_token_program_load(token: &BpfTokenGrant, prog_type: u32
 }
 
 pub(crate) fn authorize_link_create() -> AxResult<()> {
-    let authority = BpfAuthority::current();
+    let authority = current_bpf_authority();
     if authority.bpf_capable() {
         Ok(())
     } else {
@@ -279,7 +232,7 @@ pub(crate) fn authorize_link_create() -> AxResult<()> {
 /// CAP_PERFMON requirement.  Network/cgroup links use their namespace-local
 /// CAP_NET_ADMIN gate at the concrete target instead.
 pub(crate) fn authorize_perf_link_create() -> AxResult<()> {
-    let authority = BpfAuthority::current();
+    let authority = current_bpf_authority();
     if authority.bpf_capable() && authority.perfmon_capable() {
         Ok(())
     } else {

@@ -8,7 +8,7 @@ use crate::{
         link_by_id, map_by_id, next_link_id, next_map_id, next_prog_id, prog_by_id, read_bpf_attr,
         read_user_bytes, require_bpf_attr_range, write_bpf_attr_value,
     },
-    bpf_security::BpfAuthority,
+    bpf_security::current_bpf_authority,
     file::{
         FileLike,
         bpf::{BpfMapFd, BpfProgFd, BpfTokenFd},
@@ -59,7 +59,7 @@ fn link_query<M: UserMemory + ?Sized>(
 }
 fn authorize_by_id(token_fd: i32) -> AxResult<()> {
     if token_fd == 0 {
-        if BpfAuthority::current().bpf_capable() {
+        if current_bpf_authority().bpf_capable() {
             Ok(())
         } else {
             Err(AxError::OperationNotPermitted)
@@ -131,7 +131,7 @@ pub fn bpf_link_get_next_id<M: UserMemory + ?Sized>(
     if q.start_id >= i32::MAX as u32 {
         return Err(AxError::InvalidInput);
     }
-    if !BpfAuthority::current().bpf_capable() {
+    if !current_bpf_authority().bpf_capable() {
         return Err(AxError::OperationNotPermitted);
     }
     let id = next_link_id(q.start_id).ok_or(LinuxError::ENOENT)?;

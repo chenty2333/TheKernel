@@ -129,10 +129,7 @@ pub fn uses_raw_ctx_prog_type(prog_type: u32) -> bool {
 
 /// Linux attachment profiles which are intentionally kernel-owned rather than
 /// part of the portable BPF policy enum.
-pub const BPF_PROG_TYPE_TRACING: u32 = 26;
 pub const BPF_PROG_TYPE_STRUCT_OPS: u32 = 27;
-/// Linux BPF LSM programs execute at typed security-dispatch boundaries.
-pub const BPF_PROG_TYPE_LSM: u32 = 29;
 /// Attachment kinds owned by the tracing/LSM link layer.
 pub const BPF_TRACE_RAW_TP: u32 = 23;
 pub const BPF_TRACE_FENTRY: u32 = 24;

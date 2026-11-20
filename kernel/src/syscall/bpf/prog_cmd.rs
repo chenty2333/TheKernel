@@ -224,7 +224,7 @@ pub fn bpf_prog_test_run<M: UserMemory + ?Sized>(
 
 fn validate_prog_load_attr(attr: &BpfAttrProgLoad) -> AxResult<()> {
     if !uses_raw_ctx_prog_type(attr.prog_type)
-        && attr.prog_type != crate::bpf::prog::BPF_PROG_TYPE_LSM
+        && attr.prog_type != tk_linux_bpf::BPF_PROG_TYPE_LSM
     {
         return Err(AxError::InvalidInput);
     }
@@ -248,7 +248,7 @@ fn validate_prog_load_attr(attr: &BpfAttrProgLoad) -> AxResult<()> {
         || (attr.attach_btf_id != 0
             && !matches!(
                 attr.prog_type,
-                crate::bpf::prog::BPF_PROG_TYPE_TRACING | crate::bpf::prog::BPF_PROG_TYPE_LSM
+                tk_linux_bpf::BPF_PROG_TYPE_TRACING | tk_linux_bpf::BPF_PROG_TYPE_LSM
             ))
         || attr.attach_prog_fd_or_btf_obj_fd != 0
         || attr.core_relo_cnt != 0

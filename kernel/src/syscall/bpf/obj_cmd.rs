@@ -12,7 +12,7 @@ use crate::{
         PinnedObject, defs::*, pinned_object, publish_pin, read_bpf_attr, read_user_bytes,
         require_bpf_attr_range, reserve_pin_slot, write_bpf_attr_value,
     },
-    bpf_security::BpfAuthority,
+    bpf_security::current_bpf_authority,
     file::{
         FileLike,
         bpf::{
@@ -104,7 +104,7 @@ pub fn bpf_obj_pin<M: UserMemory + ?Sized>(
     if descriptor_flags != 0 {
         return Err(AxError::InvalidInput);
     }
-    if !BpfAuthority::current().bpf_capable() {
+    if !current_bpf_authority().bpf_capable() {
         return Err(AxError::OperationNotPermitted);
     }
     let path = object_path(memory, attr.pathname)?;
@@ -193,7 +193,7 @@ pub fn bpf_obj_get<M: UserMemory + ?Sized>(
     if attr.bpf_fd != 0 {
         return Err(AxError::InvalidInput);
     }
-    if !BpfAuthority::current().bpf_capable() {
+    if !current_bpf_authority().bpf_capable() {
         return Err(AxError::OperationNotPermitted);
     }
     let path = object_path(memory, attr.pathname)?;

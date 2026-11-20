@@ -66,7 +66,7 @@ pub fn verify_program(
     prog_type: u32,
     log_level: u32,
 ) -> Result<VerifiedProgram, VerifierFailure> {
-    if !uses_raw_ctx_prog_type(prog_type) && prog_type != crate::bpf::prog::BPF_PROG_TYPE_LSM {
+    if !uses_raw_ctx_prog_type(prog_type) && prog_type != tk_linux_bpf::BPF_PROG_TYPE_LSM {
         return Err(failure(log_level, "unsupported Linux BPF program type"));
     }
     let perf_event = prog_type == BPF_PROG_TYPE_PERF_EVENT;

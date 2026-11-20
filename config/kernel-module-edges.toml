@@ -103,7 +103,6 @@ inline_edges = [
     "bpf -> file",
     "bpf -> pseudofs",
     "bpf -> task",
-    "bpf_security -> bpf",
     "deferred_work -> file",
     "deferred_work -> mm",
     "deferred_work -> pseudofs",

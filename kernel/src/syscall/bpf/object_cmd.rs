@@ -12,7 +12,7 @@ use crate::{
         btf, defs::*, read_bpf_attr, read_user_bytes, require_bpf_attr_range, write_bpf_attr_value,
         write_user_bytes,
     },
-    bpf_security::{BpfAuthority, authorize_token_btf_load},
+    bpf_security::{current_bpf_authority, authorize_token_btf_load},
     file::{
         Directory, FileDescription, FileLike,
         bpf::{BpfBtfFd, BpfIterFd, BpfIterLink, BpfProgFd, BpfTokenFd},
@@ -76,7 +76,7 @@ pub fn bpf_btf_load<M: UserMemory + ?Sized>(
     } else {
         false
     };
-    if !token_authorized && !BpfAuthority::current().bpf_capable() {
+    if !token_authorized && !current_bpf_authority().bpf_capable() {
         // `btf_token_fd` is reserved input unless its flag opts into token
         // authorization.  In particular a zero-filled ordinary attr is not a
         // request to look up stdin as a token.
@@ -238,7 +238,7 @@ pub fn bpf_btf_get_fd_by_id<M: UserMemory + ?Sized>(
         return Err(AxError::InvalidInput);
     }
     if x.fd_by_id_token_fd == 0 {
-        if !BpfAuthority::current().bpf_capable() {
+        if !current_bpf_authority().bpf_capable() {
             return Err(AxError::OperationNotPermitted);
         }
     } else if x.fd_by_id_token_fd < 0 {
@@ -262,7 +262,7 @@ pub fn bpf_token_create<M: UserMemory + ?Sized>(
     if x.flags != 0 {
         return Err(AxError::InvalidInput);
     }
-    let authority = BpfAuthority::current();
+    let authority = current_bpf_authority();
     if !authority.bpf_capable() {
         return Err(AxError::OperationNotPermitted);
     }

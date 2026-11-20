@@ -87,6 +87,10 @@ pub const BPF_PROG_TYPE_PERF_EVENT: u32 = 7;
 pub const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
 pub const BPF_PROG_TYPE_RAW_TRACEPOINT: u32 = 17;
 pub const BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE: u32 = 24;
+/// Linux tracing program type; its attachment/runtime is provider-owned.
+pub const BPF_PROG_TYPE_TRACING: u32 = 26;
+/// Linux security-module program type.
+pub const BPF_PROG_TYPE_LSM: u32 = 29;
 /// Packet programs attached to the namespace netfilter graph.
 pub const BPF_PROG_TYPE_NETFILTER: u32 = 32;
 

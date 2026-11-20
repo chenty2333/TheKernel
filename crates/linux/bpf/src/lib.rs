@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
 extern crate alloc;
+mod authority;
 pub mod uapi;
+pub use authority::ObjectAuthority;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 pub use uapi::*;

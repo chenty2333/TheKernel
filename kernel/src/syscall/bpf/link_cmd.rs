@@ -7,7 +7,7 @@ use axerrno::{AxError, AxResult, LinuxError};
 use axsync::spin::SpinNoIrq;
 use linux_raw_sys::general::{CAP_NET_ADMIN, CAP_SYS_ADMIN};
 use tk_linux_bpf::{
-    BPF_PERF_EVENT, BPF_PROG_TYPE_PERF_EVENT, BpfAttrLinkCreate, BpfAttrRawTracepointOpen,
+    BPF_PERF_EVENT, BPF_PROG_TYPE_LSM, BPF_PROG_TYPE_PERF_EVENT, BPF_PROG_TYPE_TRACING, BpfAttrLinkCreate, BpfAttrRawTracepointOpen,
 };
 use tk_linux_usercopy::{UserMemory, UserMemoryContext};
 
@@ -477,7 +477,7 @@ pub fn bpf_link_create<M: UserMemory + ?Sized>(
         let program = get_typed_file::<BpfProgFd>(attr.prog_fd as i32)?
             .prog
             .clone();
-        if program.prog_type != crate::bpf::prog::BPF_PROG_TYPE_TRACING
+        if program.prog_type != BPF_PROG_TYPE_TRACING
             || program.expected_attach_type != crate::bpf::prog::BPF_TRACE_ITER
         {
             return Err(AxError::InvalidInput);
