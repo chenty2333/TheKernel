@@ -24,6 +24,7 @@
 #define SLICE_AVAILABLE (1U << 4)
 #define SLICE_ENABLED (1U << 5)
 #define SIG_RSEQ 0x53053053U
+#define SLICE_CASE "rseq_slice_yield.enabled-differential"
 
 struct rseq_abi {
     uint32_t cpu_start, cpu;
@@ -46,6 +47,11 @@ static void check(int passed, const char *name)
         fprintf(stderr, "THEKERNEL_RSEQ_SLICE_FAIL %s errno=%d\n", name, errno);
         _exit(1);
     }
+}
+
+static void mark(const char *name)
+{
+    printf("THEKERNEL_ABI_ASSERT " SLICE_CASE " %s pass\n", name);
 }
 
 static void timeout(int signo)
@@ -106,6 +112,9 @@ int main(int argc, char **argv)
         check(0, "disable-libc-rseq");
     }
 
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    puts("THEKERNEL_ABI_CASE " SLICE_CASE);
+
     check(native_syscall0(SLICE_YIELD) == 0, "yield-without-grant");
     check(policy(SLICE_GET, 0) == 0, "opt-in-initially-off");
     check(policy(SLICE_SET, SLICE_ON) == -1 && errno == ENXIO, "no-registration-enxio");
@@ -123,6 +132,7 @@ int main(int argc, char **argv)
           policy(SLICE_GET, 0) == 0, "disable-visible");
     check(policy(SLICE_SET, SLICE_ON) == 0 &&
           area.flags == (SLICE_AVAILABLE | SLICE_ENABLED), "enable-visible");
+    mark("V2_REGISTRATION_AND_PRCTL");
 
     cpu_set_t affinity;
     check(sched_getaffinity(0, sizeof(affinity), &affinity) == 0, "get-affinity");
@@ -151,7 +161,7 @@ int main(int argc, char **argv)
         check(area.control.word == 0, "yield-clears-control");
     } while (yielded == 0); /* The extension may expire before kernel entry. */
     check(native_syscall0(SLICE_YIELD) == 0, "true-result-consumed");
-    puts("THEKERNEL_RSEQ_SLICE_YIELDED_OK");
+    mark("IRQ_GRANT_YIELDS");
 
     await_grant();
     const unsigned long progress = atomic_load_explicit(&peer_progress, memory_order_relaxed);
@@ -160,18 +170,21 @@ int main(int argc, char **argv)
            atomic_load_explicit(&peer_progress, memory_order_relaxed) == progress)
         pause_cpu();
     check(area.control.word == 0 && native_syscall0(SLICE_YIELD) == 0, "expired-not-yielded");
-    puts("THEKERNEL_RSEQ_SLICE_EXPIRED_OK");
+    mark("IRQ_GRANT_EXPIRES_WITHOUT_SYSCALL");
 
     const long pid = native_syscall0(SYS_getpid);
     await_grant();
     check(native_syscall0(SYS_getpid) == pid && area.control.word == 0,
           "unrelated-syscall-relinquishes-grant");
     check(native_syscall0(SLICE_YIELD) == 0, "ordinary-syscall-not-yielded");
+    mark("UNRELATED_SYSCALL_REVOKES");
     atomic_store_explicit(&stop_peer, 1, memory_order_relaxed);
     check(!pthread_join(worker, NULL), "retire-peer");
     alarm(0);
     check(reg(33, RSEQ_UNREGISTER) == 0 && policy(SLICE_GET, 0) == 0,
           "unregister-clears-opt-in");
+    mark("UNREGISTER_CLEARS_OPT_IN");
+    puts("THEKERNEL_ABI_RESULT " SLICE_CASE " pass");
     puts("THEKERNEL_RSEQ_SLICE_DIFFERENTIAL_OK");
     return 0;
 }
