@@ -2358,8 +2358,24 @@ impl PerfGroup {
     }
     pub(crate) fn reconfigure_current(&self) {
         let now = monotonic_time_nanos();
+        let owns_current_task = self.accepts_target(current().id().as_u64());
         {
             let mut state = self.state.lock();
+            let cpu = axhal::percpu::this_cpu_id();
+            // perf_event_open can publish a group while its target is
+            // already running. It must not wait for a future scheduler
+            // switch before ENABLE can start accounting. Existing active
+            // groups keep their generation until stop/settle below; a
+            // remote task or mismatched task-on-CPU context is not activated.
+            if owns_current_task
+                && !state.active.task_active
+                && !state.active.reconcile_frozen
+                && self.context.cpu().is_none_or(|target| target == cpu)
+            {
+                state.active.task_active = true;
+                state.active.cpu = Some(cpu);
+                self.advance_generation_locked(&mut state);
+            }
             if state.active.task_active {
                 Self::stop_locked(&mut state, now, false);
             }
@@ -5160,6 +5176,52 @@ mod tests {
             .is_err()
         );
         drop(first);
+    }
+
+    #[test]
+    fn current_task_clock_can_run_before_its_next_scheduler_switch() {
+        let _context = crate::test_support::scheduler_test_context();
+        let task_id = axtask::current().id().as_u64();
+        let group = PerfGroup::new(task_id, 1).unwrap();
+        let file = PerfEventFile::new(
+            1,
+            PerfEvent::Software(SoftwareEvent::TaskClock),
+            true,
+            &group,
+            NO_READ,
+        )
+        .unwrap();
+        assert!(!group.state.lock().active.task_active);
+        group.reconfigure_current();
+        assert!(group.state.lock().active.task_active);
+        group
+            .synchronize_hardware_control(file.id, false, super::RECONCILE_CONTROL_ENABLE)
+            .unwrap();
+        assert!(file.running());
+        let start = file.state.lock().clock_accounted_since;
+        file.account_clock_until(start + 100, true);
+        assert!(file.sample().unwrap().value >= 100);
+        group
+            .synchronize_hardware_control(file.id, false, super::RECONCILE_CONTROL_DISABLE)
+            .unwrap();
+        assert!(!file.running());
+        group.on_leave();
+
+        // Reconfiguring a descriptor does not invent execution of another
+        // task or of a task-on-CPU context assigned to a different CPU.
+        let remote = PerfGroup::new(task_id + 1, 2).unwrap();
+        remote.reconfigure_current();
+        assert!(!remote.state.lock().active.task_active);
+        let other_cpu = PerfGroup::new_for_context(
+            PerfContext::TaskOnCpu {
+                task_id,
+                cpu: axhal::percpu::this_cpu_id() + 1,
+            },
+            3,
+        )
+        .unwrap();
+        other_cpu.reconfigure_current();
+        assert!(!other_cpu.state.lock().active.task_active);
     }
 
     #[test]

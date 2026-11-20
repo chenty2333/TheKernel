@@ -1959,6 +1959,50 @@ fn cet_explicit_shadow_stack_pivot_is_valid_without_default_owner() {
 
 #[test]
 #[cfg(target_arch = "x86_64")]
+fn cet_initial_restore_token_uses_the_exact_slot_without_granting_write_access() {
+    let page = PAGE_SIZE_4K;
+    let stack = VirtAddr::from(0x4000);
+    let mut mm = AddrSpace::new_empty(VirtAddr::from(0x1000), 0x10_000).unwrap();
+    test_cet_stack(&mut mm, stack, page);
+
+    let top = stack + 16;
+    let restore_token = top.as_usize() as u64 | 1;
+    mm.initialize_cet_restore_token(top).unwrap();
+    let mut bytes = [0u8; 32];
+    let mut expected = [0u8; 32];
+    expected[8..16].copy_from_slice(&restore_token.to_le_bytes());
+    mm.read(stack, &mut bytes).unwrap();
+    assert_eq!(bytes, expected);
+    let (frame, leaf, _) = mm.page_table().query(stack).unwrap();
+    let (slot, _, _) = mm.page_table().query(stack + 8).unwrap();
+    assert_eq!(slot, frame + 8);
+    assert!(leaf.contains(MappingFlags::SHADOW_STACK));
+    assert!(!leaf.contains(MappingFlags::WRITE));
+
+    // PROT_READ retains the VMA type but not shadow-write authority.
+    mm.prepare_protect(
+        stack,
+        page,
+        MappingFlags::USER | MappingFlags::READ | MappingFlags::SHADOW_STACK,
+    )
+    .unwrap()
+    .commit()
+    .unwrap()
+    .finish();
+    assert_eq!(
+        mm.initialize_cet_restore_token(stack + 24),
+        Err(AxError::BadAddress)
+    );
+    mm.read(stack, &mut bytes).unwrap();
+    assert_eq!(bytes, expected);
+    assert_eq!(
+        mm.initialize_cet_restore_token(stack + page + 8),
+        Err(AxError::BadAddress)
+    );
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
 fn cet_explicit_shadow_stack_accepts_signal_frame_without_owner() {
     let page = PAGE_SIZE_4K;
     let stack = VirtAddr::from(0x4000);

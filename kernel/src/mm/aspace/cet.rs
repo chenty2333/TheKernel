@@ -258,6 +258,36 @@ impl AddrSpace {
         true
     }
 
+    /// Creates the x86-64 restore token immediately below a new shadow
+    /// stack's requested top, not the end of its page-rounded mapping.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn initialize_cet_restore_token(&mut self, top: VirtAddr) -> AxResult<()> {
+        let bytes = core::mem::size_of::<u64>();
+        let ssp = top.as_usize();
+        if !ssp.is_multiple_of(bytes) {
+            return Err(AxError::InvalidInput);
+        }
+        let slot = VirtAddr::from(ssp.checked_sub(bytes).ok_or(AxError::BadAddress)?);
+        if !self.cet_shadow_stack_extent_covers(slot, bytes)
+            || !self
+                .find_area(slot)
+                .is_some_and(|area| area.flags().contains(MappingFlags::WRITE))
+        {
+            return Err(AxError::BadAddress);
+        }
+        self.populate_area(
+            slot.align_down_4k(),
+            PAGE_SIZE_4K,
+            MappingFlags::SHADOW_STACK | MappingFlags::WRITE,
+        )?;
+        if !self.cet_shadow_stack_span_resident(slot.as_usize(), bytes) {
+            return Err(AxError::BadAddress);
+        }
+        // Keep VA-to-PA translation in the existing byte-copy primitive.
+        // PageTable::query at a non-base VA already includes the leaf offset.
+        self.write_bypassing_cow(slot, &((ssp as u64) | 1).to_le_bytes())
+    }
+
     /// Tests whether a Linux x86 signal transition can push its restorer and
     /// restore token below `ssp` without leaving a live SHSTK mapping.
     #[cfg(target_arch = "x86_64")]
