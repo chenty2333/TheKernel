@@ -109,7 +109,27 @@ impl AddrSpace {
 
         while let Some(area) = self.areas.find(start) {
             let area_end = area.end();
-            let range = VirtAddrRange::new(start, area_end.min(end));
+            let requested_range = VirtAddrRange::new(start, area_end.min(end));
+            let mut range = requested_range;
+            if let Backend::Shared(shared) = area.backend()
+                && shared.pages().page_size() != PageSize::Size4K
+                && !range.is_empty()
+            {
+                // Usercopy and other population callers express the bytes
+                // they need in base pages, but a native huge shared VMA
+                // publishes whole backing leaves. Widen population within
+                // this one VMA; the caller still copies only its exact bytes.
+                let granule = shared.pages().page_size() as usize;
+                let native_start = range.start.align_down(granule);
+                let native_end = (range.end - 1)
+                    .align_down(granule)
+                    .checked_add(granule)
+                    .ok_or(AxError::BadAddress)?;
+                if native_start < area.start() || native_end > area_end {
+                    return Err(AxError::BadAddress);
+                }
+                range = VirtAddrRange::new(native_start, native_end);
+            }
             let area_flags = area.flags();
             let resident_before = self.pt.mapped_bytes(range.start, range.size());
             let outcome = area.backend().populate(
@@ -124,8 +144,9 @@ impl AddrSpace {
             // later page fails, so synchronize before propagating the error.
             synchronize_executable_publication(area_flags);
             // Linux `lru_add`: anonymous leaves published by this population
-            // join the inactive list.
-            self.lru_track_anonymous_pages(range.start, range.size());
+            // join the inactive list. Native shared huge leaves do not enter
+            // the base-page LRU, so do not visit their widened range here.
+            self.lru_track_anonymous_pages(requested_range.start, requested_range.size());
             // Usercopy also visits already-resident pages. Avoid walking every
             // VMA and PTE in the mm when this range did not gain resident pages.
             // Check before propagating errors: a populated prefix still counts

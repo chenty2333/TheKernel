@@ -1178,8 +1178,10 @@ impl AddrSpace {
     }
 
     /// Ensures that mutations which operate at page granularity never leave a
-    /// private anonymous huge COW mapping or an alias-preserving shared/file
-    /// huge mapping behind them.
+    /// private anonymous huge COW mapping or a transparent shared/file huge
+    /// mapping behind them. A native huge shared backing instead requires
+    /// its own page geometry; a split would make its leaves disagree with
+    /// the backing's map, fault and retire operations.
     ///
     /// Call this after the operation's non-MM admission gates, but before it
     /// prepares VMA/PTE mutations or observes individual PTEs.
@@ -1207,7 +1209,11 @@ impl AddrSpace {
                 let demote_alias = self.areas.find(candidate).is_some_and(|area| {
                     area.start() <= candidate
                         && area.end() >= candidate + COLLAPSE_2M_SIZE
-                        && matches!(area.backend(), Backend::Shared(_) | Backend::File(_))
+                        && match area.backend() {
+                            Backend::Shared(shared) => shared.pages().page_size() == PageSize::Size4K,
+                            Backend::File(_) => true,
+                            _ => false,
+                        }
                 }) && self
                     .pt
                     .query_mapped(candidate)

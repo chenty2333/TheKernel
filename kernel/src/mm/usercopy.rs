@@ -452,6 +452,58 @@ mod tests {
     }
 
     #[test]
+    fn usercopy_preserves_native_shared_huge_page_geometry() {
+        let _context = crate::test_support::scheduler_test_context();
+        let huge = PageSize::Size2M as usize;
+        let start = VirtAddr::from(huge);
+        let mut address_space = AddrSpace::new_empty(start, 3 * huge).unwrap();
+        let rw = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+        let pages = Arc::new(super::super::SharedPages::new_shmem(2 * huge, PageSize::Size2M).unwrap());
+        address_space
+            .map(start, 2 * huge, rw, true, super::super::Backend::new_shared(start, pages))
+            .unwrap();
+        let readonly = start + 2 * huge;
+        let pages = Arc::new(super::super::SharedPages::new_shmem(huge, PageSize::Size2M).unwrap());
+        address_space
+            .map(
+                readonly,
+                huge,
+                rw - MappingFlags::WRITE,
+                false,
+                super::super::Backend::new_shared(readonly, pages),
+            )
+            .unwrap();
+
+        let address_space = Arc::new(Mutex::new(address_space));
+        let capability = UserMemoryCapability::new(address_space.clone());
+        let boundary = start + huge - 3;
+        let payload = b"hugepage";
+        assert_eq!(capability.write_bytes(boundary.as_usize(), payload), Ok(()));
+        let mut result = [0u8; 8];
+        assert_eq!(capability.read_into(boundary.as_ptr(), &mut result), Ok(()));
+        assert_eq!(&result, payload);
+
+        // The current-mm helper must also copy within the native leaf without
+        // recasting the mapping as a transparent 4K-backed folio.
+        let subpage = start + PAGE_SIZE_4K + 37;
+        let mut space = address_space.lock();
+        assert_eq!(space.current_uaccess_write(subpage, b"subpage"), Ok(()));
+        assert_eq!(space.current_uaccess_read(subpage, &mut result[..7]), Ok(()));
+        assert_eq!(&result[..7], b"subpage");
+        for base in [start, start + huge] {
+            assert_eq!(space.page_table().query(base).unwrap().2, PageSize::Size2M);
+        }
+        drop(space);
+
+        assert_eq!(capability.read_into((readonly + 17).as_ptr(), &mut result), Ok(()));
+        assert_eq!(result, [0; 8]);
+        assert_eq!(
+            capability.write_bytes((readonly + 17).as_usize(), payload),
+            Err(UserCopyError::AccessDenied)
+        );
+    }
+
+    #[test]
     fn provider_reads_readonly_source_and_rejects_write() {
         let mut selected = AddrSpace::new_empty(VirtAddr::from(0x1000), PAGE_SIZE_4K).unwrap();
         selected
