@@ -146,3 +146,17 @@ fn uts_bytes_before_nul(value: &[u8]) -> &[u8] {
         .position(|&byte| byte == 0)
         .unwrap_or(value.len())]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::uts_bytes_before_nul;
+
+    #[test]
+    fn uts_bytes_before_nul_preserves_non_utf8_bytes() {
+        assert_eq!(uts_bytes_before_nul(b"node\0suffix"), b"node");
+        assert_eq!(
+            uts_bytes_before_nul(&[b'n', 0xff, b'e']),
+            &[b'n', 0xff, b'e']
+        );
+    }
+}

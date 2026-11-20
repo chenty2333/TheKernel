@@ -1170,15 +1170,6 @@ mod tests {
     }
 
     #[test]
-    fn uts_bytes_before_nul_preserves_non_utf8_bytes() {
-        assert_eq!(uts_bytes_before_nul(b"node\0suffix"), b"node");
-        assert_eq!(
-            uts_bytes_before_nul(&[b'n', 0xff, b'e']),
-            &[b'n', 0xff, b'e']
-        );
-    }
-
-    #[test]
     fn personality_namespace_preserves_arbitrary_native_u32_bits() {
         assert_eq!(PER_CLEAR_ON_SETID, 0x0074_0000);
         assert_eq!(UNAME26_RELEASE_PREFIX, b"2.6.72");

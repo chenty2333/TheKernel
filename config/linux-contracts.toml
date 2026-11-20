@@ -2628,7 +2628,7 @@ status = "implemented"
 contract = "linux-setdomainname"
 handler = "kernel/src/syscall/sys.rs:sys_setdomainname"
 conditional = "explicit-none"
-tests = ["kernel/src/syscall/sys.rs:uts_bytes_before_nul_preserves_non_utf8_bytes", "tests/guest/portable/identity-differential.c:main"]
+tests = ["kernel/src/task/uts.rs:uts_bytes_before_nul_preserves_non_utf8_bytes", "tests/guest/portable/identity-differential.c:main"]
 validation_gaps = ["explicit-none"]
 limitations = ["explicit-none"]
 
