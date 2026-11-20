@@ -1,12 +1,16 @@
-//! System V semaphore operation vectors and process-owned deferred adjustments.
+//! Owned System V semaphore sets, namespace indexes and deferred adjustments.
 //!
-//! The adapter owns semaphore and undo-list locking, permission checks, PIDs,
-//! and wait queues. This module owns the ordered state transition and ensures
-//! that an error or a blocking operation publishes neither values nor undo
-//! deltas. Linux 7.2.3 behavior: `ipc/sem.c`, `perform_atomic_semop()` and
-//! `perform_atomic_semop_slow()`.
+//! The runtime supplies locks, mapped credentials, PID/time samples and wait
+//! queues. This module owns every set value, epoch, pending count and metadata
+//! transition, including atomic multi-operation and shared-undo commits.
 
+mod array;
+mod namespace;
 use alloc::vec::Vec;
+
+use array::Semaphore;
+pub use array::{PendingSemWait, SemSetError, SemSetSnapshot, SemaphoreSet, SemaphoreSnapshot};
+pub use namespace::{SemNamespaceSnapshot, SemPublishError, SemaphoreSets};
 
 use crate::{SEMVMX, SemBuf, SemPlan, plan_sem_op, sem_undo_delta_in_range};
 
@@ -20,17 +24,17 @@ pub struct SemArrayId {
 impl SemArrayId {
     /// Pair a Linux identifier (which can be reused) with an instance serial
     /// that must distinguish any two instances that reuse it.
-    pub const fn new(id: i32, serial: u64) -> Self {
+    const fn new(id: i32, serial: u64) -> Self {
         Self { id, serial }
     }
 }
 
 /// The value and undo generation of one semaphore under the array lock.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SemSnapshot {
+struct SemSnapshot {
     /// Current value, in `0..=SEMVMX`.
     pub value: u16,
-    /// The adapter advances this generation when SETVAL or SETALL invalidates
+    /// The set advances this generation when SETVAL or SETALL invalidates
     /// earlier adjustments. A normal semop does not advance it.
     pub generation: u64,
 }
@@ -57,7 +61,7 @@ impl SemUndoEntry {
     /// Return the clamped undo value if the adjustment is nonzero and still
     /// belongs to the live array and generation. An unchanged value still
     /// counts as an operation if the adjustment was nonzero but clamped.
-    pub fn apply(&self, array: SemArrayId, semaphore: SemSnapshot) -> Option<u16> {
+    fn apply(&self, array: SemArrayId, semaphore: SemSnapshot) -> Option<u16> {
         (self.adjustment != 0 && self.array == array && self.generation == semaphore.generation)
             .then(|| (i32::from(semaphore.value) + self.adjustment).clamp(0, SEMVMX) as u16)
     }
@@ -81,7 +85,7 @@ impl SemUndo {
     }
 
     /// Drain the list for application by its final owner, without allocating.
-    pub fn take_entries(&mut self) -> impl Iterator<Item = SemUndoEntry> {
+    pub fn take_entries(&mut self) -> alloc::vec::IntoIter<SemUndoEntry> {
         core::mem::take(&mut self.entries).into_iter()
     }
 
@@ -120,6 +124,7 @@ pub enum SemWaitKind {
 /// The first operation that could not execute in vector order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SemBlock {
+    array: SemArrayId,
     semaphore: u16,
     kind: SemWaitKind,
     nowait: bool,
@@ -164,6 +169,8 @@ pub enum SemOpOutcome {
 /// A failed vector attempt. No values or undo deltas were published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SemOpError {
+    /// A retained set was removed before this attempt.
+    Removed,
     /// An empty vector is not a semop.
     Empty,
     /// At least one operation named a semaphore outside the array.
@@ -185,8 +192,9 @@ struct Staged {
 }
 
 impl Staged {
-    fn block(self, kind: SemWaitKind, nowait: bool) -> SemOpOutcome {
+    fn block(self, array: SemArrayId, kind: SemWaitKind, nowait: bool) -> SemOpOutcome {
         SemOpOutcome::Blocked(SemBlock {
+            array,
             semaphore: self.semaphore,
             kind,
             nowait,
@@ -195,21 +203,14 @@ impl Staged {
     }
 }
 
-/// Attempt a whole semop vector under the caller's array and undo-list locks.
-///
-/// `read` snapshots only referenced cells; `publish` receives one final value
-/// per referenced cell (including successful waits-for-zero). Publication is
-/// infallible and runs only after all range checks and allocations have
-/// succeeded. In addition to storing the value, the adapter may set the
-/// cell's last operator PID in this callback. The adapter handles permission,
-/// array removal, timestamps, and wakeups outside this function.
-pub fn try_semops<Cell, Op: Copy + Into<SemBuf>>(
-    semaphores: &mut [Cell],
+// The set invokes this under its own exclusive borrow plus the undo owner's
+// lock. All storage and checks precede the infallible value/PID publication.
+fn try_semops<Op: Copy + Into<SemBuf>>(
+    semaphores: &mut [Semaphore],
     array: SemArrayId,
     ops: &[Op],
     mut undo: Option<&mut SemUndo>,
-    read: impl Fn(&Cell) -> SemSnapshot,
-    mut publish: impl FnMut(&mut Cell, u16),
+    pid: i32,
 ) -> Result<SemOpOutcome, SemOpError> {
     if ops.is_empty() {
         return Err(SemOpError::Empty);
@@ -244,7 +245,7 @@ pub fn try_semops<Cell, Op: Copy + Into<SemBuf>>(
         &mut scratch[..]
     };
     for entry in staged.iter_mut() {
-        entry.original = read(&semaphores[usize::from(entry.semaphore)]);
+        entry.original = semaphores[usize::from(entry.semaphore)].snapshot();
         entry.value = entry.original.value;
     }
 
@@ -256,12 +257,12 @@ pub fn try_semops<Cell, Op: Copy + Into<SemBuf>>(
         let plan = plan_sem_op(op);
         let value = match plan {
             SemPlan::WaitZero { nowait, .. } if entry.value != 0 => {
-                return Ok(entry.block(SemWaitKind::Zero, nowait));
+                return Ok(entry.block(array, SemWaitKind::Zero, nowait));
             }
             SemPlan::WaitZero { .. } => entry.value,
             SemPlan::WaitDecrease { amount, nowait, .. } => {
                 let Some(value) = entry.value.checked_sub(amount) else {
-                    return Ok(entry.block(SemWaitKind::Decrease, nowait));
+                    return Ok(entry.block(array, SemWaitKind::Decrease, nowait));
                 };
                 value
             }
@@ -310,7 +311,9 @@ pub fn try_semops<Cell, Op: Copy + Into<SemBuf>>(
         }
     }
     for entry in staged {
-        publish(&mut semaphores[usize::from(entry.semaphore)], entry.value);
+        let sem = &mut semaphores[usize::from(entry.semaphore)];
+        sem.value = entry.value;
+        sem.pid = pid;
     }
     Ok(SemOpOutcome::Committed)
 }

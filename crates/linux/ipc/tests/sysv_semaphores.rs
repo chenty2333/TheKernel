@@ -1,11 +1,7 @@
 use tk_linux_ipc::{
-    IPC_NOWAIT, SEM_UNDO, SEMVMX, SemBuf,
-    sysv_sem::{
-        SemArrayId, SemOpError, SemOpOutcome, SemSnapshot, SemUndo, SemWaitKind, try_semops,
-    },
+    IPC_NOWAIT, IpcId, IpcPermission, SEM_UNDO, SEMVMX, SemBuf,
+    sysv_sem::{SemOpError, SemOpOutcome, SemUndo, SemWaitKind, SemaphoreSet},
 };
-
-const ARRAY: SemArrayId = SemArrayId::new(2, 42);
 
 fn op(num: u16, op: i16, flags: u16) -> SemBuf {
     SemBuf {
@@ -15,26 +11,31 @@ fn op(num: u16, op: i16, flags: u16) -> SemBuf {
     }
 }
 
-fn cells<const N: usize>(values: [u16; N]) -> [SemSnapshot; N] {
-    values.map(|value| SemSnapshot {
-        value,
-        generation: 0,
-    })
+fn cells<const N: usize>(values: [u16; N]) -> SemaphoreSet {
+    let mut set = SemaphoreSet::try_new(
+        IpcId::from_parts(2, 0),
+        0,
+        N,
+        IpcPermission {
+            uid: 0,
+            gid: 0,
+            cuid: 0,
+            cgid: 0,
+            mode: 0o600,
+        },
+        1,
+    )
+    .unwrap();
+    set.set_values(&values, 0, 1).unwrap();
+    set
 }
 
 fn transact(
-    semaphores: &mut [SemSnapshot],
+    set: &mut SemaphoreSet,
     ops: &[SemBuf],
     undo: Option<&mut SemUndo>,
 ) -> Result<SemOpOutcome, SemOpError> {
-    try_semops(
-        semaphores,
-        ARRAY,
-        ops,
-        undo,
-        |cell| *cell,
-        |cell, value| cell.value = value,
-    )
+    set.try_ops(ops, 7, 2, undo)
 }
 
 #[test]
@@ -51,11 +52,12 @@ fn repeated_operations_read_staged_values_and_publish_one_final_undo() {
         transact(&mut sems, &ops, Some(&mut undo)),
         Ok(SemOpOutcome::Committed)
     );
-    assert_eq!(sems, cells([3, 0]));
+    assert_eq!(sems.values().unwrap(), [3, 0]);
     let mut entries = undo.take_entries();
     let entry = entries.next().unwrap();
     assert_eq!(entry.semaphore(), 0);
-    assert_eq!(entry.apply(ARRAY, sems[0]), Some(4));
+    assert_eq!(sems.apply_undo(entry, 8, 3), Some(true));
+    assert_eq!(sems.cell(0).unwrap().value, 4);
     assert!(entries.next().is_none());
 }
 
@@ -74,7 +76,7 @@ fn large_scrambled_vector_preserves_the_order_of_duplicate_operations() {
         ops.push(op(index, -1, 0));
     }
     assert_eq!(transact(&mut sems, &ops, None), Ok(SemOpOutcome::Committed));
-    assert_eq!(sems, cells([2; COUNT]));
+    assert_eq!(sems.values().unwrap(), [2; COUNT]);
 }
 
 #[test]
@@ -95,7 +97,8 @@ fn blocked_duplicate_does_not_mutate_and_waits_on_the_original_value() {
     assert!(!blocked.nowait());
     assert!(!blocked.may_retry(1));
     assert!(blocked.may_retry(2));
-    assert_eq!(sems, cells([1, 0, SEMVMX as u16]));
+    assert_eq!(sems.values().unwrap(), [1, 0, SEMVMX as u16]);
+    assert_eq!(sems.snapshot().operation_time, 0);
     assert!(undo.take_entries().next().is_none());
 }
 
@@ -109,7 +112,7 @@ fn blocking_zero_wait_reports_its_own_nowait_flag() {
     assert_eq!(blocked.kind(), SemWaitKind::Zero);
     assert!(blocked.nowait());
     assert!(!blocked.may_retry(0));
-    assert_eq!(sems, cells([0]));
+    assert_eq!(sems.values().unwrap(), [0]);
 }
 
 #[test]
@@ -129,18 +132,32 @@ fn stale_setval_generation_does_not_reject_new_undo_at_the_old_limit() {
         transact(&mut sems, &[op(0, 1, SEM_UNDO)], Some(&mut undo)),
         Err(SemOpError::OutOfRange)
     );
-    assert_eq!(sems, cells([1]));
-
-    sems[0].generation = 1; // SETVAL invalidated every existing undo owner.
+    assert_eq!(sems.values().unwrap(), [1]);
+    sems.set_value(0, 1, 8, 3).unwrap();
     assert_eq!(
         transact(&mut sems, &[op(0, 1, SEM_UNDO)], Some(&mut undo)),
         Ok(SemOpOutcome::Committed)
     );
-    assert_eq!(sems[0].value, 2);
-    let entry = undo.take_entries().next().unwrap();
-    assert_eq!(entry.apply(ARRAY, sems[0]), Some(1));
-    assert_eq!(entry.apply(SemArrayId::new(2, 43), sems[0]), None);
-    assert_eq!(entry.apply(ARRAY, cells([2])[0]), None);
+    assert_eq!(sems.cell(0).unwrap().value, 2);
+    assert_eq!(
+        sems.apply_undo(undo.take_entries().next().unwrap(), 8, 4),
+        Some(true)
+    );
+    assert_eq!(sems.cell(0).unwrap().value, 1);
+    // A reused id cannot apply an earlier instance's adjustment, nor can a
+    // SETVAL that resets to the same numeric value retain the old authority.
+    transact(&mut sems, &[op(0, 1, SEM_UNDO)], Some(&mut undo)).unwrap();
+    let mut replacement = cells([2]);
+    assert_eq!(
+        replacement.apply_undo(undo.take_entries().next().unwrap(), 8, 4),
+        None
+    );
+    transact(&mut sems, &[op(0, 1, SEM_UNDO)], Some(&mut undo)).unwrap();
+    sems.set_value(0, 3, 8, 4).unwrap();
+    assert_eq!(
+        sems.apply_undo(undo.take_entries().next().unwrap(), 8, 5),
+        None
+    );
 }
 
 #[test]
@@ -155,24 +172,31 @@ fn a_live_undo_adjustment_still_applies_when_clamped_to_the_current_value() {
         transact(&mut sems, &[op(0, -1, 0)], None),
         Ok(SemOpOutcome::Committed)
     );
-    let entry = undo.take_entries().next().unwrap();
-    assert_eq!(entry.apply(ARRAY, sems[0]), Some(0));
+    assert_eq!(
+        sems.apply_undo(undo.take_entries().next().unwrap(), 8, 3),
+        Some(false)
+    );
+    assert_eq!(sems.cell(0).unwrap().value, 0);
+    assert_eq!(sems.cell(0).unwrap().pid, 8);
+    assert_eq!(sems.snapshot().operation_time, 3);
 }
 
 #[test]
 fn value_overflow_and_invalid_index_leave_earlier_effects_unpublished() {
     let mut sems = cells([0, SEMVMX as u16]);
     let mut undo = SemUndo::new();
-    let ops = [op(0, 1, SEM_UNDO), op(1, 1, 0)];
     assert_eq!(
-        transact(&mut sems, &ops, Some(&mut undo)),
+        transact(
+            &mut sems,
+            &[op(0, 1, SEM_UNDO), op(1, 1, 0)],
+            Some(&mut undo)
+        ),
         Err(SemOpError::OutOfRange)
     );
-    assert_eq!(sems, cells([0, SEMVMX as u16]));
+    assert_eq!(sems.values().unwrap(), [0, SEMVMX as u16]);
     assert!(undo.take_entries().next().is_none());
-    let ops = [op(0, -1, 0), op(2, 1, 0)];
     assert_eq!(
-        transact(&mut sems, &ops, None),
+        transact(&mut sems, &[op(0, -1, 0), op(2, 1, 0)], None),
         Err(SemOpError::InvalidIndex)
     );
 }

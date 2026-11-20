@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Write as _,
     mem::{align_of, offset_of, size_of},
@@ -16,9 +16,10 @@ use linux_raw_sys::{
 };
 pub(crate) use tk_linux_ipc::sysv_sem::SemUndo;
 use tk_linux_ipc::{
-    IpcId, IpcIdTable, SemBuf as AbiSemBuf, ipcid_compose, ipcid_is_stale, ipcid_to_idx,
+    IpcId, IpcPermission, SemBuf as AbiSemBuf, ipcid_compose, ipcid_to_idx, ipcid_to_seqx,
     sysv_sem::{
-        SemArrayId, SemBlock, SemOpError, SemOpOutcome, SemSnapshot, SemWaitKind, try_semops,
+        PendingSemWait, SemBlock, SemOpError, SemOpOutcome, SemPublishError, SemSetError,
+        SemWaitKind, SemaphoreSet, SemaphoreSets,
     },
 };
 use tk_linux_process_adapter::Pid;
@@ -27,7 +28,7 @@ use tk_linux_usercopy::{UserMemory, UserMemoryContext, VmMutPtr, VmPtr, vm_load,
 use super::{
     GETALL, GETNCNT, GETPID, GETVAL, GETZCNT, IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID,
     IPC_SET, IPC_STAT, IpcAccess, IpcAccessContext, IpcPerm, SEM_INFO, SEM_STAT, SEM_STAT_ANY,
-    SETALL, SETVAL, allocate_ipc_id,
+    SETALL, SETVAL,
 };
 use crate::{
     mm::map_usercopy_error,
@@ -48,14 +49,6 @@ pub const SEMVMX: usize = 32767;
 const SEMAEM: usize = SEMVMX;
 const SEMUME: usize = SEMOPM;
 const SEMUSZ: usize = 20;
-
-/// Never-reused identity source for `SemArray::serial`.  A wrap would require
-/// 2^64 array creations, and `fetch_add` wraps rather than panicking.
-static SEM_ARRAY_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-fn next_sem_array_serial() -> u64 {
-    SEM_ARRAY_SERIAL.fetch_add(1, Ordering::Relaxed)
-}
 
 /// The highest semaphore number one semop vector names. Linux rejects a
 /// vector that would index past the array before checking its permissions.
@@ -155,34 +148,6 @@ fn write_sem_info<M: UserMemory + ?Sized>(
     VmMutPtr::vm_write(ptr, memory, value).map_err(map_usercopy_error)
 }
 
-impl SemidDs {
-    fn new(key: i32, nsems: usize, mode: __kernel_mode_t, uid: u32, gid: u32) -> Self {
-        Self {
-            sem_perm: IpcPerm {
-                key,
-                uid,
-                gid,
-                cuid: uid,
-                cgid: gid,
-                mode: (mode & IPC_MODE_MASK as __kernel_mode_t) as _,
-                pad1: 0,
-                seq: 0,
-                pad2: 0,
-                pad3: 0,
-                unused0: 0,
-                unused1: 0,
-            },
-            sem_otime: 0,
-            unused1: 0,
-            sem_ctime: ipc_time_secs(),
-            unused2: 0,
-            sem_nsems: nsems as c_ulong,
-            unused3: 0,
-            unused4: 0,
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SemInfo {
@@ -236,219 +201,186 @@ pub struct Sembuf {
     sem_flg: i16,
 }
 
-#[derive(Clone, Copy)]
-struct Semaphore {
-    value: u16,
-    // SETVAL/SETALL invalidate every owner's earlier adjustment under this
-    // same array lock. New SEM_UNDO operations start from zero in this epoch.
-    undo_generation: u64,
-    pid: __kernel_pid_t,
-    ncnt: usize,
-    zcnt: usize,
-}
-
-impl Semaphore {
-    const fn new() -> Self {
-        Self {
-            value: 0,
-            undo_generation: 0,
-            pid: 0,
-            ncnt: 0,
-            zcnt: 0,
-        }
-    }
-
-    fn snapshot(&self) -> SemSnapshot {
-        SemSnapshot {
-            value: self.value,
-            generation: self.undo_generation,
-        }
-    }
-
-    fn reset_value(&mut self, value: u16, pid: __kernel_pid_t) -> AxResult<()> {
-        let generation = self
-            .undo_generation
-            .checked_add(1)
-            .ok_or(AxError::OutOfRange)?;
-        self.undo_generation = generation;
-        self.value = value;
-        self.pid = pid;
-        Ok(())
-    }
-}
-
+/// Kernel-only synchronization and scheduler attachment. The IPC component
+/// owns cells, undo generations, pending counts, identity and all metadata.
 struct SemArray {
-    semid: i32,
-    semid_ds: SemidDs,
-    sems: Vec<Semaphore>,
-    removed: bool,
+    state: SemaphoreSet,
     waiters: Arc<axtask::WaitQueue>,
-    /// Never-reused identity of this array instance.
-    ///
-    /// Linux `ipc/sem.c:freeary()` walks `sma->list_id` and clears every undo
-    /// entry that targeted the array it is removing, and `exit_sem()` looks
-    /// the undo structure up again after re-obtaining the object, because
-    /// "the sequence number of the semaphore set can be the same" for a set
-    /// that was removed and recreated with the same identifier.  A monotonically
-    /// assigned serial gives the same guarantee here: an adjustment recorded
-    /// against a destroyed array can never be applied to its successor.
-    serial: u64,
+}
+
+fn map_set_error(error: SemSetError) -> AxError {
+    match error {
+        SemSetError::Removed => LinuxError::EIDRM.into(),
+        SemSetError::InvalidIndex | SemSetError::InvalidCount => AxError::InvalidInput,
+        SemSetError::OutOfRange => LinuxError::ERANGE.into(),
+        SemSetError::GenerationExhausted => AxError::OutOfRange,
+        SemSetError::NoMemory => AxError::NoMemory,
+        SemSetError::WrongArray => AxError::BadState,
+    }
 }
 
 struct WaitCountGuard<'a> {
     array: &'a Arc<Mutex<SemArray>>,
-    index: usize,
-    wait_zero: bool,
+    pending: Option<PendingSemWait>,
 }
 
 impl Drop for WaitCountGuard<'_> {
     fn drop(&mut self) {
-        let mut array = self.array.lock();
-        if let Some(sem) = array.sems.get_mut(self.index) {
-            if self.wait_zero {
-                sem.zcnt = sem.zcnt.saturating_sub(1);
-            } else {
-                sem.ncnt = sem.ncnt.saturating_sub(1);
-            }
+        if let Some(pending) = self.pending.take() {
+            let retired = self.array.lock().state.finish_wait(pending);
+            debug_assert!(retired, "pending wait belongs to its retained set");
         }
     }
 }
 
 impl SemArray {
-    fn new(semid: i32, key: i32, nsems: usize, mode: __kernel_mode_t, uid: u32, gid: u32) -> Self {
-        Self {
-            semid,
-            semid_ds: SemidDs::new(key, nsems, mode, uid, gid),
-            sems: alloc::vec![Semaphore::new(); nsems],
-            removed: false,
+    fn new(
+        semid: i32,
+        key: i32,
+        nsems: usize,
+        mode: __kernel_mode_t,
+        uid: u32,
+        gid: u32,
+    ) -> AxResult<Self> {
+        let id = IpcId::from_parts(ipcid_to_idx(semid), ipcid_to_seqx(semid));
+        Ok(Self {
+            state: SemaphoreSet::try_new(
+                id,
+                key,
+                nsems,
+                IpcPermission {
+                    uid,
+                    gid,
+                    cuid: uid,
+                    cgid: gid,
+                    mode: mode as _,
+                },
+                ipc_time_secs(),
+            )
+            .map_err(map_set_error)?,
             waiters: Arc::new(axtask::WaitQueue::new()),
-            serial: next_sem_array_serial(),
+        })
+    }
+
+    fn permission(&self) -> IpcPerm {
+        let permission = self.state.permission();
+        IpcPerm {
+            key: self.state.key(),
+            uid: permission.uid,
+            gid: permission.gid,
+            cuid: permission.cuid,
+            cgid: permission.cgid,
+            mode: permission.mode,
+            seq: self.state.id().sequence() as _,
+            pad1: 0,
+            pad2: 0,
+            pad3: 0,
+            unused0: 0,
+            unused1: 0,
+        }
+    }
+
+    fn snapshot(&self) -> SemidDs {
+        let state = self.state.snapshot();
+        SemidDs {
+            sem_perm: self.permission(),
+            sem_otime: state.operation_time,
+            sem_ctime: state.change_time,
+            sem_nsems: state.semaphores as _,
+            unused1: 0,
+            unused2: 0,
+            unused3: 0,
+            unused4: 0,
         }
     }
 
     fn reset_values(&mut self, values: &[u16], pid: __kernel_pid_t) -> AxResult<()> {
-        if values.len() != self.sems.len() {
-            return Err(AxError::InvalidInput);
-        }
-        // Preflight the complete SETALL before either values or undo epochs
-        // change, preserving the operation's atomicity even on exhaustion.
-        if self.sems.iter().any(|sem| sem.undo_generation == u64::MAX) {
-            return Err(AxError::OutOfRange);
-        }
-        for (sem, value) in self.sems.iter_mut().zip(values) {
-            sem.reset_value(*value, pid)?;
-        }
-        Ok(())
-    }
-
-    fn identity(&self) -> SemArrayId {
-        SemArrayId::new(self.semid, self.serial)
+        self.state
+            .set_values(values, pid, ipc_time_secs())
+            .map_err(map_set_error)
     }
 
     fn nsems(&self) -> usize {
-        self.sems.len()
-    }
-
-    fn mark_changed(&mut self) {
-        self.semid_ds.sem_ctime = ipc_time_secs();
+        self.state.len()
     }
 
     fn readable(&self, context: &IpcAccessContext) -> bool {
-        context.allows(&self.semid_ds.sem_perm, IpcAccess::Read)
+        context.allows(&self.permission(), IpcAccess::Read)
     }
 
     fn writable(&self, context: &IpcAccessContext) -> bool {
-        context.allows(&self.semid_ds.sem_perm, IpcAccess::Write)
+        context.allows(&self.permission(), IpcAccess::Write)
     }
 }
 
+/// Kernel lockable namespace attachment; identity and index policy belong to
+/// the component, not to these runtime-handle wrappers.
 pub(crate) struct SemManager {
-    key_semid: BTreeMap<i32, i32>,
-    /// index -> semaphore array, exactly `sem_ids(ns).ipcs_idr`
-    semid_arrays: BTreeMap<i32, Arc<Mutex<SemArray>>>,
-    /// Linux `struct ipc_ids` bookkeeping for this table.
-    ids: IpcIdTable,
+    state: SemaphoreSets<Arc<Mutex<SemArray>>>,
 }
 
 impl SemManager {
     pub(crate) const fn new() -> Self {
         Self {
-            key_semid: BTreeMap::new(),
-            semid_arrays: BTreeMap::new(),
-            ids: IpcIdTable::new(),
+            state: SemaphoreSets::new(),
         }
     }
-
     fn get_semid_by_key(&self, key: i32) -> Option<i32> {
-        self.key_semid.get(&key).copied()
+        self.state.id_for_key(key)
     }
-
-    /// Allocates the identifier for a new array.  The caller holds the manager
-    /// lock, which is this table's `ipc_ids.rwsem`.
-    fn allocate_id(&mut self, next_id: &AtomicI32) -> AxResult<IpcId> {
-        let arrays = &self.semid_arrays;
-        allocate_ipc_id(next_id, &mut self.ids, |index| arrays.contains_key(&index))
-    }
-
-    /// Linux `ipc_obtain_object_idr()`: resolve an index without checking its
-    /// sequence number, which is what `SEM_STAT`/`SEM_STAT_ANY` need.
     fn get_array_by_index(&self, index: i32) -> Option<Arc<Mutex<SemArray>>> {
-        self.semid_arrays.get(&index).cloned()
+        self.state.get_by_index(index).cloned()
     }
-
-    /// Linux `ipc_obtain_object_check()`: resolve the index and verify
-    /// `ipc_checkid()`, so a stale identifier is rejected with EINVAL instead
-    /// of naming whichever array happens to sit at that index now.
     fn get_array_by_semid(&self, semid: i32) -> Option<Arc<Mutex<SemArray>>> {
-        if semid < 0 {
-            return None;
-        }
-        let array = self.get_array_by_index(ipcid_to_idx(semid))?;
-        let sequence = array.lock().semid_ds.sem_perm.seq as i32;
-        if ipcid_is_stale(semid, sequence) {
-            return None;
-        }
-        Some(array)
+        self.state.get_by_id(semid).cloned()
     }
-
-    fn insert(&mut self, key: i32, semid: i32, array: Arc<Mutex<SemArray>>) {
-        if key != IPC_PRIVATE {
-            self.key_semid.insert(key, semid);
-        }
-        self.semid_arrays.insert(ipcid_to_idx(semid), array);
-    }
-
-    fn remove_semid(&mut self, semid: i32) {
-        self.key_semid.retain(|_, value| *value != semid);
-        self.semid_arrays.remove(&ipcid_to_idx(semid));
-        // Linux `ipc_rmid()` updates the cached highest index after the IDR
-        // removal, which `SEM_INFO`/`IPC_INFO` report.
-        let arrays = &self.semid_arrays;
-        self.ids
-            .release(ipcid_to_idx(semid), |index| arrays.contains_key(&index));
-    }
-
-    fn active_array_count(&self) -> usize {
-        self.semid_arrays
-            .values()
-            .filter(|array| !array.lock().removed)
-            .count()
-    }
-
-    fn total_semaphores(&self) -> usize {
-        self.semid_arrays
-            .values()
-            .map(|array| {
-                let array = array.lock();
-                if array.removed { 0 } else { array.nsems() }
+    fn create(
+        &mut self,
+        next_id: &AtomicI32,
+        key: i32,
+        nsems: usize,
+        mode: __kernel_mode_t,
+        uid: u32,
+        gid: u32,
+    ) -> AxResult<i32> {
+        let requested = next_id.swap(-1, Ordering::Relaxed);
+        self.state
+            .try_publish(
+                (key != IPC_PRIVATE).then_some(key),
+                (requested >= 0).then_some(requested),
+                |id| {
+                    Ok(Arc::new(Mutex::new(SemArray::new(
+                        id.raw(),
+                        key,
+                        nsems,
+                        mode,
+                        uid,
+                        gid,
+                    )?)))
+                },
+            )
+            .map(|id| id.raw())
+            .map_err(|error| match error {
+                SemPublishError::KeyExists => LinuxError::EEXIST.into(),
+                SemPublishError::NoSpace => LinuxError::ENOSPC.into(),
+                SemPublishError::Build(error) => error,
             })
-            .sum()
     }
-
+    fn remove_semid(&mut self, semid: i32) {
+        self.state.remove(semid);
+    }
+    fn active_array_count(&self) -> usize {
+        self.state
+            .statistics(|array| array.lock().state.snapshot())
+            .arrays
+    }
+    fn total_semaphores(&self) -> usize {
+        self.state
+            .statistics(|array| array.lock().state.snapshot())
+            .semaphores
+    }
     fn max_active_index(&self) -> isize {
-        // Linux `ipc_get_maxidx()` reports -1 for an empty table and the
-        // syscalls map that to 0.
-        self.ids.max_index().max(0) as isize
+        self.state.max_index().max(0) as isize
     }
 }
 
@@ -470,25 +402,11 @@ pub(crate) fn apply_sem_undo(manager: &Mutex<SemManager>, undo: &mut SemUndo, pi
             continue;
         };
         let mut array = array.lock();
-        if array.removed {
-            continue;
-        }
-        let identity = array.identity();
-        let Some(sem) = array.sems.get_mut(usize::from(adjustment.semaphore())) else {
-            continue;
-        };
-        let Some(value) = adjustment.apply(identity, sem.snapshot()) else {
-            continue;
-        };
-        // A live nonzero adjustment updates sempid and otime even when the
-        // clamp prevents the stored value from changing.
-        let changed = sem.value != value;
-        sem.value = value;
-        sem.pid = pid as __kernel_pid_t;
-        // `do_smart_update(..., otime = 1, ...)` stamps the operation time for
-        // the array; `sem_ctime` is reserved for `semctl()` changes.
-        array.semid_ds.sem_otime = ipc_time_secs();
-        if changed {
+        if array
+            .state
+            .apply_undo(adjustment, pid as __kernel_pid_t, ipc_time_secs())
+            == Some(true)
+        {
             wake.push(array.waiters.clone());
         }
     }
@@ -612,14 +530,14 @@ pub(crate) fn sysvipc_sem_snapshot() -> String {
     );
     let ipc_ns = current().as_thread().ipc_ns();
     let manager = ipc_ns.sem_manager().lock();
-    for (index, array) in &manager.semid_arrays {
+    for (id, array) in manager.state.entries() {
         let array = array.lock();
-        if array.removed {
+        if array.state.is_removed() {
             continue;
         }
-        let ds = array.semid_ds;
+        let ds = array.snapshot();
         // The table is keyed by index; `ipcs` prints the published identifier.
-        let semid = ipcid_compose(*index, ds.sem_perm.seq as i32);
+        let semid = id.raw();
         let _ = writeln!(
             out,
             "{:10} {:10} {:5o} {:10} {:5} {:5} {:5} {:5} {:10} {:10}",
@@ -678,7 +596,7 @@ fn prepare_setall_values<M: UserMemory + ?Sized>(
 ) -> AxResult<Vec<u16>> {
     let nsems = {
         let array_guard = array.lock();
-        if array_guard.removed {
+        if array_guard.state.is_removed() {
             return Err(AxError::from(LinuxError::EINVAL));
         }
         if !array_guard.writable(context) {
@@ -744,7 +662,7 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> AxResult<isize> {
             .get_array_by_semid(semid)
             .ok_or(AxError::from(LinuxError::ENOENT))?;
         let array = array.lock();
-        if array.removed {
+        if array.state.is_removed() {
             return Err(AxError::from(LinuxError::EIDRM));
         }
         if nsems > 0 && nsems as usize > array.nsems() {
@@ -753,7 +671,7 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> AxResult<isize> {
         // On an existing set the permission bits in `semflg` describe the
         // access being requested.  Linux does not turn a write-only or
         // zero-mode lookup into an unconditional read check.
-        if !context.allows_requested_mode(&array.semid_ds.sem_perm, semflg as _) {
+        if !context.allows_requested_mode(&array.permission(), semflg as _) {
             return Err(AxError::from(LinuxError::EACCES));
         }
         return Ok(semid as isize);
@@ -772,19 +690,15 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> AxResult<isize> {
         return Err(AxError::from(LinuxError::ENOSPC));
     }
 
-    let id = manager.allocate_id(ipc_ns.next_sem_id())?;
-    let mut array = SemArray::new(
-        id.raw(),
+    let id = manager.create(
+        ipc_ns.next_sem_id(),
         key,
         nsems as usize,
         (semflg & IPC_MODE_MASK as i32) as _,
         current_uid,
         current_gid,
-    );
-    array.semid_ds.sem_perm.seq = id.sequence() as _;
-    let array = Arc::new(Mutex::new(array));
-    manager.insert(key, id.raw(), array);
-    Ok(id.raw() as isize)
+    )?;
+    Ok(id as isize)
 }
 
 pub fn sys_semctl<M: UserMemory + ?Sized>(
@@ -847,12 +761,12 @@ pub fn sys_semctl<M: UserMemory + ?Sized>(
             }
             // Linux checks `ipc_valid_object()` after the permission test, so
             // an array that is already gone reports EIDRM rather than EACCES.
-            if array.removed {
+            if array.state.is_removed() {
                 return Err(AxError::from(LinuxError::EIDRM));
             }
             (
-                array.semid_ds,
-                ipcid_compose(index, array.semid_ds.sem_perm.seq as i32),
+                array.snapshot(),
+                ipcid_compose(index, array.state.id().sequence()),
             )
         };
         write_semid_ds(memory, arg as *mut SemidDs, snapshot)?;
@@ -907,10 +821,10 @@ pub fn sys_semctl<M: UserMemory + ?Sized>(
         }
 
         let mut array = array.lock();
-        if array.removed {
+        if array.state.is_removed() {
             return Err(AxError::from(LinuxError::EIDRM));
         }
-        if array.semid != semid || array.nsems() != values.len() {
+        if array.state.id().raw() != semid || array.nsems() != values.len() {
             return Err(AxError::from(LinuxError::EINVAL));
         }
         if !array.writable(&context) {
@@ -919,7 +833,6 @@ pub fn sys_semctl<M: UserMemory + ?Sized>(
 
         let pid = current().as_thread().proc_data.proc.pid() as __kernel_pid_t;
         array.reset_values(&values, pid)?;
-        array.mark_changed();
         let waiters = array.waiters.clone();
         drop(array);
         notify_sem_waiters(waiters);
@@ -929,7 +842,7 @@ pub fn sys_semctl<M: UserMemory + ?Sized>(
     let mut array = array.lock();
     // Linux `ipc_valid_object()` reports a removed object as EIDRM; the flag
     // is only observable through a reference obtained before the removal.
-    if array.removed {
+    if array.state.is_removed() {
         return Err(AxError::from(LinuxError::EIDRM));
     }
 
@@ -938,7 +851,7 @@ pub fn sys_semctl<M: UserMemory + ?Sized>(
             if !array.readable(&context) {
                 return Err(AxError::from(LinuxError::EACCES));
             }
-            let snapshot = array.semid_ds;
+            let snapshot = array.snapshot();
             drop(array);
             write_semid_ds(memory, arg as *mut SemidDs, snapshot)?;
             Ok(0)
@@ -950,23 +863,31 @@ pub fn sys_semctl<M: UserMemory + ?Sized>(
             // translates the requested owner ids, so a caller that may not
             // control the array is refused with EPERM rather than with the
             // EINVAL an unmappable id would produce.
-            if !context.may_control(&array.semid_ds.sem_perm) {
+            if !context.may_control(&array.permission()) {
                 return Err(AxError::from(LinuxError::EPERM));
             }
             let prepared = context.prepare_permission_update(
-                &array.semid_ds.sem_perm,
+                &array.permission(),
                 context.map_permission_update(uid, gid, mode)?,
             )?;
-            prepared.commit(&mut array.semid_ds.sem_perm);
-            array.mark_changed();
+            let mut permission = array.permission();
+            prepared.commit(&mut permission);
+            array
+                .state
+                .update_permission(
+                    permission.uid,
+                    permission.gid,
+                    permission.mode,
+                    ipc_time_secs(),
+                )
+                .map_err(map_set_error)?;
             Ok(0)
         }
         IPC_RMID => {
-            if !context.may_control(&array.semid_ds.sem_perm) {
+            if !context.may_control(&array.permission()) {
                 return Err(AxError::from(LinuxError::EPERM));
             }
-            array.removed = true;
-            array.mark_changed();
+            array.state.mark_removed(ipc_time_secs());
             let waiters = array.waiters.clone();
             drop(array);
             ipc_ns.sem_manager().lock().remove_semid(semid);
@@ -978,7 +899,7 @@ pub fn sys_semctl<M: UserMemory + ?Sized>(
                 return Err(AxError::from(LinuxError::EACCES));
             }
             let index = validate_semnum(&array, semnum)?;
-            Ok(array.sems[index].value as isize)
+            Ok(array.state.cell(index).expect("validated index").value as isize)
         }
         GETPID => {
             if !array.readable(&context) {
@@ -987,31 +908,38 @@ pub fn sys_semctl<M: UserMemory + ?Sized>(
             let index = validate_semnum(&array, semnum)?;
             // Linux `semctl_main()`: `err = pid_vnr(curr->sempid)`
             // (`ipc/sem.c:1548-1550`), rendered in the caller's PID namespace.
-            Ok(super::render_task_pid(array.sems[index].pid as Pid) as isize)
+            Ok(
+                super::render_task_pid(array.state.cell(index).expect("validated index").pid as Pid)
+                    as isize,
+            )
         }
         GETNCNT => {
             if !array.readable(&context) {
                 return Err(AxError::from(LinuxError::EACCES));
             }
             let index = validate_semnum(&array, semnum)?;
-            Ok(array.sems[index].ncnt as isize)
+            Ok(array
+                .state
+                .cell(index)
+                .expect("validated index")
+                .negative_waiters as isize)
         }
         GETZCNT => {
             if !array.readable(&context) {
                 return Err(AxError::from(LinuxError::EACCES));
             }
             let index = validate_semnum(&array, semnum)?;
-            Ok(array.sems[index].zcnt as isize)
+            Ok(array
+                .state
+                .cell(index)
+                .expect("validated index")
+                .zero_waiters as isize)
         }
         GETALL => {
             if !array.readable(&context) {
                 return Err(AxError::from(LinuxError::EACCES));
             }
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(array.sems.len())
-                .map_err(|_| AxError::NoMemory)?;
-            values.extend(array.sems.iter().map(|sem| sem.value));
+            let values = array.state.values().map_err(map_set_error)?;
             drop(array);
             copy_sem_values_to_user(memory, arg, &values)?;
             Ok(0)
@@ -1025,8 +953,10 @@ pub fn sys_semctl<M: UserMemory + ?Sized>(
                 return Err(AxError::from(LinuxError::EACCES));
             }
             let pid = current().as_thread().proc_data.proc.pid() as __kernel_pid_t;
-            array.sems[index].reset_value(value as u16, pid)?;
-            array.mark_changed();
+            array
+                .state
+                .set_value(index, value as u16, pid, ipc_time_secs())
+                .map_err(map_set_error)?;
             let waiters = array.waiters.clone();
             drop(array);
             notify_sem_waiters(waiters);
@@ -1042,29 +972,17 @@ fn attempt_semops(
     pid: __kernel_pid_t,
     undo: Option<&mut SemUndo>,
 ) -> AxResult<SemOpOutcome> {
-    let identity = array.identity();
-    let outcome = try_semops(
-        &mut array.sems,
-        identity,
-        ops,
-        undo,
-        Semaphore::snapshot,
-        |sem, value| {
-            sem.value = value;
-            sem.pid = pid;
-        },
-    )
-    .map_err(|error| match error {
-        SemOpError::Empty => LinuxError::EINVAL.into(),
-        SemOpError::InvalidIndex => LinuxError::EFBIG.into(),
-        SemOpError::OutOfRange => LinuxError::ERANGE.into(),
-        SemOpError::NoMemory => AxError::NoMemory,
-        SemOpError::MissingUndo => AxError::BadState,
-    })?;
-    if outcome == SemOpOutcome::Committed {
-        array.semid_ds.sem_otime = ipc_time_secs();
-    }
-    Ok(outcome)
+    array
+        .state
+        .try_ops(ops, pid, ipc_time_secs(), undo)
+        .map_err(|error| match error {
+            SemOpError::Removed => LinuxError::EIDRM.into(),
+            SemOpError::Empty => LinuxError::EINVAL.into(),
+            SemOpError::InvalidIndex => LinuxError::EFBIG.into(),
+            SemOpError::OutOfRange => LinuxError::ERANGE.into(),
+            SemOpError::NoMemory => AxError::NoMemory,
+            SemOpError::MissingUndo => AxError::BadState,
+        })
 }
 
 /// Linux `ksys_semtimedop()` copies the relative timeout into kernel memory
@@ -1094,26 +1012,16 @@ fn timeout_deadline(timeout: Option<timespec>) -> AxResult<Option<Duration>> {
     Ok(Some(monotonic_duration().saturating_add(duration)))
 }
 
-fn add_wait_count(
-    array: &Arc<Mutex<SemArray>>,
-    blocked_index: usize,
-    wait_zero: bool,
-) -> WaitCountGuard<'_> {
-    {
-        let mut array = array.lock();
-        if let Some(sem) = array.sems.get_mut(blocked_index) {
-            if wait_zero {
-                sem.zcnt = sem.zcnt.saturating_add(1);
-            } else {
-                sem.ncnt = sem.ncnt.saturating_add(1);
-            }
-        }
-    }
-    WaitCountGuard {
+fn add_wait_count(array: &Arc<Mutex<SemArray>>, blocked: SemBlock) -> AxResult<WaitCountGuard<'_>> {
+    let pending = array
+        .lock()
+        .state
+        .begin_wait(blocked)
+        .map_err(map_set_error)?;
+    Ok(WaitCountGuard {
         array,
-        index: blocked_index,
-        wait_zero,
-    }
+        pending: Some(pending),
+    })
 }
 
 fn deadline_elapsed(deadline: Option<Duration>) -> bool {
@@ -1121,14 +1029,11 @@ fn deadline_elapsed(deadline: Option<Duration>) -> bool {
 }
 
 fn sem_wait_ready(array: &Arc<Mutex<SemArray>>, blocked: SemBlock) -> AxResult<bool> {
-    let array = array.lock();
-    if array.removed {
-        return Err(AxError::from(LinuxError::EIDRM));
-    }
-    let Some(sem) = array.sems.get(usize::from(blocked.semaphore())) else {
-        return Ok(true);
-    };
-    Ok(blocked.may_retry(sem.value))
+    array
+        .lock()
+        .state
+        .wait_ready(blocked)
+        .map_err(map_set_error)
 }
 
 fn wait_for_sem(
@@ -1273,7 +1178,7 @@ pub fn sys_semtimedop<M: UserMemory + ?Sized>(
     loop {
         let wait_state = {
             let mut array = array.lock();
-            if array.removed {
+            if array.state.is_removed() {
                 return Err(AxError::from(LinuxError::EIDRM));
             }
             let has_permission = if needs_write {
@@ -1320,7 +1225,7 @@ pub fn sys_semtimedop<M: UserMemory + ?Sized>(
         let key = (sem_num, wait_zero);
         if wait_key != Some(key) {
             drop(wait_guard.take());
-            wait_guard = Some(add_wait_count(&array, sem_num, wait_zero));
+            wait_guard = Some(add_wait_count(&array, blocked)?);
             wait_key = Some(key);
         }
         wait_for_sem(waiters, deadline, &array, blocked)?;
@@ -1385,6 +1290,22 @@ mod setall_snapshot_tests {
         }
     }
 
+    fn insert_test_array(
+        manager: &mut SemManager,
+        key: i32,
+        semid: i32,
+        array: Arc<Mutex<SemArray>>,
+    ) {
+        assert_eq!(
+            manager
+                .state
+                .try_publish(Some(key), Some(semid), |_| Ok::<_, ()>(array))
+                .unwrap()
+                .raw(),
+            semid
+        );
+    }
+
     fn commit_ops(array: &mut SemArray, ops: &[Sembuf], undo: &mut SemUndo) {
         assert_eq!(
             attempt_semops(array, ops, 7, Some(undo)),
@@ -1395,7 +1316,7 @@ mod setall_snapshot_tests {
     #[test]
     fn rejected_undo_adjustment_leaves_a_single_operation_unapplied() {
         let _context = crate::test_support::scheduler_test_context();
-        let mut array = SemArray::new(ipcid_compose(2, 0), 1, 1, 0o600, 0, 0);
+        let mut array = SemArray::new(ipcid_compose(2, 0), 1, 1, 0o600, 0, 0).unwrap();
         let mut undo = SemUndo::new();
         // Reach the lowest legal adjustment without leaving semval full.
         commit_ops(
@@ -1407,30 +1328,33 @@ mod setall_snapshot_tests {
             ],
             &mut undo,
         );
-        array.semid_ds.sem_otime = -1;
+        array
+            .state
+            .try_ops(&[op(0, 1, 0), op(0, -1, 0)], 7, -1, None)
+            .unwrap();
         let ops = [op(0, 1, SEM_UNDO)];
         assert_eq!(
             attempt_semops(&mut array, &ops, 8, Some(&mut undo)),
             Err(LinuxError::ERANGE.into())
         );
-        assert_eq!(array.sems[0].value, 1);
-        assert_eq!(array.sems[0].pid, 7);
-        assert_eq!(array.semid_ds.sem_otime, -1);
+        assert_eq!(array.state.cell(0).unwrap().value, 1);
+        assert_eq!(array.state.cell(0).unwrap().pid, 7);
+        assert_eq!(array.snapshot().sem_otime, -1);
 
         // SETVAL must invalidate the old adjustment for validation as well
         // as for applying undo at the final owner's exit.
-        array.sems[0].reset_value(1, 8).unwrap();
+        array.state.set_value(0, 1, 8, ipc_time_secs()).unwrap();
         commit_ops(&mut array, &ops, &mut undo);
-        assert_eq!(array.sems[0].value, 2);
+        assert_eq!(array.state.cell(0).unwrap().value, 2);
     }
 
     #[test]
     fn blocked_duplicate_is_not_ready_until_the_live_value_changes() {
         let _context = crate::test_support::scheduler_test_context();
-        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 1, 0o600, 0, 0)));
+        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 1, 0o600, 0, 0).unwrap()));
         let blocked = {
             let mut state = array.lock();
-            state.sems[0].value = 1;
+            state.state.set_value(0, 1, 0, ipc_time_secs()).unwrap();
             let Ok(SemOpOutcome::Blocked(blocked)) =
                 attempt_semops(&mut state, &[op(0, -1, 0), op(0, -1, 0)], 7, None)
             else {
@@ -1439,8 +1363,28 @@ mod setall_snapshot_tests {
             blocked
         };
         assert_eq!(sem_wait_ready(&array, blocked), Ok(false));
-        array.lock().sems[0].value = 2;
+        array
+            .lock()
+            .state
+            .set_value(0, 2, 0, ipc_time_secs())
+            .unwrap();
         assert_eq!(sem_wait_ready(&array, blocked), Ok(true));
+    }
+
+    #[test]
+    fn pending_wait_guard_retires_its_count_after_removal() {
+        let _context = crate::test_support::scheduler_test_context();
+        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 1, 0o600, 0, 0).unwrap()));
+        let Ok(SemOpOutcome::Blocked(blocked)) =
+            attempt_semops(&mut array.lock(), &[op(0, -1, 0)], 7, None)
+        else {
+            panic!("empty set must block a decrement");
+        };
+        let guard = add_wait_count(&array, blocked).unwrap();
+        assert_eq!(array.lock().state.cell(0).unwrap().negative_waiters, 1);
+        array.lock().state.mark_removed(ipc_time_secs());
+        drop(guard);
+        assert_eq!(array.lock().state.cell(0).unwrap().negative_waiters, 0);
     }
 
     /// The bound `semop` applies to the whole vector before it checks
@@ -1467,12 +1411,9 @@ mod setall_snapshot_tests {
         let sequence = 3;
         let published = ipcid_compose(index, sequence);
         assert_eq!(
-            manager.allocate_id(&AtomicI32::new(published)),
-            Ok(IpcId::from_parts(index, sequence))
+            manager.create(&AtomicI32::new(published), 1, 2, 0o600, 0, 0),
+            Ok(published)
         );
-        let mut array = SemArray::new(published, 1, 2, 0o600, 0, 0);
-        array.semid_ds.sem_perm.seq = sequence as _;
-        manager.insert(1, published, Arc::new(Mutex::new(array)));
 
         assert!(manager.get_array_by_semid(published).is_some());
         assert!(manager.get_array_by_semid(index).is_none());
@@ -1492,9 +1433,9 @@ mod setall_snapshot_tests {
     #[test]
     fn setval_clears_all_prior_owners_only_for_the_selected_semaphore() {
         let _context = crate::test_support::scheduler_test_context();
-        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 2, 0o600, 0, 0)));
+        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 2, 0o600, 0, 0).unwrap()));
         let manager = Mutex::new(SemManager::new());
-        manager.lock().insert(1, 1, array.clone());
+        insert_test_array(&mut manager.lock(), 1, 1, array.clone());
         let mut first = SemUndo::new();
         let mut second = SemUndo::new();
         {
@@ -1510,26 +1451,26 @@ mod setall_snapshot_tests {
                 &[op(0, -4, SEM_UNDO), op(1, -5, SEM_UNDO)],
                 &mut second,
             );
-            state.sems[0].reset_value(20, 1).unwrap();
+            state.state.set_value(0, 20, 1, ipc_time_secs()).unwrap();
         }
         apply_sem_undo(&manager, &mut first, 0);
-        assert_eq!(array.lock().sems[0].value, 20);
-        assert_eq!(array.lock().sems[1].value, 5);
+        assert_eq!(array.lock().state.cell(0).unwrap().value, 20);
+        assert_eq!(array.lock().state.cell(1).unwrap().value, 5);
 
         // The second owner's new operation replaces its old adjustment.
         commit_ops(&mut array.lock(), &[op(0, -7, SEM_UNDO)], &mut second);
-        assert_eq!(array.lock().sems[0].value, 13);
+        assert_eq!(array.lock().state.cell(0).unwrap().value, 13);
         apply_sem_undo(&manager, &mut second, 0);
-        assert_eq!(array.lock().sems[0].value, 20);
-        assert_eq!(array.lock().sems[1].value, 10);
+        assert_eq!(array.lock().state.cell(0).unwrap().value, 20);
+        assert_eq!(array.lock().state.cell(1).unwrap().value, 10);
     }
 
     #[test]
     fn setall_clears_every_prior_undo_adjustment() {
         let _context = crate::test_support::scheduler_test_context();
-        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 2, 0o600, 0, 0)));
+        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 2, 0o600, 0, 0).unwrap()));
         let manager = Mutex::new(SemManager::new());
-        manager.lock().insert(1, 1, array.clone());
+        insert_test_array(&mut manager.lock(), 1, 1, array.clone());
         let mut undo = SemUndo::new();
         {
             let mut state = array.lock();
@@ -1542,8 +1483,8 @@ mod setall_snapshot_tests {
             state.reset_values(&[10, 20], 1).unwrap();
         }
         apply_sem_undo(&manager, &mut undo, 0);
-        assert_eq!(array.lock().sems[0].value, 10);
-        assert_eq!(array.lock().sems[1].value, 20);
+        assert_eq!(array.lock().state.cell(0).unwrap().value, 10);
+        assert_eq!(array.lock().state.cell(1).unwrap().value, 20);
     }
 
     /// Regression: `IPC_RMID` followed by `semget()` that recreates the very
@@ -1561,10 +1502,10 @@ mod setall_snapshot_tests {
         let _context = crate::test_support::scheduler_test_context();
         // Both arrays publish the identical identifier, sequence included.
         let semid = ipcid_compose(1, 7);
-        let retired = Arc::new(Mutex::new(SemArray::new(semid, 1, 2, 0o600, 0, 0)));
-        let retired_serial = retired.lock().serial;
+        let retired = Arc::new(Mutex::new(SemArray::new(semid, 1, 2, 0o600, 0, 0).unwrap()));
+        let retired_serial = retired.lock().state.identity();
         let manager = Mutex::new(SemManager::new());
-        manager.lock().insert(1, semid, retired.clone());
+        insert_test_array(&mut manager.lock(), 1, semid, retired.clone());
 
         let mut undo = SemUndo::new();
         {
@@ -1578,49 +1519,19 @@ mod setall_snapshot_tests {
         }
 
         // IPC_RMID: the array leaves the table and is marked removed.
-        retired.lock().removed = true;
+        retired.lock().state.mark_removed(ipc_time_secs());
         manager.lock().remove_semid(semid);
 
         // The successor takes over the same index and the same sequence.
-        let successor = Arc::new(Mutex::new(SemArray::new(semid, 1, 2, 0o600, 0, 0)));
-        assert_ne!(successor.lock().serial, retired_serial);
-        manager.lock().insert(1, semid, successor.clone());
-        successor.lock().sems[0].value = 9;
-        successor.lock().sems[1].value = 9;
+        let successor = Arc::new(Mutex::new(SemArray::new(semid, 1, 2, 0o600, 0, 0).unwrap()));
+        assert_ne!(successor.lock().state.identity(), retired_serial);
+        insert_test_array(&mut manager.lock(), 1, semid, successor.clone());
+        successor.lock().reset_values(&[9, 9], 0).unwrap();
 
         apply_sem_undo(&manager, &mut undo, 0);
 
-        assert_eq!(successor.lock().sems[0].value, 9);
-        assert_eq!(successor.lock().sems[1].value, 9);
-    }
-
-    #[test]
-    fn exhausted_setval_does_not_wrap_or_change_semaphore() {
-        let mut semaphore = Semaphore::new();
-        semaphore.value = 7;
-        semaphore.pid = 12;
-        semaphore.undo_generation = u64::MAX;
-        assert_eq!(semaphore.reset_value(20, 99), Err(AxError::OutOfRange));
-        assert_eq!(semaphore.value, 7);
-        assert_eq!(semaphore.pid, 12);
-        assert_eq!(semaphore.undo_generation, u64::MAX);
-    }
-
-    #[test]
-    fn failed_setall_preserves_every_value_and_undo_generation() {
-        let mut array = SemArray::new(1, 1, 2, 0o600, 0, 0);
-        array.sems[0].value = 7;
-        array.sems[0].undo_generation = 3;
-        array.sems[1].value = 8;
-        array.sems[1].undo_generation = u64::MAX;
-        assert_eq!(array.reset_values(&[20], 99), Err(AxError::InvalidInput));
-        assert_eq!(array.reset_values(&[20, 30], 99), Err(AxError::OutOfRange));
-        assert_eq!(array.sems[0].value, 7);
-        assert_eq!(array.sems[0].undo_generation, 3);
-        assert_eq!(array.sems[0].pid, 0);
-        assert_eq!(array.sems[1].value, 8);
-        assert_eq!(array.sems[1].undo_generation, u64::MAX);
-        assert_eq!(array.sems[1].pid, 0);
+        assert_eq!(successor.lock().state.cell(0).unwrap().value, 9);
+        assert_eq!(successor.lock().state.cell(1).unwrap().value, 9);
     }
 
     #[test]
@@ -1628,7 +1539,7 @@ mod setall_snapshot_tests {
         let root_ns = UserNamespace::try_new_root().unwrap();
         let actor = Cred::try_root(root_ns.clone()).unwrap();
         let context = IpcAccessContext::new(actor, root_ns);
-        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 2, 0o600, 0, 0)));
+        let array = Arc::new(Mutex::new(SemArray::new(1, 1, 2, 0o600, 0, 0).unwrap()));
         let saw_unlocked = Arc::new(AtomicBool::new(false));
         let mut provider = LockProbeMemory {
             array: array.clone(),
