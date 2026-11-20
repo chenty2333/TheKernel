@@ -22,12 +22,15 @@ all-label comparison found **37 matches and 31 differences**. Earlier runs
 with an unusable configuration disk or interleaved serial output were
 excluded. The numbers below are syscall errnos in the **Linux** ABI.
 
-## Ordinary errno differences
+## Shared source explanations
 
-### 1. `O_CREAT | O_DIRECTORY` admission — 8 observations
+<a id="open-flag-admission"></a>
 
-Linux checks this flag pair in `build_open_flags()` before it imports the
-pathname or reserves a descriptor, giving `EINVAL` for all eight cases.
+### Open flag admission — 8 observations
+
+Linux checks `O_CREAT | O_DIRECTORY` in `build_open_flags()` before it
+imports the pathname or reserves a descriptor, giving `EINVAL` for all
+eight cases.
 In FreeBSD, the [flag translation][fb-openflags] forwards both bits to
 `kern_openat()` via [the common Linuxulator open adapter][fb-open]. The
 [native VFS chooses lookup instead of create for this pair][fb-vn-branch].
@@ -35,20 +38,12 @@ It can thus report the [pathname import/empty-name error][fb-namecopy], or
 [the directory requirement on a resolved non-directory][fb-notdir], where
 Linux stops at flag admission. Both entry points use [that same adapter][fb-open-entries].
 
-Each row below was observed for **both** `open` and `openat(AT_FDCWD, …)`,
-with mode 0 and flags `O_CREAT | O_DIRECTORY`.
-
-| Input | Fixture label suffix | Linux 7.2.3 | FreeBSD Linuxulator |
-|---|---|---|---|
-| `/dev/null` | `CREATE_DIRECTORY` | `EINVAL` (22) | `ENOTDIR` (20) |
-| `/dev/null`, full fd table | `CREATE_DIRECTORY_AND_FULL_TABLE` | `EINVAL` (22) | `ENOTDIR` (20) |
-| Empty pathname | `CREATE_DIRECTORY_AND_EMPTY_NAME` | `EINVAL` (22) | `ENOENT` (2) |
-| Unreadable user pathname | `CREATE_DIRECTORY_AND_UNREADABLE_NAME` | `EINVAL` (22) | `EFAULT` (14) |
-
 Reference: Linux 7.2.3 [flag admission][linux-flags] and
 [`do_sys_openat2()`][linux-open].
 
-### 2. Descriptor exhaustion and pathname errors — 6 observations
+<a id="descriptor-allocation-order"></a>
+
+### Descriptor allocation order — 6 observations
 
 Linux `do_sys_openat2()` imports the filename first, but its
 [`FD_ADD()`][linux-fd-add] reserves the descriptor before consuming the
@@ -60,15 +55,9 @@ file object but runs vnode open before the [descriptor installation][fb-install]
 A copy failure or empty pathname returns before
 [`fdalloc()`][fb-fdalloc] can report the limit.
 
-Each row below was observed for **`creat`, `open` and `openat`**. The fd
-table was full; the latter two used flags 0, and all used mode 0.
+<a id="unknown-clock-error"></a>
 
-| Input | Fixture label suffix | Linux 7.2.3 | FreeBSD Linuxulator |
-|---|---|---|---|
-| Empty pathname | `FULL_TABLE_AND_EMPTY_NAME` | `EMFILE` (24) | `ENOENT` (2) |
-| Unreadable user pathname | `FULL_TABLE_AND_UNREADABLE_NAME` | `EMFILE` (24) | `EFAULT` (14) |
-
-### 3. Unknown clock ID — 2 observations
+### Unknown clock ID — 2 observations
 
 Linux [`clock_getres()`][linux-clock] rejects an unknown clock before output
 copy, using `EINVAL`. FreeBSD's [default clock-ID conversion][fb-clock-id]
@@ -78,10 +67,140 @@ resolution. The Linux binary observed `EOPNOTSUPP` (95). These observations
 do not suggest a different order of checking the output pointer; the
 reported errno for the same clock-ID rejection differs.
 
-| Input | Fixture label suffix | Linux 7.2.3 | FreeBSD Linuxulator |
-|---|---|---|---|
-| `clock_getres(0x7fffffff, …)`, writable output | `INVALID_CLOCK` | `EINVAL` (22) | `EOPNOTSUPP` (95) |
-| Same clock ID, unwritable output | `INVALID_CLOCK_AND_UNWRITABLE_RESOLUTION` | `EINVAL` (22) | `EOPNOTSUPP` (95) |
+## Individual ordinary discrepancy drafts
+
+Each entry names one confirmed fixture input. The 16 entries share three
+source explanations; they are not 16 independent causes.
+`unreadable_name` denotes the fixture’s unreadable pathname pointer;
+`writable_output` and `unwritable_output` denote its resolution buffers.
+
+<a id="open-create-directory"></a>
+
+### `open:CREATE_DIRECTORY`
+
+Input: `open("/dev/null", O_CREAT | O_DIRECTORY, 0)`.
+Expected (Linux): `EINVAL` (22).
+Observed (Linuxulator): `ENOTDIR` (20). [Source explanation](#open-flag-admission).
+
+<a id="open-create-directory-and-full-table"></a>
+
+### `open:CREATE_DIRECTORY_AND_FULL_TABLE`
+
+Input: `open("/dev/null", O_CREAT | O_DIRECTORY, 0)`, with a full descriptor table.
+Expected (Linux): `EINVAL` (22).
+Observed (Linuxulator): `ENOTDIR` (20). [Source explanation](#open-flag-admission).
+
+<a id="open-create-directory-and-empty-name"></a>
+
+### `open:CREATE_DIRECTORY_AND_EMPTY_NAME`
+
+Input: `open("", O_CREAT | O_DIRECTORY, 0)`.
+Expected (Linux): `EINVAL` (22).
+Observed (Linuxulator): `ENOENT` (2). [Source explanation](#open-flag-admission).
+
+<a id="open-create-directory-and-unreadable-name"></a>
+
+### `open:CREATE_DIRECTORY_AND_UNREADABLE_NAME`
+
+Input: `open(unreadable_name, O_CREAT | O_DIRECTORY, 0)`.
+Expected (Linux): `EINVAL` (22).
+Observed (Linuxulator): `EFAULT` (14). [Source explanation](#open-flag-admission).
+
+<a id="openat-create-directory"></a>
+
+### `openat:CREATE_DIRECTORY`
+
+Input: `openat(AT_FDCWD, "/dev/null", O_CREAT | O_DIRECTORY, 0)`.
+Expected (Linux): `EINVAL` (22).
+Observed (Linuxulator): `ENOTDIR` (20). [Source explanation](#open-flag-admission).
+
+<a id="openat-create-directory-and-full-table"></a>
+
+### `openat:CREATE_DIRECTORY_AND_FULL_TABLE`
+
+Input: `openat(AT_FDCWD, "/dev/null", O_CREAT | O_DIRECTORY, 0)`, with a full descriptor table.
+Expected (Linux): `EINVAL` (22).
+Observed (Linuxulator): `ENOTDIR` (20). [Source explanation](#open-flag-admission).
+
+<a id="openat-create-directory-and-empty-name"></a>
+
+### `openat:CREATE_DIRECTORY_AND_EMPTY_NAME`
+
+Input: `openat(AT_FDCWD, "", O_CREAT | O_DIRECTORY, 0)`.
+Expected (Linux): `EINVAL` (22).
+Observed (Linuxulator): `ENOENT` (2). [Source explanation](#open-flag-admission).
+
+<a id="openat-create-directory-and-unreadable-name"></a>
+
+### `openat:CREATE_DIRECTORY_AND_UNREADABLE_NAME`
+
+Input: `openat(AT_FDCWD, unreadable_name, O_CREAT | O_DIRECTORY, 0)`.
+Expected (Linux): `EINVAL` (22).
+Observed (Linuxulator): `EFAULT` (14). [Source explanation](#open-flag-admission).
+
+<a id="creat-full-table-and-empty-name"></a>
+
+### `creat:FULL_TABLE_AND_EMPTY_NAME`
+
+Input: `creat("", 0)`, with a full descriptor table.
+Expected (Linux): `EMFILE` (24).
+Observed (Linuxulator): `ENOENT` (2). [Source explanation](#descriptor-allocation-order).
+
+<a id="creat-full-table-and-unreadable-name"></a>
+
+### `creat:FULL_TABLE_AND_UNREADABLE_NAME`
+
+Input: `creat(unreadable_name, 0)`, with a full descriptor table.
+Expected (Linux): `EMFILE` (24).
+Observed (Linuxulator): `EFAULT` (14). [Source explanation](#descriptor-allocation-order).
+
+<a id="open-full-table-and-empty-name"></a>
+
+### `open:FULL_TABLE_AND_EMPTY_NAME`
+
+Input: `open("", 0, 0)`, with a full descriptor table.
+Expected (Linux): `EMFILE` (24).
+Observed (Linuxulator): `ENOENT` (2). [Source explanation](#descriptor-allocation-order).
+
+<a id="open-full-table-and-unreadable-name"></a>
+
+### `open:FULL_TABLE_AND_UNREADABLE_NAME`
+
+Input: `open(unreadable_name, 0, 0)`, with a full descriptor table.
+Expected (Linux): `EMFILE` (24).
+Observed (Linuxulator): `EFAULT` (14). [Source explanation](#descriptor-allocation-order).
+
+<a id="openat-full-table-and-empty-name"></a>
+
+### `openat:FULL_TABLE_AND_EMPTY_NAME`
+
+Input: `openat(AT_FDCWD, "", 0, 0)`, with a full descriptor table.
+Expected (Linux): `EMFILE` (24).
+Observed (Linuxulator): `ENOENT` (2). [Source explanation](#descriptor-allocation-order).
+
+<a id="openat-full-table-and-unreadable-name"></a>
+
+### `openat:FULL_TABLE_AND_UNREADABLE_NAME`
+
+Input: `openat(AT_FDCWD, unreadable_name, 0, 0)`, with a full descriptor table.
+Expected (Linux): `EMFILE` (24).
+Observed (Linuxulator): `EFAULT` (14). [Source explanation](#descriptor-allocation-order).
+
+<a id="clock-getres-invalid-clock"></a>
+
+### `clock_getres:INVALID_CLOCK`
+
+Input: `clock_getres(0x7fffffff, writable_output)`.
+Expected (Linux): `EINVAL` (22).
+Observed (Linuxulator): `EOPNOTSUPP` (95). [Source explanation](#unknown-clock-error).
+
+<a id="clock-getres-invalid-clock-and-unwritable-resolution"></a>
+
+### `clock_getres:INVALID_CLOCK_AND_UNWRITABLE_RESOLUTION`
+
+Input: `clock_getres(0x7fffffff, unwritable_output)`.
+Expected (Linux): `EINVAL` (22).
+Observed (Linuxulator): `EOPNOTSUPP` (95). [Source explanation](#unknown-clock-error).
 
 ## Documented coverage gap: `signalfd` and `signalfd4` — 15 observations
 
