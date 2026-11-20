@@ -12,7 +12,7 @@ use core::ffi::{c_ulong, c_void};
 use axerrno::AxError;
 use axhal::{paging::MappingFlags, trap::PageFaultFlags};
 use axsync::Mutex;
-use memory_addr::{MemoryAddr, VirtAddr};
+use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use tk_linux_mm::{FaultAccess, FaultDisposition, FaultFailure as DelegatedFaultFailure};
 
 use super::{
@@ -50,36 +50,19 @@ impl FaultSession {
         // in every mapped address space. Keep both retries wholly internal,
         // releasing the lock and validating the VMA again afterwards.
         'retry: loop {
-            loop {
-                let retry = {
-                    let locked = aspace.lock();
-                    locked.file_eviction_retry_for_range(vaddr.align_down_4k(), 4096)
-                };
-                let Some(retry) = retry else {
-                    break;
-                };
-                if retry.wait().is_err() {
-                    // Returning to the trap boundary preserves normal pending
-                    // signal/exit processing; userspace will re-execute or take
-                    // that signal rather than observing a fabricated bus fault.
-                    return PageFaultResult::Handled;
-                }
-            }
-
             let (admitted, delegated_fault_kind) = {
                 let mut locked = aspace.lock();
-                // Close the probe-to-handler gap above.  A retirement can publish
-                // after the first lock was released but before this lock is
-                // acquired; do not let the fault path install or upgrade an alias
-                // in that interval.  Returning Handled after the lock-external
-                // completion wait makes the CPU retry the original instruction,
-                // which re-enters the normal VMA validation path.
                 if let Some(retry) =
-                    locked.file_eviction_retry_for_range(vaddr.align_down_4k(), 4096)
+                    locked.file_eviction_retry_for_range(vaddr.align_down_4k(), PAGE_SIZE_4K)
                 {
+                    // Wait without the mm lock. After completion start from
+                    // scratch; neither the old VMA nor the old leaf is pinned
+                    // across a reclaim/eviction transaction.
                     drop(locked);
-                    let _ = retry.wait();
-                    return PageFaultResult::Handled;
+                    if retry.wait().is_err() {
+                        return PageFaultResult::Handled;
+                    }
+                    continue 'retry;
                 }
                 match locked.admit_uffd_missing_fault(vaddr, fault_access(access_flags)) {
                     // A userfaultfd resolver supplies or zero-fills the page in
@@ -95,14 +78,13 @@ impl FaultSession {
                             Ok(None) => {}
                             Err(error) => return admission_failure(error),
                         }
-                        let fault_candidate = locked.fault_needs_accounting(vaddr, access_flags);
-                        let read_before = axtask::current_may_uninit().and_then(|current| {
-                            current
-                                .try_as_thread()
-                                .map(|thread| thread.backing_read_bytes())
+                        let current = axtask::current_may_uninit();
+                        let accounting = current.as_ref().and_then(|task| {
+                            task.try_as_thread()
+                                .map(|thread| (thread, thread.backing_read_bytes()))
                         });
-                        let result =
-                            locked.handle_page_fault_result(vaddr, access_flags, Some(user_sp));
+                        let fault = locked.resolve_page_fault(vaddr, access_flags, Some(user_sp));
+                        let result = fault.result;
                         if result == PageFaultResult::Retry {
                             let cache = locked.file_cache_reclaim_for_fault(vaddr);
                             drop(locked);
@@ -134,12 +116,7 @@ impl FaultSession {
                                 }
                             }
                         }
-                        if result == PageFaultResult::Handled
-                            && fault_candidate
-                            && let (Some(current), Some(read_before)) =
-                                (axtask::current_may_uninit(), read_before)
-                            && let Some(thread) = current.try_as_thread()
-                        {
+                        if fault.account && let Some((thread, read_before)) = accounting {
                             thread.account_resolved_page_fault(read_before);
                         }
                         return result;

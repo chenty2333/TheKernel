@@ -74,6 +74,34 @@ pub enum PageFaultResult {
     Failed(PageFaultFailure),
 }
 
+/// One ordinary resolver decision and its rusage edge. The resolver already
+/// owns the authoritative VMA and PTE observation; accounting must not walk
+/// them again to classify a successfully resolved fault.
+pub(crate) struct OrdinaryFaultResolution {
+    pub(crate) result: PageFaultResult,
+    /// A genuine missing/protection fault was resolved, not merely a repair
+    /// of this CPU's stale translation for a leaf another task published.
+    pub(crate) account: bool,
+}
+
+impl OrdinaryFaultResolution {
+    pub(super) fn account_if_handled(result: PageFaultResult) -> Self {
+        Self {
+            result,
+            account: result == PageFaultResult::Handled,
+        }
+    }
+}
+
+impl From<PageFaultResult> for OrdinaryFaultResolution {
+    fn from(result: PageFaultResult) -> Self {
+        Self {
+            result,
+            account: false,
+        }
+    }
+}
+
 /// Linux rusage classification for one successful missing-page resolution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PageFaultKind {

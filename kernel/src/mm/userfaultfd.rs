@@ -2282,6 +2282,11 @@ impl AddrSpace {
         address: VirtAddr,
         access: FaultAccess,
     ) -> AxResult<Option<AdmittedUffdFault>> {
+        // An ordinary mm without a broker cannot delegate this fault. Avoid
+        // a separate topology/PTE walk that the ordinary resolver will do.
+        if self.uffd.is_none() {
+            return Ok(None);
+        }
         let Some(mapping) = self.missing_mapping_snapshot_at(address)? else {
             return Ok(None);
         };

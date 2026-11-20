@@ -1850,10 +1850,10 @@ mod tests {
         mm.map(start, PAGE_SIZE_4K, flags, false, Backend::File(backend))
             .unwrap();
 
-        assert_eq!(
-            mm.handle_page_fault_result(start, flags, None),
-            PageFaultResult::Handled
-        );
+        let fault = mm.resolve_page_fault(start, flags, None);
+        assert_eq!(fault.result, PageFaultResult::Handled);
+        assert!(fault.account, "fresh file leaf faults once");
+
         let (physical, first, _) = mm
             .page_table()
             .query(start)
@@ -1865,23 +1865,72 @@ mod tests {
 
         // The retried store faults on write protection, marks the cache page
         // dirty, and upgrades the existing leaf instead of mapping it twice.
-        assert_eq!(
-            mm.handle_page_fault_result(start, flags, None),
-            PageFaultResult::Handled
-        );
+        let fault = mm.resolve_page_fault(start, flags, None);
+        assert_eq!(fault.result, PageFaultResult::Handled);
+        assert!(fault.account, "a real file write-protection fault is accountable");
+
         let (second_physical, second, _) = mm.page_table().query(start).unwrap();
         assert_eq!(second_physical, physical);
         assert!(second.contains(MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE));
         assert_eq!(cache.cachestat(0, 0).nr_dirty, 1);
         mm.write(start, &[0x12, 0x34, 0x56, 0x78]).unwrap();
-        assert_eq!(
-            mm.handle_page_fault_result(start, flags, None),
-            PageFaultResult::Handled
+        let fault = mm.resolve_page_fault(start, flags, None);
+        assert_eq!(fault.result, PageFaultResult::Handled);
+        assert!(
+            !fault.account,
+            "a stale trap on a sufficient leaf is not a fault"
         );
+
         mm.write(start + 1, &[0x9a]).unwrap();
         let mut bytes = [0; 4];
         assert_eq!(cache.read_at_slice(&mut bytes, 0).unwrap(), bytes.len());
         assert_eq!(bytes, [0x12, 0x9a, 0x56, 0x78]);
+    }
+
+    #[test]
+    fn hot_private_file_fault_keeps_neighbor_lazy_and_checks_live_eof() {
+        use crate::mm::aspace::{PageFaultFailure, PageFaultResult};
+
+        let _scheduler = crate::test_support::scheduler_test_context();
+        let _context = test_context();
+        let location = test_location("hot-private-file-fault");
+        let cache = CachedFile::get_or_create(location.clone());
+        let file_len = (2 * PAGE_SIZE_4K) as u64;
+        cache.set_len(file_len).unwrap();
+        assert_eq!(cache.write_at_slice(b"first", 0), Ok(5));
+        assert_eq!(cache.write_at_slice(b"second", PAGE_SIZE_4K as u64), Ok(6));
+        assert!(cache.is_page_cached(0) && cache.is_page_cached(1));
+
+        let start = VirtAddr::from(0x1000);
+        let flags = MappingFlags::USER | MappingFlags::READ;
+        let backend = Backend::new_cow(start, PageSize::Size4K, location, 0, Some(file_len), true);
+        let mut mm = AddrSpace::new_empty(start, 2 * PAGE_SIZE_4K).unwrap();
+        mm.map(start, 2 * PAGE_SIZE_4K, flags, false, backend).unwrap();
+
+        let fault = mm.resolve_page_fault(start, flags, None);
+        assert_eq!(fault.result, PageFaultResult::Handled);
+        assert!(fault.account);
+        let mut bytes = [0; 5];
+        mm.read(start, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"first");
+
+        let next = start + PAGE_SIZE_4K;
+        assert_eq!(mm.page_table().query(next), Err(PagingError::NotMapped));
+        cache.set_len(PAGE_SIZE_4K as u64).unwrap();
+        let fault = mm.resolve_page_fault(next, flags, None);
+        assert_eq!(
+            fault.result,
+            PageFaultResult::Failed(PageFaultFailure::BackingUnavailable)
+        );
+        assert!(!fault.account);
+        assert_eq!(mm.page_table().query(next), Err(PagingError::NotMapped));
+
+        let fault = mm.resolve_page_fault(start, MappingFlags::USER | MappingFlags::WRITE, None);
+        assert_eq!(
+            fault.result,
+            PageFaultResult::Failed(PageFaultFailure::AccessDenied)
+        );
+        assert!(!fault.account);
     }
 
     #[test]

@@ -1004,36 +1004,6 @@ impl AddrSpace {
         Ok(())
     }
 
-    /// Checks whether this trap still names a real missing/unsatisfied leaf.
-    /// The eventual minor/major classification is deliberately deferred until
-    /// backend population completes, when the task's backing-read counter can
-    /// prove that storage I/O actually occurred.
-    pub(crate) fn fault_needs_accounting(
-        &self,
-        vaddr: VirtAddr,
-        access_flags: PageFaultFlags,
-    ) -> bool {
-        let Some(area) = self.mappings.tree().find(vaddr) else {
-            return false;
-        };
-        if !area.flags().contains(access_flags) {
-            return false;
-        }
-        if self.swapped.contains_key(&vaddr.align_down(PAGE_SIZE_4K)) {
-            return true;
-        }
-        match self.pt.query(vaddr.align_down(PAGE_SIZE_4K)) {
-            Ok((_paddr, page_flags, _page_size)) => {
-                if present_leaf_satisfies_fault(page_flags, access_flags) {
-                    return false;
-                }
-                true
-            }
-            Err(PagingError::NotMapped) => true,
-            Err(_) => false,
-        }
-    }
-
     /// Retains a file cache for the fault retry path without starting reclaim
     /// while `self` is locked.  The returned handle is revalidated by the
     /// normal fault loop after its transaction finishes.
@@ -1089,21 +1059,23 @@ impl AddrSpace {
     ///
     /// `access_flags` indicates the access type that caused the page fault.
     ///
-    /// Returns the outcome of the page fault handling.
-    pub fn handle_page_fault_result(
+    /// Reports the rusage edge from the same VMA/PTE lookup used for
+    /// resolution. Callers retain their backing-I/O snapshot separately.
+    pub(crate) fn resolve_page_fault(
         &mut self,
         vaddr: VirtAddr,
         access_flags: PageFaultFlags,
         user_sp: Option<VirtAddr>,
-    ) -> PageFaultResult {
+    ) -> OrdinaryFaultResolution {
         if !self.va_range.contains(vaddr) {
-            return PageFaultResult::Failed(PageFaultFailure::AddressNotMapped);
+            return PageFaultResult::Failed(PageFaultFailure::AddressNotMapped).into();
         }
-        if self.is_madvise_guard(vaddr.align_down(PAGE_SIZE_4K)) {
-            return PageFaultResult::Failed(PageFaultFailure::AccessDenied);
+        let page = vaddr.align_down(PAGE_SIZE_4K);
+        if self.is_madvise_guard(page) {
+            return PageFaultResult::Failed(PageFaultFailure::AccessDenied).into();
         }
-        if self.is_madvise_hwpoison(vaddr.align_down(PAGE_SIZE_4K)) {
-            return PageFaultResult::Failed(PageFaultFailure::BackingUnavailable);
+        if self.is_madvise_hwpoison(page) {
+            return PageFaultResult::Failed(PageFaultFailure::BackingUnavailable).into();
         }
         if let Some((flags, backend, area_end)) = self
             .mappings
@@ -1118,7 +1090,7 @@ impl AddrSpace {
             if access_flags.contains(MappingFlags::SHADOW_STACK)
                 && !flags.contains(MappingFlags::WRITE)
             {
-                return PageFaultResult::Failed(PageFaultFailure::AccessDenied);
+                return PageFaultResult::Failed(PageFaultFailure::AccessDenied).into();
             }
             // A SHSTK VMA's WRITE bit authorizes only shadow-stack stores.
             // An ordinary store must not enter COW and re-fault forever on
@@ -1127,7 +1099,7 @@ impl AddrSpace {
                 && access_flags.contains(MappingFlags::WRITE)
                 && !access_flags.contains(MappingFlags::SHADOW_STACK)
             {
-                return PageFaultResult::Failed(PageFaultFailure::AccessDenied);
+                return PageFaultResult::Failed(PageFaultFailure::AccessDenied).into();
             }
             if flags.contains(access_flags) {
                 // A CET access is permissioned by SHADOW_STACK, but still
@@ -1139,7 +1111,6 @@ impl AddrSpace {
                 } else {
                     access_flags
                 };
-                let page = vaddr.align_down(PAGE_SIZE_4K);
                 if let Some(entry) = self.swapped.get(&page).copied() {
                     let restored = {
                         let mut cursor = self.pt.cursor();
@@ -1150,35 +1121,43 @@ impl AddrSpace {
                             self.swapped.remove(&page);
                             self.lru_track_anonymous_pages(page, PAGE_SIZE_4K);
                             self.publish_resident_highwater();
-                            return PageFaultResult::Handled;
+                            return OrdinaryFaultResolution::account_if_handled(
+                                PageFaultResult::Handled,
+                            );
                         }
                         Err(error) if error.canonicalize() == AxError::NoMemory => {
-                            return PageFaultResult::Failed(PageFaultFailure::OutOfMemory);
+                            return PageFaultResult::Failed(PageFaultFailure::OutOfMemory).into();
                         }
                         Err(_) => {
-                            return PageFaultResult::Failed(PageFaultFailure::BackingUnavailable);
+                            return PageFaultResult::Failed(PageFaultFailure::BackingUnavailable).into();
                         }
                     }
                 }
                 let page_size = backend.page_size();
                 let start = vaddr.align_down(page_size);
                 if backend.faults_with_sigbus(start) {
-                    return PageFaultResult::Failed(PageFaultFailure::BackingUnavailable);
+                    return PageFaultResult::Failed(PageFaultFailure::BackingUnavailable).into();
                 }
-                let page = vaddr.align_down(PAGE_SIZE_4K);
+                let leaf = self.pt.query(page);
                 if access_flags.contains(MappingFlags::WRITE)
                     && self.consume_madvise_free_write_fault(page, flags)
                 {
                     // The protected lazy-free leaf has been made writable
                     // again. Retry the exact instruction; no backend/COW
                     // population is needed for this already resident page.
-                    return PageFaultResult::Handled;
+                    let account = matches!(leaf, Err(PagingError::NotMapped))
+                        || matches!(leaf, Ok((_, page_flags, _))
+                            if !present_leaf_satisfies_fault(page_flags, access_flags));
+                    return OrdinaryFaultResolution {
+                        result: PageFaultResult::Handled,
+                        account,
+                    };
                 }
                 let fault_around = backend.fault_around_size(populate_access);
                 let fault_around_len = area_end
                     .sub_addr(start)
                     .min(fault_around.max(page_size as usize));
-                let leaf_state = match self.pt.query(page) {
+                let leaf_state = match leaf {
                     Ok((_paddr, page_flags, _page_size))
                         if present_leaf_satisfies_fault(page_flags, access_flags) =>
                     {
@@ -1188,12 +1167,12 @@ impl AddrSpace {
                         // CPU; a global shootdown on every fresh map would put
                         // the wrong ownership and cost on the publisher.
                         super::super::repair_local_spurious_fault(vaddr);
-                        return PageFaultResult::Handled;
+                        return PageFaultResult::Handled.into();
                     }
                     Ok(_) => UffdFaultLeafState::Present,
                     Err(PagingError::NotMapped) => UffdFaultLeafState::Missing,
                     Err(_) => {
-                        return PageFaultResult::Failed(PageFaultFailure::InternalInconsistency);
+                        return PageFaultResult::Failed(PageFaultFailure::InternalInconsistency).into();
                     }
                 };
                 let len = self.ordinary_fault_prefix_before_uffd(
@@ -1209,7 +1188,7 @@ impl AddrSpace {
                     // are rejected by `handle_page_fault` below. Reaching the
                     // ordinary population path for the registered page would
                     // violate both boundaries, so fail closed.
-                    return PageFaultResult::Failed(PageFaultFailure::InternalInconsistency);
+                    return PageFaultResult::Failed(PageFaultFailure::InternalInconsistency).into();
                 }
                 let mut direct_reclaimed = false;
                 let populate_result = loop {
@@ -1252,11 +1231,25 @@ impl AddrSpace {
                         debug!("Failed to populate pages for {vaddr:?} ({flags:?}): {err}");
                     }
                 }
-                return classify_page_population(populate_result);
+                return OrdinaryFaultResolution::account_if_handled(
+                    classify_page_population(populate_result),
+                );
             }
-            return PageFaultResult::Failed(PageFaultFailure::AccessDenied);
+            return PageFaultResult::Failed(PageFaultFailure::AccessDenied).into();
         }
-        self.try_handle_growdown_fault(vaddr, access_flags, user_sp)
+        // With no pre-existing VMA, the previous accounting probe did
+        // not report an ordinary missing/protection leaf at this address.
+        self.try_handle_growdown_fault(vaddr, access_flags, user_sp).into()
+    }
+
+    #[cfg(test)]
+    pub(super) fn handle_page_fault_result(
+        &mut self,
+        vaddr: VirtAddr,
+        access_flags: PageFaultFlags,
+        user_sp: Option<VirtAddr>,
+    ) -> PageFaultResult {
+        self.resolve_page_fault(vaddr, access_flags, user_sp).result
     }
 
     /// Returns `true` if the page fault is handled successfully (not a real
@@ -1265,24 +1258,16 @@ impl AddrSpace {
         if self.blocks_kernel_usercopy_missing(vaddr) {
             return false;
         }
-        let fault_candidate = self.fault_needs_accounting(vaddr, access_flags);
-        let read_before = axtask::current_may_uninit().and_then(|current| {
-            current
-                .try_as_thread()
-                .map(|thread| thread.backing_read_bytes())
+        let current = axtask::current_may_uninit();
+        let accounting = current.as_ref().and_then(|task| {
+            task.try_as_thread()
+                .map(|thread| (thread, thread.backing_read_bytes()))
         });
-        let handled = matches!(
-            self.handle_page_fault_result(vaddr, access_flags, None),
-            PageFaultResult::Handled
-        );
-        if handled
-            && fault_candidate
-            && let (Some(current), Some(read_before)) = (axtask::current_may_uninit(), read_before)
-            && let Some(thread) = current.try_as_thread()
-        {
+        let fault = self.resolve_page_fault(vaddr, access_flags, None);
+        if fault.account && let Some((thread, read_before)) = accounting {
             thread.account_resolved_page_fault(read_before);
         }
-        handled
+        fault.result == PageFaultResult::Handled
     }
 }
 
