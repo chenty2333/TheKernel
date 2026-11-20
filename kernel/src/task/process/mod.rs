@@ -1918,20 +1918,21 @@ pub(crate) fn claim_stop_status(&self, report: StopReport) -> Option<StopReport>
     ///
     /// Thread publication takes `exec_ctl` before the process thread-group
     /// lock. Taking the locks in the same order makes the single-thread test
-    /// and gate publication atomic with respect to CLONE_THREAD: either clone
-    /// publishes first and this returns `false`, or the gate publishes first
-    /// and clone rolls back. Callers must pair success with `end_exec(owner)`.
-    pub fn begin_single_thread_scope_change(&self, owner: Pid) -> bool {
-        let mut exec_ctl = self.exec_ctl.lock();
-        if exec_ctl.group_exit
-            || exec_ctl.owner.is_some()
-            || exec_ctl.pending_thread_additions != 0
-            || !self.proc.has_only_thread(owner)
-        {
-            return false;
-        }
-        exec_ctl.owner = Some(owner);
-        true
+    /// and gate publication atomic with respect to CLONE_THREAD. A runnable
+    /// fork child can still have its parent's publication completion pending;
+    /// wait for that handoff just as exec admission does, then recheck actual
+    /// membership. A real second thread, exit, or another gate owner is an
+    /// immediate rejection, not a condition to wait out. Callers must pair
+    /// success with `end_exec(owner)`.
+    pub fn begin_single_thread_scope_change(&self, owner: Pid) -> AxResult<()> {
+        crate::readiness::block_on_poll_set(&self.exec_event, || {
+            let mut exec_ctl = self.exec_ctl.lock();
+            begin_single_thread_scope_control(
+                &mut exec_ctl,
+                owner,
+                self.proc.has_only_thread(owner),
+            )
+        })
     }
 
     /// Returns whether this thread should exit because another thread is committing execve().
@@ -2074,6 +2075,21 @@ pub(crate) fn prepare_initial_thread_admission(
             self.vfork_event.wake();
         }
     }
+}
+
+fn begin_single_thread_scope_control(
+    exec_ctl: &mut ExecControlState,
+    owner: Pid,
+    only_thread: bool,
+) -> AxResult<()> {
+    if exec_ctl.group_exit || exec_ctl.owner.is_some() || !only_thread {
+        return Err(AxError::InvalidInput);
+    }
+    if exec_ctl.pending_thread_additions != 0 {
+        return Err(AxError::WouldBlock);
+    }
+    exec_ctl.owner = Some(owner);
+    Ok(())
 }
 
 fn begin_exec_control(exec_ctl: &mut ExecControlState, owner: Pid) -> AxResult<()> {

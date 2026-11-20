@@ -872,13 +872,10 @@ pub fn sys_unshare(flags: usize) -> AxResult<isize> {
     let actor_cred = task_snapshot.credential;
     let namespace_owner = unshare_namespace_owner(flags, &actor_cred)?;
     let user_scope_owner = if flags & CLONE_NEWUSER != 0 {
-        Some(
-            thread
-                .proc_data
-                .begin_single_thread_scope_change(thread.kernel_tid())
-                .then_some(thread.kernel_tid())
-                .ok_or(AxError::InvalidInput)?,
-        )
+        thread
+            .proc_data
+            .begin_single_thread_scope_change(thread.kernel_tid())?;
+        Some(thread.kernel_tid())
     } else {
         None
     };
@@ -1234,12 +1231,12 @@ pub fn sys_setns(fd: i32, nstype: u32) -> AxResult<isize> {
         Replacement::User(target) => {
             if !user_namespace_is_strict_descendant(target, actor_cred.user_ns())
                 || thread.fs_context_is_shared()
-                || !thread
-                    .proc_data
-                    .begin_single_thread_scope_change(thread.kernel_tid())
             {
                 return Err(AxError::InvalidInput);
             }
+            thread
+                .proc_data
+                .begin_single_thread_scope_change(thread.kernel_tid())?;
             Some(thread.kernel_tid())
         }
         _ => None,
@@ -1346,12 +1343,12 @@ fn sys_setns_pidfd(pidfd: &PidFd, flags: u32) -> AxResult<isize> {
     let mut scope_owner = if flags & CLONE_NEWUSER != 0 {
         if !user_namespace_is_strict_descendant(&target.user(), actor_cred.user_ns())
             || thread.fs_context_is_shared()
-            || !thread
-                .proc_data
-                .begin_single_thread_scope_change(thread.kernel_tid())
         {
             return Err(AxError::InvalidInput);
         }
+        thread
+            .proc_data
+            .begin_single_thread_scope_change(thread.kernel_tid())?;
         Some(thread.kernel_tid())
     } else {
         None
@@ -1408,12 +1405,16 @@ fn sys_setns_pidfd(pidfd: &PidFd, flags: u32) -> AxResult<isize> {
             // capability check, including for a mixed nsset request. A
             // NEWUSER request has already reserved the same gate above.
             if scope_owner.is_none() {
-                if !thread
+                thread
                     .proc_data
                     .begin_single_thread_scope_change(thread.kernel_tid())
-                {
-                    return Err(LinuxError::EUSERS.into());
-                }
+                    .map_err(|error| {
+                        if error == AxError::InvalidInput {
+                            LinuxError::EUSERS.into()
+                        } else {
+                            error
+                        }
+                    })?;
                 scope_owner = Some(thread.kernel_tid());
             }
             require_owner_admin(target.time().owner_user_ns().clone())?;

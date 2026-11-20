@@ -23,6 +23,7 @@ use super::{
     ProcessAccessState, ProcessImageBinding, PtraceReverseLinkDrain, PtraceReverseLinkNode,
     PtraceReverseLinks, SIGNAL_QUEUE_GLOBAL_HARD_LIMIT, SIGNAL_QUEUE_PER_USER_HARD_LIMIT,
     TimeNamespace, UserNamespace, UtsNamespace, ZombieSchedulerSnapshot, begin_exec_control,
+    begin_single_thread_scope_control,
     coredump_image_snapshot, group_exit_handoff_requires_kill, init_uts_state,
     ptrace_image_snapshot_if_owned, ptrace_image_snapshot_if_session,
     ptrace_inactive_image_snapshot_if_session, ptrace_lifecycle_first_key,
@@ -31,6 +32,90 @@ use super::{
     scheduler_publication_matches, scheduler_tlb_state_snapshot, snapshot_credential_image,
     snapshot_group_credential_image, try_increment_bounded,
 };
+
+#[test]
+fn scope_admission_waits_for_runnable_child_publication_to_finish() {
+    let mut state = ExecControlState {
+        pending_thread_additions: 1,
+        ..ExecControlState::default()
+    };
+    // The initial fork child is already runnable and is its group's only
+    // member, but its parent's publication completion has not run yet.
+    assert_eq!(
+        begin_single_thread_scope_control(&mut state, 42, true),
+        Err(AxError::WouldBlock)
+    );
+    assert_eq!(state.owner, None);
+    state.pending_thread_additions = 0;
+    assert_eq!(begin_single_thread_scope_control(&mut state, 42, true), Ok(()));
+    assert_eq!(state.owner, Some(42));
+}
+
+#[test]
+fn scope_admission_rechecks_publication_completion_after_arming_waiter() {
+    let event: axpoll::PollSet = axpoll::PollSet::new();
+    let mut state = ExecControlState {
+        pending_thread_additions: 1,
+        ..ExecControlState::default()
+    };
+    let mut attempts = 0;
+    let result = crate::readiness::block_on_poll_set(&event, || {
+        attempts += 1;
+        if attempts == 2 {
+            state.pending_thread_additions = 0;
+            event.wake();
+        }
+        begin_single_thread_scope_control(&mut state, 42, true)
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(attempts, 2);
+    assert_eq!(state.owner, Some(42));
+}
+
+#[test]
+fn scope_admission_does_not_wait_for_nonexclusive_or_exiting_groups() {
+    for pending in [0, 1] {
+        for (only_thread, owner, group_exit) in [
+            (false, None, false),
+            (true, Some(42), false),
+            (true, Some(43), false),
+            (true, None, true),
+        ] {
+            let mut state = ExecControlState {
+                pending_thread_additions: pending,
+                owner,
+                group_exit,
+                ..ExecControlState::default()
+            };
+            assert_eq!(
+                begin_single_thread_scope_control(&mut state, 42, only_thread),
+                Err(AxError::InvalidInput)
+            );
+            assert_eq!(state.owner, owner);
+        }
+    }
+}
+
+#[test]
+fn scope_admission_rejects_a_new_thread_after_publication_wait() {
+    let event: axpoll::PollSet = axpoll::PollSet::new();
+    let mut state = ExecControlState {
+        pending_thread_additions: 1,
+        ..ExecControlState::default()
+    };
+    let mut attempts = 0;
+    let result = crate::readiness::block_on_poll_set(&event, || {
+        attempts += 1;
+        if attempts == 2 {
+            state.pending_thread_additions = 0;
+            event.wake();
+        }
+        begin_single_thread_scope_control(&mut state, 42, attempts == 1)
+    });
+    assert_eq!(result, Err(AxError::InvalidInput));
+    assert_eq!(attempts, 2);
+    assert_eq!(state.owner, None);
+}
 
 #[test]
 fn exec_admission_waits_for_runnable_child_publication_to_finish() {
