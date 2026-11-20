@@ -1,6 +1,20 @@
 //! Device installation, reset service, and completion worker scheduling.
 
 use super::*;
+use crate::readiness::WorkerWake;
+
+// A lower device wait may block; only the physical completion owner waits
+// here. Publish completion/reset custody before ringing this doorbell.
+static PHYSICAL_COMPLETION_WAKE: WorkerWake = WorkerWake::new();
+
+pub(super) fn notify_physical_completion_worker() {
+    PHYSICAL_COMPLETION_WAKE.notify();
+}
+
+pub(crate) fn wait_for_physical_completion_work() -> AxResult<()> {
+    PHYSICAL_COMPLETION_WAKE.wait(has_physical_completion_work)
+}
+
 
 /// Converts one bounded lower-device drain into the exact completion records
 /// consumed by the physical effect router. The lower wait is device-global,
@@ -368,7 +382,7 @@ pub(crate) fn stop_physical_completion_device() -> AxResult<()> {
         if busy {
             PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
             drop(admission_state);
-            crate::deferred_work::wake_physical_completion_worker();
+            notify_physical_completion_worker();
             return Err(AxError::ResourceBusy);
         }
 
@@ -411,7 +425,7 @@ pub(crate) fn stop_physical_completion_device() -> AxResult<()> {
         admission_state.in_flight = 0;
         drop(admission_state);
         clear_physical_completion_work_pending_with_recheck();
-        crate::deferred_work::wake_physical_completion_worker();
+        notify_physical_completion_worker();
         return Ok(());
     }
 
@@ -424,7 +438,7 @@ pub(crate) fn stop_physical_completion_device() -> AxResult<()> {
         // check rule even though it has no registry slot.
         PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
         drop(admission_state);
-        crate::deferred_work::wake_physical_completion_worker();
+        notify_physical_completion_worker();
         return Err(AxError::ResourceBusy);
     }
     admission_state.configured = false;
@@ -436,7 +450,7 @@ pub(crate) fn stop_physical_completion_device() -> AxResult<()> {
     clear_physical_completion_terminal_event();
     drop(admission_state);
     clear_physical_completion_work_pending_with_recheck();
-    crate::deferred_work::wake_physical_completion_worker();
+    notify_physical_completion_worker();
     Ok(())
 }
 
@@ -659,7 +673,7 @@ pub(super) fn defer_physical_completion_reset_retry() {
         panic!("io_uring physical reset retry sleep failed; upper custody remains live: {error:?}");
     }
     PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
-    crate::deferred_work::wake_physical_completion_worker();
+    notify_physical_completion_worker();
 }
 
 /// Consumes one terminal notification from the lower shared broker.  This is
@@ -712,7 +726,7 @@ pub(super) fn finish_physical_completion_external_terminal_event(
         PHYSICAL_COMPLETION_DEVICE_ACTIVE.store(false, Ordering::Release);
         PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
         drop(admission_state);
-        crate::deferred_work::wake_physical_completion_worker();
+        notify_physical_completion_worker();
         return Err(AxError::ResourceBusy);
     }
 
@@ -1312,7 +1326,7 @@ pub(super) fn clear_physical_completion_work_pending_with_recheck() -> bool {
     };
     if keep_pending {
         PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
-        crate::deferred_work::wake_physical_completion_worker();
+        notify_physical_completion_worker();
     }
     keep_pending
 }
@@ -1322,7 +1336,7 @@ pub(super) fn clear_physical_completion_work_pending_with_recheck() -> bool {
 /// exact demultiplexing stays in task context.
 pub(crate) fn wake_physical_completion_worker() {
     PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
-    crate::deferred_work::wake_physical_completion_worker();
+    notify_physical_completion_worker();
 }
 
 /// Selects a bounded set of distinct pending owners in ring/slot
@@ -1686,7 +1700,7 @@ pub(crate) fn drain_physical_completion_work() {
                 return;
             }
             PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
-            crate::deferred_work::wake_physical_completion_worker();
+            notify_physical_completion_worker();
             PHYSICAL_COMPLETION_WORKER_ACTIVE.store(false, Ordering::Release);
             return;
         }
@@ -1790,7 +1804,7 @@ pub(crate) fn drain_physical_completion_work() {
     }
     if continuation {
         PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
-        crate::deferred_work::wake_physical_completion_worker();
+        notify_physical_completion_worker();
     } else if delayed_publication_retry {
         // PendingPublication owns no lower route, so once a queue-full retry
         // observes no published sibling there is no device IRQ left to wake
@@ -1812,7 +1826,7 @@ pub(crate) fn drain_physical_completion_work() {
             error!("io_uring pending physical publication retry sleep failed: {error:?}");
         } else {
             PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
-            crate::deferred_work::wake_physical_completion_worker();
+            notify_physical_completion_worker();
         }
     } else {
         // A non-blocking pass with no lower record (or a fully drained batch)

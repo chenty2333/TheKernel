@@ -719,7 +719,7 @@ pub(super) fn physical_completion_terminal_notifier(
     if terminal_overflow_wake {
         // Preserve the already-published proof; only its existing event is
         // actionable once sequence space is exhausted.
-        crate::deferred_work::wake_physical_completion_worker();
+        notify_physical_completion_worker();
         return;
     }
     PHYSICAL_COMPLETION_DEVICE_ACTIVE.store(false, Ordering::Release);
@@ -728,7 +728,7 @@ pub(super) fn physical_completion_terminal_notifier(
     // `has_physical_completion_work` recognizes the terminal marker even
     // though the lower queue is no longer live.
     PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
-    crate::deferred_work::wake_physical_completion_worker();
+    notify_physical_completion_worker();
 }
 
 pub(super) fn physical_completion_terminal_outcome(state: u8) -> Option<BlockResetOutcome> {
@@ -940,7 +940,7 @@ impl Drop for PhysicalCompletionAdmissionGuard {
             drop(admission_state);
             if wake_reset {
                 PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
-                crate::deferred_work::wake_physical_completion_worker();
+                notify_physical_completion_worker();
             }
             return;
         }
@@ -956,7 +956,7 @@ impl Drop for PhysicalCompletionAdmissionGuard {
         drop(admission_state);
         if wake_reset {
             PHYSICAL_COMPLETION_WORK_PENDING.store(true, Ordering::Release);
-            crate::deferred_work::wake_physical_completion_worker();
+            notify_physical_completion_worker();
         }
     }
 }

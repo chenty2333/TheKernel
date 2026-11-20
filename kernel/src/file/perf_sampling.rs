@@ -40,6 +40,24 @@ use crate::{
     perf_security::authorize_sampling_rate,
 };
 
+fn kick_perf_retire_worker() {
+    #[cfg(target_os = "none")]
+    if axhal::irq::send_ipi_reason(
+        axhal::irq::IpiReason::DeferredWork,
+        axhal::irq::IpiTarget::Current {
+            cpu_id: axhal::percpu::this_cpu_id(),
+        },
+    )
+    .is_err()
+    {
+        // Registration and topology are immutable before user tasks start.
+        // Continuing here could strand the only final-drop owner forever.
+        axruntime::klog::fatal(format_args!(
+            "final-drop owner worker could not be registered before user tasks started"
+        ));
+    }
+}
+
 const PAGE: usize = PAGE_SIZE_4K;
 
 static PERF_WAITER_NOTIFICATION: [AtomicBool; axconfig::plat::MAX_CPU_NUM] =
@@ -585,7 +603,7 @@ fn defer_custody_retire(event: Arc<PerfSampleBackend>) {
             .compare_exchange_weak(head, node, Ordering::Release, Ordering::Acquire)
             .is_ok()
         {
-            crate::deferred_work::kick_perf_retire_worker();
+            kick_perf_retire_worker();
             return;
         }
     }

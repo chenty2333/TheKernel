@@ -121,7 +121,8 @@ pub(crate) use physical_worker::{
     drain_physical_completion_work, has_physical_completion_work,
     install_default_physical_completion_device, note_physical_completion_worker_started,
     note_physical_completion_worker_stopped, physical_completion_device_ready_for,
-    physical_completion_worker_is_stopped, wake_physical_completion_worker,
+    physical_completion_worker_is_stopped, wait_for_physical_completion_work,
+    wake_physical_completion_worker,
 };
 mod resources;
 use resources::*;

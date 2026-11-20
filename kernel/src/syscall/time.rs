@@ -1156,9 +1156,8 @@ pub fn sys_timer_settime<M: UserMemory + ?Sized>(
         .process_itimer_cpu_armed
         .load(core::sync::atomic::Ordering::Acquire)
         != 0
-        && let Some(cpu) = crate::task::request_process_cpu_evaluation(&proc_data)
     {
-        crate::deferred_work::wake_process_timer_worker(cpu);
+        crate::task::request_process_cpu_evaluation(&proc_data);
     }
 
     if !old_value.is_null() {

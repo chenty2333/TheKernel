@@ -24,7 +24,7 @@ use linux_raw_sys::general::{
     POLLRDNORM, POLLWRBAND, POLLWRNORM, SI_SIGIO,
 };
 use spin::Mutex;
-use tk_linux_fd::{ExternalOffset, OfdId, OpenFileDescriptionState};
+use tk_linux_fd::{DeferredCloseAccount, ExternalOffset, OfdId, OpenFileDescriptionState};
 use tk_linux_process_adapter::Pid;
 use tk_linux_signal::{SignalInfo, SignalPollPayload, Signo};
 
@@ -38,7 +38,6 @@ use super::{
     types::{FileLike, FileMmapRequest, IoDst, IoSrc, IoctlContext, Kstat, PreparedFileMmap},
 };
 use crate::{
-    deferred_work::DeferredWorkAccount,
     task::{
         AsThread, Cred, Kuid, LandlockDomain, PidNamespace, ProcessData, ProcessGroup, Thread,
         get_process_data,
@@ -257,7 +256,7 @@ struct DescriptionCleanupWork {
     open_lease_registration: Option<lease::OpenLeaseRegistration>,
     write_open_key: Option<ExecutableKey>,
     resource: Option<DescriptionResource>,
-    account: Option<Arc<DeferredWorkAccount>>,
+    account: Option<Arc<DeferredCloseAccount>>,
 }
 
 impl DescriptionCleanupWork {
@@ -305,7 +304,7 @@ impl DescriptionCleanupWork {
         self.flock_done && self.record_lock_done && self.lease_done
     }
 
-    fn attach_account(&mut self, account: Arc<DeferredWorkAccount>) {
+    fn attach_account(&mut self, account: Arc<DeferredCloseAccount>) {
         if self.account.is_none() && account.begin() {
             self.account = Some(account);
         }
@@ -343,7 +342,7 @@ fn defer_description_cleanup(mut work: Box<DescriptionCleanupWork>) {
     debug_assert!(work.account.is_none());
     if let Some(account) = current_may_uninit().and_then(|task| {
         task.try_as_thread()
-            .map(|thread| thread.deferred_work_account())
+            .map(|thread| thread.deferred_close_account())
     }) {
         work.attach_account(account);
     }
@@ -3169,7 +3168,7 @@ mod tests {
 
     #[test]
     fn cleanup_republish_keeps_one_credit_and_fifo_snapshot_fairness() {
-        let account = Arc::try_new(DeferredWorkAccount::new()).unwrap();
+        let account = Arc::try_new(DeferredCloseAccount::new()).unwrap();
         let incoming = AtomicPtr::new(ptr::null_mut());
 
         let mut oldest = DescriptionCleanupWork::try_new(101).unwrap();

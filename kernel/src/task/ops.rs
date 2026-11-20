@@ -1048,9 +1048,7 @@ pub fn poll_timer(task: &TaskInner) {
     };
     thr.store_usage_snapshot(usage);
     drop(guard);
-    if let Some(cpu) = request_process_cpu_evaluation(&thr.proc_data) {
-        crate::deferred_work::wake_process_timer_worker(cpu);
-    }
+    request_process_cpu_evaluation(&thr.proc_data);
 }
 
 /// Sets the timer state.
@@ -1070,11 +1068,7 @@ pub fn set_timer_state(task: &TaskInner, state: TimerState) -> bool {
     };
     thr.store_usage_snapshot(usage);
     drop(guard);
-    let timer_work_published = request_process_cpu_evaluation(&thr.proc_data);
-    if let Some(cpu) = timer_work_published {
-        crate::deferred_work::wake_process_timer_worker(cpu);
-    }
-    timer_work_published.is_some()
+    request_process_cpu_evaluation(&thr.proc_data)
 }
 
 #[repr(C)]

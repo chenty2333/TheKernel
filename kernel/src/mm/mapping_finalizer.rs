@@ -213,7 +213,7 @@ impl Drop for DeferredMappingFinalizer {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    crate::deferred_work::wake_policy_worker();
+                    crate::readiness::POLICY_WORK_WAKE.notify();
                     return;
                 }
                 Err(observed) => head = observed,

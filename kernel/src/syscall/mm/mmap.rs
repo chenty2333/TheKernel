@@ -2183,7 +2183,7 @@ pub fn sys_pkey_mprotect(addr: usize, length: usize, prot: usize, pkey: i32) -> 
             // Every newly executable segment already owns its complete probe
             // set. Remaining stale-counter/retirement work stays registry-owned
             // and is retried in task context without changing syscall outcome.
-            crate::deferred_work::wake_uprobe_restore_worker();
+            crate::uprobe::wake_uprobe_restore_worker();
         }
         drop(aspace);
         wake.finish();

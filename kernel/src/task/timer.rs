@@ -40,6 +40,9 @@ use super::{
 };
 use crate::time::wall_time;
 
+mod work;
+pub(crate) use work::{dispatch_process_timer_work, spawn_process_timer_workers};
+
 fn time_value_from_nanos(nanos: usize) -> TimeValue {
     let secs = nanos as u64 / NANOS_PER_SEC;
     let nsecs = nanos as u64 - secs * NANOS_PER_SEC;
@@ -1652,9 +1655,7 @@ fn notify_foreign_cpu_timer_owners(target: &ProcessData) {
         // SAFETY: the generation was stable across the increment, so this reader holds its own
         // strong count on `owner`, which this Arc now owns.
         let owner = unsafe { Arc::from_raw(owner) };
-        if let Some(cpu) = request_process_cpu_evaluation(&owner) {
-            crate::deferred_work::wake_process_timer_worker(cpu);
-        }
+        request_process_cpu_evaluation(&owner);
     }
 }
 
@@ -3320,9 +3321,9 @@ fn evaluate_process_cpu_policy(proc_data: &Arc<ProcessData>) -> ProcessCpuPolicy
 
 /// Publishes a coalescible evaluation request after CPU-clock counters have
 /// advanced. The producer path is allocation-free and contains no Linux
-/// signal or rlimit policy; the dedicated worker is the only evaluator.
-pub(crate) fn request_process_cpu_evaluation(proc_data: &Arc<ProcessData>) -> Option<usize> {
-    if proc_data.process_itimer_cpu_armed.load(Ordering::Acquire) != 0
+/// signal or rlimit policy. Returns whether an exact queue owner was notified.
+pub(crate) fn request_process_cpu_evaluation(proc_data: &Arc<ProcessData>) -> bool {
+    let owner = if proc_data.process_itimer_cpu_armed.load(Ordering::Acquire) != 0
         || proc_data.process_rlimit_cpu_active.load(Ordering::Acquire)
     {
         // Pending publication and queue ownership share the worker's SeqCst
@@ -3339,6 +3340,12 @@ pub(crate) fn request_process_cpu_evaluation(proc_data: &Arc<ProcessData>) -> Op
                 .process_itimer_work_owner_cpu
                 .load(Ordering::Acquire),
         )
+    };
+    if let Some(cpu) = owner {
+        work::wake_process_timer_worker(cpu);
+        true
+    } else {
+        false
     }
 }
 
@@ -3403,6 +3410,7 @@ fn publish_process_itimer_work(proc_data: &Arc<ProcessData>) -> Option<usize> {
     // it.
     unsafe { &*previous }.next.store(node, Ordering::Release);
     PROCESS_ITIMER_WORK_PUBLISHED.fetch_add(1, Ordering::Relaxed);
+    work::note_timer_queue_publication();
     Some(cpu)
 }
 
@@ -3612,7 +3620,7 @@ impl ProcessITimerWorkConsumer {
                 // the exact token returned by that publication instead of
                 // assuming the current consumer remains runnable.
                 if let Some(cpu) = publish_process_itimer_work(&proc_data) {
-                    crate::deferred_work::wake_process_timer_worker(cpu);
+                    work::wake_process_timer_worker(cpu);
                 }
             }
             PROCESS_ITIMER_WORK_DRAINED.fetch_add(1, Ordering::Relaxed);

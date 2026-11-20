@@ -397,7 +397,7 @@ impl UclampReconcileFailure {
 /// a newer cgroup/sysctl commit in the worker handoff.
 fn publish_uclamp_reconcile_pending(generation: u64) {
     publish_uclamp_reconcile_pending_to(&UCLAMP_RECONCILE_PENDING_GENERATION, generation);
-    crate::deferred_work::wake_policy_worker();
+    crate::readiness::POLICY_WORK_WAKE.notify();
 }
 
 fn publish_uclamp_reconcile_pending_to(pending: &AtomicU64, generation: u64) {

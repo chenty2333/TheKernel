@@ -30,9 +30,9 @@ use linux_raw_sys::{
     ioctl::FIONREAD,
 };
 use spin::Mutex;
+use tk_linux_fd::DeferredCloseAccount;
 
 use crate::{
-    deferred_work::DeferredWorkAccount,
     file::{
         Directory, File, FileLike, IoDst, IoctlContext, Kstat, OfdIoStatus,
         fanotify::FanotifyEventActor, get_file_like,
@@ -138,7 +138,7 @@ pub(crate) struct CloseWork {
     is_dir: bool,
     mask: u32,
     actor: FanotifyEventActor,
-    account: Option<Arc<DeferredWorkAccount>>,
+    account: Option<Arc<DeferredCloseAccount>>,
 }
 
 struct CloseParent {
@@ -291,7 +291,7 @@ pub(crate) fn defer_description_close(mut work: Box<CloseWork>) {
     if let Some(account) = current_may_uninit()
         .and_then(|task| {
             task.try_as_thread()
-                .map(|thread| thread.deferred_work_account())
+                .map(|thread| thread.deferred_close_account())
         })
         .filter(|account| account.begin())
     {
@@ -327,7 +327,7 @@ pub(crate) fn has_deferred_notification_work() -> bool {
 pub(crate) fn wait_current_close_notifications() {
     if let Some(thread) = current_may_uninit().and_then(|task| {
         task.try_as_thread()
-            .map(|thread| thread.deferred_work_account())
+            .map(|thread| thread.deferred_close_account())
     }) {
         while thread.has_pending() {
             super::drain_deferred_description_cleanup();

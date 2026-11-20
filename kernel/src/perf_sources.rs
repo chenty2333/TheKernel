@@ -596,7 +596,7 @@ pub(crate) fn unregister_kprobe(address: u64, retprobe: bool) {
                         // reference is custody, not a phantom external event.
                         KPROBE_RETIRING[index].store(1, Ordering::Release);
                         slot.store(key | (1 << 48), Ordering::Release);
-                        crate::deferred_work::wake_uprobe_restore_worker();
+                        crate::uprobe::wake_uprobe_restore_worker();
                         return;
                     }
                     KPROBE_RETURN_REFS[index].store(0, Ordering::Release);

@@ -13,6 +13,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod deferred_close;
 mod eventfd;
 mod ofd;
 mod pidfd;
@@ -27,6 +28,7 @@ mod graph;
 #[cfg(feature = "alloc")]
 mod subscription;
 
+pub use deferred_close::DeferredCloseAccount;
 pub use eventfd::{
     EVENTFD_COUNTER_MAX, EventFdError, EventFdPlan, EventFdSnapshot, LeaseError, LeaseId,
     LeasePlan, LeaseSnapshot, LeaseType,

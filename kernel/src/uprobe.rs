@@ -34,6 +34,7 @@ use crate::{
         AddrSpace, Backend, UserMemoryCapability, UserNofaultError, map_usercopy_error,
         try_user_nofault_transaction,
     },
+    readiness::WorkerWake,
     task::{AsThread, force_signal_current_thread},
 };
 
@@ -434,7 +435,7 @@ fn sync_reference_counter_locked(
                 false
             };
             if removed {
-                crate::deferred_work::wake_uprobe_restore_worker();
+                wake_uprobe_restore_worker();
             }
             return Ok(());
         }
@@ -541,13 +542,13 @@ fn sync_reference_counter_locked(
         }
         drop(registry);
         if desired == 0 {
-            crate::deferred_work::wake_uprobe_restore_worker();
+            wake_uprobe_restore_worker();
         }
         if stable {
             return Ok(());
         }
     }
-    crate::deferred_work::wake_uprobe_restore_worker();
+    wake_uprobe_restore_worker();
     Ok(())
 }
 
@@ -1100,6 +1101,18 @@ fn restore_trapped_if_inactive(
     Ok(true)
 }
 
+// A private COW-byte restore may sleep while faulting in a page; this
+// endpoint belongs to the restore queues, not the general policy worker.
+static PROBE_RESTORE_WAKE: WorkerWake = WorkerWake::new();
+
+pub(crate) fn wake_uprobe_restore_worker() {
+    PROBE_RESTORE_WAKE.notify();
+}
+
+pub(crate) fn wait_for_deferred_restore_work() -> AxResult<()> {
+    PROBE_RESTORE_WAKE.wait(has_deferred_restore_work)
+}
+
 /// Whether the dedicated task-context owner has a last-consumer byte restore
 /// to retry.  The registry entry itself is the custody record, so enqueueing
 /// never allocates and no detached work item can outlive its mm weak lease.
@@ -1565,7 +1578,7 @@ fn defer_mmap_reconcile_locked(aspace: &Arc<Mutex<AddrSpace>>, mm_id: u64) {
     state.aspace = Arc::downgrade(aspace);
     state.pending_mmap_reconcile = true;
     drop(registry);
-    crate::deferred_work::wake_uprobe_restore_worker();
+    wake_uprobe_restore_worker();
 }
 
 /// One USDT write which may outlive the replaced VMA.  A semaphore is often
@@ -1661,7 +1674,7 @@ impl PreparedFixedUprobeTransition {
         state.aspace = Arc::downgrade(aspace_handle);
         state.pending_mmap_reconcile = true;
         drop(registry);
-        crate::deferred_work::wake_uprobe_restore_worker();
+        wake_uprobe_restore_worker();
         Self {
             aspace: aspace_handle.clone(),
             mm_id,
@@ -1833,7 +1846,7 @@ impl PreparedFixedUprobeTransition {
         if let Some(state) = REGISTRY.lock().mms.get_mut(&self.mm_id) {
             state.pending_mmap_reconcile = true;
         }
-        crate::deferred_work::wake_uprobe_restore_worker();
+        wake_uprobe_restore_worker();
     }
 
     /// Capture every writable counter selected by the *new* VMA topology
@@ -2300,7 +2313,7 @@ pub(crate) fn retire_unmapped_probe_range_locked(
         if let Some(state) = REGISTRY.lock().mms.get_mut(&mm_id) {
             state.pending_mmap_reconcile = true;
         }
-        crate::deferred_work::wake_uprobe_restore_worker();
+        wake_uprobe_restore_worker();
     }
     Ok(())
 }
@@ -3051,7 +3064,7 @@ fn rollback_prepublished_mapping_install(
         }
     }
     if !all_restored {
-        crate::deferred_work::wake_uprobe_restore_worker();
+        wake_uprobe_restore_worker();
     }
     all_restored
 }
@@ -3435,7 +3448,7 @@ pub(crate) fn register(
     for aspace in &address_spaces {
         if let Err(error) = ensure_xol_mapping(aspace) {
             let _ = unregister_metadata(key, retprobe, reference_counter_offset);
-            crate::deferred_work::wake_uprobe_restore_worker();
+            wake_uprobe_restore_worker();
             return Err(error);
         }
     }
@@ -3491,7 +3504,7 @@ pub(crate) fn register(
                 }
             }
             drop(locked);
-            crate::deferred_work::wake_uprobe_restore_worker();
+            wake_uprobe_restore_worker();
             return Err(error);
         }
     }
@@ -3544,7 +3557,7 @@ pub(crate) fn unregister(
         // only publishes allocation-free custody here; the dedicated
         // task-context owner faults reclaimed COW pages back in and removes
         // the zero-reference registry entry after every alias is restored.
-        crate::deferred_work::wake_uprobe_restore_worker();
+        wake_uprobe_restore_worker();
     }
 }
 

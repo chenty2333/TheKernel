@@ -22,6 +22,7 @@ use axtask::{
 };
 use extern_trait::extern_trait;
 use scope_local::{ActiveScope, Scope};
+use tk_linux_fd::DeferredCloseAccount;
 use tk_linux_process_adapter::Pid;
 use tk_linux_rseq::ThreadRseq;
 use tk_linux_seccomp::SeccompState;
@@ -43,7 +44,7 @@ use super::{
     security::LandlockDomain,
     timer::{TimeManager, request_process_cpu_evaluation},
 };
-use crate::{deferred_work::DeferredWorkAccount, file::OpenCredentials};
+use crate::file::OpenCredentials;
 
 /// Linux x86 I/O-port state. It is deliberately task-local: threads in one
 /// process may grant different port ranges. The grant bitmap is shared after
@@ -532,7 +533,7 @@ pub struct Thread {
 
     /// Final-OFD notifications published by this actor and not yet completed
     /// by the policy worker.
-    deferred_work: Arc<DeferredWorkAccount>,
+    deferred_close: Arc<DeferredCloseAccount>,
 }
 
 /// Exact scheduler tuple admitted for an unpublished Linux task.
@@ -1068,8 +1069,8 @@ impl Thread {
             .map_err(|_| AxError::NoMemory)?;
         let exit = Arc::try_new(AtomicBool::new(false)).map_err(|_| AxError::NoMemory)?;
         let exit_event = Arc::try_new(PollSet::new()).map_err(|_| AxError::NoMemory)?;
-        let deferred_work =
-            Arc::try_new(DeferredWorkAccount::new()).map_err(|_| AxError::NoMemory)?;
+        let deferred_close =
+            Arc::try_new(DeferredCloseAccount::new()).map_err(|_| AxError::NoMemory)?;
         let restart = RestartTracker::try_new().map_err(|_| AxError::NoMemory)?;
         let task_parent =
             try_new_task_parent(tid, Arc::downgrade(&proc_data), Arc::downgrade(&credential))?;
@@ -1165,7 +1166,7 @@ impl Thread {
             active_scope_read_held: AtomicBool::new(false),
             restart: SpinNoIrq::new(restart),
             exit_event,
-            deferred_work,
+            deferred_close,
         })
         .map_err(|_| AxError::NoMemory)?;
         resource_admission.commit();
@@ -1737,8 +1738,8 @@ impl Thread {
         Ok(())
     }
 
-    pub(crate) fn deferred_work_account(&self) -> Arc<DeferredWorkAccount> {
-        self.deferred_work.clone()
+    pub(crate) fn deferred_close_account(&self) -> Arc<DeferredCloseAccount> {
+        self.deferred_close.clone()
     }
 
     /// Stable weak access to this task's sole credential publication slot.
@@ -2191,9 +2192,7 @@ impl Thread {
             TaskUsage::from_time_values(utime, stime)
         };
         self.store_usage_snapshot(usage);
-        if let Some(cpu) = request_process_cpu_evaluation(&self.proc_data) {
-            crate::deferred_work::wake_process_timer_worker(cpu);
-        }
+        request_process_cpu_evaluation(&self.proc_data);
     }
 
     fn poll_cpu_accounting_for_tick(&self) -> bool {
@@ -2207,11 +2206,7 @@ impl Thread {
             TaskUsage::from_time_values(utime, stime)
         };
         self.store_usage_snapshot(usage);
-        let work_pending = request_process_cpu_evaluation(&self.proc_data);
-        if let Some(cpu) = work_pending {
-            crate::deferred_work::wake_process_timer_worker(cpu);
-        }
-        work_pending.is_some()
+        request_process_cpu_evaluation(&self.proc_data)
     }
 
     fn resume_cpu_accounting_after_switch(&self) {

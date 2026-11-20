@@ -13,6 +13,34 @@ use crate::task::{ProcStateHint, with_iowait_proc_state, with_proc_state_hint};
 
 struct PollSetSource<'a, const CAPACITY: usize>(&'a PollSet<CAPACITY>);
 
+/// A bounded doorbell for one class of deferred work. Queue ownership and
+/// publication are the caller's: the doorbell consumes no custody and can be
+/// rung without a waiter. The waiter uses the queue's level predicate on both
+/// sides of registration, so a publication before registration is visible too.
+pub(crate) struct WorkerWake<const CAPACITY: usize = { axpoll::DEFAULT_CAPACITY }>(
+    PollSet<CAPACITY>,
+);
+
+impl<const CAPACITY: usize> WorkerWake<CAPACITY> {
+    pub(crate) const fn new() -> Self {
+        Self(PollSet::new())
+    }
+
+    pub(crate) fn notify(&self) {
+        self.0.wake();
+    }
+
+    pub(crate) fn wait(&self, mut pending: impl FnMut() -> bool) -> AxResult<()> {
+        block_on_poll_set_uninterruptible(&self.0, || {
+            pending().then_some(()).ok_or(AxError::WouldBlock)
+        })
+    }
+}
+
+/// Shared wake endpoint for bounded policy cleanup. IRQ/Drop publishers that
+/// cannot safely wake a task leave a durable queue for the dispatcher instead.
+pub(crate) static POLICY_WORK_WAKE: WorkerWake = WorkerWake::new();
+
 impl<const CAPACITY: usize> Pollable for PollSetSource<'_, CAPACITY> {
     fn poll(&self) -> IoEvents {
         IoEvents::empty()
@@ -365,6 +393,16 @@ mod tests {
     use core::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn worker_doorbell_wakes_and_disarms_its_registered_waiter() {
+        let wake = WorkerWake::<1>::new();
+        let registration = PollRegistration::single(&wake.0, core::task::Waker::noop()).unwrap();
+        assert!(!wake.0.is_empty());
+        wake.notify();
+        assert!(wake.0.is_empty());
+        drop(registration);
+    }
 
     #[test]
     fn nested_admission_errors_keep_linux_errno_categories() {

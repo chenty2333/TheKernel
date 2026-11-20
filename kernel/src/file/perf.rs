@@ -359,7 +359,7 @@ fn perf_reconcile_ipi_handler() {
         }
         let _ = mailbox.acknowledge_if_current(generation);
         mailbox.group.store(0, Ordering::Release);
-        crate::deferred_work::wake_policy_worker();
+        crate::readiness::POLICY_WORK_WAKE.notify();
         return;
     }
     if kind == RECONCILE_CGROUP {
@@ -408,7 +408,7 @@ fn perf_reconcile_ipi_handler() {
             },
         );
         mailbox.group.store(0, Ordering::Release);
-        crate::deferred_work::wake_policy_worker();
+        crate::readiness::POLICY_WORK_WAKE.notify();
         return;
     }
     if kind != RECONCILE_GROUP {
@@ -442,7 +442,7 @@ fn perf_reconcile_ipi_handler() {
     unsafe { (&*group).defer_reconcile_custody() };
     let _ = mailbox.acknowledge_if_current(generation);
     mailbox.group.store(0, Ordering::Release);
-    crate::deferred_work::wake_policy_worker();
+    crate::readiness::POLICY_WORK_WAKE.notify();
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]

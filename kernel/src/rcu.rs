@@ -147,7 +147,7 @@ unsafe impl EpochPlatform for KernelEpochPlatform {
     }
 
     fn reader_quiescent() {
-        crate::deferred_work::wake_policy_worker();
+        crate::readiness::POLICY_WORK_WAKE.notify();
     }
 }
 
@@ -302,11 +302,11 @@ pub(crate) fn drain_seccomp_retire(limit: usize) -> usize {
 /// Publication calls this after queue commit. The generic policy worker owns
 /// all destructor execution; this only makes the worker observable promptly.
 pub(crate) fn wake_credential_retire_worker() {
-    crate::deferred_work::wake_policy_worker();
+    crate::readiness::POLICY_WORK_WAKE.notify();
 }
 
 pub(crate) fn wake_seccomp_retire_worker() {
-    crate::deferred_work::wake_policy_worker();
+    crate::readiness::POLICY_WORK_WAKE.notify();
 }
 
 #[cfg(test)]

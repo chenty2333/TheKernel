@@ -1,105 +1,25 @@
 use alloc::string::String;
 use core::{
-    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
 use axerrno::{AxError, AxResult};
-use axpoll::PollSet;
 use axruntime::klog::{self, ConsoleId};
 
-use crate::readiness::block_on_poll_set_uninterruptible;
+use crate::readiness::{POLICY_WORK_WAKE, WorkerWake};
 
 #[cfg(feature = "perf-sampling")]
 fn perf_retire_ipi_handler() {
-    wake_policy_worker();
-}
-
-/// Per-actor completion accounting for policy work published from an
-/// allocation-free Drop path.  The account is allocated with the user thread,
-/// not while the final open-file-description reference is being released.
-pub(crate) struct DeferredWorkAccount {
-    pending: AtomicUsize,
-}
-
-impl DeferredWorkAccount {
-    pub(crate) const fn new() -> Self {
-        Self {
-            pending: AtomicUsize::new(0),
-        }
-    }
-
-    /// Starts one work item. Overflow is impossible under the kernel's bounded
-    /// fd limits, but keep the Drop path non-panicking if an invariant is ever
-    /// violated.
-    pub(crate) fn begin(&self) -> bool {
-        self.pending
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-                pending.checked_add(1)
-            })
-            .is_ok()
-    }
-
-    pub(crate) fn complete(&self) {
-        let mut pending = self.pending.load(Ordering::Acquire);
-        loop {
-            if pending == 0 {
-                return;
-            }
-            match self.pending.compare_exchange_weak(
-                pending,
-                pending - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return;
-                }
-                Err(observed) => pending = observed,
-            }
-        }
-    }
-
-    pub(crate) fn has_pending(&self) -> bool {
-        self.pending.load(Ordering::Acquire) != 0
-    }
+    POLICY_WORK_WAKE.notify();
 }
 
 // PollSet stores a fixed number of wakers and does not allocate. Deferred-work
 // producers only publish intrusive nodes/atomic pending bits; the generic
 // scheduler callback below wakes these dedicated kernel workers at an
 // allocation-free task-context boundary.
-static POLICY_WORKER_WAKE: PollSet = PollSet::new();
-static LOG_WORKER_WAKE: PollSet = PollSet::new();
-static FINALIZER_WORKER_WAKE: PollSet = PollSet::new();
-// Physical completion waiting is allowed to block on the lower shared block
-// device. Keep its sole owner off the policy worker so fanotify/inotify/RCU
-// and final-close cleanup cannot be starved by an idle device queue.
-static PHYSICAL_COMPLETION_WORKER_WAKE: PollSet = PollSet::new();
-// Restoring a private executable COW byte may need to fault a reclaimed page
-// back in.  It therefore has a dedicated sleeping task-context owner rather
-// than stalling RCU/security policy retirement under memory pressure.
-static UPROBE_RESTORE_WORKER_WAKE: PollSet = PollSet::new();
-// Each permanently online CPU owns one task-context consumer for its queue.
-static PROCESS_TIMER_WORKER_WAKE: [PollSet<1>; axconfig::plat::MAX_CPU_NUM] =
-    [const { PollSet::new() }; axconfig::plat::MAX_CPU_NUM];
-const PROCESS_TIMER_WORKER_NOT_STARTED: u8 = 0;
-const PROCESS_TIMER_WORKER_RUNNING: u8 = 1;
-const PROCESS_TIMER_WORKER_FAILED: u8 = 2;
-// Worker state is explicit so a failed affinity bind or wait does not look
-// like successful policy processing. Failed queues use the same CPU's
-// task-context dispatcher as a bounded fallback, preserving progress without
-// pretending a dead worker is still consuming its owner queue.
-static PROCESS_TIMER_WORKER_STATE: [AtomicU8; axconfig::plat::MAX_CPU_NUM] =
-    [const { AtomicU8::new(PROCESS_TIMER_WORKER_NOT_STARTED) }; axconfig::plat::MAX_CPU_NUM];
-// A failed worker has no registered PollSet waiter. Every publication/wake
-// after failure advances this generation, so the fallback scan cannot be
-// suppressed by a transiently empty tail/stub predicate. The seen generation
-// is advanced only after the persistent cursor proves quiescent.
-static PROCESS_TIMER_FALLBACK_GENERATION: [AtomicUsize; axconfig::plat::MAX_CPU_NUM] =
-    [const { AtomicUsize::new(0) }; axconfig::plat::MAX_CPU_NUM];
-static PROCESS_TIMER_FALLBACK_SEEN: [AtomicUsize; axconfig::plat::MAX_CPU_NUM] =
-    [const { AtomicUsize::new(0) }; axconfig::plat::MAX_CPU_NUM];
+static LOG_WORKER_WAKE: WorkerWake = WorkerWake::new();
+static FINALIZER_WORKER_WAKE: WorkerWake = WorkerWake::new();
 static FILESYSTEM_FINALIZER_PUBLISHED: AtomicBool = AtomicBool::new(false);
 
 fn policy_work_pending() -> bool {
@@ -126,88 +46,6 @@ fn policy_work_pending() -> bool {
 fn finalizer_work_pending() -> bool {
     FILESYSTEM_FINALIZER_PUBLISHED.load(Ordering::Acquire)
         || axfs::has_deferred_filesystem_finalizer_work()
-}
-
-fn process_timer_cpu_needs_dispatch(cpu: usize) -> bool {
-    let has_queue = crate::task::has_deferred_process_itimer_work_on_cpu(cpu);
-    if PROCESS_TIMER_WORKER_STATE[cpu].load(Ordering::Acquire) == PROCESS_TIMER_WORKER_FAILED {
-        has_queue
-            || PROCESS_TIMER_FALLBACK_GENERATION[cpu].load(Ordering::Acquire)
-                != PROCESS_TIMER_FALLBACK_SEEN[cpu].load(Ordering::Acquire)
-    } else {
-        has_queue
-    }
-}
-
-fn process_timer_work_pending() -> bool {
-    // A failed per-CPU worker must not strand its queue when that CPU is
-    // idle. The scan is over a fixed platform bound; normal queues still
-    // retain their single-owner cursor and their exact worker wake target.
-    (0..axhal::cpu_num()).any(process_timer_cpu_needs_dispatch)
-}
-
-fn mark_process_timer_worker_failed(cpu: usize) {
-    PROCESS_TIMER_WORKER_STATE[cpu].store(PROCESS_TIMER_WORKER_FAILED, Ordering::Release);
-    PROCESS_TIMER_FALLBACK_GENERATION[cpu].fetch_add(1, Ordering::AcqRel);
-}
-
-/// Makes the dedicated process-timer worker runnable after an IRQ-side
-/// accounting threshold crossing. `PollSet::wake` consumes only an already
-/// registered task waker; Linux signal policy remains in the worker itself.
-pub(crate) fn wake_process_timer_worker(cpu: usize) {
-    debug_assert!(cpu < axconfig::plat::MAX_CPU_NUM);
-    if PROCESS_TIMER_WORKER_STATE[cpu].load(Ordering::Acquire) == PROCESS_TIMER_WORKER_FAILED {
-        PROCESS_TIMER_FALLBACK_GENERATION[cpu].fetch_add(1, Ordering::AcqRel);
-    }
-    PROCESS_TIMER_WORKER_WAKE[cpu].wake();
-}
-
-/// Makes the policy worker runnable after a bounded RCU publication. The
-/// wake is allocation-free and harmless before deferred-work initialization.
-pub(crate) fn wake_policy_worker() {
-    POLICY_WORKER_WAKE.wake();
-}
-
-#[cfg(feature = "perf-sampling")]
-pub(crate) fn kick_perf_retire_worker() {
-    #[cfg(target_os = "none")]
-    if axhal::irq::send_ipi_reason(
-        axhal::irq::IpiReason::DeferredWork,
-        axhal::irq::IpiTarget::Current {
-            cpu_id: axhal::percpu::this_cpu_id(),
-        },
-    )
-    .is_err()
-    {
-        // Registration and topology are immutable before user tasks start.
-        // Continuing here could strand the only final-drop owner forever.
-        axruntime::klog::fatal(format_args!(
-            "final-drop owner worker could not be registered before user tasks started"
-        ));
-    }
-}
-
-/// Wakes the single task-context owner for device-global physical
-/// completions. The call is allocation-free and is safe before worker init.
-pub(crate) fn wake_physical_completion_worker() {
-    PHYSICAL_COMPLETION_WORKER_WAKE.wake();
-}
-
-pub(crate) fn wake_uprobe_restore_worker() {
-    UPROBE_RESTORE_WORKER_WAKE.wake();
-}
-
-fn wait_for_worker<const CAPACITY: usize>(
-    wake: &PollSet<CAPACITY>,
-    mut pending: impl FnMut() -> bool,
-) -> AxResult<()> {
-    block_on_poll_set_uninterruptible(wake, || {
-        if pending() {
-            Ok(())
-        } else {
-            Err(AxError::WouldBlock)
-        }
-    })
 }
 
 const POLICY_WAIT_RETRY_LIMIT: usize = 3;
@@ -258,7 +96,7 @@ fn diagnostic_worker() {
     let mut retry_ms = 1;
     loop {
         if wait_with_bounded_retry(
-            || wait_for_worker(&LOG_WORKER_WAKE, serial_work_pending),
+            || LOG_WORKER_WAKE.wait(serial_work_pending),
             axtask::yield_now,
         )
         .is_err()
@@ -298,7 +136,7 @@ fn policy_worker() {
     loop {
         if let Err(error) = wait_with_bounded_retry(
             || {
-                wait_for_worker(&POLICY_WORKER_WAKE, || {
+                POLICY_WORK_WAKE.wait(|| {
                     policy_work_pending() || crate::pseudofs::cgroup::uclamp_reconcile_pending()
                 })
             },
@@ -393,12 +231,7 @@ fn physical_completion_worker() {
             return;
         }
         if let Err(error) = wait_with_bounded_retry(
-            || {
-                wait_for_worker(
-                    &PHYSICAL_COMPLETION_WORKER_WAKE,
-                    crate::file::io_uring::has_physical_completion_work,
-                )
-            },
+            crate::file::io_uring::wait_for_physical_completion_work,
             axtask::yield_now,
         ) {
             if crate::file::io_uring::has_physical_completion_work() {
@@ -422,12 +255,7 @@ fn physical_completion_worker() {
 fn uprobe_restore_worker() {
     loop {
         if let Err(error) = wait_with_bounded_retry(
-            || {
-                wait_for_worker(
-                    &UPROBE_RESTORE_WORKER_WAKE,
-                    crate::uprobe::has_deferred_restore_work,
-                )
-            },
+            crate::uprobe::wait_for_deferred_restore_work,
             axtask::yield_now,
         ) {
             error!("uprobe restore worker wait failed persistently: {error}");
@@ -450,7 +278,7 @@ fn uprobe_restore_worker() {
 
 fn filesystem_finalizer_worker() {
     loop {
-        if let Err(error) = wait_for_worker(&FINALIZER_WORKER_WAKE, finalizer_work_pending) {
+        if let Err(error) = FINALIZER_WORKER_WAKE.wait(finalizer_work_pending) {
             error!("filesystem finalizer worker stopped: {error}");
             return;
         }
@@ -461,92 +289,6 @@ fn filesystem_finalizer_worker() {
         FILESYSTEM_FINALIZER_PUBLISHED.store(false, Ordering::Release);
         if axfs::has_deferred_filesystem_finalizer_work() {
             FILESYSTEM_FINALIZER_PUBLISHED.store(true, Ordering::Release);
-        }
-    }
-}
-
-fn process_timer_worker(cpu: usize) {
-    let mut cpumask = axtask::AxCpuMask::new();
-    cpumask.set(cpu, true);
-    if let Err(error) = axtask::set_current_affinity(cpumask) {
-        mark_process_timer_worker_failed(cpu);
-        error!("process timer worker CPU {cpu} affinity bind failed: {error}");
-        return;
-    }
-    // No queue access occurs before the one-shot bind. This is the startup
-    // publication point for this CPU's sole consumer.
-    debug_assert_eq!(axhal::percpu::this_cpu_id(), cpu);
-    if !crate::task::acquire_process_itimer_worker_consumer(cpu) {
-        mark_process_timer_worker_failed(cpu);
-        error!("process timer worker CPU {cpu} consumer ownership is unavailable");
-        return;
-    }
-    PROCESS_TIMER_WORKER_STATE[cpu].store(PROCESS_TIMER_WORKER_RUNNING, Ordering::Release);
-    loop {
-        if let Err(error) = wait_for_worker(&PROCESS_TIMER_WORKER_WAKE[cpu], || {
-            crate::task::process_itimer_consumer_has_pending(cpu)
-        }) {
-            // Release only the owner token. The fixed cursor remains exactly
-            // where the worker stopped, including a producer tail-link gap;
-            // a fallback task context acquires that same cursor on its next
-            // safe point.
-            crate::task::release_process_itimer_worker_consumer(cpu);
-            mark_process_timer_worker_failed(cpu);
-            error!("process timer deferred-work worker CPU {cpu} stopped: {error}");
-            return;
-        }
-        while crate::task::drain_process_itimer_batch(cpu) != 0 {
-            if crate::task::process_itimer_consumer_has_pending(cpu) {
-                axtask::yield_now();
-            }
-        }
-    }
-}
-
-fn dispatch_process_timer_work() {
-    for cpu in 0..axhal::cpu_num() {
-        let state = PROCESS_TIMER_WORKER_STATE[cpu].load(Ordering::Acquire);
-        let has_queue = crate::task::has_deferred_process_itimer_work_on_cpu(cpu);
-        match state {
-            PROCESS_TIMER_WORKER_RUNNING => {
-                if !has_queue {
-                    continue;
-                }
-                // The queue's owner token is also the wake target. This wake
-                // is intentionally not redirected to the CPU executing this
-                // bounded dispatcher.
-                PROCESS_TIMER_WORKER_WAKE[cpu].wake();
-            }
-            PROCESS_TIMER_WORKER_FAILED => {
-                // A failed worker is never reported as running. Its
-                // permanently owned cursor remains drainable from any
-                // ordinary task context, which keeps an idle owner CPU from
-                // stranding work. Do not gate admission on the raw queue
-                // predicate: a producer tail/link gap can leave that
-                // predicate empty after the cursor has already advanced.
-                let generation = PROCESS_TIMER_FALLBACK_GENERATION[cpu].load(Ordering::Acquire);
-                let seen = PROCESS_TIMER_FALLBACK_SEEN[cpu].load(Ordering::Acquire);
-                if !has_queue && generation == seen {
-                    continue;
-                }
-                // Only one fallback can own the cursor, and each safe point
-                // takes exactly one fixed batch.
-                if crate::task::acquire_process_itimer_fallback_consumer(cpu) {
-                    let _ = crate::task::drain_process_itimer_batch(cpu);
-                    let before = PROCESS_TIMER_FALLBACK_GENERATION[cpu].load(Ordering::Acquire);
-                    let quiescent = crate::task::process_itimer_consumer_is_quiescent(cpu);
-                    let after = PROCESS_TIMER_FALLBACK_GENERATION[cpu].load(Ordering::Acquire);
-                    if quiescent && before == after {
-                        PROCESS_TIMER_FALLBACK_SEEN[cpu].store(after, Ordering::Release);
-                    }
-                    crate::task::release_process_itimer_fallback_consumer(cpu);
-                }
-            }
-            PROCESS_TIMER_WORKER_NOT_STARTED => {
-                // The worker will bind before it first waits or drains. Its
-                // register-then-check wait observes work published meanwhile.
-            }
-            _ => unreachable!("invalid process timer worker state"),
         }
     }
 }
@@ -612,22 +354,7 @@ pub(crate) fn init() {
     uprobe_restore_name.push_str("uprobe-restore-worker");
     axtask::try_spawn_with_name(uprobe_restore_worker, uprobe_restore_name)
         .expect("failed to start uprobe restore worker");
-    for cpu in 0..axhal::cpu_num() {
-        let mut process_timer_name = String::new();
-        process_timer_name
-            .try_reserve_exact("process-timer-worker-".len() + 20)
-            .expect("failed to allocate process-timer-worker name");
-        process_timer_name.push_str("process-timer-worker-");
-        use core::fmt::Write as _;
-        write!(&mut process_timer_name, "{cpu}")
-            .expect("writing process-timer-worker name cannot fail");
-        if let Err(error) =
-            axtask::try_spawn_with_name(move || process_timer_worker(cpu), process_timer_name)
-        {
-            mark_process_timer_worker_failed(cpu);
-            error!("failed to start process-timer worker CPU {cpu}: {error}");
-        }
-    }
+    crate::task::spawn_process_timer_workers();
     axtask::try_spawn_with_name(filesystem_finalizer_worker, finalizer_name)
         .expect("failed to start filesystem-finalizer worker");
 }
@@ -667,7 +394,7 @@ fn dispatch() {
     // screen will never show, and a console the operator has muted is not kept
     // busy by a log it is not printing.
     if serial_work_pending() {
-        LOG_WORKER_WAKE.wake();
+        LOG_WORKER_WAKE.notify();
     }
     if screen_work_pending() {
         crate::pseudofs::dev::tty::fbcon::notify_log_mirror();
@@ -676,7 +403,7 @@ fn dispatch() {
     // inotify/fanotify/dnotify policy, VFS reclamation, and filesystem shutdown
     // execute only in their dedicated task contexts.
     if policy_work_pending() {
-        POLICY_WORKER_WAKE.wake();
+        POLICY_WORK_WAKE.notify();
     }
     // A PerfReconcile IPI transfers raw Arc custody here because interrupt
     // context must never perform the final drop. This safe point is outside
@@ -685,11 +412,9 @@ fn dispatch() {
         crate::file::PerfGroup::drain_reconciled_custody();
     }
     if finalizer_work_pending() {
-        FINALIZER_WORKER_WAKE.wake();
+        FINALIZER_WORKER_WAKE.notify();
     }
-    if process_timer_work_pending() {
-        dispatch_process_timer_work();
-    }
+    crate::task::dispatch_process_timer_work();
 }
 
 #[cfg(test)]
