@@ -504,8 +504,31 @@ CONTRACTS["pivot-root"] = (_pivot[0], _pivot[1], _pivot[2] + " INHERITED_PLACEME
 # syscall names a program this runner really executes.
 PROGRAMS = tuple(PROGRAM_CASES)
 
+# This explicitly selected profile is not part of default ABI coverage. In
+# particular, the default rseq program still requires the disabled behavior.
+RSEQ_SLICE_PROGRAM = "rseq-slice"
+RSEQ_SLICE_CASE = "rseq_slice_yield"
+RSEQ_SLICE_CONTRACT = (
+    "enabled-differential", "pass",
+    "V2_REGISTRATION_AND_PRCTL IRQ_GRANT_YIELDS IRQ_GRANT_EXPIRES_WITHOUT_SYSCALL "
+    "UNRELATED_SYSCALL_REVOKES UNREGISTER_CLEARS_OPT_IN",
+)
+RSEQ_SLICE_SUCCESS = "THEKERNEL_RSEQ_SLICE_DIFFERENTIAL_OK"
 
-def selected_programs() -> tuple[str, ...]:
+
+def program_cases(program: str) -> tuple[str, ...]:
+    return (RSEQ_SLICE_CASE,) if program == RSEQ_SLICE_PROGRAM else PROGRAM_CASES[program]
+
+
+def _contract(case: str) -> tuple[str, str, str]:
+    return RSEQ_SLICE_CONTRACT if case == RSEQ_SLICE_CASE else CONTRACTS[case]
+
+
+def _program_success(program: str) -> str:
+    return RSEQ_SLICE_SUCCESS if program == RSEQ_SLICE_PROGRAM else PROGRAM_SUCCESS[program]
+
+
+def selected_programs(*, rseq_slice_extension: bool = False) -> tuple[str, ...]:
     """The guest programs the current run exercises.
 
     ``THEKERNEL_ABI_PROGRAMS`` narrows the set to a comma-separated list so a
@@ -514,8 +537,13 @@ def selected_programs() -> tuple[str, ...]:
     guests run the same narrowed list and every assertion of every selected
     program is still required.  Unset means every registered program, which is
     what the gate always sees because it does not run a guest.
+    The enabled rseq slice lane has a fixed, separate program selection.
     """
     requested = os.environ.get("THEKERNEL_ABI_PROGRAMS")
+    if rseq_slice_extension:
+        if requested is not None:
+            raise RunnerError("enabled rseq slice ABI lane does not accept THEKERNEL_ABI_PROGRAMS")
+        return (RSEQ_SLICE_PROGRAM,)
     if requested is None:
         return PROGRAMS
     selected = tuple(name.strip() for name in requested.split(",") if name.strip())
@@ -883,14 +911,16 @@ class AbiConfig:
     cpus: int = 4
     memory: str = "4G"
     timeout: float = 1800.0
+    rseq_slice_extension: bool = False
 
 
 def expected_records(programs: tuple[str, ...] | None = None) -> list[str]:
-    wanted = {case for name in (PROGRAMS if programs is None else programs) for case in PROGRAM_CASES[name]}
+    wanted = {case for name in (PROGRAMS if programs is None else programs) for case in program_cases(name)}
     records = []
-    for name, (suffix, outcome, assertions) in CONTRACTS.items():
+    for name in (*CONTRACTS, RSEQ_SLICE_CASE):
         if name not in wanted:
             continue
+        suffix, outcome, assertions = _contract(name)
         case = f"{name}.{suffix}"
         records.append(f"THEKERNEL_ABI_CASE {case}")
         records.extend(f"THEKERNEL_ABI_ASSERT {case} {assertion} {outcome}" for assertion in assertions.split())
@@ -903,7 +933,7 @@ def parse_abi_log(path: Path, *, linux: bool = False, programs: tuple[str, ...] 
     lines = text.splitlines()
     if programs is None:
         programs = PROGRAMS
-    completions = tuple(PROGRAM_SUCCESS[name] for name in programs)
+    completions = tuple(_program_success(name) for name in programs)
     if lines.count(COMPLETE_MARKER) != 1:
         raise RunnerError(f"ABI guest did not complete exactly once: {path}")
     if any(lines.count(marker) != 1 for marker in completions):
@@ -924,11 +954,11 @@ def parse_abi_log(path: Path, *, linux: bool = False, programs: tuple[str, ...] 
         first, last = lines.index(intervals[2 * (index - 1)]), lines.index(end)
         if last >= lines.index(COMPLETE_MARKER):
             raise RunnerError(f"ABI watchdog interval outlives aggregate completion: {path}")
-        expected_case_names = {f"{case}.{CONTRACTS[case][0]}" for case in PROGRAM_CASES[name]}
+        expected_case_names = {f"{case}.{_contract(case)[0]}" for case in program_cases(name)}
         owned = [line for line in lines[first + 1:last] if line.startswith("THEKERNEL_ABI_")]
         owned_record_count += len(owned)
         if (not owned or any(len(line.split()) < 2 or line.split()[1] not in expected_case_names for line in owned)
-                or PROGRAM_SUCCESS[name] not in lines[first + 1:last]):
+                or completions[index - 1] not in lines[first + 1:last]):
             raise RunnerError(f"ABI program records do not belong to its watchdog interval: {name}: {path}")
     if linux:
         validate_linux_boot(text, path)
@@ -964,7 +994,7 @@ def run_abi_differential(config: AbiConfig) -> Path:
     for path in (config.rootfs, *(p for target in config.targets for p in (target.kernel, target.esp))):
         if not path.is_file() or not path.stat().st_size:
             raise RunnerError(f"ABI input is missing or empty: {path}")
-    programs = selected_programs()
+    programs = selected_programs(rseq_slice_extension=config.rseq_slice_extension)
     priority_expected = None
     if "errno-priority" in programs:
         from tools.ci.errno_priority import load_expected_errnos
@@ -977,7 +1007,8 @@ def run_abi_differential(config: AbiConfig) -> Path:
         if priority_expected.keys() != registered:
             raise RunnerError("errno model observations differ from the independent ABI registry")
     config.workdir.mkdir(parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix="abi-", dir=config.workdir))
+    prefix = "abi-rseq-slice-" if config.rseq_slice_extension else "abi-"
+    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=config.workdir))
     base = directory / "rootfs-base.img"
     observations = []
     failures = []
@@ -1012,24 +1043,21 @@ def run_abi_differential(config: AbiConfig) -> Path:
                     '[ "$result" = 0 ] || failed=1',
                     f'echo "# THEKERNEL_TEST_END {index} abi-{name} result=$result"',
                 ))
-            commands.write_text(
-                "failed=0\n" +
+            setup = "failed=0\n"
+            if target.name == "linux":
                 # Linux DEBUG_STACK_USAGE informational printk output can split
                 # userspace assertion lines on the serial console. Keep errors
                 # visible and retain the already emitted boot version banner.
-                ("echo 3 > /proc/sys/kernel/printk || failed=1\n"
-                 # The shell init has no network service. UDP error-queue
-                 # contracts require the same usable loopback as TheKernel.
-                 "ip link set lo up || failed=1\n"
-                 # The shell init is not a full init, so nothing mounts
-                 # devpts and a Unix98 PTY slave has no /dev/pts/<N> to open;
-                 # grantpt() fails with ENOENT before any tty semantics can be
-                 # compared. TheKernel's pseudofs always exposes the PTY
-                 # namespace, so mount devpts here to keep both guests
-                 # equivalent.
-                 "mkdir -p /dev/pts && mount -t devpts devpts /dev/pts || failed=1\n"
-                 if target.name == "linux" else "") +
-                "\n".join(workloads) + "\n" +
+                setup += "echo 3 > /proc/sys/kernel/printk || failed=1\n"
+            if target.name == "linux" and not config.rseq_slice_extension:
+                # The shell init has no network service. UDP error-queue
+                # contracts require the same usable loopback as TheKernel.
+                setup += "ip link set lo up || failed=1\n"
+                # The shell init does not mount devpts, unlike TheKernel's
+                # pseudofs. Unix98 PTY contracts need /dev/pts on both sides.
+                setup += "mkdir -p /dev/pts && mount -t devpts devpts /dev/pts || failed=1\n"
+            commands.write_text(
+                setup + "\n".join(workloads) + "\n" +
                 f'[ "$failed" = 0 ] && echo {COMPLETE_MARKER}\n'
                 "/bin/busybox poweroff -f\nexit\n", encoding="utf-8")
             try:

@@ -21,6 +21,7 @@ TARBALL_URL="https://cdn.kernel.org/pub/linux/kernel/v7.x/${TARBALL_NAME}"
 TARBALL_SHA256=8ba259e8e7b13ec6ef0941c8a39ad90b24bd4a4d6c0010ba6bafb794550ecd03
 CONFIG=
 apps=0
+rseq_slice=0
 
 usage_config_hint() {
     printf '  --config PATH        Kconfig fragment appended over defconfig\n' >&2
@@ -35,6 +36,9 @@ Build the checked-in Linux ${LINUX_VERSION} Q35 graphics-oracle configuration.
 options:
   --apps               add container facilities to the ABI configuration
                        in a separate application-oracle cache
+  --rseq-slice-extension
+                       enable CONFIG_RSEQ_SLICE_EXTENSION over the ABI
+                       configuration in a separate oracle cache
   --cache DIR          persistent cache root (default: under THEKERNEL_STATE_DIR)
   --tarball PATH       explicit, already downloaded ${TARBALL_NAME} (preferred)
   --output DIR         Linux O= directory (default: CACHE/build-${LINUX_VERSION})
@@ -67,6 +71,7 @@ while (($#)); do
         --output) output=${2:?}; shift 2 ;;
         --config) CONFIG=${2:?}; shift 2 ;;
         --apps) apps=1; shift ;;
+        --rseq-slice-extension) rseq_slice=1; shift ;;
         --jobs) jobs=${2:?}; shift 2 ;;
         -h|--help) usage_config_hint; usage ;;
         *) printf 'unknown option: %s\n' "$1" >&2; usage ;;
@@ -75,7 +80,14 @@ done
 
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { printf '%s\n' '--jobs must be positive' >&2; exit 2; }
 abi_config="$REPO_ROOT/config/linux/${LINUX_VERSION}-q35-abi.config"
-if (( apps )); then
+if (( rseq_slice )); then
+    if (( apps )) || [[ -n "$CONFIG" ]]; then
+        printf '%s\n' '--rseq-slice-extension is mutually exclusive with --apps and --config' >&2
+        exit 2
+    fi
+    CONFIG="$abi_config"
+    cache=${cache:-"$state/linux-${LINUX_VERSION}-rseq-slice-oracle"}
+elif (( apps )); then
     [[ -z "$CONFIG" ]] || { printf '%s\n' '--apps and --config are mutually exclusive' >&2; exit 2; }
     CONFIG="$abi_config"
     cache=${cache:-"$state/linux-${LINUX_VERSION}-apps-oracle"}
@@ -86,6 +98,8 @@ fi
 configs=("$CONFIG")
 if (( apps )); then
     configs+=("$REPO_ROOT/config/linux/${LINUX_VERSION}-q35-apps.config")
+elif (( rseq_slice )); then
+    configs+=("$REPO_ROOT/config/linux/${LINUX_VERSION}-q35-abi-rseq-slice.config")
 fi
 for config in "${configs[@]}"; do
     [[ -f "$config" ]] || { printf 'missing Linux oracle config: %s\n' "$config" >&2; exit 1; }
@@ -120,6 +134,9 @@ if (( apps )); then
         'CONFIG_OVERLAY_FS=y' 'CONFIG_FUSE_FS=y' 'CONFIG_SECCOMP=y' 'CONFIG_SECCOMP_FILTER=y'
     )
 fi
+if (( rseq_slice )); then
+    required_settings+=('CONFIG_RSEQ_SLICE_EXTENSION=y')
+fi
 check_settings() {
     local setting
     for setting in "${required_settings[@]}"; do
@@ -144,7 +161,7 @@ if ! flock -x "$build_lock_fd"; then
     printf 'Linux oracle could not acquire build lock: %s\n' "$lock_file" >&2
     exit 1
 fi
-if [[ -z "$tarball" ]] && (( apps )) && [[ -f "$oracle_cache/$TARBALL_NAME" ]]; then
+if [[ -z "$tarball" ]] && (( apps || rseq_slice )) && [[ -f "$oracle_cache/$TARBALL_NAME" ]]; then
     tarball="$oracle_cache/$TARBALL_NAME"
 fi
 if [[ -z "$tarball" ]]; then

@@ -17,7 +17,7 @@ from tools.product_state import REPO_ROOT, ProductError
 from tools.qemu_runner.abi_differential import (
     AbiConfig,
     CONTRACTS as ABI_CONTRACTS,
-    PROGRAM_CASES as ABI_PROGRAM_CASES,
+    program_cases as abi_program_cases,
     run_abi_differential,
     selected_programs as abi_selected_programs,
 )
@@ -271,15 +271,15 @@ def cpu_test_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
-def abi_selection() -> tuple[tuple[str, ...], tuple[str, ...]]:
+def abi_selection(*, rseq_slice_extension: bool = False) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The ABI programs and contract cases the current environment selects.
 
     ``selected_programs`` is the runner's single filter authority, so the
     summary below reports the set the guests really ran instead of the size of
     the whole registry.
     """
-    programs = abi_selected_programs()
-    return programs, tuple(case for name in programs for case in ABI_PROGRAM_CASES[name])
+    programs = abi_selected_programs(rseq_slice_extension=rseq_slice_extension)
+    return programs, tuple(case for name in programs for case in abi_program_cases(name))
 
 
 def abi_summary(programs: tuple[str, ...], cases: tuple[str, ...], directory: Path) -> str:
@@ -303,14 +303,19 @@ def paired_guest(args: argparse.Namespace, lane: str, requested_rootfs: str | No
         if not requested_rootfs:
             product_build.build_rootfs(artifacts)
         product_build.build_kernel(artifacts, rootfs=rootfs, rootfs_transport="drive")
-    label = {"abi": "ABI differential", "apps": "application comparison", "desktop-browser": "desktop browser comparison",
+    label = {"abi": "ABI differential", "abi-rseq-slice": "enabled rseq slice ABI differential",
+             "apps": "application comparison", "desktop-browser": "desktop browser comparison",
              "apps-tcg": "application TCG diagnostic", "benchmark": "comparison"}[lane]
     linux_kernel = Path(args.linux_kernel).expanduser().resolve() if args.linux_kernel else None
     if linux_kernel is None:
         if args.no_build:
             raise ProductError(f"--no-build {label} requires --linux-kernel")
-        oracle_config = (["--apps"] if lane in {"apps", "apps-tcg"} else
-                         ["--config", str(REPO_ROOT / "config/linux/7.2.3-q35-abi.config")])
+        if lane == "abi-rseq-slice":
+            oracle_config = ["--rseq-slice-extension"]
+        elif lane in {"apps", "apps-tcg"}:
+            oracle_config = ["--apps"]
+        else:
+            oracle_config = ["--config", str(REPO_ROOT / "config/linux/7.2.3-q35-abi.config")]
         completed = subprocess.run(
             ["bash", str(REPO_ROOT / "tools/build/build-linux-oracle.sh"),
              *oracle_config,
@@ -323,6 +328,8 @@ def paired_guest(args: argparse.Namespace, lane: str, requested_rootfs: str | No
     if not linux_kernel.is_file():
         raise ProductError(f"Linux oracle kernel is missing: {linux_kernel}")
     output = Path(args.workdir).expanduser().resolve() if args.workdir else artifacts.root / "runs"
+    if not args.workdir and lane == "abi-rseq-slice":
+        output /= lane
     product_state.validate_storage(output)
     linux_esp = artifacts.root / f"out/linux-7.2.3/{lane}.esp"
     if args.no_build:
@@ -379,16 +386,24 @@ def abi_test_cmd(args: argparse.Namespace) -> int:
     # Resolve THEKERNEL_ABI_PROGRAMS before any build: an invalid filter must
     # fail without paying for artifacts, and the summary must name exactly the
     # programs the differential runs.
-    programs, cases = abi_selection()
-    # ABI uses the staged product shell image even if test --suite all
-    # supplies an external image to the graphics smoke.
-    with paired_guest(args, "abi", None) as (targets, rootfs, output):
+    enabled = getattr(args, "rseq_slice_extension", False)
+    if enabled and args.allow_skip:
+        raise ProductError("enabled rseq slice ABI lane does not accept --allow-skip")
+    programs, cases = abi_selection(rseq_slice_extension=enabled)
+    # Default ABI still uses the staged product shell image even if test
+    # --suite all supplies an external image to the graphics smoke.
+    lane = "abi-rseq-slice" if enabled else "abi"
+    with paired_guest(args, lane, args.rootfs if enabled else None) as (targets, rootfs, output):
         directory = run_abi_differential(AbiConfig(
             targets=targets, rootfs=rootfs, workdir=output,
             cpus=product_boot.resolve_run_cpus(args.smp, args.run_cpus),
-            memory=args.memory, timeout=args.timeout,
+            memory=args.memory, timeout=args.timeout, rseq_slice_extension=enabled,
         ))
-    print(abi_summary(programs, cases, directory))
+    if enabled:
+        print("ABI portable differential (enabled rseq slice compatibility lane, not the default ABI suite): "
+              f"{len(cases)} contract passed on both guests; programs={','.join(programs)}; logs={directory}")
+    else:
+        print(abi_summary(programs, cases, directory))
     return 0
 
 

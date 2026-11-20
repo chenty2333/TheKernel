@@ -38,7 +38,8 @@ def add_variant_arguments(parser: argparse.ArgumentParser, *, profiles: bool = T
     parser.add_argument("--memory", default="1G")
     parser.add_argument("--asid-fast-switch", action="store_true")
     parser.add_argument("--rseq-slice-extension", action="store_true",
-                        help="build or boot the native rseq slice-extension variant in separate artifact paths")
+                        help="use the native rseq slice-extension variant in separate artifact paths; "
+                             "test --suite abi selects its enabled compatibility lane")
     parser.add_argument("--m5-candidate", action="store_true",
                         help="build or validate the experimental scheduler/I/O candidate in separate artifact paths")
     parser.add_argument("--io-submit-batch", action="store_true",
@@ -196,6 +197,8 @@ def add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def test_cmd(args: argparse.Namespace) -> int:
+    if args.suite == "all" and getattr(args, "rseq_slice_extension", False):
+        raise ProductError("use test --suite abi --rseq-slice-extension for the enabled compatibility lane")
     if args.suite != "apps" and getattr(args, "accel", None) is None:
         args.accel = "tcg"
     if getattr(args, "kernel_cmdline", None) is not None and args.suite != "fbcon":

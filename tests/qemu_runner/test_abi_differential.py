@@ -1,6 +1,7 @@
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -8,7 +9,7 @@ from tests.support import test_tmpdir
 from tests.qemu_runner.test_errno_comparison import priority_records
 from tools.ci.errno_priority import load_expected_errnos
 from tools.qemu_runner.abi_differential import (
-    AbiConfig, COMPLETE_MARKER, CONTRACTS, PROGRAMS, PROGRAM_CASES, PROGRAM_SUCCESS, PROGRAM_COMPLETIONS, expected_records, parse_abi_log, run_abi_differential,
+    AbiConfig, COMPLETE_MARKER, CONTRACTS, PROGRAMS, PROGRAM_CASES, PROGRAM_SUCCESS, PROGRAM_COMPLETIONS, expected_records, parse_abi_log, run_abi_differential, selected_programs,
 )
 from tools.qemu_runner.kernel_benchmark import BenchmarkTarget
 from tools.qemu_runner.model import RunResult
@@ -31,6 +32,44 @@ def transcript(*, priority_actual=None):
 
 
 class AbiDifferentialTests(unittest.TestCase):
+    def test_enabled_rseq_slice_is_separate_from_the_default_abi_registry(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(selected_programs(rseq_slice_extension=True), ("rseq-slice",))
+            self.assertEqual(selected_programs(), PROGRAMS)
+        self.assertNotIn("rseq-slice", PROGRAMS)
+        self.assertIn("SLICE_DISABLED_PROFILE", CONTRACTS["rseq"][2])
+        with patch.dict("os.environ", {"THEKERNEL_ABI_PROGRAMS": "rseq"}):
+            self.assertEqual(selected_programs(), ("rseq",))
+            with self.assertRaisesRegex(RunnerError, "THEKERNEL_ABI_PROGRAMS"):
+                selected_programs(rseq_slice_extension=True)
+        with patch.dict("os.environ", {"THEKERNEL_ABI_PROGRAMS": "rseq-slice"}):
+            with self.assertRaisesRegex(RunnerError, "THEKERNEL_ABI_PROGRAMS"):
+                selected_programs()
+
+    def test_enabled_rseq_requires_all_five_real_assertions_and_pinned_linux(self):
+        programs = ("rseq-slice",)
+        case = "rseq_slice_yield.enabled-differential"
+        assertions = [f"THEKERNEL_ABI_ASSERT {case} {name} pass" for name in (
+            "V2_REGISTRATION_AND_PRCTL", "IRQ_GRANT_YIELDS", "IRQ_GRANT_EXPIRES_WITHOUT_SYSCALL",
+            "UNRELATED_SYSCALL_REVOKES", "UNREGISTER_CLEARS_OPT_IN",
+        )]
+        lines = ["Linux version 7.2.3 (builder)", "# THEKERNEL_TEST_BEGIN 1 abi-rseq-slice timeout_seconds=30",
+                 f"THEKERNEL_ABI_CASE {case}", *assertions, f"THEKERNEL_ABI_RESULT {case} pass",
+                 "THEKERNEL_RSEQ_SLICE_DIFFERENTIAL_OK", "# THEKERNEL_TEST_END 1 abi-rseq-slice result=0",
+                 COMPLETE_MARKER]
+        with test_tmpdir() as temporary:
+            log = Path(temporary) / "console.log"
+            log.write_text("\n".join(lines))
+            self.assertEqual(sum(parse_abi_log(log, linux=True, programs=programs).values()), 8)
+            for assertion in assertions:
+                with self.subTest(assertion=assertion):
+                    log.write_text("\n".join(line for line in lines if line != assertion))
+                    with self.assertRaisesRegex(RunnerError, "assertions missing"):
+                        parse_abi_log(log, linux=True, programs=programs)
+            log.write_text("\n".join(lines).replace("7.2.3", "7.2.4"))
+            with self.assertRaisesRegex(RunnerError, "Linux 7.2.3"):
+                parse_abi_log(log, linux=True, programs=programs)
+
     def test_every_handler_number_has_a_registered_behavioral_case(self):
         import tomllib
         from tools.qemu_runner.abi_differential import SYSCALL_CASES
@@ -273,6 +312,98 @@ class AbiDifferentialTests(unittest.TestCase):
             build.assert_not_called()
             execute.assert_called_once()
             self.assertNotEqual(execute.call_args.args[0].rootfs, Path(args.rootfs))
+
+    def test_enabled_rseq_cli_uses_isolated_oracle_inputs_and_summary(self):
+        from tools import product_build, product_state, product_suites, thekernel
+        with test_tmpdir() as temporary, ExitStack() as stack:
+            directory = Path(temporary)
+            kernel = directory / "linux"
+            kernel.write_bytes(b"kernel")
+            rootfs = directory / "private.img"
+            rootfs.write_bytes(b"rootfs")
+            parser = thekernel.build_parser()
+            args = parser.parse_args([
+                "test", "--suite", "abi", "--no-build", "--accel", "kvm", "--rseq-slice-extension",
+                "--linux-kernel", str(kernel), "--rootfs", str(rootfs),
+            ])
+            stack.enter_context(patch.dict("os.environ", {}, clear=True))
+            stack.enter_context(patch.object(product_state, "state_root", return_value=directory))
+            stack.enter_context(patch.object(product_state, "state_lock", return_value=nullcontext()))
+            build = stack.enter_context(patch.object(product_build, "run_checked"))
+            stack.enter_context(patch.object(product_state, "validate_artifact_config"))
+            execute = stack.enter_context(patch.object(product_suites, "run_abi_differential", return_value=directory))
+            default_esp = directory / "out/linux-7.2.3/abi.esp"
+            default_esp.parent.mkdir(parents=True)
+            default_esp.write_bytes(b"default esp")
+            with self.assertRaisesRegex(product_state.ProductError, "abi-rseq-slice[.]esp"):
+                product_suites.abi_test_cmd(args)
+            execute.assert_not_called()
+            build.assert_not_called()
+            enabled_esp = default_esp.with_name("abi-rseq-slice.esp")
+            enabled_esp.write_bytes(b"enabled esp")
+            with redirect_stdout(StringIO()) as stdout:
+                self.assertEqual(product_suites.abi_test_cmd(args), 0)
+            config = execute.call_args.args[0]
+            self.assertTrue(config.rseq_slice_extension)
+            self.assertEqual(config.rootfs, rootfs)
+            self.assertEqual(config.workdir, directory / "runs/abi-rseq-slice")
+            self.assertEqual(config.targets[1].esp, enabled_esp)
+            self.assertIn("enabled rseq slice compatibility lane", stdout.getvalue())
+            self.assertNotIn("PARTIAL", stdout.getvalue())
+            build.assert_not_called()
+
+            all_args = parser.parse_args(["test", "--suite", "all", "--rseq-slice-extension"])
+            with patch.object(product_suites, "host_test_cmd") as host:
+                with self.assertRaisesRegex(product_state.ProductError, "--suite abi"):
+                    thekernel.test_cmd(all_args)
+                host.assert_not_called()
+
+    def test_enabled_rseq_cli_build_asks_for_the_enabled_oracle(self):
+        from types import SimpleNamespace
+        from tools import product_build, product_state, product_suites, thekernel
+        with test_tmpdir() as temporary, ExitStack() as stack:
+            directory = Path(temporary)
+            kernel = directory / "linux"
+            kernel.write_bytes(b"kernel")
+            args = thekernel.build_parser().parse_args([
+                "test", "--suite", "abi", "--accel", "kvm", "--rseq-slice-extension",
+            ])
+            stack.enter_context(patch.dict("os.environ", {}, clear=True))
+            stack.enter_context(patch.object(product_state, "state_root", return_value=directory))
+            stack.enter_context(patch.object(product_state, "state_lock", return_value=nullcontext()))
+            stack.enter_context(patch.object(product_state, "validate_artifact_config"))
+            stack.enter_context(patch.object(product_build, "build_rootfs"))
+            stack.enter_context(patch.object(product_build, "build_kernel"))
+            esp = stack.enter_context(patch.object(product_build, "run_checked"))
+            oracle = stack.enter_context(patch.object(product_suites.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout=str(kernel),
+            )))
+            stack.enter_context(patch.object(product_suites, "run_abi_differential", return_value=directory))
+            with redirect_stdout(StringIO()):
+                self.assertEqual(product_suites.abi_test_cmd(args), 0)
+            self.assertEqual(oracle.call_args.args[0][2:], ["--rseq-slice-extension", "--jobs", "2"])
+            self.assertIn(str(directory / "out/linux-7.2.3/abi-rseq-slice.esp"), esp.call_args.args[0])
+
+    def test_enabled_rseq_oracle_uses_its_own_cache_and_rejects_conflicting_profiles(self):
+        from tools.product_state import REPO_ROOT
+        script = REPO_ROOT / "tools/build/build-linux-oracle.sh"
+        with test_tmpdir() as temporary:
+            state = Path(temporary)
+            env = {"THEKERNEL_STATE_DIR": str(state)}
+            command = ["bash", str(script), "--rseq-slice-extension"]
+            # Stop before extraction or networking while exercising the
+            # checked-in fragments and actual shell cache selection.
+            missing = subprocess.run([*command, "--tarball", str(state / "missing.tar.xz")],
+                                     env=env, capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 1, missing.stderr)
+            self.assertIn("Linux tarball does not exist", missing.stderr)
+            self.assertTrue((state / "linux-7.2.3-rseq-slice-oracle").is_dir())
+            self.assertFalse((state / "linux-7.2.3-oracle").exists())
+            for conflict in (["--apps"], ["--config", "custom.config"]):
+                with self.subTest(conflict=conflict):
+                    result = subprocess.run([*command, *conflict], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("mutually exclusive", result.stderr)
 
     def test_all_invokes_each_suite_and_propagates_abi_failure(self):
         from tools import product_boot, product_build, product_graphics, product_suites, thekernel

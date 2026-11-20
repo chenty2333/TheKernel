@@ -7,29 +7,35 @@ kernel and Cargo artifact paths. Only optimized V2 registrations may opt in.
 `rseq_slice_ext=0` disables grants at boot without unrecognizing the compiled
 syscall, as in Linux's enabled build.
 
-Build and boot the product profile, then run the program shown at the guest
-shell. The program requires a real grant, a yield returning 1, and revocation
-without another syscall; it does not accept the disabled ABI as a skip.
+Run the enabled compatibility lane on both guests with one command:
 
 ```sh
-tools/thekernel.py build --profile shell --rseq-slice-extension --rootfs-transport drive
-tools/thekernel.py run --profile shell --rseq-slice-extension --rootfs-transport drive --accel kvm --no-build
-# In the guest:
-/opt/thekernel-tests/portable/rseq-slice-differential
+tools/thekernel.py test --suite abi --accel kvm --rseq-slice-extension
 ```
 
-Build the paired Linux oracle separately from the default ABI oracle:
+This is not the default ABI suite. It runs the same `rseq-slice-differential`
+binary on both guests and requires all five assertions: V2 registration and
+prctl, a real IRQ grant and a yield returning 1, expiry without a syscall,
+revocation by another syscall, and unregister clearing opt-in. It checks the
+exact Linux 7.2.3 boot and clean shutdown on both guests. Neither
+`THEKERNEL_ABI_PROGRAMS` nor `--allow-skip` is accepted in this lane. The
+default ABI suite still requires `rseq-differential`'s disabled-profile
+assertion.
+
+The command builds Linux with the default ABI configuration plus
+`config/linux/7.2.3-q35-abi-rseq-slice.config`. The helper can also build that
+oracle independently:
 
 ```sh
-state="${THEKERNEL_STATE_DIR:-$HOME/.cache/thekernel-targets}/linux-7.2.3-rseq-slice"
-mkdir -p "$state"
-cat config/linux/7.2.3-q35-abi.config config/linux/7.2.3-q35-abi-rseq-slice.config > "$state/abi.config"
-tools/build/build-linux-oracle.sh --cache "$state" --output "$state/build" \
-    --config "$state/abi.config" --jobs 1
+tools/build/build-linux-oracle.sh --rseq-slice-extension --jobs 1
 ```
 
-Run the same guest binary on that Linux build with an enabled boot profile.
-Do not replace the default profile's negative differential with this probe.
+To rerun without rebuilding, keep the same product variant (including memory
+and SMP) and supply `--no-build --linux-kernel PATH` with the enabled `bzImage`
+matching `out/linux-7.2.3/abi-rseq-slice.esp` in the state directory. If the
+product was built with `--rootfs PATH`, pass the same image; each guest gets a
+private copy. The enabled oracle has a separate build cache, and logs go under
+`runs/abi-rseq-slice` by default.
 
 Grants consume an observed pending reschedule on the outer return from a
 user-mode hardware interrupt, not on an ordinary syscall or voluntarily
