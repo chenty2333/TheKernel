@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -67,6 +68,14 @@ struct waiter {
     const struct timespec *timeout;
     _Atomic pid_t tid;
     _Atomic int done;
+    /* Only bounded remap waits use the preparation latch. A held waiter
+     * yields in userspace (state R), never sleeps on a second futex. */
+    int held_start;
+    _Atomic int start_latch;
+    _Atomic int entered;
+    struct timespec wait_start;
+    struct timespec wait_end;
+    int timing_errno;
     long result;
     int saved_errno;
     pthread_t thread;
@@ -104,24 +113,25 @@ static long elapsed_ms(const struct timespec *start,
 
 /* Read the scheduler state character from /proc/<pid>/task/<tid>/stat. The
  * comm field may contain spaces, so parse from the last ')'. */
-static int task_state(pid_t pid, pid_t tid) {
+static int open_task_stat(pid_t pid, pid_t tid) {
     char path[96];
-    char buffer[512];
     int length = snprintf(path, sizeof(path), "/proc/%ld/task/%ld/stat",
                           (long)pid, (long)tid);
     if (length <= 0 || (size_t)length >= sizeof(path)) {
         errno = EINVAL;
         return -1;
     }
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return -1;
-    }
-    ssize_t count = read(fd, buffer, sizeof(buffer) - 1);
-    int read_errno = errno;
-    close(fd);
+    return open(path, O_RDONLY | O_CLOEXEC);
+}
+
+/* Offset zero requests a new dynamic record, not the tail of the previous
+ * read. The remap protocol requires this same fd to change R -> S, so an
+ * implementation that snapshots stat at open cannot certify the handshake. */
+static int task_state_fd(int fd) {
+    char buffer[512];
+    ssize_t count = pread(fd, buffer, sizeof(buffer) - 1, 0);
     if (count <= 0) {
-        errno = count < 0 ? read_errno : EPROTO;
+        if (count == 0) errno = EPROTO;
         return -1;
     }
     buffer[count] = '\0';
@@ -134,8 +144,18 @@ static int task_state(pid_t pid, pid_t tid) {
     return (unsigned char)close_paren[2];
 }
 
-/* Handshake: the waiter publishes its TID immediately before entering the
- * kernel, and a task only shows state 'S' once it sleeps in schedule(), which
+static int task_state(pid_t pid, pid_t tid) {
+    int fd = open_task_stat(pid, tid);
+    if (fd < 0) return -1;
+    int state = task_state_fd(fd);
+    int saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return state;
+}
+
+/* Unlatched handshake: the waiter publishes its TID immediately before entering
+ * the kernel, and a task only shows state 'S' once it sleeps in schedule(), which
  * in futex_wait happens strictly after the waiter is on the futex hash
  * bucket. Polling until 'S' therefore proves the waiter is queued; the poll
  * delay is bounded retry, not a synchronization assumption. */
@@ -172,21 +192,75 @@ static int wait_until_task_blocked(pid_t pid, pid_t tid) {
     return observe_task_blocked(pid, tid, NULL);
 }
 
+static pid_t wait_for_waiter_tid(const struct waiter *entry) {
+    const struct timespec delay = {.tv_sec = 0, .tv_nsec = 1000000};
+    for (unsigned int attempt = 0; attempt < BLOCK_POLL_ATTEMPTS; ++attempt) {
+        pid_t tid = atomic_load_explicit(&entry->tid, memory_order_acquire);
+        if (tid > 0) return tid;
+        (void)nanosleep(&delay, NULL);
+    }
+    errno = ETIME;
+    return 0;
+}
+
 static int observe_waiter_blocked(const struct waiter *entry,
                                   struct block_observation *observation) {
+    pid_t tid = wait_for_waiter_tid(entry);
+    if (tid <= 0) return -1;
+    return observe_task_blocked(getpid(), tid, observation);
+}
+
+/* Prime the observer before releasing the original 100ms wait. Requiring R
+ * also proves that a later S is not a sleeping preparation latch. The waiter
+ * cannot start its timeout until the caller has completed this preparation. */
+static int prepare_timed_waiter_observer(const struct waiter *entry,
+                                         struct block_observation *observation) {
+    pid_t tid = wait_for_waiter_tid(entry);
+    if (tid <= 0) return -1;
+    int fd = open_task_stat(getpid(), tid);
+    if (fd < 0) return -1;
+    int state = task_state_fd(fd);
+    observation->tid = tid;
+    observation->state = state;
+    observation->stat_errno = state < 0 ? errno : 0;
+    if (state != 'R' || !entry->held_start ||
+        atomic_load_explicit(&entry->start_latch, memory_order_acquire) != 0 ||
+        atomic_load_explicit(&entry->entered, memory_order_acquire) != 0 ||
+        atomic_load_explicit(&entry->done, memory_order_acquire) != 0) {
+        int saved_errno = state < 0 ? errno : EPROTO;
+        close(fd);
+        errno = saved_errno;
+        return -1;
+    }
+    return fd;
+}
+
+/* Phase publication is after the start latch and clock sample. Only then
+ * may the live stat record prove the target futex's S state. A completed wait
+ * fails immediately instead of turning a retained/zombie proc fd into retries. */
+static int observe_timed_waiter_blocked(const struct waiter *entry, int fd,
+                                        struct block_observation *observation) {
     const struct timespec delay = {.tv_sec = 0, .tv_nsec = 1000000};
-    pid_t tid = 0;
     for (unsigned int attempt = 0; attempt < BLOCK_POLL_ATTEMPTS; ++attempt) {
-        tid = atomic_load_explicit(&entry->tid, memory_order_acquire);
-        if (tid > 0) {
-            break;
+        if (atomic_load_explicit(&entry->done, memory_order_acquire) != 0) {
+            errno = ETIME;
+            return -1;
+        }
+        if (atomic_load_explicit(&entry->entered, memory_order_acquire) != 0) {
+            int state = task_state_fd(fd);
+            ++observation->samples;
+            observation->state = state;
+            observation->stat_errno = state < 0 ? errno : 0;
+            if (state == 'S' &&
+                atomic_load_explicit(&entry->done, memory_order_acquire) == 0) {
+                return 0;
+            }
+            if (state < 0) return -1;
         }
         (void)nanosleep(&delay, NULL);
     }
-    if (tid <= 0) {
-        return -1;
-    }
-    return observe_task_blocked(getpid(), tid, observation);
+    errno = ETIME;
+    return -1;
 }
 
 static int wait_until_waiter_blocked(const struct waiter *entry) {
@@ -197,10 +271,33 @@ static void *waiter_main(void *argument) {
     struct waiter *entry = argument;
     atomic_store_explicit(&entry->tid, (pid_t)syscall(SYS_gettid),
                           memory_order_release);
+    if (entry->held_start) {
+        int command;
+        while ((command = atomic_load_explicit(&entry->start_latch,
+                                                memory_order_acquire)) == 0) {
+            (void)sched_yield();
+        }
+        if (command < 0) {
+            entry->result = -1;
+            entry->saved_errno = ECANCELED;
+            goto complete;
+        }
+        if (clock_gettime(CLOCK_MONOTONIC, &entry->wait_start) != 0) {
+            entry->result = -1;
+            entry->timing_errno = entry->saved_errno = errno;
+            goto complete;
+        }
+    }
+    atomic_store_explicit(&entry->entered, 1, memory_order_release);
     errno = 0;
     entry->result = sys_futex(entry->uaddr, entry->op, entry->expected,
                                entry->timeout, NULL, entry->bitset);
     entry->saved_errno = errno;
+    if (entry->held_start &&
+        clock_gettime(CLOCK_MONOTONIC, &entry->wait_end) != 0) {
+        entry->timing_errno = errno;
+    }
+complete:
     atomic_store_explicit(&entry->done, 1, memory_order_release);
     return NULL;
 }
@@ -208,13 +305,14 @@ static void *waiter_main(void *argument) {
 static int start_waiter_with_timeout(struct waiter *entry, uint32_t *uaddr,
                                      int op, uint32_t expected,
                                      uint32_t bitset,
-                                     const struct timespec *timeout) {
+                                     const struct timespec *timeout, int held_start) {
     memset(entry, 0, sizeof(*entry));
     entry->uaddr = uaddr;
     entry->op = op;
     entry->expected = expected;
     entry->bitset = bitset;
     entry->timeout = timeout;
+    entry->held_start = held_start;
     if (pthread_create(&entry->thread, NULL, waiter_main, entry) != 0) {
         return fail("waiter-create");
     }
@@ -223,7 +321,7 @@ static int start_waiter_with_timeout(struct waiter *entry, uint32_t *uaddr,
 
 static int start_waiter(struct waiter *entry, uint32_t *uaddr, int op,
                         uint32_t expected, uint32_t bitset) {
-    return start_waiter_with_timeout(entry, uaddr, op, expected, bitset, NULL);
+    return start_waiter_with_timeout(entry, uaddr, op, expected, bitset, NULL, 0);
 }
 
 static unsigned int done_count(const struct waiter *waiters, unsigned int n) {
@@ -535,8 +633,7 @@ static int run_shared_remap_case(size_t page_size, int original_fd,
     struct waiter entry;
     int waiter_started = 0;
     int waiter_joined = 0;
-    struct timespec start;
-    struct timespec end;
+    int observer = -1;
     const struct timespec timeout = {.tv_sec = 0, .tv_nsec = WAIT_TIMEOUT_NS};
     struct block_observation block = {0};
     int done_at_handshake_failure = 0;
@@ -560,22 +657,26 @@ static int run_shared_remap_case(size_t page_size, int original_fd,
         goto cleanup;
     }
     *(uint32_t *)wait_mapping = 0;
-    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
-        failure = "shared-remap-timeout-clock-start";
-        failure_errno = errno;
-        goto cleanup;
-    }
     if (start_waiter_with_timeout(&entry, wait_mapping, FUTEX_WAIT, 0, 0,
-                                  &timeout)) {
+                                  &timeout, 1)) {
         failure = "shared-remap-create";
         failure_errno = errno;
         goto cleanup;
     }
     waiter_started = 1;
-    if (observe_waiter_blocked(&entry, &block) != 0) {
+    observer = prepare_timed_waiter_observer(&entry, &block);
+    if (observer < 0) {
+        failure = "shared-remap-observer-prepare";
+        failure_errno = errno;
+        goto cleanup;
+    }
+    atomic_store_explicit(&entry.start_latch, 1, memory_order_release);
+    if (observe_timed_waiter_blocked(&entry, observer, &block) != 0) {
         done_at_handshake_failure = atomic_load_explicit(&entry.done, memory_order_acquire);
-        if (clock_gettime(CLOCK_MONOTONIC, &end) == 0) {
-            handshake_elapsed_ms = elapsed_ms(&start, &end);
+        struct timespec now;
+        if (atomic_load_explicit(&entry.entered, memory_order_acquire) != 0 &&
+            clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+            handshake_elapsed_ms = elapsed_ms(&entry.wait_start, &now);
         }
         failure = "shared-remap-block-handshake";
         failure_errno = ETIME;
@@ -615,13 +716,13 @@ static int run_shared_remap_case(size_t page_size, int original_fd,
         goto cleanup;
     }
     waiter_joined = 1;
+    if (entry.timing_errno != 0) {
+        failure = "shared-remap-wait-clock";
+        failure_errno = entry.timing_errno;
+        goto cleanup;
+    }
     if (expected_wake == 0) {
-        if (clock_gettime(CLOCK_MONOTONIC, &end) != 0) {
-            failure = "shared-remap-timeout-clock-end";
-            failure_errno = errno;
-            goto cleanup;
-        }
-        long spent = elapsed_ms(&start, &end);
+        long spent = elapsed_ms(&entry.wait_start, &entry.wait_end);
         if (spent < WAIT_TIMEOUT_MIN_MS || spent > WAIT_TIMEOUT_MAX_MS) {
             failure = "shared-remap-timeout-elapsed";
             failure_errno = ETIME;
@@ -641,7 +742,13 @@ static int run_shared_remap_case(size_t page_size, int original_fd,
     }
 
 cleanup:
+    if (observer >= 0) close(observer);
     if (waiter_started && !waiter_joined) {
+        /* A preparation failure must release the latch without ever starting
+         * the timed operation. A released waiter ignores this cancellation. */
+        int held = 0;
+        (void)atomic_compare_exchange_strong_explicit(
+            &entry.start_latch, &held, -1, memory_order_release, memory_order_relaxed);
         void *cleanup_addr = cleanup_mapping != MAP_FAILED
                                  ? cleanup_mapping
                                  : wait_mapping;
@@ -663,19 +770,24 @@ cleanup:
         failure_errno = errno;
     }
     if (failure != NULL) {
-        if (failure_errno == ETIME && strcmp(failure, "shared-remap-block-handshake") == 0) {
+        if (waiter_started &&
+            (strcmp(failure, "shared-remap-block-handshake") == 0 ||
+             strcmp(failure, "shared-remap-observer-prepare") == 0)) {
             int completed = atomic_load_explicit(&entry.done, memory_order_acquire);
             fprintf(stderr, "THEKERNEL_FUTEX_HANDSHAKE expected_wake=%d tid=%ld "
                     "samples=%u state=%d stat_errno=%d elapsed_ms=%ld "
-                    "done_before_cleanup=%d completed=%d result=%ld waiter_errno=%d\n",
+                    "done_before_cleanup=%d entered=%d completed=%d result=%ld waiter_errno=%d\n",
                     expected_wake, (long)block.tid, block.samples, block.state,
                     block.stat_errno, handshake_elapsed_ms, done_at_handshake_failure,
-                    completed, completed ? entry.result : 0,
+                    atomic_load_explicit(&entry.entered, memory_order_acquire), completed, completed ? entry.result : 0,
                     completed ? entry.saved_errno : 0);
         }
         errno = failure_errno != 0 ? failure_errno : EIO;
         return fail(failure);
     }
+    printf("THEKERNEL_FUTEX_REMAP_START_SYNC expected_wake=%d state_before=R state_wait=S "
+           "wait_ms=%ld\n", expected_wake, elapsed_ms(&entry.wait_start, &entry.wait_end));
+    fflush(stdout);
     return 0;
 }
 
