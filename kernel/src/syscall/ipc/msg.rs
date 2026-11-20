@@ -1,8 +1,7 @@
-use alloc::{collections::BTreeMap, string::String, sync::Arc};
+use alloc::{string::String, sync::Arc};
 use core::{
     fmt::Write as _,
     mem::{align_of, offset_of, size_of},
-    sync::atomic::{AtomicI32, Ordering},
 };
 
 use axerrno::{AxError, AxResult, LinuxError};
@@ -14,10 +13,10 @@ use linux_raw_sys::{
     general::*,
 };
 use tk_linux_ipc::{
-    IpcId, IpcIdTable, ipcid_compose, ipcid_is_stale, ipcid_to_idx,
+    IpcId, IpcPermission, ipcid_to_idx,
     sysv_msg::{
-        Message, MessageQueue as QueueMessages, MessageSelection, MessageType, ReceiveError,
-        SendError,
+        Message, MessageQueue as QueueState, MessageQueues, MessageSelection, MessageType,
+        PublishError, ReceiveError, SendError, message_queue_byte_limit,
     },
 };
 use tk_linux_process_adapter::Pid;
@@ -26,7 +25,6 @@ use tk_linux_usercopy::{UserMemory, UserMemoryContext, VmMutPtr, VmPtr, vm_load,
 use super::{
     IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, IpcAccess,
     IpcAccessContext, IpcPerm, MSG_INFO, MSG_STAT, MSG_STAT_ANY, PreparedIpcPermissionUpdate,
-    allocate_ipc_id,
 };
 use crate::{
     mm::map_usercopy_error,
@@ -116,193 +114,75 @@ struct ReceivedMessage {
     removed_waiters: Option<Arc<axtask::WaitQueue>>,
 }
 
-/// Kernel identity, metadata, and waiters for one SysV queue.
+/// Runtime serialization and scheduler wakeups around the owned IPC object.
+/// All queue metadata, payload and lifecycle transitions live in linux-ipc.
 pub struct MessageQueue {
-    permission: IpcPerm,
-    send_time: __kernel_time_t,
-    receive_time: __kernel_time_t,
-    change_time: __kernel_time_t,
-    last_sender: __kernel_pid_t,
-    last_receiver: __kernel_pid_t,
-    messages: QueueMessages,
-    mark_removed: bool,
+    state: QueueState,
     waiters: Arc<axtask::WaitQueue>,
 }
 
 impl MessageQueue {
-    fn new(key: i32, mode: __kernel_mode_t, uid: u32, gid: u32) -> Self {
+    fn new(id: IpcId, key: i32, mode: __kernel_mode_t, uid: u32, gid: u32) -> Self {
         Self {
-            permission: IpcPerm {
+            state: QueueState::new(
+                id,
                 key,
-                uid,
-                gid,
-                cuid: uid,
-                cgid: gid,
-                mode: mode as _,
-                pad1: 0,
-                seq: 0,
-                pad2: 0,
-                pad3: 0,
-                unused0: 0,
-                unused1: 0,
-            },
-            send_time: 0,
-            receive_time: 0,
-            change_time: ipc_time_secs(),
-            last_sender: 0,
-            last_receiver: 0,
-            messages: QueueMessages::new(MSGMNB),
-            mark_removed: false,
+                IpcPermission {
+                    uid,
+                    gid,
+                    cuid: uid,
+                    cgid: gid,
+                    mode: mode as _,
+                },
+                MSGMNB,
+                ipc_time_secs(),
+            ),
             waiters: Arc::new(axtask::WaitQueue::new()),
         }
     }
 
+    /// Encode the native record only at the kernel/ABI boundary. No ABI
+    /// padding or reader-specific PID namespace is stored in the object.
+    fn permission(&self) -> IpcPerm {
+        let permission = self.state.permission();
+        IpcPerm {
+            key: self.state.key(),
+            uid: permission.uid,
+            gid: permission.gid,
+            cuid: permission.cuid,
+            cgid: permission.cgid,
+            mode: permission.mode,
+            seq: self.state.id().sequence() as _,
+            pad1: 0,
+            pad2: 0,
+            pad3: 0,
+            unused0: 0,
+            unused1: 0,
+        }
+    }
+
     fn snapshot(&self) -> msqid_ds {
+        let state = self.state.snapshot();
         msqid_ds {
-            msg_perm: self.permission,
-            msg_stime: self.send_time,
-            msg_rtime: self.receive_time,
-            msg_ctime: self.change_time,
-            msg_cbytes: self.messages.bytes() as _,
-            msg_qnum: self.messages.len() as _,
-            msg_qbytes: self.messages.limit() as _,
-            msg_lspid: self.last_sender,
-            msg_lrpid: self.last_receiver,
+            msg_perm: self.permission(),
+            msg_stime: state.send_time,
+            msg_rtime: state.receive_time,
+            msg_ctime: state.change_time,
+            msg_cbytes: state.bytes as _,
+            msg_qnum: state.messages as _,
+            msg_qbytes: state.limit as _,
+            msg_lspid: state.last_sender,
+            msg_lrpid: state.last_receiver,
             unused4: 0,
             unused5: 0,
         }
     }
 }
 
-/// Message queue manager
-pub struct MsgManager {
-    /// key -> msqid mapping
-    key_msqid: BTreeMap<i32, i32>,
-    /// index -> message queue structure, exactly `msg_ids(ns).ipcs_idr`
-    msqid_queues: BTreeMap<i32, Arc<Mutex<MessageQueue>>>,
-    /// Linux `struct ipc_ids` bookkeeping for this table.
-    ids: IpcIdTable,
-}
-
-impl MsgManager {
-    pub(crate) const fn new() -> Self {
-        MsgManager {
-            key_msqid: BTreeMap::new(),
-            msqid_queues: BTreeMap::new(),
-            ids: IpcIdTable::new(),
-        }
-    }
-
-    /// Allocates the identifier for a new queue.  The caller holds the manager
-    /// lock, which is this table's `ipc_ids.rwsem`.
-    fn allocate_id(&mut self, next_id: &AtomicI32) -> AxResult<IpcId> {
-        let queues = &self.msqid_queues;
-        allocate_ipc_id(next_id, &mut self.ids, |index| queues.contains_key(&index))
-    }
-
-    /// Linux `ipc_obtain_object_idr()`: resolve the identifier's index without
-    /// consulting its sequence number.  This is the lookup `MSG_STAT` and
-    /// `MSG_STAT_ANY` use, because their argument is an index.
-    pub fn get_queue_by_index(&self, index: i32) -> Option<Arc<Mutex<MessageQueue>>> {
-        self.msqid_queues.get(&index).cloned()
-    }
-
-    /// Linux `ipc_obtain_object_check()`: resolve the index **and** verify
-    /// `ipc_checkid()`.  Every identifier that addresses an existing object by
-    /// its published id goes through here, so an id whose sequence no longer
-    /// matches the stored `msg_perm.seq` is rejected with EINVAL.
-    pub fn get_queue_by_msqid(&self, msqid: i32) -> Option<Arc<Mutex<MessageQueue>>> {
-        if msqid < 0 {
-            return None;
-        }
-        let queue = self.get_queue_by_index(ipcid_to_idx(msqid))?;
-        let sequence = queue.lock().permission.seq as i32;
-        if ipcid_is_stale(msqid, sequence) {
-            return None;
-        }
-        Some(queue)
-    }
-
-    /// Returns an iterator over all message queues
-    pub fn iter_msg_queues(&self) -> impl Iterator<Item = (i32, &Arc<Mutex<MessageQueue>>)> {
-        self.msqid_queues.iter().map(|(&k, v)| (k, v))
-    }
-
-    /// Returns an iterator over all message queues, filtering out removed ones
-    pub fn iter_active_queues(&self) -> impl Iterator<Item = (i32, &Arc<Mutex<MessageQueue>>)> {
-        self.iter_msg_queues().filter(|(_, queue)| {
-            let guard = queue.lock();
-            !guard.mark_removed
-        })
-    }
-
-    /// Returns the message queue ID associated with the given key.
-    pub fn get_msqid_by_key(&self, key: i32) -> Option<i32> {
-        self.key_msqid.get(&key).cloned()
-    }
-
-    /// Inserts a mapping from a key to a message queue ID.
-    pub fn insert_key_msqid(&mut self, key: i32, msqid: i32) {
-        self.key_msqid.insert(key, msqid);
-    }
-
-    /// Inserts a mapping from a message queue index to its queue.
-    pub fn insert_msqid_queues(&mut self, index: i32, msg_queue: Arc<Mutex<MessageQueue>>) {
-        self.msqid_queues.insert(index, msg_queue);
-    }
-
-    /// Returns the current number of message queues.
-    pub fn queue_count(&self) -> usize {
-        self.msqid_queues.len()
-    }
-
-    /// Remove a message queue.  `msqid` is the published identifier; only its
-    /// index names a slot in this table.
-    pub fn remove_msqid(&mut self, msqid: i32) {
-        self.key_msqid.retain(|_, value| *value != msqid);
-        self.msqid_queues.remove(&ipcid_to_idx(msqid));
-        // Linux `ipc_rmid()` updates the cached highest index after the IDR
-        // removal, which `MSG_INFO`/`IPC_INFO` report.
-        let queues = &self.msqid_queues;
-        self.ids
-            .release(ipcid_to_idx(msqid), |index| queues.contains_key(&index));
-    }
-
-    /// get total bytes in all queues
-    pub fn total_bytes(&self) -> usize {
-        self.iter_active_queues()
-            .map(|(_, queue)| {
-                let guard = queue.lock();
-                guard.messages.bytes()
-            })
-            .sum()
-    }
-
-    /// get total number of messages in all queues
-    pub fn total_messages(&self) -> usize {
-        self.iter_active_queues()
-            .map(|(_, queue)| {
-                let guard = queue.lock();
-                guard.messages.len()
-            })
-            .sum()
-    }
-
-    /// get the largest active IPC index
-    pub fn max_active_index(&self) -> isize {
-        // Linux `ipc_get_maxidx()` reports -1 for an empty table and the
-        // syscalls map that to 0.
-        self.ids.max_index().max(0) as isize
-    }
-}
-
-/// System limits
-/// Maximum number of message queues
-pub const MSGMNI: usize = 32000;
-/// Maximum bytes in a message queue
-pub const MSGMNB: usize = 16384;
-/// Maximum size of a single message
-pub const MSGMAX: usize = 8192;
+/// The namespace owns this registry; its generic parameter is only the
+/// runtime handle retained while a sender/receiver drops the namespace lock.
+pub type MsgManager = MessageQueues<Arc<Mutex<MessageQueue>>>;
+pub use tk_linux_ipc::sysv_msg::{MSGMAX, MSGMNB, MSGMNI};
 
 /// The raw `IPC_SET` record, still in the caller's user-namespace encoding.
 #[derive(Clone, Copy)]
@@ -356,9 +236,8 @@ impl PreparedMsgSet {
         // is tested before the ids are translated.  Both sides of the
         // comparison are 32 bits wide, as in Linux (`int` against the
         // `unsigned int` `msg_ctlmnb`).
-        if (request.qbytes as u32) > MSGMNB as u32 && !context.may_raise_resource_limit() {
-            return Err(AxError::OperationNotPermitted);
-        }
+        let qbytes = message_queue_byte_limit(request.qbytes, context.may_raise_resource_limit())
+            .map_err(|_| AxError::OperationNotPermitted)?;
         let permission = context.prepare_permission_update(
             current,
             context.map_permission_update(request.uid, request.gid, request.mode)?,
@@ -367,15 +246,24 @@ impl PreparedMsgSet {
             permission,
             // `msq->q_qbytes = msg_qbytes;` widens the signed `int` back into
             // the `unsigned long` queue field.
-            qbytes: request.qbytes as i64 as usize,
+            qbytes,
             ctime,
         })
     }
 
-    fn commit(self, queue: &mut MessageQueue) {
-        self.permission.commit(&mut queue.permission);
-        queue.messages.set_limit(self.qbytes);
-        queue.change_time = self.ctime;
+    fn commit(self, queue: &mut MessageQueue) -> AxResult<()> {
+        let mut permission = queue.permission();
+        self.permission.commit(&mut permission);
+        queue
+            .state
+            .update_attributes(
+                permission.uid,
+                permission.gid,
+                permission.mode,
+                self.qbytes,
+                self.ctime,
+            )
+            .map_err(|_| LinuxError::EIDRM.into())
     }
 }
 
@@ -397,8 +285,9 @@ pub(crate) fn msg_next_id() -> i32 {
     current()
         .as_thread()
         .ipc_ns()
-        .next_msg_id()
-        .load(Ordering::Relaxed)
+        .msg_manager()
+        .lock()
+        .requested_id()
 }
 
 pub(crate) fn set_msg_next_id(value: i32) -> AxResult<()> {
@@ -413,8 +302,11 @@ pub(crate) fn set_msg_next_id(value: i32) -> AxResult<()> {
     if !ipc_ns.may_set_next_id() {
         return Err(AxError::from(LinuxError::EPERM));
     }
-    ipc_ns.next_msg_id().store(value, Ordering::Relaxed);
-    Ok(())
+    ipc_ns
+        .msg_manager()
+        .lock()
+        .set_requested_id(value)
+        .map_err(|_| LinuxError::EINVAL.into())
 }
 
 pub(crate) fn sysvipc_msg_snapshot() -> String {
@@ -425,11 +317,13 @@ pub(crate) fn sysvipc_msg_snapshot() -> String {
         );
     let ipc_ns = current().as_thread().ipc_ns();
     let msg_manager = ipc_ns.msg_manager().lock();
-    for (index, queue) in msg_manager.iter_active_queues() {
+    for (id, queue) in msg_manager.entries() {
         let queue = queue.lock();
+        if queue.state.is_removed() {
+            continue;
+        }
         let ds = queue.snapshot();
-        // The table is keyed by index; `ipcs` prints the published identifier.
-        let msqid = ipcid_compose(index, ds.msg_perm.seq as i32);
+        let msqid = id.raw();
         let _ = writeln!(
             out,
             "{:10} {:10} {:5o} {:11} {:10} {:5} {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10}",
@@ -481,13 +375,13 @@ const _: () = {
 };
 
 impl MsgInfo {
-    fn ipc_info() -> Self {
+    fn ipc_info(msgmni: usize) -> Self {
         Self {
             msgpool: MSGMNI.saturating_mul(MSGMNB / 1024) as i32,
             msgmap: MSGMNB as i32,
             msgmax: MSGMAX as i32,
             msgmnb: MSGMNB as i32,
-            msgmni: msgmni_limit() as i32,
+            msgmni: msgmni as i32,
             msgssz: 16,
             msgtql: MSGMNB as i32,
             msgseg: u16::MAX,
@@ -499,10 +393,11 @@ impl MsgInfo {
     // convention; the name is the Linux operation it answers.
     #[allow(clippy::self_named_constructors)]
     fn msg_info(msg_manager: &MsgManager) -> Self {
-        let mut info = Self::ipc_info();
-        info.msgpool = msg_manager.queue_count().min(i32::MAX as usize) as i32;
-        info.msgmap = msg_manager.total_messages().min(i32::MAX as usize) as i32;
-        info.msgtql = msg_manager.total_bytes().min(i32::MAX as usize) as i32;
+        let mut info = Self::ipc_info(msg_manager.limit());
+        let stats = msg_manager.statistics(|queue| queue.lock().state.snapshot());
+        info.msgpool = stats.queues.min(i32::MAX as usize) as i32;
+        info.msgmap = stats.messages.min(i32::MAX as usize) as i32;
+        info.msgtql = stats.bytes.min(i32::MAX as usize) as i32;
         info
     }
 }
@@ -548,71 +443,42 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> AxResult<isize> {
 
     let mut msg_manager = ipc_ns.msg_manager().lock();
 
-    // Handle IPC_PRIVATE (always create new queue)
-    if key == IPC_PRIVATE {
-        if msg_manager.queue_count() >= msgmni_limit() {
-            return Err(AxError::from(LinuxError::ENOSPC)); // ENOSPC
+    if key != IPC_PRIVATE {
+        if let Some(msqid) = msg_manager.id_for_key(key) {
+            let queue = msg_manager
+                .get_by_id(msqid)
+                .ok_or(AxError::from(LinuxError::ENOENT))?
+                .lock();
+            // ipcget_public: exclusive-create rejection precedes access,
+            // and keyed lookup does not check the object's removed bit.
+            if msgflg & IPC_EXCL != 0 && msgflg & IPC_CREAT != 0 {
+                return Err(LinuxError::EEXIST.into());
+            }
+            if !context.allows_requested_mode(&queue.permission(), msgflg as _) {
+                return Err(LinuxError::EACCES.into());
+            }
+            return Ok(msqid as isize);
         }
-        let id = msg_manager.allocate_id(ipc_ns.next_msg_id())?;
-        let mut queue = MessageQueue::new(key, (msgflg & 0o777) as _, current_uid, current_gid);
-        queue.permission.seq = id.sequence() as _;
-        let msg_queue = Arc::new(Mutex::new(queue));
-
-        msg_manager.insert_msqid_queues(id.index(), msg_queue);
-        return Ok(id.raw() as isize);
-    }
-
-    // Look for existing message queue
-    if let Some(msqid) = msg_manager.get_msqid_by_key(key) {
-        let msg_queue = msg_manager
-            .get_queue_by_msqid(msqid)
-            .ok_or(AxError::from(LinuxError::ENOENT))?; // ENOENT
-
-        let msg_queue = msg_queue.lock();
-
-        // Linux `ipc/util.c:ipcget_public()` rejects an exclusive create
-        // before it checks the requester's access or looks at the object's
-        // removal state.
-        if (msgflg & IPC_EXCL) != 0 && (msgflg & IPC_CREAT) != 0 {
-            return Err(AxError::from(LinuxError::EEXIST)); // EEXIST
+        if msgflg & IPC_CREAT == 0 {
+            return Err(LinuxError::ENOENT.into());
         }
-
-        // `msgflg` is an access request when the key already exists; it is
-        // not merely the mode used on creation.  In particular, a write-only
-        // opener must not be forced to have read permission, and a zero-mode
-        // lookup does not manufacture a read request.
-        if !context.allows_requested_mode(&msg_queue.permission, msgflg as _) {
-            return Err(AxError::from(LinuxError::EACCES)); // EACCES
-        }
-
-        // Linux `ipc/util.c:ipcget_public()` never consults
-        // `ipc_valid_object()`: a keyed lookup either finds the object and
-        // answers with its identifier (or EACCES/EEXIST) or does not find it
-        // at all.  A queue already marked for removal is therefore *not*
-        // EIDRM here - the only EIDRM exits for `msgget()` would be the
-        // EACCES/EEXIST/ENOENT above (`ipc/util.c:409-431`), and the removal
-        // that clears the key is serialized with this lookup by the table
-        // lock.
-        return Ok(msqid as isize);
     }
-
-    // Create new message queue
-    if (msgflg & IPC_CREAT) == 0 {
-        return Err(AxError::from(LinuxError::ENOENT)); // ENOENT
-    }
-    if msg_manager.queue_count() >= msgmni_limit() {
-        return Err(AxError::from(LinuxError::ENOSPC)); // ENOSPC
-    }
-
-    let id = msg_manager.allocate_id(ipc_ns.next_msg_id())?;
-    let mut queue = MessageQueue::new(key, (msgflg & 0o777) as _, current_uid, current_gid);
-    queue.permission.seq = id.sequence() as _;
-    let msg_queue = Arc::new(Mutex::new(queue));
-
-    msg_manager.insert_key_msqid(key, id.raw());
-    msg_manager.insert_msqid_queues(id.index(), msg_queue);
-
-    Ok(id.raw() as isize)
+    msg_manager
+        .try_publish((key != IPC_PRIVATE).then_some(key), |id| {
+            Ok::<_, AxError>(Arc::new(Mutex::new(MessageQueue::new(
+                id,
+                key,
+                (msgflg & 0o777) as _,
+                current_uid,
+                current_gid,
+            ))))
+        })
+        .map(|id| id.raw() as isize)
+        .map_err(|error| match error {
+            PublishError::KeyExists => LinuxError::EEXIST.into(),
+            PublishError::NoSpace => LinuxError::ENOSPC.into(),
+            PublishError::Build(error) => error,
+        })
 }
 
 pub fn sys_msgsnd<M: UserMemory + ?Sized>(
@@ -656,7 +522,8 @@ pub fn sys_msgsnd<M: UserMemory + ?Sized>(
     let msg_queue = {
         let msg_manager = ipc_ns.msg_manager().lock();
         msg_manager
-            .get_queue_by_msqid(msqid)
+            .get_by_id(msqid)
+            .cloned()
             .ok_or(AxError::from(LinuxError::EINVAL))? // EINVAL - queue does not exist
     };
 
@@ -664,22 +531,24 @@ pub fn sys_msgsnd<M: UserMemory + ?Sized>(
         let waiters = {
             let mut msg_queue = msg_queue.lock();
 
-            if !context.allows(&msg_queue.permission, IpcAccess::Write) {
+            if !context.allows(&msg_queue.permission(), IpcAccess::Write) {
                 return Err(AxError::from(LinuxError::EACCES)); // EACCES
             }
 
-            if msg_queue.mark_removed {
+            if msg_queue.state.is_removed() {
                 return Err(AxError::from(LinuxError::EIDRM));
             }
 
-            match msg_queue.messages.try_send(message) {
+            match msg_queue
+                .state
+                .try_send(message, current_pid as _, ipc_time_secs())
+            {
                 Ok(()) => {
-                    msg_queue.last_sender = current_pid as _;
-                    msg_queue.send_time = ipc_time_secs();
                     msg_queue.waiters.notify_all(false);
                     return Ok(0);
                 }
                 Err(SendError::Full(unsent)) => message = unsent,
+                Err(SendError::Removed(_)) => return Err(LinuxError::EIDRM.into()),
                 Err(SendError::Allocation) => return Err(AxError::NoMemory),
             }
 
@@ -696,8 +565,7 @@ pub fn sys_msgsnd<M: UserMemory + ?Sized>(
         with_proc_state_hint(ProcStateHint::Interruptible, || {
             waiters.wait_until_interruptible(|| {
                 let queue = msg_queue.lock();
-                queue.mark_removed
-                    || queue.messages.can_send(message.payload().len())
+                queue.state.send_ready(message.payload().len())
                     || has_pending_syscall_signal(thread)
             })
         })
@@ -716,9 +584,10 @@ fn prepare_received_message(
     // it. EFAULT consumes a normal receive; MSG_COPY changes neither storage
     // nor receive metadata.
     let received = msg_queue
-        .messages
-        .try_receive(selection, msgsz, truncate)
+        .state
+        .try_receive(selection, msgsz, truncate, current_pid, ipc_time_secs())
         .map_err(|error| match error {
+            ReceiveError::Removed => AxError::from(LinuxError::EIDRM),
             ReceiveError::TooLarge => AxError::from(LinuxError::E2BIG),
             ReceiveError::CopyBufferTooSmall => AxError::from(LinuxError::EINVAL),
             ReceiveError::Allocation => AxError::NoMemory,
@@ -726,11 +595,6 @@ fn prepare_received_message(
     let Some(received) = received else {
         return Ok(None);
     };
-
-    if received.removed {
-        msg_queue.last_receiver = current_pid;
-        msg_queue.receive_time = ipc_time_secs();
-    }
 
     Ok(Some(ReceivedMessage {
         message: received.message,
@@ -817,7 +681,8 @@ pub fn sys_msgrcv<M: UserMemory + ?Sized>(
     let msg_queue = {
         let msg_manager = ipc_ns.msg_manager().lock();
         msg_manager
-            .get_queue_by_msqid(msqid)
+            .get_by_id(msqid)
+            .cloned()
             .ok_or(AxError::from(LinuxError::EINVAL))? // EINVAL
     };
 
@@ -826,11 +691,11 @@ pub fn sys_msgrcv<M: UserMemory + ?Sized>(
             let mut msg_queue = msg_queue.lock();
 
             // Permission check
-            if !context.allows(&msg_queue.permission, IpcAccess::Read) {
+            if !context.allows(&msg_queue.permission(), IpcAccess::Read) {
                 return Err(AxError::from(LinuxError::EACCES)); // EACCES
             }
 
-            if msg_queue.mark_removed {
+            if msg_queue.state.is_removed() {
                 return Err(AxError::from(LinuxError::EIDRM)); // EIDRM
             }
 
@@ -863,9 +728,7 @@ pub fn sys_msgrcv<M: UserMemory + ?Sized>(
         with_proc_state_hint(ProcStateHint::Interruptible, || {
             waiters.wait_until_interruptible(|| {
                 let queue = msg_queue.lock();
-                queue.mark_removed
-                    || queue.messages.has_match(selection)
-                    || has_pending_syscall_signal(thread)
+                queue.state.receive_ready(selection) || has_pending_syscall_signal(thread)
             })
         })
         .map_err(AxError::from)?;
@@ -905,11 +768,11 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
         let (info, index) = {
             let manager = ipc_ns.msg_manager().lock();
             let info = if cmd == IPC_INFO {
-                MsgInfo::ipc_info()
+                MsgInfo::ipc_info(manager.limit())
             } else {
                 MsgInfo::msg_info(&manager)
             };
-            (info, manager.max_active_index())
+            (info, manager.max_index().max(0) as isize)
         };
         VmMutPtr::vm_write(buf as *mut MsgInfo, memory, info).map_err(map_usercopy_error)?;
         return Ok(index);
@@ -923,24 +786,22 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
         let queue = ipc_ns
             .msg_manager()
             .lock()
-            .get_queue_by_index(index)
+            .get_by_index(index)
+            .cloned()
             .ok_or(AxError::from(LinuxError::EINVAL))?;
         let (snapshot, published) = {
             let guard = queue.lock();
             // `MSG_STAT_ANY` is the unprivileged probe and skips the mode
             // check; `MSG_STAT` requires read permission.
-            if cmd == MSG_STAT && !context.allows(&guard.permission, IpcAccess::Read) {
+            if cmd == MSG_STAT && !context.allows(&guard.permission(), IpcAccess::Read) {
                 return Err(AxError::from(LinuxError::EACCES));
             }
             // Linux checks `ipc_valid_object()` after the permission test, so
             // EIDRM comes after any EACCES from the test above.
-            if guard.mark_removed {
+            if guard.state.is_removed() {
                 return Err(AxError::from(LinuxError::EIDRM));
             }
-            (
-                guard.snapshot(),
-                ipcid_compose(index, guard.permission.seq as i32),
-            )
+            (guard.snapshot(), guard.state.id().raw())
         };
         write_msqid_ds(memory, buf as *mut msqid_ds, snapshot)?;
         return Ok(published as isize);
@@ -970,7 +831,8 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
     let msg_queue = {
         let msg_manager = ipc_ns.msg_manager().lock();
         msg_manager
-            .get_queue_by_msqid(msqid)
+            .get_by_id(msqid)
+            .cloned()
             .ok_or(AxError::from(LinuxError::EINVAL))? // EINVAL - Queue does not exist
     };
 
@@ -981,10 +843,10 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
         // *before* it takes the object lock and runs `ipc_valid_object()`
         // (`ipc/msg.c:544-560`), so a queue already marked for removal is
         // still EACCES for a caller that may not read it.
-        if !context.allows(&msg_queue.permission, IpcAccess::Read) {
+        if !context.allows(&msg_queue.permission(), IpcAccess::Read) {
             return Err(AxError::from(LinuxError::EACCES)); // EACCES
         }
-        if msg_queue.mark_removed {
+        if msg_queue.state.is_removed() {
             return Err(AxError::from(LinuxError::EIDRM)); // EIDRM
         }
 
@@ -997,10 +859,10 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
         return Ok(0);
     }
 
-    if msg_queue.mark_removed {
+    if msg_queue.state.is_removed() {
         return Err(AxError::from(LinuxError::EIDRM)); // EIDRM - Queue has been removed
     }
-    if !context.may_control(&msg_queue.permission) {
+    if !context.may_control(&msg_queue.permission()) {
         return Err(AxError::from(LinuxError::EPERM)); // EPERM
     }
 
@@ -1013,21 +875,20 @@ pub fn sys_msgctl<M: UserMemory + ?Sized>(
             qbytes: user_buf.msg_qbytes as i32,
         };
         let prepared =
-            PreparedMsgSet::prepare(&context, &msg_queue.permission, request, ipc_time_secs())?;
-        prepared.commit(&mut msg_queue);
+            PreparedMsgSet::prepare(&context, &msg_queue.permission(), request, ipc_time_secs())?;
+        prepared.commit(&mut msg_queue)?;
         msg_queue.waiters.notify_all(false);
 
         return Ok(0);
     }
     if cmd == IPC_RMID {
         // Mark the queue as removed
-        msg_queue.mark_removed = true;
-        msg_queue.change_time = ipc_time_secs();
+        msg_queue.state.mark_removed(ipc_time_secs());
         msg_queue.waiters.notify_all(false);
 
         drop(msg_queue); // Release the lock to avoid deadlock
 
-        ipc_ns.msg_manager().lock().remove_msqid(msqid);
+        ipc_ns.msg_manager().lock().remove(msqid);
 
         return Ok(0);
     }
@@ -1053,32 +914,28 @@ mod credential_caller_tests {
         let mut manager = MsgManager::new();
         let index = 5;
         let sequence = 7;
-        assert_eq!(
-            manager.allocate_id(&AtomicI32::new(ipcid_compose(index, sequence))),
-            Ok(IpcId::from_parts(index, sequence))
-        );
-        let mut queue = MessageQueue::new(1, 0o600, 0, 0);
-        queue.permission.seq = sequence as _;
-        manager.insert_msqid_queues(index, Arc::new(Mutex::new(queue)));
-
-        let published = ipcid_compose(index, sequence);
-        assert!(manager.get_queue_by_msqid(published).is_some());
-        // The published identifier is not the index.
-        assert!(manager.get_queue_by_msqid(index).is_none());
+        let published = tk_linux_ipc::ipcid_compose(index, sequence);
+        manager.set_requested_id(published).unwrap();
+        let id = manager
+            .try_publish(Some(1), |id| {
+                Ok::<_, ()>(Arc::new(Mutex::new(MessageQueue::new(id, 1, 0o600, 0, 0))))
+            })
+            .unwrap();
+        assert_eq!(id, IpcId::from_parts(index, sequence));
+        assert!(manager.get_by_id(published).is_some());
+        assert!(manager.get_by_id(index).is_none());
         assert!(
             manager
-                .get_queue_by_msqid(ipcid_compose(index, sequence + 1))
+                .get_by_id(tk_linux_ipc::ipcid_compose(index, sequence + 1))
                 .is_none()
         );
-        // `MSG_STAT` resolves the index and ignores the sequence.
-        assert!(manager.get_queue_by_index(index).is_some());
-        assert!(manager.get_queue_by_index(index + 1).is_none());
-        assert_eq!(manager.max_active_index(), index as isize);
-
-        manager.remove_msqid(published);
-        assert!(manager.get_queue_by_index(index).is_none());
-        assert_eq!(manager.queue_count(), 0);
-        assert_eq!(manager.max_active_index(), 0);
+        assert!(manager.get_by_index(index).is_some());
+        assert!(manager.get_by_index(index + 1).is_none());
+        assert_eq!(manager.max_index(), index);
+        manager.remove(published);
+        assert!(manager.get_by_index(index).is_none());
+        assert_eq!(manager.len(), 0);
+        assert_eq!(manager.max_index(), -1);
     }
 
     #[test]
@@ -1088,14 +945,17 @@ mod credential_caller_tests {
         let mut context = IpcAccessContext::new(actor, root_ns);
         context.authority.resource_override = false;
 
-        let mut queue = MessageQueue::new(1, 0o600, 0, 0);
-        queue.change_time = 41;
+        let mut queue = MessageQueue::new(IpcId::from_parts(0, 0), 1, 0o600, 0, 0);
+        queue
+            .state
+            .update_attributes(0, 0, 0o600, MSGMNB, 41)
+            .unwrap();
         let before = (
-            queue.permission.uid,
-            queue.permission.gid,
-            queue.permission.mode,
-            queue.messages.limit(),
-            queue.change_time,
+            queue.permission().uid,
+            queue.permission().gid,
+            queue.permission().mode,
+            queue.state.limit(),
+            queue.state.snapshot().change_time,
         );
         let request = MsgSetRequest {
             uid: context.effective_uid_raw(),
@@ -1104,16 +964,16 @@ mod credential_caller_tests {
             qbytes: MSGMNB as i32 + 1,
         };
 
-        let result = PreparedMsgSet::prepare(&context, &queue.permission, request, 99)
-            .map(|prepared| prepared.commit(&mut queue));
+        let result = PreparedMsgSet::prepare(&context, &queue.permission(), request, 99)
+            .and_then(|prepared| prepared.commit(&mut queue));
         assert_eq!(result, Err(AxError::OperationNotPermitted));
         assert_eq!(
             (
-                queue.permission.uid,
-                queue.permission.gid,
-                queue.permission.mode,
-                queue.messages.limit(),
-                queue.change_time,
+                queue.permission().uid,
+                queue.permission().gid,
+                queue.permission().mode,
+                queue.state.limit(),
+                queue.state.snapshot().change_time,
             ),
             before
         );
@@ -1135,12 +995,12 @@ mod credential_caller_tests {
             qbytes: MSGMNB as i32 + 1,
         };
 
-        let owned = MessageQueue::new(1, 0o600, 0, 0);
-        assert!(PreparedMsgSet::prepare(&context, &owned.permission, request, 99).is_ok());
+        let owned = MessageQueue::new(IpcId::from_parts(0, 0), 1, 0o600, 0, 0);
+        assert!(PreparedMsgSet::prepare(&context, &owned.permission(), request, 99).is_ok());
 
-        let foreign = MessageQueue::new(1, 0o600, 2000, 200);
+        let foreign = MessageQueue::new(IpcId::from_parts(0, 0), 1, 0o600, 2000, 200);
         assert!(matches!(
-            PreparedMsgSet::prepare(&context, &foreign.permission, request, 99),
+            PreparedMsgSet::prepare(&context, &foreign.permission(), request, 99),
             Err(AxError::OperationNotPermitted)
         ));
     }
@@ -1168,13 +1028,14 @@ mod receive_copyout_tests {
     }
 
     fn queue_with_one_message() -> MessageQueue {
-        let mut queue = MessageQueue::new(1, 0o600, 0, 0);
+        let mut queue = MessageQueue::new(IpcId::from_parts(0, 0), 1, 0o600, 0, 0);
         queue
-            .messages
-            .try_send(Message::new(
-                MessageType::new(7).unwrap(),
-                b"payload".to_vec(),
-            ))
+            .state
+            .try_send(
+                Message::new(MessageType::new(7).unwrap(), b"payload".to_vec()),
+                0,
+                0,
+            )
             .unwrap();
         queue
     }

@@ -1,10 +1,25 @@
-//! The ordered, bounded payload store of one SysV message queue.
+//! SysV message queue objects and their namespace registry.
 //!
-//! The caller serializes access and owns the queue's identifier, permissions,
-//! removal state, and waiters. Receive returns owned data so user copy can
-//! happen outside that serialization.
+//! This module owns payload order, permissions metadata, send/receive times,
+//! removal state, queue limits, keys, and sequence-checked IDs. The caller
+//! supplies serialized access, mapped credentials, PID/time samples and
+//! scheduler wakeups; no current task, user address or platform handle is
+//! consulted here. Runtime handles retained by the registry remain explicit.
 
 use alloc::{collections::VecDeque, vec::Vec};
+
+mod namespace;
+mod queue;
+
+pub use namespace::{MessageQueues, NamespaceSnapshot, NamespaceValueError, PublishError};
+pub use queue::{
+    MessageQueue, QueueRemoved, QueueSnapshot, ResourceLimitDenied, message_queue_byte_limit,
+};
+
+/// Default namespace queue count, per-queue bytes and individual payload limit.
+pub const MSGMNI: usize = 32000;
+pub const MSGMNB: usize = 16384;
+pub const MSGMAX: usize = 8192;
 
 /// The strictly positive type carried by a SysV message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +89,9 @@ impl MessageSelection {
 
 #[derive(Debug)]
 pub enum SendError {
+    /// A retained queue handle was removed from its namespace. Ownership of
+    /// the unsent message stays with the caller, just as for a full queue.
+    Removed(Message),
     /// The limit on bytes or message count would be exceeded. The sender can
     /// keep the still-owned message and retry after a receive or limit change.
     Full(Message),
@@ -83,6 +101,8 @@ pub enum SendError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReceiveError {
+    /// An already-resolved queue was removed while the caller held its handle.
+    Removed,
     /// The selected message exceeds the requested size without `MSG_NOERROR`.
     TooLarge,
     /// `MSG_COPY` cannot copy into its scratch buffer without truncating.
@@ -103,13 +123,13 @@ pub struct ReceivedMessage {
 ///
 /// Linux's `msg_qbytes` bounds both the payload byte count and the message
 /// count; the latter keeps even zero-length messages bounded.
-pub struct MessageQueue {
+struct MessageStore {
     messages: VecDeque<Message>,
     bytes: usize,
     limit: usize,
 }
 
-impl MessageQueue {
+impl MessageStore {
     pub const fn new(limit: usize) -> Self {
         Self {
             messages: VecDeque::new(),

@@ -1,5 +1,6 @@
 //! System V IPC state and POSIX mqueue policy.
-//! Namespace managers, permissions context, and user memory stay with the caller.
+//! SysV queue state and registry policy live here; permission context,
+//! user memory, synchronization and scheduling are explicit caller adapters.
 #![no_std]
 #![forbid(unsafe_code)]
 

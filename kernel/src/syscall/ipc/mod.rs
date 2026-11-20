@@ -68,15 +68,8 @@ pub(crate) struct IpcNamespace {
     mqueue_notifications: Mutex<MqNotificationRegistry>,
     shm_locked_bytes: Mutex<BTreeMap<Kuid, usize>>,
     mq_accounted_bytes: Mutex<BTreeMap<Kuid, usize>>,
-    msg_next_id: AtomicI32,
     sem_next_id: AtomicI32,
     shm_next_id: AtomicI32,
-    /// Linux `ns->msg_ctlmni`.  Each SysV ceiling is a sysctl of the *IPC
-    /// namespace*: `ipc/ipc_sysctl.c:117-124` registers the entry against
-    /// `init_ipc_ns.msg_ctlmni` and `setup_ipc_sysctls()` (`:262-279`) rebinds
-    /// it to the namespace being created, so a value written inside one
-    /// namespace is never observable in another.
-    msgmni: AtomicUsize,
     /// Linux `ns->sem_ctls`: `{ semmsl, semmns, semopm, semmni }`, the SysV
     /// semaphore ceilings of this IPC namespace
     /// (`ipc/ipc_sysctl.c:145-160`, `ipc/sem.c:249-256`).
@@ -119,10 +112,8 @@ impl IpcNamespace {
             mqueue_notifications: Mutex::new(MqNotificationRegistry::new()),
             shm_locked_bytes: Mutex::new(BTreeMap::new()),
             mq_accounted_bytes: Mutex::new(BTreeMap::new()),
-            msg_next_id: AtomicI32::new(-1),
             sem_next_id: AtomicI32::new(-1),
             shm_next_id: AtomicI32::new(-1),
-            msgmni: AtomicUsize::new(msg::MSGMNI),
             semmsl: AtomicUsize::new(sem::SEMMSL),
             semmns: AtomicUsize::new(sem::SEMMNS),
             semopm: AtomicUsize::new(sem::SEMOPM),
@@ -170,9 +161,6 @@ impl IpcNamespace {
         &self.mqueue_notifications
     }
 
-    pub(crate) fn next_msg_id(&self) -> &AtomicI32 {
-        &self.msg_next_id
-    }
     pub(crate) fn next_sem_id(&self) -> &AtomicI32 {
         &self.sem_next_id
     }
@@ -182,7 +170,7 @@ impl IpcNamespace {
 
     /// Linux `ns->msg_ctlmni`.
     pub(crate) fn msgmni(&self) -> usize {
-        self.msgmni.load(Ordering::Relaxed)
+        self.msg.lock().limit()
     }
 
     /// Store a new `msgmni`.
@@ -193,11 +181,10 @@ impl IpcNamespace {
     /// EINVAL and leaves the stored value untouched.  `ipc_addid()` clamps
     /// again defensively (`ipc/util.c:287-288`).
     pub(crate) fn set_msgmni(&self, value: usize) -> AxResult<()> {
-        if value > tk_linux_ipc::IPCMNI as usize {
-            return Err(AxError::from(LinuxError::EINVAL));
-        }
-        self.msgmni.store(value, Ordering::Relaxed);
-        Ok(())
+        self.msg
+            .lock()
+            .set_limit(value)
+            .map_err(|_| LinuxError::EINVAL.into())
     }
 
     pub(crate) fn sem_limits(&self) -> (usize, usize, usize, usize) {
