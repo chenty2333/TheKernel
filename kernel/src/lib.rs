@@ -41,6 +41,7 @@ mod perf_records;
 mod perf_security;
 mod perf_sources;
 mod pmu_registry;
+mod power;
 mod pseudofs;
 mod random;
 mod rcu;

@@ -452,7 +452,7 @@ impl VtManager {
             }
             KeyAction::Reboot => {
                 drop(route);
-                crate::syscall::fs::ctrl_alt_delete();
+                crate::power::ctrl_alt_delete();
             }
             KeyAction::None => {}
         }

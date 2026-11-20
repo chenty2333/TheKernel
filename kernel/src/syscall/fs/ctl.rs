@@ -2646,26 +2646,6 @@ pub fn sys_syncfs(fd: i32) -> AxResult<isize> {
     Ok(0)
 }
 
-static CAD_REBOOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-
-/// Called by the physical keyboard worker, never under an input/VT lock.
-pub(crate) fn ctrl_alt_delete() {
-    if CAD_REBOOT.load(core::sync::atomic::Ordering::Acquire) {
-        let mount = axfs::FS_CONTEXT.lock().root_dir().mountpoint().clone();
-        let _ = mount.flush_all_filesystems();
-        axhal::power::system_reset();
-    } else {
-        // The initial PID namespace owns CAD even if a keyboard ioctl caller
-        // happens to reside in a nested namespace.
-        let _ = crate::task::send_signal_to_process(
-            1,
-            Some(tk_linux_signal::SignalInfo::new_kernel(
-                tk_linux_signal::Signo::SIGINT,
-            )),
-        );
-    }
-}
-
 /// `strncpy_from_user(&buffer[0], arg, sizeof(buffer) - 1)` in
 /// `SYSCALL_DEFINE4(reboot, ...)` (kernel/reboot.c), where `char buffer[256]`.
 const REBOOT_RESTART2_SCAN: usize = 255;
@@ -2766,10 +2746,7 @@ pub fn sys_reboot<M: UserMemory + ?Sized>(
             crate::syscall::task::execute_loaded()
         }
         LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => {
-            CAD_REBOOT.store(
-                cmd as u32 == LINUX_REBOOT_CMD_CAD_ON,
-                core::sync::atomic::Ordering::Release,
-            );
+            crate::power::set_cad_reboot(cmd as u32 == LINUX_REBOOT_CMD_CAD_ON);
             Ok(0)
         }
         _ => Err(AxError::InvalidInput),
