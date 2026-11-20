@@ -10,6 +10,15 @@ hotplug_ready_marker=THEKERNEL_GRAPHICS_INPUT_HOTPLUG_READY
 fault=$(cat /etc/thekernel-graphics-fault 2>/dev/null || printf '')
 weston_pid=$(pidof weston | awk '{print $1}')
 [ -n "$weston_pid" ] || { echo "$marker state=FAIL reason=weston"; exit 1; }
+benchmark_session() {
+    weston_uid=$(id -u weston) || return 1
+    [ "$weston_uid" != 0 ] || return 1
+    export HOME=/var/lib/weston XDG_RUNTIME_DIR="/run/user/$weston_uid" WAYLAND_DISPLAY=wayland-0
+    [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]
+}
+# rcS is not a child of Weston. Give every benchmark renderer the same
+# Wayland session rather than depending on an inherited terminal environment.
+benchmark_session || { echo "$marker state=FAIL reason=weston_session"; exit 1; }
 fd_count() { find "/proc/$weston_pid/fd" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d ' '; }
 metrics_path=/sys/kernel/debug/dri/0/thekernel_metrics
 sample_resources() {

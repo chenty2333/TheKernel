@@ -264,6 +264,20 @@ real EGL/Vulkan/SHM clients, using the guest monotonic clock. They measure clien
 callback cadence, not physical scanout timestamps or presentation feedback.
 The kernel benchmark does not produce desktop frame statistics.
 
+The stock graphics gate uses one `q35-graphics-benchmark` rootfs and the same
+4K/4-vCPU KVM topology on Linux and TheKernel. Its headless/software profile
+uses the stock SHM client against Weston DRM/Pixman; a render node alone is not
+evidence of Virgl support. The benchmark init joins the running unprivileged
+Weston account's Wayland session explicitly. The accelerated profiles require
+their corresponding packaged clients and driver assets; a desktop browser
+smoke is not a substitute.
+
+Run the Linux oracle first with `tools/ci/graphics-linux-oracle.sh` and the
+chosen graphics profile. Only its absolute-gate success makes that console log
+eligible for `thekernel.py bench --suite graphics --linux-oracle-log …` with
+the same rootfs, profile, and fault selection. An absolute gate verdict on
+Linux alone is not a comparative FPS or latency result.
+
 TheKernel ordinary buffered I/O currently dispatches through an owned worker,
 while fixed buffered I/O executes in the submitting context. Ordinary/fixed
 differences therefore include dispatch costs and cannot isolate registration

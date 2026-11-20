@@ -269,7 +269,7 @@ class GraphicsRootfsConfigTests(unittest.TestCase):
 
     def test_software_sessions_select_pixman_and_seatd_verifies_it(self) -> None:
         session = self.read("overlay/common/usr/local/bin/graphics-session")
-        self.assertIn("q35-(graphics-seatd|software-desktop|venus-desktop)", session)
+        self.assertIn("q35-(graphics-seatd|graphics-benchmark|software-desktop|venus-desktop)", session)
         self.assertIn("/usr/local/bin/q35-virgl-render-oracle --supports-virgl", session)
         self.assertIn('0) set -- "$@" --renderer=gl ;;', session)
         self.assertIn('1) set -- "$@" --renderer=pixman ;;', session)
@@ -284,6 +284,31 @@ class GraphicsRootfsConfigTests(unittest.TestCase):
         renderer_check = smoke.index("grep -Fq 'Using Pixman renderer'")
         self.assertLess(renderer_check, smoke.index("export THEKERNEL_GRAPHICS_SMOKE_EXIT=1"))
         self.assertIn('state=FAIL reason=pixman_renderer', smoke)
+
+    def test_benchmark_flavor_selects_only_a_probed_renderer(self) -> None:
+        session = self.read("overlay/common/usr/local/bin/graphics-session")
+        for probe_status, renderer in ((0, "gl"), (1, "pixman"), (2, None)):
+            with self.subTest(probe_status=probe_status), test_tmpdir() as directory:
+                root = pathlib.Path(directory)
+                flavor, runtime = root / "flavor", root / "runtime"
+                flavor.write_text("q35-graphics-benchmark\n")
+                runtime.mkdir(mode=0o700)
+                fixture = session.replace("runtime_dir=/run/user/$(id -u)",
+                                          f"runtime_dir={shlex.quote(str(runtime))}")
+                fixture = fixture.replace("/etc/thekernel-graphics-flavor", shlex.quote(str(flavor)))
+                fixture = fixture.replace("/usr/local/bin/q35-virgl-render-oracle", "capability")
+                fixture = fixture.replace('[ "$(id -u)" -ne 0 ]', "true")
+                fixture = fixture.replace('exec weston "$@"', 'printf "%s\\n" "$@"')
+                probe = f'capability() {{ [ "$1" = --supports-virgl ] || return 2; return {probe_status}; }}\n'
+                result = subprocess.run(["sh"], input=probe + fixture, text=True, capture_output=True)
+                log = (runtime / "graphics-session.log").read_text()
+                if renderer is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Virgl capability probe failed", log)
+                    self.assertNotIn("--renderer=", log)
+                else:
+                    self.assertEqual(result.returncode, 0, log)
+                    self.assertIn(f"--renderer={renderer}", log.splitlines())
 
     def test_virtgpu_renderer_routing_uses_real_capsets_not_rendernode_presence(self) -> None:
         oracle = self.read("q35-virgl-render-oracle.c")

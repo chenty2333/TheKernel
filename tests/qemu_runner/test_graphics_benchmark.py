@@ -34,7 +34,9 @@ class GraphicsBenchmarkProtocolTests(unittest.TestCase):
                 "id() { [ \"$1\" = -u ] && [ \"$2\" = weston ] && printf '102\\n'; }\n"
                 + setup + 'benchmark_session && printf "%s\\n" "$HOME" "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY"\n'
             )
-            check = lambda: subprocess.run(["sh", "-eu"], input=body, text=True, capture_output=True)
+            def check():
+                return subprocess.run(["sh", "-eu"], input=body, text=True, capture_output=True)
+
             self.assertNotEqual(check().returncode, 0)
             weston.bind(str(runtime / "wayland-0"))
             result = check()
