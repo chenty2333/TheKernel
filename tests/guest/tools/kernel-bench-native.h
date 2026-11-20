@@ -167,7 +167,8 @@ static uint64_t native_process_op(void *opaque, unsigned i, unsigned count, unsi
 
 struct native_pair { int rd, wr; int datagram; };
 
-static void native_pair_transfer(int fd, void *buffer, size_t size, int writing, int datagram)
+static void native_pair_transfer(int fd, void *buffer, size_t size, int writing, int datagram,
+                                 const char *side, uint64_t ticket)
 {
     if (!datagram) {
         transfer(fd, buffer, size, writing);
@@ -179,7 +180,14 @@ static void native_pair_transfer(int fd, void *buffer, size_t size, int writing,
     do {
         done = writing ? send(fd, buffer, size, 0) : recv(fd, buffer, size + 1, 0);
     } while (done < 0 && errno == EINTR);
-    if (done < 0) fail("native datagram transfer");
+    if (done < 0) {
+        const int error = errno;
+        fprintf(stderr, "native datagram failure: side=%s op=%s ticket=%" PRIu64
+                " monotonic_ns=%" PRIu64 " errno=%d\n",
+                side, writing ? "send" : "recv", ticket, now_ns(), error);
+        errno = error;
+        fail("native datagram transfer");
+    }
     native_require((size_t)done == size, "native datagram length mismatch");
 }
 
@@ -214,9 +222,10 @@ static uint64_t native_echo_op(void *opaque, unsigned i, unsigned count, unsigne
     (void)count;
     struct native_echo *echo = opaque;
     struct native_pair pair = echo->endpoint;
-    native_payload_ticket(echo->send, (uint64_t)base + i + 1);
-    native_pair_transfer(pair.wr, echo->send, echo->size, 1, pair.datagram);
-    native_pair_transfer(pair.rd, echo->recv, echo->size, 0, pair.datagram);
+    uint64_t ticket = (uint64_t)base + i + 1;
+    native_payload_ticket(echo->send, ticket);
+    native_pair_transfer(pair.wr, echo->send, echo->size, 1, pair.datagram, "requester", ticket);
+    native_pair_transfer(pair.rd, echo->recv, echo->size, 0, pair.datagram, "requester", ticket);
     return native_payload_result(echo->recv, echo->send, echo->size) - base;
 }
 
@@ -234,8 +243,9 @@ static void native_echo_case(const char *suite, const char *name, unsigned itera
         native_pair_close(parent);
         unsigned char buffer[NATIVE_ECHO_BYTES + 1];
         for (unsigned i = 0; i < iterations + NATIVE_WARMUP; i++) {
-            native_pair_transfer(peer.rd, buffer, size, 0, peer.datagram);
-            native_pair_transfer(peer.wr, buffer, size, 1, peer.datagram);
+            uint64_t ticket = (uint64_t)i + 1;
+            native_pair_transfer(peer.rd, buffer, size, 0, peer.datagram, "echoer", ticket);
+            native_pair_transfer(peer.wr, buffer, size, 1, peer.datagram, "echoer", ticket);
         }
         native_pair_close(peer);
         _exit(0);
@@ -594,37 +604,43 @@ static void native_tcp_throughput(unsigned iterations, int sender, int receiver)
     native_require(!native_wait(child), "native TCP throughput child failed");
 }
 
-static void native_net(unsigned iterations)
+static void native_net(const char *suite, unsigned iterations)
 {
     int endpoints[2];
-    puts("THEKERNEL_BENCH_NATIVE_SETUP net tcp_round_trip"); fflush(stdout);
-    native_tcp_pair(endpoints, 1);
-    native_echo_case("net", "tcp_round_trip", iterations,
-                     native_duplex(endpoints[0], 0), native_duplex(endpoints[1], 0), NATIVE_ECHO_BYTES);
-    puts("THEKERNEL_BENCH_NATIVE_SETUP net tcp_throughput"); fflush(stdout);
-    native_tcp_pair(endpoints, 0);
-    native_tcp_throughput(iterations, endpoints[0], endpoints[1]);
-
-    puts("THEKERNEL_BENCH_NATIVE_SETUP net udp_round_trip"); fflush(stdout);
-    struct sockaddr_in client, server;
-    endpoints[0] = native_loopback_socket(SOCK_DGRAM, &client);
-    endpoints[1] = native_loopback_socket(SOCK_DGRAM, &server);
-    native_connect(endpoints[0], &server);
-    native_connect(endpoints[1], &client);
-    native_echo_case("net", "udp_round_trip", iterations,
-                     native_duplex(endpoints[0], 1), native_duplex(endpoints[1], 1), NATIVE_ECHO_BYTES);
-
-    puts("THEKERNEL_BENCH_NATIVE_SETUP net unix_stream_round_trip"); fflush(stdout);
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, endpoints)) fail("native Unix socketpair");
-    native_socket_deadlines(endpoints[0]);
-    native_socket_deadlines(endpoints[1]);
-    native_echo_case("net", "unix_stream_round_trip", iterations,
-                     native_duplex(endpoints[0], 0), native_duplex(endpoints[1], 0), NATIVE_ECHO_BYTES);
+    int all = !strcmp(suite, "net");
+    if (all || !strcmp(suite, "net-tcp")) {
+        puts("THEKERNEL_BENCH_NATIVE_SETUP net tcp_round_trip"); fflush(stdout);
+        native_tcp_pair(endpoints, 1);
+        native_echo_case("net", "tcp_round_trip", iterations,
+                         native_duplex(endpoints[0], 0), native_duplex(endpoints[1], 0), NATIVE_ECHO_BYTES);
+        puts("THEKERNEL_BENCH_NATIVE_SETUP net tcp_throughput"); fflush(stdout);
+        native_tcp_pair(endpoints, 0);
+        native_tcp_throughput(iterations, endpoints[0], endpoints[1]);
+    }
+    if (all || !strcmp(suite, "net-udp")) {
+        puts("THEKERNEL_BENCH_NATIVE_SETUP net udp_round_trip"); fflush(stdout);
+        struct sockaddr_in client, server;
+        endpoints[0] = native_loopback_socket(SOCK_DGRAM, &client);
+        endpoints[1] = native_loopback_socket(SOCK_DGRAM, &server);
+        native_connect(endpoints[0], &server);
+        native_connect(endpoints[1], &client);
+        native_echo_case("net", "udp_round_trip", iterations,
+                         native_duplex(endpoints[0], 1), native_duplex(endpoints[1], 1), NATIVE_ECHO_BYTES);
+    }
+    if (all || !strcmp(suite, "net-unix")) {
+        puts("THEKERNEL_BENCH_NATIVE_SETUP net unix_stream_round_trip"); fflush(stdout);
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, endpoints)) fail("native Unix socketpair");
+        native_socket_deadlines(endpoints[0]);
+        native_socket_deadlines(endpoints[1]);
+        native_echo_case("net", "unix_stream_round_trip", iterations,
+                         native_duplex(endpoints[0], 0), native_duplex(endpoints[1], 0), NATIVE_ECHO_BYTES);
+    }
 }
 
 static int native_selected(const char *suite)
 {
-    const char *const suites[] = {"syscall", "process", "ipc", "memory", "fs", "net", "native"};
+    const char *const suites[] = {"syscall", "process", "ipc", "memory", "fs", "net",
+                                 "net-tcp", "net-udp", "net-unix", "native"};
     for (unsigned i = 0; i < sizeof(suites) / sizeof(*suites); i++)
         if (!strcmp(suite, suites[i])) return 1;
     return 0;
@@ -687,6 +703,7 @@ static void native_suite(const char *suite, unsigned iterations, const char *bin
         free(sequential);
         native_disk_close(&disk);
     }
-    if (all || !strcmp(suite, "net")) native_net(iterations);
+    if (all || !strcmp(suite, "net") || !strncmp(suite, "net-", 4))
+        native_net(all ? "net" : suite, iterations);
     alarm(0);
 }

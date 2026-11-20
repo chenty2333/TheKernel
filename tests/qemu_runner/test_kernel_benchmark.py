@@ -147,6 +147,71 @@ class KernelBenchmarkTests(unittest.TestCase):
             for workload in ("pread_128k_sequential_hot", "pwrite_128k_sequential_buffered"):
                 self.assertEqual(parsed[("fs", workload)]["bytes"], 8519680)
             self.assertEqual(parsed[("ipc", "futex_shared_round_trip")]["digest"], 2145)
+            # A failed UDP lane must not discard otherwise complete TCP or
+            # Unix measurements. Subgroups keep the same row/protocol schema.
+            for suite, names in {
+                "net-tcp": {"tcp_round_trip", "tcp_throughput"},
+                "net-udp": {"udp_round_trip"},
+                "net-unix": {"unix_stream_round_trip"},
+            }.items():
+                result = subprocess.run([str(binary), suite, "32", str(data)],
+                                        text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"suite":')]
+                for row in rows:
+                    self.assertIs(row.pop("host_smoke"), True)
+                write_log(console, rows)
+                self.assertEqual({name for _, name in parse_benchmark_log(console, suite, 32)}, names)
+                write_log(console, native_net_rows())
+                with self.assertRaises(RunnerError):
+                    parse_benchmark_log(console, suite, 32)
+
+    @unittest.skipUnless(shutil.which("gcc"), "requires the guest C compiler (gcc)")
+    def test_pressure_and_native_datagram_diagnostics_preserve_work_contracts(self):
+        with test_tmpdir() as temporary:
+            root = Path(temporary)
+            source, binary = root / "diagnostics.c", root / "diagnostics"
+            source.write_text('''#define main benchmark_main
+#include "kernel-bench.c"
+#undef main
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 1;
+    if (strcmp(argv[1], "pressure") != 0) {
+        unsigned char data[NATIVE_ECHO_BYTES + 1] = {0};
+        native_pair_transfer(-1, data, NATIVE_ECHO_BYTES, !strcmp(argv[1], "send"), 1,
+                             "echoer", 137);
+        return 4;
+    }
+
+    struct pressure_state state = {.phase = PRESSURE_ACTIVE, .start = 100};
+    struct pressure_debug debug = {0};
+    pressure_complete(&state, 0, PRESSURE_WARMUP, 99, &debug);
+    if (debug.at[PRESSURE_WARMUP_COMPLETED_DURING_WINDOW]) return 2;
+    pressure_complete(&state, 0, PRESSURE_WARMUP, 130, &debug);
+    if (state.count[0] || state.max_gap[0] || state.last_progress[0] ||
+        debug.at[PRESSURE_WARMUP_COMPLETED_DURING_WINDOW] != 130) return 3;
+    pressure_complete(&state, 0, PRESSURE_ACTIVE, 150, &debug);
+    state.phase = PRESSURE_STOPPED;
+    pressure_complete(&state, 0, PRESSURE_ACTIVE, 175, &debug);
+    if (state.count[0] != 1 || state.max_gap[0] != 50 || state.last_progress[0] != 150 ||
+        debug.at[PRESSURE_VERIFIED] != 175) return 5;
+    return 0;
+}
+''', encoding="utf-8")
+            subprocess.run([
+                "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                "-DKERNEL_BENCH_NATIVE_SMOKE", "-I", str(repo_root() / "tests/guest/tools"),
+                str(source), "-o", str(binary),
+            ], check=True, timeout=60)
+            subprocess.run([str(binary), "pressure"], check=True, timeout=5)
+            for operation in ("send", "recv"):
+                result = subprocess.run([str(binary), operation], text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertRegex(result.stderr,
+                                 rf"native datagram failure: side=echoer op={operation} ticket=137 "
+                                 r"monotonic_ns=[1-9][0-9]* errno=[0-9]+")
 
     @unittest.skipUnless(shutil.which("gcc"), "requires the guest C compiler (gcc)")
     def test_native_socket_deadline_bounds_a_peer_that_sends_nothing(self):
@@ -410,7 +475,8 @@ int main(int argc, char **argv) {
 
     def test_uart_commands_fit_independent_prompt_lines_at_max_iterations(self):
         with test_tmpdir() as temporary:
-            for suite in ("scheduler", "io", "syscall", "process", "ipc", "memory", "fs", "net", "native", "all"):
+            for suite in ("scheduler", "io", "syscall", "process", "ipc", "memory", "fs", "net",
+                          "net-tcp", "net-udp", "net-unix", "native", "all"):
                 config = replace(self.config(temporary), suite=suite, iterations=1000000, cpus=4)
                 for linux in (False, True):
                     commands = _benchmark_commands(config, linux=linux)
@@ -419,7 +485,8 @@ int main(int argc, char **argv) {
                     self.assertIn(f'[ "$failed" = 0 ] && echo {COMPLETE_MARKER}', commands)
                     self.assertIn('[ "$failed" != 0 ] || "$b"', commands)
                     self.assertEqual("dmesg -n 4" in commands, linux)
-                    self.assertEqual("ip link set lo up" in commands, linux and suite in {"net", "native", "all"})
+                    self.assertEqual("ip link set lo up" in commands,
+                                     linux and suite in {"net", "net-tcp", "net-udp", "net-unix", "native", "all"})
                     if linux:
                         self.assertEqual(commands.splitlines()[:2],
                                          ["failed=0", "/bin/busybox dmesg -n 4 || failed=1"])

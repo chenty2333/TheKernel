@@ -452,13 +452,54 @@ static void scheduler_timeout(int sig)
     _exit(128 + sig);
 }
 
+enum pressure_phase { PRESSURE_WARMUP, PRESSURE_ACTIVE, PRESSURE_STOPPED };
+enum pressure_event {
+    PRESSURE_WARMUP_BEGIN, PRESSURE_MEASURED_BEGIN, PRESSURE_WRITE,
+    PRESSURE_FSYNC, PRESSURE_READBACK, PRESSURE_VERIFIED,
+    PRESSURE_WARMUP_COMPLETED_DURING_WINDOW, PRESSURE_EVENTS,
+};
+
+/* Optional timestamps describe last observations, not exact kernel wait
+ * states. Keep these stores out of the normal measurement configuration. */
+struct pressure_debug {
+    uint64_t at[PRESSURE_EVENTS];
+};
+
 struct pressure_state {
     unsigned phase, ready[MAX_PRESSURE_WORKERS];
     uint64_t start;
     uint64_t count[MAX_PRESSURE_WORKERS], max_gap[MAX_PRESSURE_WORKERS], last_progress[MAX_PRESSURE_WORKERS];
 };
 
-static void pressure_worker(struct pressure_state *state, unsigned id, int io, int file)
+static void pressure_note(struct pressure_debug *debug, enum pressure_event event)
+{
+    if (debug) __atomic_store_n(&debug->at[event], now_ns(), __ATOMIC_RELAXED);
+}
+
+static void pressure_complete(struct pressure_state *state, unsigned id, unsigned began,
+                              uint64_t current, struct pressure_debug *debug)
+{
+    if (began != PRESSURE_ACTIVE && !debug) return;
+    unsigned observed = __atomic_load_n(&state->phase, __ATOMIC_SEQ_CST);
+    if (debug) {
+        __atomic_store_n(&debug->at[PRESSURE_VERIFIED], current, __ATOMIC_RELAXED);
+        if (began == PRESSURE_WARMUP && observed == PRESSURE_ACTIVE && current >= state->start)
+            __atomic_store_n(&debug->at[PRESSURE_WARMUP_COMPLETED_DURING_WINDOW],
+                             current, __ATOMIC_RELAXED);
+    }
+    /* A genuinely completed unit that began in warmup is useful diagnosis,
+     * but must not rescue the wholly-measured progress check. */
+    if (began == PRESSURE_ACTIVE && observed == PRESSURE_ACTIVE) {
+        uint64_t last = state->last_progress[id] ? state->last_progress[id] : state->start;
+        uint64_t gap = current - last;
+        if (gap > state->max_gap[id]) state->max_gap[id] = gap;
+        state->last_progress[id] = current;
+        __atomic_fetch_add(&state->count[id], 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void pressure_worker(struct pressure_state *state, unsigned id, int io, int file,
+                            struct pressure_debug *debug)
 {
     /* A per-child deadline also covers termination of the parent by SIGKILL. */
     scheduler_child_count = 0;
@@ -468,29 +509,28 @@ static void pressure_worker(struct pressure_state *state, unsigned id, int io, i
     volatile uint64_t computation = id + 1;
     for (;;) {
         unsigned phase = __atomic_load_n(&state->phase, __ATOMIC_SEQ_CST);
-        if (phase == 2) _exit(0);
+        if (phase == PRESSURE_STOPPED) _exit(0);
+        pressure_note(debug, phase == PRESSURE_WARMUP ? PRESSURE_WARMUP_BEGIN :
+                      PRESSURE_MEASURED_BEGIN);
         if (io) {
             ++generation;
             for (unsigned j = 0; j < sizeof(block); j++)
                 block[j] = (unsigned char)(j * 17U + id * 29U) ^
                            (unsigned char)(generation >> ((j % 8) * 8));
             off_t offset = (off_t)id * 4096;
-            if (pwrite(file, block, sizeof(block), offset) != sizeof(block) ||
-                fsync(file) || pread(file, readback, sizeof(readback), offset) != sizeof(readback) ||
+            pressure_note(debug, PRESSURE_WRITE);
+            if (pwrite(file, block, sizeof(block), offset) != sizeof(block)) _exit(3);
+            pressure_note(debug, PRESSURE_FSYNC);
+            if (fsync(file)) _exit(3);
+            pressure_note(debug, PRESSURE_READBACK);
+            if (pread(file, readback, sizeof(readback), offset) != sizeof(readback) ||
                 memcmp(block, readback, sizeof(block))) _exit(3);
         } else {
             for (unsigned j = 0; j < 65536; j++)
                 computation = computation * 6364136223846793005ULL + 1;
         }
         __atomic_store_n(&state->ready[id], 1, __ATOMIC_RELEASE);
-        uint64_t current = now_ns();
-        if (phase == 1 && __atomic_load_n(&state->phase, __ATOMIC_SEQ_CST) == 1) {
-            uint64_t last = state->last_progress[id] ? state->last_progress[id] : state->start;
-            uint64_t gap = current - last;
-            if (gap > state->max_gap[id]) state->max_gap[id] = gap;
-            state->last_progress[id] = current;
-            __atomic_fetch_add(&state->count[id], 1, __ATOMIC_RELAXED);
-        }
+        pressure_complete(state, id, phase, now_ns(), debug);
     }
 }
 
@@ -517,6 +557,13 @@ static void scheduler(unsigned iterations, const char *path)
     struct pressure_state *state = mmap(NULL, sizeof(*state), PROT_READ | PROT_WRITE,
                                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (state == MAP_FAILED) fail("pressure shared state");
+    struct pressure_debug *debug = NULL;
+    const char *diagnostics = getenv("KERNEL_BENCH_PRESSURE_DIAGNOSTICS");
+    if (diagnostics && !strcmp(diagnostics, "1")) {
+        debug = mmap(NULL, sizeof(*debug) * MAX_PRESSURE_WORKERS, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (debug == MAP_FAILED) fail("pressure diagnostics state");
+    }
     uint64_t *samples = calloc(iterations, sizeof(*samples));
     if (!samples) fail("calloc");
     if (atexit(scheduler_cleanup)) fail("atexit");
@@ -527,12 +574,14 @@ static void scheduler(unsigned iterations, const char *path)
     const char *pressures[] = {"none", "cpu", "io", "mixed"};
     for (unsigned mode = 0; mode < 4; mode++) {
         memset(state, 0, sizeof(*state));
+        if (debug) memset(debug, 0, sizeof(*debug) * MAX_PRESSURE_WORKERS);
         unsigned total = mode == 3 ? workers * 2 : (mode ? workers : 0);
         uint64_t warmup = now_ns();
         for (unsigned w = 0; w < total; w++) {
             pid_t pid = fork();
             if (pid < 0) fail("fork pressure worker");
-            if (!pid) pressure_worker(state, w, mode == 2 || (mode == 3 && w >= workers), file);
+            if (!pid) pressure_worker(state, w, mode == 2 || (mode == 3 && w >= workers),
+                                      file, debug ? &debug[w] : NULL);
             scheduler_children[scheduler_child_count] = pid;
             scheduler_child_count++;
         }
@@ -581,7 +630,7 @@ static void scheduler(unsigned iterations, const char *path)
                 measurement_start(&measured);
                 start = now_ns();
                 state->start = start;
-                __atomic_store_n(&state->phase, 1, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&state->phase, PRESSURE_ACTIVE, __ATOMIC_SEQ_CST);
             }
             // The first warmup send bootstraps a child which may have blocked
             // before tracing was enabled. Every later send requires a new
@@ -609,9 +658,14 @@ static void scheduler(unsigned iterations, const char *path)
         while (now_ns() - start < 250000000ULL) {
             struct timespec pause = {0, 1000000}; nanosleep(&pause, NULL);
         }
-        __atomic_store_n(&state->phase, 2, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&state->phase, PRESSURE_STOPPED, __ATOMIC_SEQ_CST);
         uint64_t end = now_ns();
         uint64_t pressure_elapsed = end - start;
+        struct pressure_debug at_close[MAX_PRESSURE_WORKERS];
+        if (debug)
+            for (unsigned w = 0; w < total; w++)
+                for (unsigned event = 0; event < PRESSURE_EVENTS; event++)
+                    at_close[w].at[event] = __atomic_load_n(&debug[w].at[event], __ATOMIC_RELAXED);
         for (unsigned w = 0; w < total; w++) {
             pid_t pid = scheduler_children[w];
             waited = waitpid(pid, &status, 0);
@@ -625,6 +679,20 @@ static void scheduler(unsigned iterations, const char *path)
         for (unsigned w = 0; w < total; w++) {
             uint64_t count = state->count[w];
             zero += count == 0;
+            if (debug && !count) {
+                const uint64_t *at = at_close[w].at;
+                fprintf(stderr, "scheduler pressure zero: mode=%s worker=%u window_start_ns=%" PRIu64
+                        " window_end_ns=%" PRIu64 " warmup_begin_ns=%" PRIu64
+                        " measured_begin_ns=%" PRIu64 " write_begin_ns=%" PRIu64
+                        " fsync_begin_ns=%" PRIu64 " readback_begin_ns=%" PRIu64
+                        " sample_verified_ns=%" PRIu64 " sampled_warmup_completed_ns=%" PRIu64
+                        " final_verified_ns=%" PRIu64 "\n",
+                        pressures[mode], w, start, end, at[PRESSURE_WARMUP_BEGIN],
+                        at[PRESSURE_MEASURED_BEGIN], at[PRESSURE_WRITE], at[PRESSURE_FSYNC],
+                        at[PRESSURE_READBACK], at[PRESSURE_VERIFIED],
+                        at[PRESSURE_WARMUP_COMPLETED_DURING_WINDOW],
+                        __atomic_load_n(&debug[w].at[PRESSURE_VERIFIED], __ATOMIC_RELAXED));
+            }
             uint64_t last = state->last_progress[w] ? state->last_progress[w] : start;
             uint64_t terminal_gap = end > last ? end - last : 0;
             if (terminal_gap > state->max_gap[w]) state->max_gap[w] = terminal_gap;
@@ -656,6 +724,7 @@ static void scheduler(unsigned iterations, const char *path)
         fflush(stdout);
     }
     free(samples);
+    if (debug) munmap(debug, sizeof(*debug) * MAX_PRESSURE_WORKERS);
     munmap(state, sizeof(*state));
     close(file);
 }
@@ -1275,7 +1344,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 4) {
-        fprintf(stderr, "usage: %s scheduler|io|syscall|process|ipc|memory|fs|net|native|all"
+        fprintf(stderr, "usage: %s scheduler|io|syscall|process|ipc|memory|fs|net|net-tcp|net-udp|net-unix|native|all"
                         " ITERATIONS EXCLUSIVE_DATA_FILE\n", argv[0]);
         fprintf(stderr, "       %s perf-lifecycle|diagnostics\n", argv[0]);
         return 2;

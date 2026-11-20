@@ -8,6 +8,8 @@ installed at `/opt/thekernel-tests/bin/thekernel-kernel-bench`.
 
 The executable accepts those suites and the individual native groups below,
 followed by `ITERATIONS EXCLUSIVE_DATA_FILE`.
+`net-tcp`, `net-udp`, and `net-unix` run the corresponding unchanged network
+lanes independently; `net` still runs all four network workloads.
 Iterations must be 32–1,000,000. The data file must not already exist. Choose
 disk-backed storage, including when invoking the executable on the host. Host
 builds belong under `/home/ava/.cache/thekernel-targets/`. Each result is a JSON
@@ -25,8 +27,9 @@ the graphics comparison still has its own configuration and correctness gates.
 | `net` | TCP, UDP and Unix stream loopback round trips and checked TCP loopback throughput; no physical NIC measurement |
 
 Native workloads use fixed warmups and verify operation counts, bytes and
-payloads. The host-only smoke is not a guest baseline. Application throughput
-and paired graphics confidence intervals are not yet part of this matrix.
+payloads. The host-only smoke is not a guest baseline. Applications are a
+separate opt-in matrix described below; paired graphics confidence intervals
+remain outside this matrix.
 The native filesystem corpus is a 256 KiB ring. Sequential lanes transfer
 128 KiB at consecutive offsets, wrap at the corpus boundary, and include
 payload preparation/checking in elapsed time. Write readback is outside timing;
@@ -116,7 +119,9 @@ A bounded edge buffer fails explicitly if unusually many target events fill it.
 
 ## Foreground resource measurements
 
-Every row includes a `measurement` object with scope `foreground_caller`.
+Every scheduler, I/O and native row includes a `measurement` object with scope
+`foreground_caller`. Application rows instead declare their timed region and
+never infer whole-service CPU or memory counters from the driving process.
 `cpu_user_ns` and `cpu_system_ns` are differences of `getrusage(RUSAGE_SELF)`
 CPU times, converted from microseconds to nanoseconds. `voluntary_switches`
 and `involuntary_switches` are differences of the corresponding rusage counts.
@@ -518,3 +523,45 @@ The necessary scheduler gate failed, so the planned conditional 72-scenario
 I/O performance experiment was not run. Earlier functional ASID checks remain
 functional evidence; they do not justify enabling the policy without the
 required performance benefit. No default or runtime policy was changed.
+
+## Real application performance (explicit apps image)
+
+`apps` runs four real workloads using the existing paired runner, private
+per-trial rootdisks, vCPU pinning, rotated kernel order, discarded warmup round
+and per-trial bootstrap. It is **not** included in legacy `all` or `native`.
+Individual selectors are `app-sqlite`, `app-postgresql`, `app-nginx` and
+`app-c-build`. They require an explicit prepared apps-dev rootfs with Python 3,
+the application assets used by `test --suite apps`, and the current
+`/opt/thekernel-tests/apps/benchmark.py`. Read-only preflight rejects a stale
+or absent driver. Missing tools or failed work fail the matrix, never skip it.
+
+```sh
+# Build a NEW image; do not overwrite an image used by another run.
+tools/build/build-apps-rootfs.sh --output "$state/applications-benchmark.ext4"
+./tools/thekernel.py bench --suite apps --rootfs "$state/applications-benchmark.ext4" \
+    --linux-kernel "$linux_bzimage" --iterations 1000 --trials 10 --smp 4 --memory 4G
+```
+
+The existing builder stages the driver. This does not change the application
+acceptance `workload.sh` or any already-built/running image. An old apps image
+needs a separately prepared copy containing the current driver before use.
+All application data lives under `/var/lib/thekernel-bench` on verified ext4.
+The guest creates fresh workspaces and databases; sources, startup, fixture
+initialization, verification queries and shutdown remain outside timed work.
+No system-wide/service CPU counters are fabricated.
+
+| Workload | Exact timed region | Correctness and work scale |
+|---|---|---|
+| SQLite | Official upstream `speedtest1 --testset main --verify --journal delete --pagesize 4096`, including its verification computation | `--size = iterations / 32` (integer division); positive verification byte count and one 48-hex upstream hash, nonempty on-disk DB and subsequent `PRAGMA integrity_check = ok`; hash must agree across every kernel/trial |
+| PostgreSQL | `pgbench -n -c 2 -j 2 -t iterations --random-seed=42`; wall time includes client connection setup, not initdb/server startup/scale-1 loading | Exactly `2 * iterations` committed transactions, no failed transactions, 100,000 accounts and history/account/teller/branch balance consistency; fsync and synchronous commit enabled. Also reports pgbench's own TPS excluding initial connection time |
+| nginx | Two warm persistent HTTP connections issuing exactly `iterations` requests to a real nginx worker | Every response must be HTTP 200 and match the complete deterministic 4096-byte body; reports end-to-end request rate and p50/p95/p99, including in-guest Python client work and response validation, not a server-only capacity claim |
+| Multi-file C build | Clean `make -j<guest vCPUs>` compilation and linking with real GCC `-O2 -Wall -Wextra -Werror` | `32 + iterations / 32` generated source units, 64 externally defined functions each, plus main; verifies every object and executes the complete linked computation. At the default 1000 this is 64 translation units and 4032 functions, not a two-file compiler smoke |
+
+Application iterations are limited to 32–4096. This common work factor has the
+explicit per-application meanings above; compare only equal factors and vCPU
+counts. SQLite and build metrics are elapsed nanoseconds; PostgreSQL exposes
+wall transactions/s and independently reported connection-excluding TPS;
+nginx exposes requests/s and request latency quantiles. At least ten paired
+trials are needed for the existing confidence interval; fewer remain smoke.
+Host parser/workload tests and offline asset checks do not establish guest
+performance, a Linux 7.2.3 runtime result, or any speedup.

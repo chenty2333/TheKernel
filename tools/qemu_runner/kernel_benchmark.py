@@ -16,6 +16,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from typing import Literal
@@ -61,7 +62,20 @@ NATIVE_WORKLOADS = {
     ("net", "unix_stream_round_trip"): NativeWorkload("round_trip", 128),
 }
 NATIVE_SUITES = tuple(dict.fromkeys(suite for suite, _ in NATIVE_WORKLOADS))
-BENCHMARK_SUITES = ("scheduler", "io", *NATIVE_SUITES, "native", "all")
+NETWORK_SUITES = {
+    "net-tcp": ("tcp_round_trip", "tcp_throughput"),
+    "net-udp": ("udp_round_trip",),
+    "net-unix": ("unix_stream_round_trip",),
+}
+APPLICATION_SUITES = {
+    "apps": ("sqlite_speedtest1", "postgresql_pgbench", "nginx_http", "c_multifile_build"),
+    "app-sqlite": ("sqlite_speedtest1",),
+    "app-postgresql": ("postgresql_pgbench",),
+    "app-nginx": ("nginx_http",),
+    "app-c-build": ("c_multifile_build",),
+}
+APPLICATION_DRIVER = "/opt/thekernel-tests/apps/benchmark.py"
+BENCHMARK_SUITES = ("scheduler", "io", *NATIVE_SUITES, *NETWORK_SUITES, "native", "all", *APPLICATION_SUITES)
 
 
 @dataclass(frozen=True)
@@ -76,7 +90,7 @@ class BenchmarkConfig:
     targets: tuple[BenchmarkTarget, ...]
     rootfs: Path
     workdir: Path
-    suite: Literal["scheduler", "io", "syscall", "process", "ipc", "memory", "fs", "net", "native", "all"]
+    suite: str
     iterations: int = 1000
     trials: int = 10
     cpus: int = 4
@@ -101,6 +115,10 @@ def _expected_scenarios(suite: str, io_target: bool = False) -> set[tuple]:
         if suite != "io":
             raise RunnerError("I/O target requires suite io")
         return {IO_TARGET}
+    if suite in APPLICATION_SUITES:
+        return {("apps", workload) for workload in APPLICATION_SUITES[suite]}
+    if suite in NETWORK_SUITES:
+        return {("net", workload) for workload in NETWORK_SUITES[suite]}
     keys = {key for key in NATIVE_WORKLOADS if suite in (key[0], "native", "all")}
     if suite in {"scheduler", "all"}:
         keys.update(("scheduler", pressure) for pressure in PRESSURES)
@@ -148,11 +166,96 @@ def _validate_native_row(row: dict, iterations: int) -> None:
         raise RunnerError("unexpected native benchmark round-trip samples")
 
 
+def _validate_application_row(row: dict, iterations: int, workers: int | None) -> None:
+    """Admit real, verified application work, never setup-only timing rows."""
+    name = row.get("workload")
+    units = 32 + iterations // 32
+    functions = units * 64
+    checksum = functions * (functions + 1) * (2 * functions + 1) // 6 + 7 * functions * (functions + 1) // 2
+    supplied_work = row.get("work")
+    if not isinstance(supplied_work, dict):
+        raise RunnerError("invalid application work parameters")
+    jobs = supplied_work.get("jobs") if workers is None else workers
+    contracts = {
+        "sqlite_speedtest1": ("speedtest_run", 1, "speedtest1_main_with_verify",
+            {"size": iterations // 32, "testset": "main", "journal": "delete", "page_size": 4096},
+            None),
+        "postgresql_pgbench": ("transaction", iterations * 2, "pgbench_transactions_with_connect",
+            {"clients": 2, "jobs": 2, "transactions_per_client": iterations, "seed": 42,
+             "scale": 1, "fsync": True, "synchronous_commit": True},
+            {"transactions": iterations * 2, "failed": 0, "accounts": 100000, "balanced": True}),
+        "nginx_http": ("request", iterations, "persistent_http_requests_with_validation",
+            {"clients": 2, "body_bytes": 4096, "keepalive": True},
+            {"responses": iterations, "status": 200, "body_matches": iterations, "bytes": iterations * 4096}),
+        "c_multifile_build": ("translation_unit", units + 1, "make_compile_and_link",
+            {"translation_units": units + 1, "functions_per_unit": 64, "jobs": jobs,
+             "optimization": "-O2", "seed": 7},
+            {"object_files": units + 1, "program_result": checksum, "executable": True}),
+    }
+    if (not isinstance(name, str) or name not in contracts or "host_smoke" in row
+        or not 32 <= iterations <= 4096 or type(row.get("elapsed_ns")) is not int
+        or type(row.get("iterations")) is not int or not isinstance(row.get("work"), dict)):
+        raise RunnerError("invalid application benchmark workload or timing")
+    unit, operations, region, work, validation = contracts[name]
+    expected = {
+        "work_unit": unit, "operations": operations, "work": work,
+        "measurement": {"scope": "application_work", "clock": "monotonic",
+                        "setup_included": False, "teardown_included": False, "region": region},
+    }
+    if validation is not None:
+        expected["validation"] = validation
+    for field, value in expected.items():
+        if json.dumps(row.get(field), sort_keys=True) != json.dumps(value, sort_keys=True):
+            raise RunnerError(f"application benchmark {field} differs for {name}")
+    if name == "sqlite_speedtest1":
+        checked = row.get("validation")
+        if (not isinstance(checked, dict) or set(checked) != {"integrity", "verification_bytes", "verification_digest"}
+            or checked.get("integrity") != "ok" or type(checked.get("verification_bytes")) is not int
+            or checked["verification_bytes"] <= 0 or not isinstance(checked.get("verification_digest"), str)
+            or re.fullmatch(r"[0-9a-f]{48}", checked["verification_digest"]) is None):
+            raise RunnerError("SQLite upstream verification or integrity missing")
+    elif name == "postgresql_pgbench":
+        _number(row, "pgbench_tps_excluding_connect")
+    elif name == "nginx_http":
+        quantiles = [row.get(f"request_p{q}_ns") for q in (50, 95, 99)]
+        if (type(row.get("request_samples")) is not int or row["request_samples"] != operations
+            or any(type(value) is not int or not 0 < value <= row["elapsed_ns"] for value in quantiles)
+            or quantiles != sorted(quantiles)):
+            raise RunnerError("invalid HTTP request latency samples")
+    elif type(jobs) is not int or jobs not in (1, 4):
+        raise RunnerError("application build parallelism differs")
+
+
+def _check_application_equivalence(reference: dict[tuple, dict], rows: dict[tuple, dict]) -> None:
+    for scenario, row in rows.items():
+        if scenario[0] != "apps":
+            continue
+        original = reference.get(scenario)
+        if original is None or any(row[field] != original[field] for field in ("work", "validation")):
+            raise RunnerError(f"application work/results differ across paired trials: {scenario}")
+
+
+def _validate_application_image(image: Path) -> None:
+    """Read-only preflight; never patch a running or supplied rootfs in place."""
+    source = Path(__file__).resolve().parents[2] / "tests/guest/apps/benchmark.py"
+    try:
+        result = subprocess.run(["debugfs", "-R", f"cat {APPLICATION_DRIVER}", str(image)],
+                                capture_output=True, check=False, timeout=30,
+                                env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RunnerError(f"cannot inspect application benchmark image: {error}") from error
+    errors = [line for line in result.stderr.decode(errors="replace").splitlines()
+              if not line.startswith("debugfs ")]
+    if result.returncode or errors or result.stdout != source.read_bytes():
+        raise RunnerError("application benchmark needs an explicitly prepared apps-dev image with the current driver")
+
+
 def _native_progress(text: str) -> str:
     stages = re.findall(r"^THEKERNEL_BENCH_NATIVE_(SETUP|BEGIN) ([a-z]+) ([a-z0-9_]+)$",
                         text, re.MULTILINE)
     if not stages:
-        return ""
+        apps = re.findall(r"^THEKERNEL_BENCH_APP_BEGIN ([a-z0-9_]+)$", text, re.MULTILINE)
+        return f" last_application={apps[-1]}" if apps else ""
     stage, suite, workload = stages[-1]
     return f" last_native={suite}/{workload} ({stage.lower()})"
 
@@ -183,6 +286,13 @@ def parse_benchmark_log(path: Path, suite: str, iterations: int, *, linux: bool 
         if row.get("iterations") != iterations:
             raise RunnerError(f"benchmark iteration count differs in {path}")
         _number(row, "elapsed_ns")
+        if row.get("suite") == "apps":
+            _validate_application_row(row, iterations, workers)
+            key = _scenario(row)
+            if key in rows:
+                raise RunnerError(f"duplicate benchmark scenario {key}")
+            rows[key] = row
+            continue
         measurement = row.get("measurement")
         if not isinstance(measurement, dict) or measurement.get("scope") != "foreground_caller":
             raise RunnerError("benchmark measurement scope differs")
@@ -340,6 +450,15 @@ def parse_io_trace(path: Path, iterations: int) -> dict:
 
 def _metrics(row: dict) -> dict[str, tuple[float, bool]]:
     """Metric value and whether smaller is better; compare identical scenarios."""
+    if row["suite"] == "apps":
+        metrics = {"elapsed_ns": (float(row["elapsed_ns"]), True)}
+        if row["workload"] == "postgresql_pgbench":
+            metrics["transactions_per_second"] = (row["operations"] * 1e9 / row["elapsed_ns"], False)
+            metrics["pgbench_tps_excluding_connect"] = (float(row["pgbench_tps_excluding_connect"]), False)
+        elif row["workload"] == "nginx_http":
+            metrics["requests_per_second"] = (row["operations"] * 1e9 / row["elapsed_ns"], False)
+            metrics.update({f"request_p{q}_ns": (float(row[f"request_p{q}_ns"]), True) for q in (50, 95, 99)})
+        return metrics
     measurement = row["measurement"]
     metrics = {f"foreground_{field}": (float(measurement[field]), True) for field in
                ("cpu_user_ns", "cpu_system_ns", "voluntary_switches", "involuntary_switches", "cpu_migrations", "maxrss_kib")}
@@ -400,6 +519,8 @@ def _validate_config(config: BenchmarkConfig) -> tuple[int, ...]:
         raise RunnerError("benchmark targets must contain baseline and linux, with at most one candidate")
     if config.suite not in BENCHMARK_SUITES or not 32 <= config.iterations <= 1000000:
         raise RunnerError("invalid benchmark suite or iteration count")
+    if config.suite in APPLICATION_SUITES and config.iterations > 4096:
+        raise RunnerError("application benchmark requires 32..4096 iterations")
     if config.trials < 1 or config.cpus not in (1, 4) or not math.isfinite(config.timeout) or config.timeout <= 0:
         raise RunnerError("benchmark needs >=1 trial, 1/4 vCPUs and a positive timeout")
     if config.io_target and config.suite != "io":
@@ -414,6 +535,8 @@ def _validate_config(config: BenchmarkConfig) -> tuple[int, ...]:
     for path in (config.rootfs, *(p for target in config.targets for p in (target.kernel, target.esp))):
         if not path.is_file() or not path.stat().st_size:
             raise RunnerError(f"benchmark input is missing or empty: {path}")
+    if config.suite in APPLICATION_SUITES:
+        _validate_application_image(config.rootfs)
     for target in config.targets:
         if target.name == "linux":
             validate_linux_esp_kernel(target.kernel, target.esp)
@@ -459,10 +582,11 @@ def _benchmark_commands(config: BenchmarkConfig, *, linux: bool = False) -> str:
         # Preserve the authentic boot banner, then quiet kernel diagnostics
         # before workload JSON shares the serial console.
         lines.append("/bin/busybox dmesg -n 4 || failed=1")
-        if config.suite in ("net", "native", "all"):
+        if config.suite in ("net", "native", "all", *NETWORK_SUITES):
             lines.append("/bin/busybox ip link set lo up || failed=1")
-    lines += ["b=/opt/thekernel-tests/bin/thekernel-kernel-bench",
-              f"export KERNEL_BENCH_WORKERS={config.cpus}"]
+    application = config.suite in APPLICATION_SUITES
+    executable = APPLICATION_DRIVER if application else "/opt/thekernel-tests/bin/thekernel-kernel-bench"
+    lines += [f"b={executable}", f"export KERNEL_BENCH_WORKERS={config.cpus}"]
     if config.io_target:
         lines.append("export KERNEL_BENCH_IO_TARGET=1")
     if config.io_trace and not linux:
@@ -470,7 +594,9 @@ def _benchmark_commands(config: BenchmarkConfig, *, linux: bool = False) -> str:
     if config.suite in {"scheduler", "all"}:
         lines += ["tp=/sys/kernel/tracing",
                   '[ -r "$tp/events/sched/sched_wakeup/id" ] || /bin/busybox mount -t tracefs tracefs "$tp" || failed=1']
-    lines += [f'[ "$failed" != 0 ] || "$b" {config.suite} {config.iterations} /root/thekernel-bench.data || failed=1',
+    invocation = (f'/usr/bin/python3 -IB "$b" {config.suite} {config.iterations}' if application
+                  else f'"$b" {config.suite} {config.iterations} /root/thekernel-bench.data')
+    lines += [f'[ "$failed" != 0 ] || {invocation} || failed=1',
               f'[ "$failed" = 0 ] && echo {COMPLETE_MARKER}',
               "/bin/busybox poweroff -f", "exit"]
     if any(len(line.encode("utf-8")) + 1 >= 128 for line in lines):
@@ -488,6 +614,7 @@ def run_benchmark_experiment(config: BenchmarkConfig) -> dict:
     order = []
     pinning_runs = []
     io_traces = {}
+    application_reference = None
     boot_files = []
     discarded = 1 if config.trials >= 10 else 0
     try:
@@ -507,6 +634,8 @@ def run_benchmark_experiment(config: BenchmarkConfig) -> dict:
             targets.append(copied)
         config = replace(config, targets=tuple(targets))
         shutil.copyfile(config.rootfs, base)
+        if config.suite in APPLICATION_SUITES:
+            _validate_application_image(base)
         with _execution_environment(host_cpus, directory), open(os.devnull, "wb") as quiet:
             for trial in range(-discarded, config.trials):
                 offset = max(trial, 0) % len(config.targets)
@@ -548,6 +677,11 @@ def run_benchmark_experiment(config: BenchmarkConfig) -> dict:
                         rows = parse_benchmark_log(result.log_path, config.suite, config.iterations,
                                                    linux=target.name == "linux", workers=config.cpus,
                                                    io_target=config.io_target)
+                        if config.suite in APPLICATION_SUITES:
+                            if application_reference is None:
+                                application_reference = rows
+                            else:
+                                _check_application_equivalence(application_reference, rows)
                         if config.io_trace and target.name != "linux":
                             io_traces[target.name] = parse_io_trace(result.log_path, config.iterations)
                         if trial >= 0:
@@ -602,11 +736,14 @@ def run_benchmark_experiment(config: BenchmarkConfig) -> dict:
             {"suite": suite, "workload": workload, "work_unit": scenario.unit,
              "bytes_per_operation": scenario.bytes_per_operation}
             for (suite, workload), scenario in NATIVE_WORKLOADS.items()
-            if config.suite in (suite, "native", "all")
+            if (suite, workload) in _expected_scenarios(config.suite, config.io_target)
         ],
+        "application_workloads": list(APPLICATION_SUITES.get(config.suite, ())),
         "comparisons": comparisons, "default_policy_selection": "not_performed",
         "limitations": ["I/O and emulator threads retain the common host CPU mask",
                         "Foreground counters exclude background workers; maxRSS is the process lifetime high-water mark",
                         "Compare fsync_per_batch only at the same queue depth",
-                        "Native timings include validation except buffered-write readback; hot cache and loopback are not storage or NIC benchmarks"],
+                        "Native timings include validation except buffered-write readback; hot cache and loopback are not storage or NIC benchmarks",
+                        "Application wall times exclude setup/startup/teardown; no whole-guest or service CPU counters are fabricated",
+                        "SQLite timing includes upstream verification; HTTP timing includes the in-guest client and response validation; PostgreSQL wall timing includes pgbench connection setup"],
     }
