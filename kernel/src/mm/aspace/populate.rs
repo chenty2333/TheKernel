@@ -108,34 +108,28 @@ impl AddrSpace {
 
         while let Some(area) = self.areas.find(start) {
             let area_end = area.end();
-            let requested_range = VirtAddrRange::new(start, area_end.min(end));
+            let mut requested_range = VirtAddrRange::new(start, area_end.min(end));
             let mut range = requested_range;
             if let Backend::Shared(shared) = area.backend()
                 && shared.pages().page_size() != PageSize::Size4K
                 && !range.is_empty()
             {
-                // A split PTE and a native leaf can refer to exactly the
-                // same backing. Do not repopulate already-accessible slices
-                // just because their translation granule changed.
+                // Two adjacent native frames can have different PTE geometry:
+                // one can already be split and resident while its neighbour
+                // has never faulted. Resolve them independently.
+                let granule = shared.pages().page_size() as usize;
+                let native_start = start.align_down(granule);
+                let native_end = native_start.checked_add(granule).ok_or(AxError::BadAddress)?;
+                requested_range = VirtAddrRange::new(start, requested_range.end.min(native_end));
                 if area.flags().contains(access_flags)
-                    && shared.native_range_is_resident(range, access_flags, &self.pt)
+                    && shared.native_range_is_resident(requested_range, access_flags, &self.pt)
                 {
-                    start = range.end;
+                    start = requested_range.end;
                     if start >= end {
                         break;
                     }
                     continue;
                 }
-                // Usercopy and other population callers express the bytes
-                // they need in base pages, but a native huge shared VMA
-                // publishes whole backing leaves. Widen population within
-                // this one VMA; the caller still copies only its exact bytes.
-                let granule = shared.pages().page_size() as usize;
-                let native_start = range.start.align_down(granule);
-                let native_end = (range.end - 1)
-                    .align_down(granule)
-                    .checked_add(granule)
-                    .ok_or(AxError::BadAddress)?;
                 if native_start < area.start() || native_end > area_end {
                     return Err(AxError::BadAddress);
                 }
@@ -168,7 +162,7 @@ impl AddrSpace {
                 self.publish_resident_highwater();
             }
             result?;
-            start = area_end;
+            start = requested_range.end;
             if !start.is_aligned_4k() {
                 return Err(AxError::BadAddress);
             }

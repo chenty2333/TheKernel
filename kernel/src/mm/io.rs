@@ -376,6 +376,45 @@ mod tests {
     }
 
     #[test]
+    fn iovec_write_populates_cold_native_leaf_after_split_neighbor() {
+        let _context = crate::test_support::scheduler_test_context();
+        let huge = PageSize::Size2M as usize;
+        let start = VirtAddr::from(huge);
+        let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+        let mut space = super::super::AddrSpace::new_empty(start, 2 * huge).unwrap();
+        let pages = Arc::new(
+            super::super::SharedPages::new_shmem(2 * huge, PageSize::Size2M).unwrap(),
+        );
+        space
+            .map(start, 2 * huge, flags, false, super::super::Backend::new_shared(start, pages))
+            .unwrap();
+        // Only the first native leaf is resident. Pin preparation can split
+        // it even when a later cold page makes the fast I/O path fall back.
+        space.populate_area(start, huge, MappingFlags::WRITE).unwrap();
+        space.ensure_4k_granularity(start, PAGE_SIZE_4K).unwrap();
+        assert_eq!(space.page_table().query(start).unwrap().2, PageSize::Size4K);
+        assert!(space.page_table().query(start + huge).is_err());
+
+        let capability = UserMemoryCapability::new(Arc::new(Mutex::new(space)));
+        let destination = start + huge - PAGE_SIZE_4K;
+        capability
+            .write_value(start.as_mut_ptr().cast::<IoVec>(), IoVec {
+                iov_base: destination.as_usize() as u64,
+                iov_len: (2 * PAGE_SIZE_4K) as i64,
+            })
+            .unwrap();
+        let mut io = IoVectorBuf::new(capability.clone(), start.as_ptr().cast::<IoVec>(), 1)
+            .unwrap()
+            .into_io();
+        let payload = [0x5a; 2 * PAGE_SIZE_4K];
+        assert_eq!(io.write(&payload), Ok(payload.len()));
+        assert_eq!(io.remaining_mut(), 0);
+        let mut result = [0; 2 * PAGE_SIZE_4K];
+        capability.read_into(destination.as_ptr(), &mut result).unwrap();
+        assert_eq!(result, payload);
+    }
+
+    #[test]
     fn iovec_descriptor_and_payload_boundaries_use_the_capability() {
         let capability = mapped_capability();
         let descriptor = IoVec {
