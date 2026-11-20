@@ -110,6 +110,7 @@ static int task_state(pid_t pid, pid_t tid) {
     int length = snprintf(path, sizeof(path), "/proc/%ld/task/%ld/stat",
                           (long)pid, (long)tid);
     if (length <= 0 || (size_t)length >= sizeof(path)) {
+        errno = EINVAL;
         return -1;
     }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -117,14 +118,17 @@ static int task_state(pid_t pid, pid_t tid) {
         return -1;
     }
     ssize_t count = read(fd, buffer, sizeof(buffer) - 1);
+    int read_errno = errno;
     close(fd);
     if (count <= 0) {
+        errno = count < 0 ? read_errno : EPROTO;
         return -1;
     }
     buffer[count] = '\0';
     const char *close_paren = strrchr(buffer, ')');
     if (close_paren == NULL || close_paren[1] != ' ' ||
         close_paren[2] == '\0') {
+        errno = EPROTO;
         return -1;
     }
     return (unsigned char)close_paren[2];
@@ -135,10 +139,24 @@ static int task_state(pid_t pid, pid_t tid) {
  * in futex_wait happens strictly after the waiter is on the futex hash
  * bucket. Polling until 'S' therefore proves the waiter is queued; the poll
  * delay is bounded retry, not a synchronization assumption. */
-static int wait_until_task_blocked(pid_t pid, pid_t tid) {
+struct block_observation {
+    pid_t tid;
+    unsigned int samples;
+    int state;
+    int stat_errno;
+};
+
+static int observe_task_blocked(pid_t pid, pid_t tid,
+                                struct block_observation *observation) {
     const struct timespec delay = {.tv_sec = 0, .tv_nsec = 1000000};
     for (unsigned int attempt = 0; attempt < BLOCK_POLL_ATTEMPTS; ++attempt) {
         int state = task_state(pid, tid);
+        if (observation != NULL) {
+            observation->tid = tid;
+            observation->samples = attempt + 1;
+            observation->state = state;
+            observation->stat_errno = state < 0 ? errno : 0;
+        }
         if (state == 'S') {
             return 0;
         }
@@ -150,7 +168,12 @@ static int wait_until_task_blocked(pid_t pid, pid_t tid) {
     return -1;
 }
 
-static int wait_until_waiter_blocked(const struct waiter *entry) {
+static int wait_until_task_blocked(pid_t pid, pid_t tid) {
+    return observe_task_blocked(pid, tid, NULL);
+}
+
+static int observe_waiter_blocked(const struct waiter *entry,
+                                  struct block_observation *observation) {
     const struct timespec delay = {.tv_sec = 0, .tv_nsec = 1000000};
     pid_t tid = 0;
     for (unsigned int attempt = 0; attempt < BLOCK_POLL_ATTEMPTS; ++attempt) {
@@ -163,7 +186,11 @@ static int wait_until_waiter_blocked(const struct waiter *entry) {
     if (tid <= 0) {
         return -1;
     }
-    return wait_until_task_blocked(getpid(), tid);
+    return observe_task_blocked(getpid(), tid, observation);
+}
+
+static int wait_until_waiter_blocked(const struct waiter *entry) {
+    return observe_waiter_blocked(entry, NULL);
 }
 
 static void *waiter_main(void *argument) {
@@ -511,6 +538,9 @@ static int run_shared_remap_case(size_t page_size, int original_fd,
     struct timespec start;
     struct timespec end;
     const struct timespec timeout = {.tv_sec = 0, .tv_nsec = WAIT_TIMEOUT_NS};
+    struct block_observation block = {0};
+    int done_at_handshake_failure = 0;
+    long handshake_elapsed_ms = -1;
     const char *failure = NULL;
     int failure_errno = 0;
 
@@ -542,7 +572,11 @@ static int run_shared_remap_case(size_t page_size, int original_fd,
         goto cleanup;
     }
     waiter_started = 1;
-    if (wait_until_waiter_blocked(&entry) != 0) {
+    if (observe_waiter_blocked(&entry, &block) != 0) {
+        done_at_handshake_failure = atomic_load_explicit(&entry.done, memory_order_acquire);
+        if (clock_gettime(CLOCK_MONOTONIC, &end) == 0) {
+            handshake_elapsed_ms = elapsed_ms(&start, &end);
+        }
         failure = "shared-remap-block-handshake";
         failure_errno = ETIME;
         goto cleanup;
@@ -629,6 +663,16 @@ cleanup:
         failure_errno = errno;
     }
     if (failure != NULL) {
+        if (failure_errno == ETIME && strcmp(failure, "shared-remap-block-handshake") == 0) {
+            int completed = atomic_load_explicit(&entry.done, memory_order_acquire);
+            fprintf(stderr, "THEKERNEL_FUTEX_HANDSHAKE expected_wake=%d tid=%ld "
+                    "samples=%u state=%d stat_errno=%d elapsed_ms=%ld "
+                    "done_before_cleanup=%d completed=%d result=%ld waiter_errno=%d\n",
+                    expected_wake, (long)block.tid, block.samples, block.state,
+                    block.stat_errno, handshake_elapsed_ms, done_at_handshake_failure,
+                    completed, completed ? entry.result : 0,
+                    completed ? entry.saved_errno : 0);
+        }
         errno = failure_errno != 0 ? failure_errno : EIO;
         return fail(failure);
     }

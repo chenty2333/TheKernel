@@ -1691,6 +1691,46 @@ impl SharedBackend {
             .checked_add(relative)
     }
 
+    /// Native shared backing can outlive its original translation granule.
+    /// A partial page operation can leave a huge owned frame mapped through
+    /// ordinary 4K leaves. Validate the *requested* resident translations
+    /// against that frame; never grant access, allocate, or reconstitute the
+    /// huge mapping here. Device and revocable mappings use their own path.
+    pub(crate) fn native_range_is_resident(
+        &self,
+        range: VirtAddrRange,
+        access: MappingFlags,
+        pt: &PageTable,
+    ) -> bool {
+        let granule = self.pages.size as usize;
+        if granule == PAGE_SIZE_4K
+            || self.pages.is_external()
+            || self.pages.secret_frames.is_some()
+            || self.status.shared_mmap_ops().is_some()
+        {
+            return false;
+        }
+        let storage = self.pages.phys_pages.lock();
+        let mut addr = range.start.as_usize();
+        let end = range.end.as_usize();
+        while addr < end {
+            let Some(offset) = self.backing_offset(addr) else { return false };
+            let Some(Some(frame)) = storage.pages.get(offset / granule) else { return false };
+            let Ok((mapped, flags, size)) = pt.query(VirtAddr::from(addr)) else { return false };
+            if (size != self.pages.size && size != PageSize::Size4K)
+                || mapped != *frame + offset % granule
+                || !flags.contains(access | MappingFlags::USER)
+            {
+                return false;
+            }
+            // A real huge PTE certifies the rest of this leaf, but neither
+            // a PTE nor an owned frame proves anything across its boundary.
+            let leaf = size as usize;
+            addr += (end - addr).min(leaf - addr % leaf).min(granule - offset % granule);
+        }
+        true
+    }
+
     pub(crate) fn futex_key(&self, address: usize) -> Option<SharedFutexKey> {
         let offset = self.backing_offset(address)?;
         let end = offset.checked_add(size_of::<u32>())?;

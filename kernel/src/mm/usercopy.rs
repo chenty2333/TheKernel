@@ -493,10 +493,31 @@ mod tests {
         for base in [start, start + huge] {
             assert_eq!(space.page_table().query(base).unwrap().2, PageSize::Size2M);
         }
+        // A base-page operation (e.g. cold advice or pin preparation) may
+        // legally demote one native backing leaf without changing its frames.
+        let split = start + PAGE_SIZE_4K;
+        let frame = space.page_table().query(split).unwrap().0;
+        space.ensure_4k_granularity(split, PAGE_SIZE_4K).unwrap();
+        assert_eq!(space.page_table().query(split).unwrap().2, PageSize::Size4K);
+        assert_eq!(space.page_table().query(split).unwrap().0, frame);
         drop(space);
+
+        assert_eq!(capability.write_bytes(subpage.as_usize(), b"readbuf"), Ok(()));
+        assert_eq!(capability.read_into(subpage.as_ptr(), &mut result[..7]), Ok(()));
+        assert_eq!(&result[..7], b"readbuf");
+        assert_eq!(capability.write_bytes(boundary.as_usize(), payload), Ok(()));
+        assert_eq!(capability.read_into(boundary.as_ptr(), &mut result), Ok(()));
+        assert_eq!(&result, payload);
+        {
+            let space = address_space.lock();
+            assert_eq!(space.page_table().query(split).unwrap().2, PageSize::Size4K);
+            assert_eq!(space.page_table().query(start + huge).unwrap().2, PageSize::Size2M);
+        }
 
         assert_eq!(capability.read_into((readonly + 17).as_ptr(), &mut result), Ok(()));
         assert_eq!(result, [0; 8]);
+        address_space.lock().ensure_4k_granularity(readonly, PAGE_SIZE_4K).unwrap();
+        assert_eq!(capability.read_into((readonly + 17).as_ptr(), &mut result), Ok(()));
         assert_eq!(
             capability.write_bytes((readonly + 17).as_usize(), payload),
             Err(UserCopyError::AccessDenied)

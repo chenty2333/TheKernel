@@ -114,6 +114,18 @@ impl AddrSpace {
                 && shared.pages().page_size() != PageSize::Size4K
                 && !range.is_empty()
             {
+                // A split PTE and a native leaf can refer to exactly the
+                // same backing. Do not repopulate already-accessible slices
+                // just because their translation granule changed.
+                if area.flags().contains(access_flags)
+                    && shared.native_range_is_resident(range, access_flags, &self.pt)
+                {
+                    start = range.end;
+                    if start >= end {
+                        break;
+                    }
+                    continue;
+                }
                 // Usercopy and other population callers express the bytes
                 // they need in base pages, but a native huge shared VMA
                 // publishes whole backing leaves. Widen population within
