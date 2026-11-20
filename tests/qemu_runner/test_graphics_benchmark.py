@@ -14,6 +14,7 @@ from tests.support import test_tmpdir
 from tools.qemu_runner.graphics_benchmark import (
     BENCHMARK_INPUT_HOTPLUG_READY_MARKER,
     BENCHMARK_INPUT_SAMPLES,
+    BENCHMARK_POINTER_PRIME_MARKER,
     BENCHMARK_READY_MARKER,
     benchmark_checkpoints,
     renderer_for_profile,
@@ -29,11 +30,13 @@ class GraphicsBenchmarkProtocolTests(unittest.TestCase):
     def test_shm_mapping_precedes_real_focus_and_the_first_measured_callback(self) -> None:
         source = (REPO_ROOT / "config/graphics/q35-wayland-shm-client.c").read_text()
         submit = source[source.index("static void submit_frame("):source.index("static void pointer_enter(")]
-        focus = source[source.index("static void keyboard_enter("):source.index("static void keyboard_leave(")]
+        pointer = source[source.index("static void pointer_enter("):source.index("static void pointer_button(")]
+        focus = source[source.index("static void keyboard_enter("):source.index("static void keyboard_key(")]
+        input_trigger = source[source.index("static void benchmark_input("):source.index("static void fail(")]
         fixture = REPO_ROOT / "tests/host/graphics/wayland_benchmark_startup_fake.c"
         with test_tmpdir() as directory:
             root = Path(directory)
-            (root / "benchmark-startup-under-test.inc").write_text(submit + "\n" + focus + "\n")
+            (root / "benchmark-startup-under-test.inc").write_text(input_trigger + submit + pointer + focus)
             binary = root / "benchmark-startup"
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", root,
                             fixture, "-o", binary], check=True, capture_output=True, text=True)
@@ -53,6 +56,21 @@ class GraphicsBenchmarkProtocolTests(unittest.TestCase):
                     self.assertIn("input_focus_after_map", result.stderr)
                     self.assertNotIn(BENCHMARK_READY_MARKER, result.stdout)
                     self.assertNotIn("timed callback", result.stdout)
+
+            primed = run("prime")
+            self.assertEqual(primed.returncode, 0, primed.stderr)
+            self.assertEqual(primed.stdout.splitlines(), [
+                "map commit", "focus event", BENCHMARK_POINTER_PRIME_MARKER,
+                "pointer event", "pointer sync done", BENCHMARK_READY_MARKER, "timed callback",
+            ])
+            for peer in ("prime-no-motion", "prime-wrong-surface", "prime-lost-focus", "prime-no-focus"):
+                with self.subTest(peer=peer):
+                    result = run(peer)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn(BENCHMARK_READY_MARKER, result.stdout)
+                    self.assertNotIn("timed callback", result.stdout)
+                    self.assertEqual(BENCHMARK_POINTER_PRIME_MARKER in result.stdout,
+                                     peer != "prime-no-focus")
 
     def test_benchmark_clients_receive_the_live_weston_session_environment(self) -> None:
         script = (REPO_ROOT / "config/graphics/overlay/q35-graphics-benchmark/etc/init.d/S90q35-graphics-benchmark").read_text()
@@ -92,8 +110,14 @@ class GraphicsBenchmarkProtocolTests(unittest.TestCase):
         for checkpoint in checkpoints[1:3]:
             self.assertIn(checkpoint.input_after_marker, result.stdout.splitlines())
 
-    def test_normal_protocol_has_one_hundred_sequential_latency_samples(self) -> None:
-        checkpoints = benchmark_checkpoints()
+    def test_software_protocol_primes_before_unchanged_latency_checkpoints(self) -> None:
+        prime, *checkpoints = benchmark_checkpoints(graphics_profile="headless")
+        self.assertEqual(prime.input_after_marker, BENCHMARK_POINTER_PRIME_MARKER)
+        self.assertIsNone(prime.latency_index)
+        self.assertIsNone(prime.latency_after_marker)
+        self.assertEqual(tuple(checkpoints), benchmark_checkpoints(graphics_profile="virgl-headless"))
+        self.assertEqual([event["data"]["axis"] for batch in prime.input_events for event in batch], ["x", "y"])
+        self.assertTrue(all(event["type"] == "abs" for batch in prime.input_events for event in batch))
         self.assertEqual(len(checkpoints), BENCHMARK_INPUT_SAMPLES)
         self.assertEqual(checkpoints[0].input_after_marker, BENCHMARK_READY_MARKER)
         for index, checkpoint in enumerate(checkpoints):

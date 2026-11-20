@@ -619,7 +619,7 @@ def graphics_benchmark_cmd(args: argparse.Namespace) -> int:
             # Graphics boots the same rootfs snapshot from the sole virtio-blk
             # device as the Linux oracle, so their Q35/VirtIO topology is equal.
             rootfs_transport="drive",
-            qmp_checkpoints=benchmark_checkpoints(args.fault),
+            qmp_checkpoints=benchmark_checkpoints(args.fault, graphics_profile=args.graphics_profile),
             qmp_timeout_secs=300.0,
             graphics_width=3840,
             graphics_height=2160,

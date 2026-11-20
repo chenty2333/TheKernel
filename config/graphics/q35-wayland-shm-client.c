@@ -34,6 +34,9 @@ struct app {
     int buffer_busy[BUFFER_COUNT]; unsigned int next_buffer;
     int configured, keyboard_focused; const char *checkpoint;
     int benchmark, done, failed, smoke_exit, input_armed, input_pending, frame_has_input;
+    int pointer_priming, pointer_prime_sent, pointer_focused, pointer_prime_seen;
+    int pointer_prime_flushed;
+    struct wl_callback *pointer_prime_sync;
     uint32_t frame_index, abort_after, input_sequence, frame_input_sequence, benchmark_accent;
     uint64_t previous_frame_ns, input_ns, frame_input_ns;
 };
@@ -122,13 +125,44 @@ static void repaint(struct app *a, uint32_t accent, const char *checkpoint) {
     submit_frame(a, accent, checkpoint, 1);
 }
 
+static void pointer_prime_done(void *data, struct wl_callback *callback, uint32_t serial) {
+    struct app *a = data;
+    (void)serial;
+    wl_callback_destroy(callback);
+    a->pointer_prime_sync = NULL;
+    a->pointer_prime_flushed = 1;
+}
+static const struct wl_callback_listener pointer_prime_listener = { .done = pointer_prime_done };
+
 static int wait_for_benchmark_focus(struct app *a) {
     const uint64_t deadline = monotonic_ns() + UINT64_C(5000000000);
     for (;;) {
         if (wl_display_dispatch_pending(a->display) < 0)
             return -1;
-        if (a->pointer && a->keyboard && a->keyboard_focused)
-            return 0;
+        if (a->keyboard && a->keyboard_focused) {
+            if (!a->pointer_priming && a->pointer)
+                return 0;
+            if (a->pointer_priming && !a->pointer_prime_sent) {
+                // Weston 15 advertises a pointer only after a real pointer
+                // event. Authorize the runner's untimed motion after map and
+                // keyboard focus, without arming any measurement.
+                a->pointer_prime_sent = 1;
+                puts("THEKERNEL_GRAPHICS_POINTER_PRIME_READY");
+                fflush(stdout);
+            }
+            if (a->pointer_priming && a->pointer && a->pointer_focused && a->pointer_prime_seen) {
+                if (a->pointer_prime_flushed)
+                    return 0;
+                // Drain the motion/enter and its queued effects with the same
+                // bounded dispatch loop before accepting measured events.
+                if (!a->pointer_prime_sync) {
+                    a->pointer_prime_sync = wl_display_sync(a->display);
+                    if (!a->pointer_prime_sync ||
+                        wl_callback_add_listener(a->pointer_prime_sync, &pointer_prime_listener, a) < 0)
+                        return -1;
+                }
+            }
+        }
 
         uint64_t now = monotonic_ns();
         if (now >= deadline) {
@@ -184,9 +218,26 @@ static int start_benchmark(struct app *a) {
     repaint(a, a->benchmark_accent, "THEKERNEL_Q35_WAYLAND_REPAINT_READY");
     return a->failed ? -1 : 0;
 }
-static void pointer_enter(void *data, struct wl_pointer *p, uint32_t s, struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y) { struct app *a = data; (void)p; (void)s; (void)surface; (void)x; (void)y; if (a->benchmark) benchmark_input(a); else { a->input_ns = monotonic_ns(); repaint(a, 0xff0066ff, "THEKERNEL_Q35_WAYLAND_POINTER_REPAINT"); } }
-static void pointer_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *surface) { (void)d; (void)p; (void)s; (void)surface; }
-static void pointer_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) { struct app *a = data; (void)p; (void)t; (void)x; (void)y; if (a->benchmark) benchmark_input(a); else { a->input_ns = monotonic_ns(); repaint(a, 0xff0066ff, "THEKERNEL_Q35_WAYLAND_POINTER_REPAINT"); } }
+static void pointer_enter(void *data, struct wl_pointer *p, uint32_t s, struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y) {
+    struct app *a = data; (void)p; (void)s; (void)x; (void)y;
+    a->pointer_focused = surface == a->surface;
+    if (a->pointer_prime_sent && a->pointer_focused)
+        a->pointer_prime_seen = 1;
+    if (a->benchmark) benchmark_input(a);
+    else { a->input_ns = monotonic_ns(); repaint(a, 0xff0066ff, "THEKERNEL_Q35_WAYLAND_POINTER_REPAINT"); }
+}
+static void pointer_leave(void *data, struct wl_pointer *p, uint32_t s, struct wl_surface *surface) {
+    struct app *a = data; (void)p; (void)s;
+    if (surface == a->surface)
+        a->pointer_focused = 0;
+}
+static void pointer_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+    struct app *a = data; (void)p; (void)t; (void)x; (void)y;
+    if (a->pointer_prime_sent && a->pointer_focused)
+        a->pointer_prime_seen = 1;
+    if (a->benchmark) benchmark_input(a);
+    else { a->input_ns = monotonic_ns(); repaint(a, 0xff0066ff, "THEKERNEL_Q35_WAYLAND_POINTER_REPAINT"); }
+}
 static void pointer_button(void *data, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t state) { struct app *a = data; (void)p; (void)s; (void)t; (void)b; if (state) { if (a->benchmark) benchmark_input(a); else { a->input_ns = monotonic_ns(); repaint(a, 0xff00cc66, "THEKERNEL_Q35_WAYLAND_BUTTON_REPAINT"); } } }
 static void pointer_axis(void *data, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t value) { struct app *a = data; (void)p; (void)t; (void)axis; (void)value; if (a->benchmark) benchmark_input(a); else repaint(a, 0xffffff00, "THEKERNEL_Q35_WAYLAND_SCROLL_REPAINT"); }
 /* Version 5 adds event grouping and axis metadata. The smoke reacts to
@@ -231,6 +282,7 @@ static int create_buffer(struct app *a) {
 int main(void) {
     struct app a = {
         .benchmark = getenv("THEKERNEL_GRAPHICS_BENCHMARK") != NULL,
+        .pointer_priming = getenv("THEKERNEL_GRAPHICS_POINTER_PRIME") != NULL,
         .benchmark_accent = 0xffff0000,
         .smoke_exit = getenv("THEKERNEL_GRAPHICS_SMOKE_EXIT") != NULL,
     };

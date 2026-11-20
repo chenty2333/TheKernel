@@ -165,6 +165,12 @@ if [ "$fault" = client-crash ]; then
     grep -qx 'THEKERNEL_GRAPHICS_BENCHMARK_READY' "$crash_log" \
         || { echo 'THEKERNEL_GRAPHICS_BENCHMARK state=FAIL reason=client_crash_not_ready'; exit 1; }
 fi
+# The normal software runner uses one real untimed pointer motion to activate
+# Weston's lazy seat capability. Other renderers, faults and smoke tests keep
+# their existing startup protocols.
+if [ "$renderer" = software ] && [ -z "$fault" ]; then
+    export THEKERNEL_GRAPHICS_POINTER_PRIME=1
+fi
 THEKERNEL_GRAPHICS_BENCHMARK=1 THEKERNEL_BENCHMARK_WESTON_PID="$weston_pid" \
     start-stop-daemon -S -x "$client" -c weston -- \
     || { echo 'THEKERNEL_GRAPHICS_BENCHMARK state=FAIL'; exit 1; }

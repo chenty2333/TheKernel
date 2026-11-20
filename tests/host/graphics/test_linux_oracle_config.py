@@ -78,7 +78,7 @@ class LinuxOracleConfigTests(unittest.TestCase):
         self.assertIn('${THEKERNEL_STATE_DIR:-$HOME/.cache/thekernel-targets}/linux-7.2.3-oracle', wrapper)
         self.assertIn("rootfs_transport=\"drive\"", runner)
         self.assertIn("rootfs_mode=\"snapshot\"", runner)
-        self.assertIn("benchmark_checkpoints(args.fault)", runner)
+        self.assertIn("benchmark_checkpoints(args.fault, graphics_profile=args.graphics_profile)", runner)
         self.assertIn("--mode linux", wrapper)
         self.assertIn("--tarball LINUX-TARBALL", wrapper)
         self.assertIn("build+=(--tarball", wrapper)

@@ -9,6 +9,7 @@ from .model import QmpCheckpoint, QmpPciHotplug
 from .profiles import BENCHMARK_FAULTS, GRAPHICS_PROFILES, INPUT_SAMPLES
 
 BENCHMARK_READY_MARKER = "THEKERNEL_GRAPHICS_BENCHMARK_READY"
+BENCHMARK_POINTER_PRIME_MARKER = "THEKERNEL_GRAPHICS_POINTER_PRIME_READY"
 BENCHMARK_INPUT_HOTPLUG_REMOVED_MARKER = "THEKERNEL_GRAPHICS_INPUT_HOTPLUG_REMOVED"
 BENCHMARK_INPUT_HOTPLUG_READY_MARKER = "THEKERNEL_GRAPHICS_INPUT_HOTPLUG_READY"
 BENCHMARK_COMPLETE_MARKER = "THEKERNEL_GRAPHICS_BENCHMARK_COMPLETE"
@@ -26,7 +27,7 @@ def renderer_for_profile(profile: str) -> str:
     return topology.renderer
 
 
-def benchmark_checkpoints(fault: str | None = None) -> tuple[QmpCheckpoint, ...]:
+def benchmark_checkpoints(fault: str | None = None, *, graphics_profile: str = "headless") -> tuple[QmpCheckpoint, ...]:
     """Return the marker-gated input sequence shared by both kernels.
 
     The guest benchmark owns non-hotplug fault injection through its rootfs.
@@ -86,7 +87,16 @@ def benchmark_checkpoints(fault: str | None = None) -> tuple[QmpCheckpoint, ...]
                 ),
             ),
         ) + latency_samples(BENCHMARK_INPUT_HOTPLUG_READY_MARKER, tablet=True)
-    return latency_samples(BENCHMARK_READY_MARKER)
+    measured = latency_samples(BENCHMARK_READY_MARKER)
+    if fault is None and renderer_for_profile(graphics_profile) == "software":
+        # Use one absolute motion batch at the center of the full-screen SHM
+        # client, after its map/focus marker but before any measured input.
+        prime = QmpCheckpoint(input_after_marker=BENCHMARK_POINTER_PRIME_MARKER, input_events=((
+            {"type": "abs", "data": {"axis": "x", "value": 16384}},
+            {"type": "abs", "data": {"axis": "y", "value": 16384}},
+        ),))
+        return (prime, *measured)
+    return measured
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -70,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
                 graphics_height=2160,
                 qmp=QmpControls(
                     socket=output / "graphics-linux-oracle.qmp",
-                    checkpoints=benchmark_checkpoints(args.fault),
+                    checkpoints=benchmark_checkpoints(args.fault, graphics_profile=args.graphics_profile),
                     timeout_secs=300.0,
                 ),
             )
