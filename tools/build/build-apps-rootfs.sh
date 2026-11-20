@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
-# Build the nine packaged shell applications without installing host packages.
+# Build packaged shell applications without installing host packages.
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 
-if [ "${1:-}" = --help ]; then
-    echo 'usage: build-apps-rootfs.sh --output IMAGE'
-    exit 0
-fi
-if [ "$#" != 2 ] || [ "$1" != --output ] || [ -z "$2" ]; then
-    echo 'usage: build-apps-rootfs.sh --output IMAGE' >&2
+usage() {
+    echo 'usage: build-apps-rootfs.sh --output IMAGE [--with-podman]'
+}
+output=
+with_podman=0
+while (($#)); do
+    case "$1" in
+        --output) output=${2:?}; shift 2 ;;
+        --with-podman) with_podman=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+if [ -z "$output" ]; then
+    usage >&2
     exit 2
 fi
-OUTPUT=$(realpath -m "$2")
+OUTPUT=$(realpath -m "$output")
 STATE=$(realpath -m "${THEKERNEL_STATE_DIR:-$HOME/.cache/thekernel-targets}")
 CACHE=$(realpath -m "${THEKERNEL_SOURCE_CACHE:-$STATE/source-cache}")
 PYTHONPATH="$REPO_ROOT" python3 - "$STATE" "$CACHE" "$OUTPUT" <<'PY'
@@ -65,6 +74,9 @@ fetch "$alpine/main/x86_64/$fixture" "$CACHE/$fixture"
 
 "$SCRIPT_DIR/build-guest-tools.sh" --payload tcc --output "$WORK/tcc"
 "$SCRIPT_DIR/build-gcc-payload.sh" --output "$WORK/overlay"
+if (( with_podman )); then
+    "$SCRIPT_DIR/build-guest-tools.sh" --payload containers --output "$WORK/containers"
+fi
 
 # SQLite does not distribute speedtest1 in the sqlite APK. Build the upstream
 # test source against its matching amalgamation with the official SHA3 pins
@@ -98,24 +110,35 @@ gcc -specs "$STATE/musl-host/local-musl-gcc.specs" -static -O2 \
     "$WORK/speedtest1.c" "$WORK/sqlite3.c" -lm -pthread -o "$WORK/speedtest1"
 
 python3 - "$root" "$WORK" "$CACHE/$fixture" <<'PY'
+from filecmp import cmp
 from pathlib import Path
 import os
 import shutil
+import stat
 import sys
 
 root, work, fixture = map(Path, sys.argv[1:])
 overlay = work / "overlay"
 
-def add(source, target):
-    """Merge directories but refuse files at colliding paths."""
-    if source.is_dir() and not source.is_symlink():
+def add(source, target, *, coalesce_identical=False):
+    """Merge directories, optionally sharing byte-identical runtime objects."""
+    if not source.is_symlink() and source.is_dir():
         if target.is_symlink() or (target.exists() and not target.is_dir()):
             raise SystemExit(f"application payload path conflict: {target}")
         target.mkdir(parents=True, exist_ok=True)
         for child in source.iterdir():
-            add(child, target / child.name)
+            add(child, target / child.name, coalesce_identical=coalesce_identical)
         return
     if target.exists() or target.is_symlink():
+        if coalesce_identical:
+            if source.is_symlink() and target.is_symlink():
+                if os.readlink(source) == os.readlink(target):
+                    return
+            elif (not source.is_symlink() and not target.is_symlink()
+                  and source.is_file() and target.is_file()
+                  and stat.S_IMODE(source.stat().st_mode) == stat.S_IMODE(target.stat().st_mode)
+                  and cmp(source, target, shallow=False)):
+                return
         raise SystemExit(f"application payload path conflict: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target, follow_symlinks=False)
@@ -144,8 +167,23 @@ add(root / "etc/apk/keys", assets / "apk/keys")
 add(fixture, assets / "apk" / fixture.name)
 (assets / "postgresql").mkdir()
 (assets / "postgresql/bin").symlink_to("/usr/libexec/postgresql18")
+containers = work / "containers"
+if containers.is_dir():
+    # Both payloads use Alpine libraries; share exact matches, never
+    # silently replace a different library, executable, or link target.
+    manifest = containers / "opt/thekernel-tools/MANIFEST"
+    manifest.rename(manifest.with_name("MANIFEST.containers"))
+    add(containers, overlay, coalesce_identical=True)
 PY
 
 # Keep the initialized product accounts, BusyBox and boot entry points.
-THEKERNEL_TOOLCHAIN=gcc THEKERNEL_ROOTFS_TOOLS_DIR="$WORK/overlay" \
-    "$SCRIPT_DIR/build-rootfs.sh" --arch x86_64 --output "$OUTPUT" --size-mb 768
+toolchain=gcc
+size=768
+if (( with_podman )); then
+    # The offline image builder restores the signed newuidmap/newgidmap
+    # capabilities when the merged overlay is selected as a containers image.
+    toolchain=containers
+    size=1024
+fi
+THEKERNEL_TOOLCHAIN="$toolchain" THEKERNEL_ROOTFS_TOOLS_DIR="$WORK/overlay" \
+    "$SCRIPT_DIR/build-rootfs.sh" --arch x86_64 --output "$OUTPUT" --size-mb "$size"

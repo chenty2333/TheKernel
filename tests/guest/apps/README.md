@@ -9,7 +9,7 @@ image while it is being tested.
 
 ```sh
 ./tools/thekernel.py test --suite apps --accel kvm --memory 4G \
-    --rootfs "$shared_rootfs" --linux-kernel "$linux_bzimage"
+    --rootfs "$shared_rootfs"
 ```
 
 Use `--app tcc --app glibc` (or other names below) for an explicit subset. With
@@ -17,7 +17,8 @@ no filter, all ten shell workloads are mandatory. A missing executable, image,
 or script, mismatched script, timeout, missing or duplicate result, nonzero
 exit, or unclean shutdown does not pass. A subset does not give a verdict for
 the other workloads. `--no-build` requires both matching existing ESPs and the
-explicit Linux kernel path; otherwise the product builds the ESPs for you.
+explicit Linux kernel path; otherwise the product builds its application
+oracle and both ESPs for you.
 
 When KVM is unavailable, explicitly choose `--accel tcg` for a correctness
 diagnostic. The two emulated guests use the same image, workload scripts,
@@ -33,7 +34,7 @@ state=${THEKERNEL_STATE_DIR:-"$HOME/.cache/thekernel-targets"}
 export THEKERNEL_STATE_DIR="$state"
 tools/build/build-apps-rootfs.sh --output "$state/applications.ext4"
 ./tools/thekernel.py test --suite apps --accel kvm --smp 4 --memory 4G \
-    --rootfs "$state/applications.ext4" --linux-kernel "$linux_bzimage" --timeout 900 \
+    --rootfs "$state/applications.ext4" --timeout 900 \
     --app tcc --app glibc --app gcc-make --app python --app sqlite \
     --app postgresql --app nginx --app apk --app git
 ```
@@ -41,11 +42,22 @@ tools/build/build-apps-rootfs.sh --output "$state/applications.ext4"
 The builder authenticates Alpine v3.24 APKs against the pinned base release's
 keys and Fedora toolchain RPMs against the Fedora 44 release key and their
 byte pins. It builds SQLite's official `speedtest1` from checksum-verified
-3.53.4 source. The result does not include the Podman fixture; omitting
-`--app` is still a request for all ten workloads.
+3.53.4 source.
 
-For a manually assembled image, including when assembling the containers
-payload:
+Pass `--with-podman` to include the signed containers closure and the
+offline image in a single shell rootfs for all ten applications:
+
+```sh
+tools/build/build-apps-rootfs.sh --with-podman --output "$state/applications-with-podman.ext4"
+./tools/thekernel.py test --suite apps --accel kvm --smp 4 --memory 4G \
+    --rootfs "$state/applications-with-podman.ext4" --timeout 900
+```
+
+The combined builder rejects conflicting runtime files instead of allowing
+one payload to overwrite another. Without `--with-podman`, omitting
+`--app` still requests all ten workloads and will fail the missing fixture.
+
+For a manually assembled image:
 
 Use the usual `tools/build/build-rootfs.sh` to retain the product's static
 BusyBox, shell entry point, accounts, and test helpers. It stages the checked-in
@@ -86,13 +98,14 @@ Podman logs) and no host binds. Network requests are guest-local; apk uses an
 empty repository list and verifies its signed fixture without allowing
 untrusted packages, and Podman uses `--network=none --pull=never`.
 
-For Podman, the Linux oracle must have the production container facilities
-enabled, including cgroup v2 with memory and pids controllers, rootless user
-and mount/PID/network namespaces, overlayfs, and seccomp. Do not infer that
-configuration from the ABI oracle's version alone. Supply a compatible
-`--linux-kernel` built for the existing q35 drive boot. No kernel configuration
-fallback, rootful override, alternative storage driver or skipped check earns
-a pass.
+The application oracle adds cgroup v2 memory and pids controllers, rootless
+user and mount/PID/network namespaces, overlayfs, FUSE and seccomp over the
+Linux ABI configuration. Its kernel cache and ESP are separate from the ABI
+and performance lanes. To prepare it separately for `--linux-kernel`, run
+`tools/build/build-linux-oracle.sh --apps`. An externally provided kernel
+must enable the same facilities; the version string alone is not sufficient.
+No kernel configuration fallback, rootful override, alternative storage driver
+or skipped check earns a pass.
 
 ## Separate paired Weston + MiniBrowser smoke
 

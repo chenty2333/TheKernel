@@ -1,6 +1,6 @@
 """Host checks for strict application-workload results (no VM needed)."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
@@ -138,6 +138,34 @@ class AppAcceptanceTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0].accel, "tcg")
             self.assertIn("TCG diagnostic only", output.getvalue())
             self.assertIn("not KVM acceptance", output.getvalue())
+
+    def test_application_oracle_is_separate_from_abi_and_benchmarks(self):
+        with test_tmpdir() as temp:
+            root = Path(temp)
+            image = root / "rootfs"
+            linux = root / "bzImage"
+            linux.touch()
+            args = SimpleNamespace(no_build=False, linux_kernel=None, workdir=None)
+            artifacts = SimpleNamespace(root=root, rootfs=image, kernel=root / "kernel",
+                                        drive_esp=root / "baseline.esp")
+            for lane in ("apps", "apps-tcg", "abi", "benchmark"):
+                with self.subTest(lane=lane), \
+                        patch.object(product_suites.product_build, "artifacts_for", return_value=artifacts), \
+                        patch.object(product_suites.product_build, "build_kernel"), \
+                        patch.object(product_suites.product_build, "run_checked"), \
+                        patch.object(product_suites.product_state, "state_lock", side_effect=lambda *a, **k: nullcontext()), \
+                        patch.object(product_suites.product_state, "validate_artifact_config"), \
+                        patch.object(product_suites.subprocess, "run",
+                                     return_value=SimpleNamespace(returncode=0, stdout=f"{linux}\n")) as build:
+                    with product_suites.paired_guest(args, lane, str(image)) as (targets, _, _):
+                        self.assertEqual(targets[1].esp, root / f"out/linux-7.2.3/{lane}.esp")
+                    command = build.call_args.args[0]
+                    if lane in {"apps", "apps-tcg"}:
+                        self.assertIn("--apps", command)
+                        self.assertNotIn("--config", command)
+                    else:
+                        self.assertNotIn("--apps", command)
+                        self.assertTrue(command[command.index("--config") + 1].endswith("-q35-abi.config"))
 
     def test_tcg_still_checks_both_guests_and_exact_records(self):
         with test_tmpdir() as temp:

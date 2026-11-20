@@ -19,7 +19,8 @@ TARBALL_URL="https://cdn.kernel.org/pub/linux/kernel/v7.x/${TARBALL_NAME}"
 # and it matches the `linux-7.2.3.tar.xz` line of kernel.org's signed
 # `sha256sums.asc` for v7.2.3.  Change it only when LINUX_VERSION changes.
 TARBALL_SHA256=8ba259e8e7b13ec6ef0941c8a39ad90b24bd4a4d6c0010ba6bafb794550ecd03
-CONFIG="$REPO_ROOT/config/linux/${LINUX_VERSION}-q35-graphics.config"
+CONFIG=
+apps=0
 
 usage_config_hint() {
     printf '  --config PATH        Kconfig fragment appended over defconfig\n' >&2
@@ -32,7 +33,9 @@ usage: tools/build/build-linux-oracle.sh [options]
 Build the checked-in Linux ${LINUX_VERSION} Q35 graphics-oracle configuration.
 
 options:
-  --cache DIR          persistent cache root (default: ${THEKERNEL_STATE_DIR:-$HOME/.cache/thekernel-targets}/linux-${LINUX_VERSION}-oracle)
+  --apps               add container facilities to the ABI configuration
+                       in a separate application-oracle cache
+  --cache DIR          persistent cache root (default: under THEKERNEL_STATE_DIR)
   --tarball PATH       explicit, already downloaded ${TARBALL_NAME} (preferred)
   --output DIR         Linux O= directory (default: CACHE/build-${LINUX_VERSION})
   --jobs N             make parallelism (default: host CPU count, capped at 4 for
@@ -41,7 +44,9 @@ EOF
     exit 2
 }
 
-cache=${THEKERNEL_STATE_DIR:-$HOME/.cache/thekernel-targets}/linux-${LINUX_VERSION}-oracle
+state=${THEKERNEL_STATE_DIR:-$HOME/.cache/thekernel-targets}
+oracle_cache="$state/linux-${LINUX_VERSION}-oracle"
+cache=
 tarball=
 output=
 # The build shares one 8 GiB resource scope with the QEMU guests this kernel is
@@ -61,6 +66,7 @@ while (($#)); do
         --tarball) tarball=${2:?}; shift 2 ;;
         --output) output=${2:?}; shift 2 ;;
         --config) CONFIG=${2:?}; shift 2 ;;
+        --apps) apps=1; shift ;;
         --jobs) jobs=${2:?}; shift 2 ;;
         -h|--help) usage_config_hint; usage ;;
         *) printf 'unknown option: %s\n' "$1" >&2; usage ;;
@@ -68,7 +74,22 @@ while (($#)); do
 done
 
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { printf '%s\n' '--jobs must be positive' >&2; exit 2; }
-[[ -f "$CONFIG" ]] || { printf 'missing Linux oracle config: %s\n' "$CONFIG" >&2; exit 1; }
+abi_config="$REPO_ROOT/config/linux/${LINUX_VERSION}-q35-abi.config"
+if (( apps )); then
+    [[ -z "$CONFIG" ]] || { printf '%s\n' '--apps and --config are mutually exclusive' >&2; exit 2; }
+    CONFIG="$abi_config"
+    cache=${cache:-"$state/linux-${LINUX_VERSION}-apps-oracle"}
+else
+    CONFIG=${CONFIG:-"$REPO_ROOT/config/linux/${LINUX_VERSION}-q35-graphics.config"}
+    cache=${cache:-"$oracle_cache"}
+fi
+configs=("$CONFIG")
+if (( apps )); then
+    configs+=("$REPO_ROOT/config/linux/${LINUX_VERSION}-q35-apps.config")
+fi
+for config in "${configs[@]}"; do
+    [[ -f "$config" ]] || { printf 'missing Linux oracle config: %s\n' "$config" >&2; exit 1; }
+done
 required_settings=(
     'CONFIG_64BIT=y' 'CONFIG_X86_64=y' 'CONFIG_SMP=y' \
     '# CONFIG_UNWINDER_ORC is not set' 'CONFIG_UNWINDER_FRAME_POINTER=y' \
@@ -89,16 +110,23 @@ required_settings=(
 )
 # The ABI lane must execute enabled providers, not mistake a stub for a
 # successful differential. The separate graphics config has no such contract.
-if [[ "$CONFIG" -ef "$REPO_ROOT/config/linux/7.2.3-q35-abi.config" ]]; then
+if [[ "$CONFIG" -ef "$abi_config" ]]; then
     required_settings+=('CONFIG_SYSFS_SYSCALL=y' 'CONFIG_KEXEC_FILE=y' 'CONFIG_X86_USER_SHADOW_STACK=y')
 fi
+if (( apps )); then
+    required_settings+=(
+        'CONFIG_CGROUPS=y' 'CONFIG_MEMCG=y' 'CONFIG_CGROUP_PIDS=y'
+        'CONFIG_NAMESPACES=y' 'CONFIG_USER_NS=y' 'CONFIG_PID_NS=y' 'CONFIG_NET_NS=y'
+        'CONFIG_OVERLAY_FS=y' 'CONFIG_FUSE_FS=y' 'CONFIG_SECCOMP=y' 'CONFIG_SECCOMP_FILTER=y'
+    )
+fi
 check_settings() {
-    local path=$1 setting
+    local setting
     for setting in "${required_settings[@]}"; do
-        grep -qx "$setting" "$path" || { printf 'Linux oracle config lacks %s: %s\n' "$setting" "$path" >&2; exit 1; }
+        grep -qx "$setting" "$@" || { printf 'Linux oracle config lacks %s: %s\n' "$setting" "$*" >&2; exit 1; }
     done
 }
-check_settings "$CONFIG"
+check_settings "${configs[@]}"
 
 cache=$(CDPATH= cd -- "$(dirname -- "$cache")" && pwd)/$(basename -- "$cache")
 mkdir -p "$cache"
@@ -115,6 +143,9 @@ printf 'Linux oracle waiting for build lock: %s\n' "$lock_file" >&2
 if ! flock -x "$build_lock_fd"; then
     printf 'Linux oracle could not acquire build lock: %s\n' "$lock_file" >&2
     exit 1
+fi
+if [[ -z "$tarball" ]] && (( apps )) && [[ -f "$oracle_cache/$TARBALL_NAME" ]]; then
+    tarball="$oracle_cache/$TARBALL_NAME"
 fi
 if [[ -z "$tarball" ]]; then
     tarball="$cache/$TARBALL_NAME"
@@ -175,7 +206,7 @@ output=${output:-"$cache/build-${LINUX_VERSION}"}
 output=$(CDPATH= cd -- "$(dirname -- "$output")" && pwd)/$(basename -- "$output")
 mkdir -p "$output"
 make -C "$source_dir" O="$output" ARCH=x86_64 defconfig >&2
-cat "$CONFIG" >> "$output/.config"
+cat "${configs[@]}" >> "$output/.config"
 make -C "$source_dir" O="$output" ARCH=x86_64 olddefconfig >&2
 check_settings "$output/.config"
 kernelrelease=$(make -s -C "$source_dir" O="$output" ARCH=x86_64 kernelrelease)

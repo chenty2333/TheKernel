@@ -309,9 +309,11 @@ def paired_guest(args: argparse.Namespace, lane: str, requested_rootfs: str | No
     if linux_kernel is None:
         if args.no_build:
             raise ProductError(f"--no-build {label} requires --linux-kernel")
+        oracle_config = (["--apps"] if lane in {"apps", "apps-tcg"} else
+                         ["--config", str(REPO_ROOT / "config/linux/7.2.3-q35-abi.config")])
         completed = subprocess.run(
             ["bash", str(REPO_ROOT / "tools/build/build-linux-oracle.sh"),
-             "--config", str(REPO_ROOT / "config/linux/7.2.3-q35-abi.config"),
+             *oracle_config,
              "--jobs", os.environ.get("CARGO_BUILD_JOBS", "2")],
             cwd=REPO_ROOT, stdout=subprocess.PIPE, text=True, check=False,
         )
