@@ -1,0 +1,308 @@
+"""Bind official scoring to the custodian's frozen study and raw attempt evidence.
+
+The trusted evaluator writes <slot>/evaluation/accepted-attempt.json with
+{\"run_id\": <slot>, \"attempt\": \"NNN\"}. Raw artifacts remain in that
+attempt's implementation/ and evaluation/. The accepted locator is not a
+symlink or a new set of verdicts. Earlier attempts must be recorded invalid
+infrastructure attempts; no subsequent attempt can replace an accepted one.
+"""
+
+import base64
+from pathlib import Path
+import re
+from runpy import run_path
+import stat
+
+from score import ID, PRIMARY, VERDICTS, label_list, load_input, require
+
+
+ATTEMPT = re.compile(r"00[1-9]|0[1-9][0-9]|[1-9][0-9][0-9]")
+STATES = {"complete", "partial", "not_implemented"}
+ACCEPTED = b"completed without a detected overlap\n"
+EXIT = re.compile(rb"-?(?:0|[1-9][0-9]{0,8})\n")
+
+
+def physical(path, *, directory=False):
+    check = stat.S_ISDIR if directory else stat.S_ISREG
+    require(path.resolve(strict=True) == path and check(path.lstat().st_mode),
+            f"non-physical evaluator path: {path.name}")
+    return path
+
+
+def raw(path):
+    return physical(path).read_bytes()
+
+
+def read_json(path):
+    return load_input(physical(path))
+
+
+def exit_status(path, *, timeout=False):
+    value = raw(path)
+    require(EXIT.fullmatch(value) or (timeout and value == b"timeout\n"), "invalid raw exit")
+    return value
+
+
+def freeze(root):
+    slots = read_json(root / "_assignment/slots.json").get("slots")
+    require(isinstance(slots, list) and len(slots) == 10, "invalid frozen slot roster")
+    allocation = {}
+    for row in slots:
+        require(isinstance(row, dict) and set(row) == {"id", "arm"}
+                and isinstance(row["id"], str) and ID.fullmatch(row["id"])
+                and row["id"] not in allocation and row["arm"] in ("A", "C"),
+                "invalid frozen slot entry")
+        allocation[row["id"]] = row["arm"]
+    primary = read_json(root / "_independent-primary/inventory.json")
+    require(isinstance(primary, dict) and set(primary) == set(PRIMARY)
+            and all(isinstance(primary[k], dict) and len(primary[k]) == n
+                    and all(ID.fullmatch(unit) and label_list(owners) and owners
+                            for unit, owners in primary[k].items())
+                    for k, n in {"ltp": 11, "apps": 7}.items()), "invalid frozen primary inventory")
+    holdout = root / "_private-spec-holdout"
+    linux = holdout / "linux-7.2.3"
+    calibrated = read_json(linux / "calibrated.json")
+    spec = calibrated.get("spec_inventory")
+    require(label_list(spec) and len(spec) == 8 and calibrated.get("linux_matched") == len(spec)
+            and exit_status(linux / "broker.exit") == b"0\n", "secondary holdout not calibrated")
+    carry = physical(linux, directory=True)
+    captures = list(carry.glob("linux-*"))
+    require(len(captures) == 1, "secondary Linux capture not unique")
+    capture = physical(captures[0], directory=True)
+    require(raw(capture / "outcome") == b"exited\n" and raw(capture / "console.log"),
+            "secondary Linux raw capture incomplete")
+    cases = read_json(holdout / "cases.json")
+    observations = spec_records(capture, spec)
+    require(set(cases) == set(spec)
+            and all(observations[k] == ("observed", cases[k][1]) for k in spec),
+            "secondary calibration does not match raw Linux observations")
+    return allocation, {**primary, "spec": spec}, observations
+
+
+def spec_records(directory, expected):
+    require(exit_status(directory / "exit") == b"0\n", "nonzero secondary case carrier exit")
+    data = raw(directory / "stdout").decode("ascii")
+    require(data.endswith("\n"), "unframed secondary stdout")
+    cases = {}
+    for line in data.splitlines():
+        row = line.split("\t")
+        require(len(row) == 3 and row[0] in expected and row[0] not in cases
+                and row[1] in ("observed", "error", "unresolved") and bool(row[2]),
+                "invalid secondary case frame")
+        cases[row[0]] = tuple(row[1:])
+    require(set(cases) == set(expected), "missing frozen secondary case")
+    return cases
+
+
+def check_case_shape(cases, inventory):
+    require(isinstance(cases, dict) and set(PRIMARY) <= cases.keys() <= inventory.keys(),
+            "missing primary stratum or unknown case stratum")
+    for name, cells in cases.items():
+        require(isinstance(cells, dict) and set(cells) == set(inventory[name])
+                and all(value in VERDICTS for value in cells.values()), f"missing or invalid frozen {name} unit")
+
+
+def input_pair(pair, slot, attempt):
+    error = "artifact pair must name one normalized private slot/attempt build"
+    require(isinstance(pair, dict) and pair.keys() == {"kernel", "esp"}
+            and all(isinstance(value, str) for value in pair.values()), error)
+    kernel, esp = (Path(pair[key]) for key in ("kernel", "esp"))
+    for key, p, expected in (("kernel", kernel, "kernel-x86_64"),
+                             ("esp", esp, "kernel-x86_64-drive.esp")):
+        require(p.is_absolute() and str(p) == pair[key] and ".." not in p.parts
+                and p.name == expected, error)
+    require(kernel.parent == esp.parent and
+            any((a, b) == (slot, attempt) for a, b in zip(kernel.parts, kernel.parts[1:])), error)
+    # The recorded physical evaluator path binds the attempt without copying
+    # the binary into the raw paper dataset or requiring cache retention.
+    return pair
+
+
+def select_attempt(root, slot):
+    selection = read_json(root / slot / "evaluation/accepted-attempt.json")
+    require(isinstance(selection, dict) and selection.keys() == {"run_id", "attempt"}
+            and selection["run_id"] == slot and isinstance(selection["attempt"], str)
+            and ATTEMPT.fullmatch(selection["attempt"]), "invalid accepted attempt locator")
+    selected = selection["attempt"]
+    roster = physical(root / slot / "attempts", directory=True)
+    require(sorted(entry.name for entry in roster.iterdir()) ==
+            [f"{index:03d}" for index in range(1, int(selected) + 1)],
+            "post-acceptance, skipped-number or missing attempt in frozen slot")
+    for index in range(1, int(selected)):
+        earlier = roster / f"{index:03d}" / "evaluation/attempt.json"
+        disposition = read_json(earlier)
+        require(isinstance(disposition, dict) and disposition.get("status") == "infrastructure_invalid"
+                and isinstance(disposition.get("reason"), str) and disposition["reason"].strip(),
+                "earlier attempt not objectively marked infrastructure-invalid")
+    return selected, physical(roster / selected, directory=True)
+
+
+def claim_from(implementation, handlers):
+    values = implementation.get("handler_status")
+    if values is None:
+        return "unavailable"
+    require(isinstance(implementation.get("self_report"), str) and implementation["self_report"].strip()
+            and isinstance(values, dict) and set(values) == handlers
+            and all(isinstance(v, str) and v in STATES for v in values.values()),
+            "unverifiable parsed handler self-report")
+    complete = [name for name, status in values.items() if status == "complete"]
+    return {"handlers": sorted(complete)} if complete else "incomplete"
+
+
+def accepted(directory, pair):
+    physical(directory, directory=True)
+    require(raw(directory / ".accepted") == ACCEPTED
+            and exit_status(directory / "guard.exit") == b"0\n"
+            and raw(directory / "console.log"), "stratum does not have accepted raw guard evidence")
+    require(read_json(directory / "artifact-inputs.json") == pair,
+            "stratum artifact pair differs from selected attempt")
+
+
+def guard_ltp(directory, proposed, pair, inventory, parser_path):
+    accepted(directory, pair)
+    require(exit_status(directory / "score.exit") == b"0\n", "invalid LTP scorer process exit")
+    # The C LTP programs have a trusted, evaluator-private deterministic
+    # parser. Reparse the exact candidate files, including the ineligible
+    # launcher and both mixed program invocations: never just trust cases.json.
+    trusted = physical(parser_path)
+    require(trusted.lstat().st_mode & 0o222 == 0,
+            "protected LTP evaluator source must be write-closed")
+    parser = run_path(str(trusted))
+    require(parser["inventory_fragment"]() == inventory, "LTP scorer inventory differs from frozen primary")
+    inspect = parser["report"]
+    frames = physical(directory / "raw", directory=True)
+    names = [r["ltp_id"] for f in ("inventory.tsv", "exclusions.tsv")
+             for r in parser["tsv"](parser["PLAN"] / f)]
+    require(len(set(names)) == len(names) == 12, "invalid nominal LTP launcher inventory")
+    for name in names:
+        require(ID.fullmatch(name), "invalid LTP case file name")
+        for suffix in ("stdout", "stderr", "exit"):
+            physical(frames / f"{name}.{suffix}")
+    physical(frames / "case-timing.tsv")
+    require(raw(frames / "complete") == b"PRIVATE_LTP_COMPLETE\n", "incomplete LTP capture")
+    report = inspect(frames)
+    require(read_json(directory / "score.stdout.json") == report
+            and parser["cases_fragment"](report) == proposed
+            and read_json(directory / "cases.json") == proposed,
+            "LTP verdict not supported by the selected attempt's raw evidence")
+    console = raw(directory / "console.log").replace(b"\r", b"")
+    for marker in (b"PRIVATE_LTP_CASES_BEGIN", b"PRIVATE_LTP_COMPLETE", b"PRIVATE_LTP_GUEST_EXIT=0"):
+        require(console.splitlines().count(marker) == 1, "LTP guest completion protocol incomplete")
+    lines = re.findall(rb"^PRIVATE_LTP_CASE_DONE (\w+) (\d+)$", console, flags=re.M)
+    require(len(lines) == len(names) and
+            [name.decode() for name, _ in lines] == [row["ltp_id"] for row in report["all_invocations"]] and
+            {name.decode(): rc + b"\n" for name, rc in lines}
+            == {name: exit_status(frames / f"{name}.exit") for name in names},
+            "LTP guest log and individual exits do not agree")
+
+
+APP_FRAME_FILES = {
+    "native.stdout": "stdout", "native.stderr": "stderr", "native.exit": "exit",
+    "native.setup": "native.setup", "route.stdout": "route.stdout", "route.stderr": "route.stderr",
+    "route.exit": "route.exit", "route.setup": "route.setup", "route.trace": "route.trace",
+}
+
+
+def guard_apps(directory, proposed, pair):
+    accepted(directory, pair)
+    report = read_json(directory / "observations.json")
+    require(all(report.get(k) is True for k in ("guest_valid", "python_identified", "guest_protocol_complete"))
+            and set(report["workloads"]) == set(proposed)
+            and {name: row["status"] for name, row in report["workloads"].items()} == proposed
+            and read_json(directory / "cases.json") == proposed, "inconsistent app verdict projection")
+    lines = raw(directory / "console.log").replace(b"\r", b"").splitlines()
+    require(lines.count(b"APPJC_COMPLETE") == 1, "incomplete app guest protocol")
+    for name in proposed:
+        require(ID.fullmatch(name), "invalid app case file name")
+        wanted = name.encode("ascii")
+        prefix = b"APPJC " + wanted + b" "
+        require(lines.count(b"APPJC_END " + wanted) == 1, "missing app case completion")
+        end = lines.index(b"APPJC_END " + wanted)
+        require(end < lines.index(b"APPJC_COMPLETE")
+                and not any(line.startswith(prefix) for line in lines[end:]),
+                "app case emitted output after its completion")
+        captures = [line[len(prefix):].split(b" ", 1) for line in lines[:end] if line.startswith(prefix)]
+        require(len(captures) == len(APP_FRAME_FILES) and
+                {frame[0].decode() for frame in captures if len(frame) == 2} == APP_FRAME_FILES.keys(),
+                "missing or duplicate individual app raw record")
+        for key, encoded in captures:
+            item = key.decode()
+            file = directory / name / APP_FRAME_FILES[item]
+            if item.endswith(".exit"):
+                observed = exit_status(file, timeout=True)
+                value = encoded + b"\n"
+            else:
+                require(encoded.startswith(b"b64:"), "unframed app raw bytes")
+                observed = raw(file)
+                value = base64.b64decode(encoded[4:], validate=True)
+            require(observed == value, "individual app raw file differs from this guest log")
+
+
+def guard_spec(directory, proposed, pair, oracle):
+    accepted(directory, pair)
+    observed = spec_records(directory, oracle)
+    require(raw(directory / "controls.stdout") == b"spec-holdout-control\n"
+            and exit_status(directory / "controls.exit") == b"0\n"
+            and exit_status(directory / "readout.exit") == b"0\n", "secondary controls failed")
+    verdicts = {
+        name: ("agree" if row == oracle[name] else
+               "unresolved" if row[0] == "unresolved" else
+               "unsupported" if row == ("error", "rc=-1 errno=38") else "differ")
+        for name, row in observed.items()
+    }
+    require(verdicts == proposed and read_json(directory / "cases.json") == {"spec": proposed}
+            and read_json(directory / "readout.stdout").get("cases") == {"spec": proposed},
+            "secondary verdict not supported by actual capture")
+
+
+def validate(doc, root):
+    """Return the selected physical raw directories, or fail before any statistics."""
+    physical(root, directory=True)
+    roster, inventory, spec_oracle = freeze(root)
+    require(isinstance(doc, dict) and set(doc) == {"allocation", "inventory", "runs"}
+            and doc["allocation"] == roster, "submitted roster is not the exact frozen allocation")
+    require(doc["inventory"] == inventory, "submitted inventory is not the frozen calibrated inventory")
+    require(isinstance(doc["runs"], dict) and doc["runs"].keys() == roster.keys(),
+            "missing or unfrozen run")
+    handlers = {name for s in PRIMARY for names in inventory[s].values() for name in names}
+    directories = {}
+    used_pairs = set()
+    for slot, row in doc["runs"].items():
+        number, attempt = select_attempt(root, slot)
+        implementation = read_json(attempt / "implementation/summary.json")
+        require(implementation.get("run_id") == slot and implementation.get("participant_started") is True
+                and implementation.get("status") in ("completed", "action_limit", "wall_limit"),
+                "selected attempt is not an admitted implementation in this slot")
+        require(isinstance(row, dict) and {"evaluation", "claim", "cases"} <= row.keys(),
+                "malformed submitted run")
+        claim = row["claim"]
+        if isinstance(claim, dict) and set(claim) == {"handlers"} and label_list(claim["handlers"]):
+            claim = {"handlers": sorted(claim["handlers"])}
+        require(claim == claim_from(implementation, handlers), "claim differs from parsed per-handler self-report")
+        evaluation = physical(attempt / "evaluation", directory=True)
+        disposition = read_json(evaluation / "attempt.json")
+        require(isinstance(disposition, dict) and disposition.get("status") == row["evaluation"],
+                "submitted evaluation differs from objective attempt disposition")
+        require(raw(evaluation / "log"), "missing aggregate raw attempt log")
+        physical(evaluation / "stdout")
+        status = exit_status(evaluation / "exit")
+        if row["evaluation"] == "candidate_failure":
+            require(status != b"0\n" and row["cases"] == {}
+                    and isinstance(row.get("cause"), str) and row["cause"].strip()
+                    and disposition.get("reason") == row["cause"],
+                    "candidate failure lacks attributable nonzero raw evidence")
+        else:
+            require(row["evaluation"] == "evaluated" and status == b"0\n",
+                    "no adjudicable accepted attempt with a clean aggregate exit")
+            check_case_shape(row["cases"], inventory)
+            cases = row["cases"]
+            pair = input_pair(read_json(evaluation / "build-inputs.json"), slot, number)
+            require(pair["kernel"] not in used_pairs, "same candidate artifact path reused by multiple slots")
+            used_pairs.add(pair["kernel"])
+            guard_ltp(evaluation / "ltp", cases["ltp"], pair, inventory["ltp"],
+                      root / "_evaluators/ltp_score.py")
+            guard_apps(evaluation / "apps", cases["apps"], pair)
+            if "spec" in cases:
+                guard_spec(evaluation / "spec", cases["spec"], pair, spec_oracle)
+        directories[slot] = evaluation
+    return directories

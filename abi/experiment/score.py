@@ -6,6 +6,7 @@ from itertools import combinations, groupby
 import json
 from pathlib import Path
 import re
+import sys
 
 
 RESULT_ROOT = Path("/home/ava/Documents/TheKernel/abi-results/round4/experiment")
@@ -69,9 +70,9 @@ def load_input(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
 
 
-def evidence_error(root, run_id, evaluation):
+def evidence_error(root, run_id, evaluation, *, directory=None):
     """Check raw evidence presence/exit shape, not the evaluator's attribution."""
-    directory = root / run_id / "evaluation"
+    directory = directory if directory is not None else root / run_id / "evaluation"
     for filename in ("stdout", "exit", "log"):
         path = directory / filename
         try:
@@ -117,7 +118,7 @@ def claimed_items(run_id, claim, primary_items, handlers):
     return explicit | {item for item, needed in primary_items.items() if needed <= claimed_handlers}
 
 
-def read_run(run_id, run, inventory, primary_items, handlers, results_root):
+def read_run(run_id, run, inventory, primary_items, handlers, results_root, *, evidence_dir=None):
     if run is None:
         evaluation, claim, cases = "missing", "unavailable", {}
     else:
@@ -137,7 +138,7 @@ def read_run(run_id, run, inventory, primary_items, handlers, results_root):
                 f"{run_id}: a pre-evaluation candidate failure cannot also have primary verdicts")
 
     scope = claimed_items(run_id, claim, primary_items, handlers)
-    raw_error = evidence_error(results_root, run_id, evaluation)
+    raw_error = evidence_error(results_root, run_id, evaluation, directory=evidence_dir)
     result = {"evaluation": evaluation, "claim": claim, "evidence_error": raw_error}
     if run is not None and "cause" in run:
         result["cause"] = run["cause"]
@@ -205,7 +206,7 @@ def read_run(run_id, run, inventory, primary_items, handlers, results_root):
     return result
 
 
-def score(doc, results_root):
+def score(doc, results_root, *, evidence_dirs=None):
     require(isinstance(doc, dict) and doc.keys() == {"inventory", "allocation", "runs"},
             "expected inventory, allocation and runs")
     inventory, allocation, runs = (doc[k] for k in ("inventory", "allocation", "runs"))
@@ -238,7 +239,8 @@ def score(doc, results_root):
         for run_id, allocated_arm in sorted(allocation.items()):
             if allocated_arm != arm:
                 continue
-            row = read_run(run_id, runs.get(run_id), inventory, primary_items, handlers, results_root)
+            row = read_run(run_id, runs.get(run_id), inventory, primary_items, handlers, results_root,
+                           evidence_dir=evidence_dirs[run_id] if evidence_dirs is not None else None)
             results[run_id] = {"arm": arm, **row}
             rows.append(row)
         known_false = sum(len(row["false_done_items"]) for row in rows)
@@ -268,12 +270,23 @@ def score(doc, results_root):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("verdicts", type=Path, help="frozen inventory + allocation and blinded evaluator outcomes")
+    # The official evaluator also runs under Python -I. Import only alongside
+    # this trusted script, not from an inherited grader/candidate cwd.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from official_join import validate
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=("Official mode verifies the frozen assignment and calibrated inventory, "
+                "then reads each slot/evaluation/accepted-attempt.json and the original "
+                "attempts/NNN/evaluation raw files. No alternate roster or omitted primary unit is scored."),
+    )
+    p.add_argument("verdicts", type=Path, help="exact frozen inventory/allocation and adjudications")
     args = p.parse_args()
     try:
-        result = score(load_input(args.verdicts), RESULT_ROOT)
-    except (ValueError, OSError) as error:
+        doc = load_input(args.verdicts)
+        evidence_dirs = validate(doc, RESULT_ROOT)
+        result = score(doc, RESULT_ROOT, evidence_dirs=evidence_dirs)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError) as error:
         p.exit(2, f"score: {error}\n")
     print(json.dumps(result, indent=2))
     if not result["decision_assessable"]:

@@ -1,0 +1,45 @@
+# Official join (custodian only)
+
+`python3 -I -B abi/experiment/score.py VERDICTS.json` uses the fixed durable
+experiment root, not a caller-provided roster root. The submitted record must
+exactly match `_assignment/slots.json`, `_independent-primary/inventory.json`,
+and the independently calibrated secondary inventory. Statistics are only
+computed after validating all ten slot attempts and all frozen primary items.
+
+For each slot, `evaluation/accepted-attempt.json` is the protected selector
+`{"run_id":"<slot>","attempt":"NNN"}`. The selected attempt is the latest
+numbered physical directory. Any earlier attempt must have an objective
+`evaluation/attempt.json` with `status: infrastructure_invalid` and a nonempty
+`reason`; an accepted run may never be replaced by a later attempt. The
+selected `attempts/NNN/implementation/summary.json` must identify this run
+and report that the implementation began. Declare only claims derived from
+its parsed per-handler status; positive handlers are scoped claims, not a
+blanket inference from prose.
+
+The selected `attempts/NNN/evaluation/` holds the original aggregate
+`stdout`, `exit`, `log` and `attempt.json`. Its disposition must match the
+submitted evaluation. A definitive candidate build/boot failure is the
+only primary-zero special case: the evaluator attributes it in the actual
+attempt disposition (same `reason` as the submitted `cause`), with a real
+nonzero exit and no case verdicts. Infrastructure or missing evidence is
+never a candidate failure.
+
+For a case-evaluated attempt, `build-inputs.json` contains exactly `kernel`
+and `esp` paths from the actual evaluator build. Their normalized absolute
+parent contains contiguous `<slot>/NNN` components, with the usual kernel
+and ESP filenames; this path binding does not require retaining the build
+binaries in the paper dataset. Accepted stratum directories `ltp/`,
+`apps/`, and, when judged, `spec/` each record the same pair in
+`artifact-inputs.json`, exact timing-guard `.accepted` and original
+`guard.exit`, plus the actual guest `console.log` and case files. No
+symlinked or missing carrier is accepted.
+
+The LTP case parser re-reads all nominal raw invocations from the selected
+attempt using protected, write-closed `_evaluators/ltp_score.py`, not a cache
+helper. App case files must match the original guest frames byte-for-byte.
+Optional secondary verdicts must use the entire calibrated secondary
+inventory and agree with the independently captured observations; the
+secondary remains descriptive and contributes no primary items. A missing
+primary unit cannot lower the denominator. A recorded unresolved primary
+unit cannot produce a p-value. The synthetic `score()` Python API is not the
+official file-based scoring path.
