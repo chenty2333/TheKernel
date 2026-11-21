@@ -4,9 +4,20 @@ The run interface is an ELF, not a TheKernel disk image or a boot protocol.
 Build the standalone static x86-64 Linux probe and controls once; transport
 those exact binaries to each target. Do not rebuild with native FreeBSD
 headers or substitute libc implementations. With an already booted guest,
-copy the probe and `capture.sh` into it, then, **inside the guest**, run e.g.
-`sh /opt/conformance/capture.sh /opt/conformance/errno-probe /tmp/errno-before`.
-Retrieve `stdout`, `stderr`, `exit`, and `uname` from that new directory.
+copy the probe, its companion controls and `capture.sh` into it. In **each
+guest**, run both binaries in the same account and environment, with separate
+new output directories:
+
+```sh
+sh /opt/conformance/capture.sh /opt/conformance/errno-controls /tmp/errno-controls-before
+sh /opt/conformance/capture.sh /opt/conformance/errno-probe /tmp/errno-before
+```
+
+Save `stdout`, `stderr`, `exit`, and `uname` from **both** directories, even
+on failure. Before scoring the probe, check the [four nominal control
+records and terminal marker](fixture-notes.md) and the actual control exit
+status on each side. A numeric comparison alone does not establish that the
+guest could create the conditions named in the cases.
 The capture uses a private writable current directory. A missing exit record,
 setup diagnostic, timeout, partial output or transport failure is not ENOSYS.
 Preserve the first sample. For a fixed corpus run the *whole* executable.
@@ -28,4 +39,6 @@ capture says nothing about unexercised error conditions.
 Use [comparison.md](comparison.md) for Linux-first scoring and documented
 target exclusions. The launchers are replaceable; the Linux specification,
 input constructors, observation parser and scoring never import a target
-implementation. No lane in this table implies a completed run.
+implementation. No lane in this table implies a completed run. If the strict controls or
+setup fail, the [isolated diagnostic lane](../diagnostic/README.md) can
+record what happened to later cases without changing the original verdict.

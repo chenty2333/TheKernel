@@ -117,6 +117,13 @@ paired `apps` suite, which needs a prepared image with real application
 packages and is not part of the default gates. Benchmarks are described in
 [docs/benchmarks.md](docs/benchmarks.md).
 
+The [Linux errno specification](abi/linux-x86_64/README.md) can also be used
+without building TheKernel. It identifies the Linux version and provider scope
+of each rule, generates ordinary x86-64 Linux test inputs, and compares the
+same executable's output on Linux and another implementation. See the
+[capture instructions](abi/linux-x86_64/targets.md). A passing corpus does
+not imply that every error in the specification was exercised.
+
 ## Repository layout
 
 | Path | Contents |
@@ -125,6 +132,7 @@ packages and is not part of the default gates. Benchmarks are described in
 | `crates/ax/` | Mechanism and platform crates (scheduler, memory, drivers, HAL, …) |
 | `crates/linux/` | Reusable Linux ABI crates (signals, futex, io_uring, VFS, BPF, …) |
 | `crates/*-adapter/` | Adapters between the layers |
+| `abi/` | Independent Linux errno specification, portable observations, and evaluation tools |
 | `config/` | Platform profiles, kernel configuration, ABI declarations |
 | `tools/` | `thekernel.py`, the QEMU runner, build/dev/ci/hardware suites and tools |
 | `tests/` | Host tests and the guest system suite |

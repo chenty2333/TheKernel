@@ -102,3 +102,20 @@ checks all 1,506 names and their commands/arguments; it does not run them.
 Missing either the baseline version declaration or a clean comparison is
 not a pass. A mixture of passed and skipped subcases under a successful
 Kirk exit is reported as PARTIAL, not silently counted as a full PASS.
+
+### A concrete difference in what the suites specify
+
+The generated `truncate:NONREGULAR_PATH` observation calls pathname
+`truncate` on `/dev/null`. Linux 7.2.3 returns EINVAL; the original TheKernel
+returned success, and commit `31259e91` changed its pathname type check.
+This is not the same case as truncating a directory (EISDIR). In the pinned
+[LTP syscall inventory](https://github.com/linux-test-project/ltp/blob/20260529/runtest/syscalls#L1662-L1665)
+the four named pathname-truncate invocations are the normal and large-file
+versions of two programs. [truncate02](https://github.com/linux-test-project/ltp/blob/20260529/testcases/kernel/syscalls/truncate/truncate02.c#L29-L88)
+checks the length, data and offset of a regular file;
+[truncate03](https://github.com/linux-test-project/ltp/blob/20260529/testcases/kernel/syscalls/truncate/truncate03.c#L54-L68)
+includes a directory and several other error inputs, but no character device.
+Thus the specific special-file input is absent from those named LTP cases
+by source inspection. This is **not** a result for the complete LTP suite,
+a claim that unrelated programs never call truncate, or evidence that a test
+not run passed.
