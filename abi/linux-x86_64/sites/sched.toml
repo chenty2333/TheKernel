@@ -34,7 +34,7 @@ sites = [
 # enforcing denial branch, not its invalid-class or strict-mode branches.
 [[audit]]
 contract = "linux-sched_getscheduler"
-boundary = "Native sched_getscheduler validates PID, resolves the target, dispatches task_getscheduler, and returns the policy with the optional RESET_ON_FORK bit."
+boundary = "Native x86_64 in the built oracle profile: negative pid EINVAL precedes RCU target lookup (zero means current), then task_getscheduler, then scalar policy plus RESET_ON_FORK; no output usercopy. Only SELinux supplies this hook (Smack/BPF LSM disabled; Landlock has no such hook). The GETSCHED request is nonzero, the process class is valid, and AVC_STRICT is not used; cache insertion/audit allocation failures do not propagate, leaving only enforcing non-permissive-domain EACCES. See kernel/sched/syscalls.c:215-218,995-1015; security/security.c:480-497,3264-3266; security/selinux/hooks.c:4568-4571; security/selinux/avc.c:754-780,987-1009,1110-1122,1145-1202. Closure is configuration-specific, not a claim about arbitrary LSM stacks."
 providers = ["PID namespace lookup", "SELinux process AVC", "scheduler policy"]
 status = "complete"
 sites = [
@@ -45,7 +45,7 @@ sites = [
 
 [[audit]]
 contract = "linux-sched_getparam"
-boundary = "Native sched_getparam checks arguments and target, propagates task_getscheduler denial, reads real-time priority or zero, then copies out sched_param."
+boundary = "Native x86_64 in the built oracle profile: NULL param or negative pid share the first EINVAL site; target lookup (zero means current) precedes the configured SELinux GETSCHED decision. Successful lookup/security snapshots RT priority or zero under RCU, releases RCU, then performs one sched_param copyout EFAULT. No other class/provider errno is returned. GETSCHED uses valid SECCLASS_PROCESS, a nonzero request and flags zero, so only a denied enforcing non-permissive domain returns EACCES; AVC allocation/audit does not add an errno. See kernel/sched/syscalls.c:215-218,1025-1051; security/selinux/hooks.c:4568-4571; security/selinux/avc.c:754-780,987-1009,1145-1202. Smack and BPF LSM are disabled in this profile; closure is not asserted for other LSM stacks."
 providers = ["PID namespace lookup", "SELinux process AVC", "scheduler RT state", "x86 uaccess"]
 status = "complete"
 sites = [
@@ -57,7 +57,7 @@ sites = [
 
 [[audit]]
 contract = "linux-sched_rr_get_interval"
-boundary = "Native sched_rr_get_interval resolves the task and checks task_getscheduler before obtaining an unsigned interval under the runqueue lock. Class interval callbacks supply time slices, not errno; the native timespec store has one fault origin."
+boundary = "Native x86_64 in the built oracle profile: negative pid EINVAL, then target ESRCH (zero means current), then the SELinux GETSCHED decision. The runqueue-locked callback has unsigned-int return type, supplying a time slice rather than an errno; an absent callback yields zero. Fair and RT implementations return intervals only. Conversion has no error result; put_timespec64 has one copy_to_user EFAULT site, including for NULL output, after lookup/security. See kernel/sched/syscalls.c:1516-1565; kernel/sched/sched.h:2713-2714; kernel/sched/fair.c:15339-15352; kernel/sched/rt.c:2574-2583; kernel/time/time.c:898-906. Configured SELinux contributes only enforcing non-permissive-domain EACCES (security/selinux/hooks.c:4568-4571; security/selinux/avc.c:754-780,996-1009,1189-1202); Smack/BPF LSM are disabled."
 providers = ["PID namespace lookup", "SELinux process AVC", "scheduler class interval", "x86 uaccess"]
 status = "complete"
 sites = [
@@ -83,11 +83,11 @@ sites = [
 
 [[audit]]
 contract = "linux-sched_getaffinity"
-boundary = "Native sched_getaffinity has distinct bit-capacity and word-alignment guards, then target lookup, task_getscheduler and copyout. With CONFIG_CPUMASK_OFFSTACK disabled in the oracle, zalloc_cpumask_var is an infallible stack-mask initializer; the modeled ENOMEM is not reachable here."
+boundary = "Native x86_64 in the built oracle profile: unsigned-32-bit len*8 capacity EINVAL precedes 8-byte alignment EINVAL. CONFIG_CPUMASK_OFFSTACK is absent from the configured and generated oracle headers, so zalloc_cpumask_var clears a stack mask and always returns true; no ENOMEM site is reachable (include/linux/cpumask.h:1072-1093). Lookup has no separate negative-pid rejection: zero means current and other unresolved PIDs produce ESRCH after size checks. Configured SELinux GETSCHED follows lookup; only denied enforcing non-permissive-domain EACCES is reachable (security/selinux/hooks.c:4568-4571; security/selinux/avc.c:754-780,996-1009,1189-1202). The pi-locked active-mask intersection cannot return errno, then min(len,cpumask_size) copyout can return EFAULT; success returns the byte count. See kernel/sched/syscalls.c:215-218,1278-1333. The existing misaligned_affinity_size fixture uses len=1 and isolates alignment only when nr_cpu_ids<=8; the calibrated Linux console reports nr_cpu_ids=4 (round4/calibration/linux-7.2.3/console.log:132). On a profile with nr_cpu_ids>8, the same EINVAL is already required by the capacity guard and does not establish alignment. Smack/BPF LSM are disabled; other configs are outside this closure."
 providers = ["PID namespace lookup", "stack cpumask", "SELinux process AVC", "x86 uaccess"]
 status = "complete"
 sites = [
-    { at = "kernel/sched/syscalls.c:1314", checks = ["size"] },
+    { at = "kernel/sched/syscalls.c:1314", checks = ["capacity"] },
     { at = "kernel/sched/syscalls.c:1316", checks = ["size"] },
     { at = "kernel/sched/syscalls.c:1286", checks = ["target"] },
     { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES

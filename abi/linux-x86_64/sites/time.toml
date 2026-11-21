@@ -160,16 +160,16 @@ sites = [
 
 [[audit]]
 contract = "linux-timer_settime"
-boundary = "Native ordered import and export, lookup including retry, and all creatable timer backends. The ktime_t value returned by alarm clock_get_ktime is snapshot data, not syscall errno; TIMER_RETRY is consumed."
+boundary = "Native ordered import and export, lookup including retry, and all creatable timer backends. The ktime_t value returned by alarm clock_get_ktime is snapshot data, not syscall errno; TIMER_RETRY is consumed. Interval and expiration are accessed separately and in order on each copy direction; each direction invokes the same physical uaccess decision twice."
 providers = ["kernel/time/time.c:get_itimerspec64", "kernel/time/posix-timers.c:lock_timer", "kernel/time/posix-timers.c:common_timer_set", "kernel/time/alarmtimer.c:alarm_timer_arm", "kernel/time/posix-cpu-timers.c:posix_cpu_timer_set", "kernel/time/time.c:put_itimerspec64"]
 status = "complete"
 sites = [
     { at = "kernel/time/posix-timers.c:970", checks = ["null_input"] },
-    { at = "kernel/time/time.c:875", checks = ["input"] },
+    { at = "kernel/time/time.c:875", checks = ["interval_input", "value_input"] },
     { at = "kernel/time/posix-timers.c:932", checks = ["timespec"] },
     { at = "kernel/time/posix-timers.c:77", checks = ["timer"] },
     { at = "kernel/time/posix-cpu-timers.c:723", checks = ["cpu_target_reaped"] },
-    { at = "kernel/time/time.c:906", checks = ["output"] },
+    { at = "kernel/time/time.c:906", checks = ["interval_output", "value_output"] },
 ]
 
 [[audit]]

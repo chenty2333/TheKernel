@@ -2565,15 +2565,17 @@ checks = [
 id = "linux-timer_settime"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "kernel/time/posix-timers.c:962-982"
 checks = [
     { id = "null_input", errno = "EINVAL", arg = "new_setting", when = "new_setting is NULL", source = "kernel/time/posix-timers.c:969-970" },
-    { id = "input", errno = "EFAULT", arg = "new_setting", when = "replacement itimerspec cannot be copied", source = "kernel/time/posix-timers.c:972-973" },
+    { id = "interval_input", errno = "EFAULT", arg = "new_setting", when = "nonnull replacement interval cannot be imported; its value field has not been fetched", source = "kernel/time/time.c:985-987", report_at = "kernel/time/posix-timers.c:972-973" },
+    { id = "value_input", errno = "EFAULT", arg = "new_setting", when = "replacement interval was imported but its value cannot be imported, even when the interval is out of range", source = "kernel/time/time.c:989-991", report_at = "kernel/time/posix-timers.c:972-973" },
     { id = "timespec", errno = "EINVAL", arg = "new_setting", when = "interval or value has negative seconds or nanoseconds outside 0..999999999", source = "kernel/time/posix-timers.c:930-932" },
     { id = "timer", errno = "EINVAL", arg = "timer_id", when = "ID does not identify a live timer owned by the calling signal group", source = "kernel/time/posix-timers.c:76-77", report_at = "kernel/time/posix-timers.c:940" },
     { id = "cpu_target_reaped", errno = "ESRCH", arg = "timer_id", when = "CPU timer provider cannot lock target sighand because target is gone", source = "kernel/time/posix-cpu-timers.c:717-723", report_at = "kernel/time/posix-timers.c:949-951" },
-    { id = "output", errno = "EFAULT", arg = "old_setting", when = "nonnull old_setting copy fails after successful replacement", source = "kernel/time/posix-timers.c:977-979" },
+    { id = "interval_output", errno = "EFAULT", arg = "old_setting", when = "after successful replacement the optional old interval cannot be stored", source = "kernel/time/time.c:1008-1010", report_at = "kernel/time/posix-timers.c:977-979" },
+    { id = "value_output", errno = "EFAULT", arg = "old_setting", when = "after successful replacement and old interval copyout the old value cannot be stored; replacement is not rolled back", source = "kernel/time/time.c:1012-1014", report_at = "kernel/time/posix-timers.c:977-979" },
 ]
 
 [[contract]]
@@ -5854,14 +5856,15 @@ checks = [
 [[contract]]
 id = "linux-sched_getaffinity"
 
+# Built oracle profile: CONFIG_CPUMASK_OFFSTACK is disabled; see matching sites/sched.toml.
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "kernel/sched/syscalls.c:1307-1333"
 checks = [
-    { id = "size", errno = "EINVAL", arg = "len", when = "len*BITS_PER_BYTE in unsigned-int arithmetic is below nr_cpu_ids, or len is not aligned to native unsigned long", source = "kernel/sched/syscalls.c:1313-1316", fixture = "misaligned_affinity_size" },
-    { id = "allocation", errno = "ENOMEM", arg = "resources", when = "cpumask allocation fails when off-stack allocation is required", source = "kernel/sched/syscalls.c:1318-1319" },
+    { id = "capacity", errno = "EINVAL", arg = "len", when = "len*8 evaluated modulo 2^32 is below nr_cpu_ids, before the word-alignment check", source = "kernel/sched/syscalls.c:1313-1314" },
+    { id = "size", errno = "EINVAL", arg = "len", when = "bit capacity passed but len is not a multiple of the native x86_64 unsigned-long size (8 bytes)", source = "kernel/sched/syscalls.c:1315-1316", fixture = "misaligned_affinity_size" },
     { id = "target", errno = "ESRCH", arg = "pid", when = "pid does not resolve to task", source = "kernel/sched/syscalls.c:1284-1286", fixture = "missing_pid" },
-    { id = "selinux", errno = "EACCES", arg = "credentials", when = "active enforcing SELinux denies PROCESS__GETSCHED in task_getscheduler", source = "security/selinux/avc.c:1003-1005", report_at = "kernel/sched/syscalls.c:1288-1290" },
+    { id = "selinux", errno = "EACCES", arg = "credentials", when = "configured SELinux denies PROCESS__GETSCHED while global enforcing is enabled and the source domain is not permissive", source = "security/selinux/avc.c:1003-1005", report_at = "kernel/sched/syscalls.c:1288-1290" },
     { id = "output", errno = "EFAULT", arg = "user_mask_ptr", when = "security_task_getscheduler succeeded but min(len, cpumask_size) output copy fails", source = "kernel/sched/syscalls.c:1323-1326", fixture = "unwritable_affinity" },
 ]
 
@@ -5917,12 +5920,12 @@ checks = [
 id = "linux-sched_getparam"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "kernel/sched/syscalls.c:1025-1051"
 checks = [
     { id = "arguments", errno = "EINVAL", arg = "param", when = "param NULL or pid negative", source = "kernel/sched/syscalls.c:1031-1032", fixture = "null_sched_param" },
     { id = "target", errno = "ESRCH", arg = "pid", when = "pid does not resolve to task", source = "kernel/sched/syscalls.c:1035-1037", fixture = "missing_pid" },
-    { id = "selinux", errno = "EACCES", arg = "credentials", when = "active enforcing SELinux denies PROCESS__GETSCHED in task_getscheduler", source = "security/selinux/avc.c:1003-1005", report_at = "kernel/sched/syscalls.c:1039-1041" },
+    { id = "selinux", errno = "EACCES", arg = "credentials", when = "configured SELinux denies PROCESS__GETSCHED while global enforcing is enabled and the source domain is not permissive", source = "security/selinux/avc.c:1003-1005", report_at = "kernel/sched/syscalls.c:1039-1041" },
     { id = "output", errno = "EFAULT", arg = "param", when = "security_task_getscheduler succeeded but output copy fails", source = "kernel/sched/syscalls.c:1050", fixture = "unwritable_sched_param" },
 ]
 
@@ -5930,24 +5933,24 @@ checks = [
 id = "linux-sched_getscheduler"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "kernel/sched/syscalls.c:995-1015"
 checks = [
     { id = "pid", errno = "EINVAL", arg = "pid", when = "pid is negative", source = "kernel/sched/syscalls.c:1000-1001", fixture = "negative_pid" },
     { id = "target", errno = "ESRCH", arg = "pid", when = "pid does not resolve to task", source = "kernel/sched/syscalls.c:1004-1006", fixture = "missing_pid" },
-    { id = "selinux", errno = "EACCES", arg = "credentials", when = "active enforcing SELinux denies PROCESS__GETSCHED in task_getscheduler", source = "security/selinux/avc.c:1003-1005", report_at = "kernel/sched/syscalls.c:1008-1014" },
+    { id = "selinux", errno = "EACCES", arg = "credentials", when = "configured SELinux denies PROCESS__GETSCHED while global enforcing is enabled and the source domain is not permissive", source = "security/selinux/avc.c:1003-1005", report_at = "kernel/sched/syscalls.c:1008-1014" },
 ]
 
 [[contract]]
 id = "linux-sched_rr_get_interval"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "kernel/sched/syscalls.c:1555-1565"
 checks = [
     { id = "pid", errno = "EINVAL", arg = "pid", when = "pid is negative", source = "kernel/sched/syscalls.c:1521-1522", fixture = "negative_pid" },
     { id = "target", errno = "ESRCH", arg = "pid", when = "pid does not resolve to task", source = "kernel/sched/syscalls.c:1525-1527", fixture = "missing_pid" },
-    { id = "selinux", errno = "EACCES", arg = "credentials", when = "active enforcing SELinux denies PROCESS__GETSCHED in task_getscheduler", source = "security/selinux/avc.c:1003-1005", report_at = "kernel/sched/syscalls.c:1529-1531" },
+    { id = "selinux", errno = "EACCES", arg = "credentials", when = "configured SELinux denies PROCESS__GETSCHED while global enforcing is enabled and the source domain is not permissive", source = "security/selinux/avc.c:1003-1005", report_at = "kernel/sched/syscalls.c:1529-1531" },
     { id = "output", errno = "EFAULT", arg = "interval", when = "security_task_getscheduler succeeded but timespec output fails", source = "kernel/time/time.c:898-906", report_at = "kernel/sched/syscalls.c:1561-1564", fixture = "unwritable_interval" },
 ]
 
