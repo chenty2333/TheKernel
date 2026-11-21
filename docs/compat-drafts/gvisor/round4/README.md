@@ -12,10 +12,11 @@ and all four nominal controls passed. These are **captured errno results, not
 All five unsupported observations call `sched_rr_get_interval`: this release
 unconditionally returns EPERM; they do not become successes. The 57 differences
 include two priority-bound observations from documented partial implementations,
-not two more wholly absent syscalls. The target profile option in the frozen
-comparator recognizes documented ENOSYS; it cannot by itself infer that this
-release's EPERM is a stub. The group below supplies the independent source
-evidence for that distinction. No observed value or Linux expectation was edited.
+not two more wholly absent syscalls. The frozen comparator recognized documented ENOSYS only. To reproduce the
+source-reviewed classification on the same raw captures, select the exact
+[gVisor release profile](../../../../abi/linux-x86_64/profiles/gvisor-release-20261116.0.json)
+in the [portable comparator](../../../../abi/linux-x86_64/comparison.md).
+Only this call's exact constant EPERM can be classified this way. No observed value or Linux expectation was edited.
 
 Each raw difference is assigned to exactly one draft below. A source-backed
 difference at the API boundary need not break a stock workload; issues for

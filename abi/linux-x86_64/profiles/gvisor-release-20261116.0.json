@@ -1,0 +1,10 @@
+{
+  "profile": "gvisor-release-20261116_0",
+  "unsupported": {
+    "sched_rr_get_interval": {
+      "constant_errno": 1,
+      "reason": "The Linux amd64 release table installs ErrorWithEvent(EPERM), an unimplemented syscall handler that does not inspect the arguments. A returned priority of zero from other partially implemented calls is not this absence.",
+      "source": "https://github.com/gvisor/gvisor/blob/release-20261116.0/pkg/sentry/syscalls/linux/linux64.go#L181-L183"
+    }
+  }
+}

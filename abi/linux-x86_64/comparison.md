@@ -93,3 +93,16 @@ add `--target-profile freebsd-15_1-linuxulator --profile-file profiles/freebsd-1
 then account for an observed ENOSYS as unsupported. This does not alter the
 ELF, the Linux calibration, or the original per-case numbers. It never
 classifies other errors, setup failure, or a missing capture as unsupported.
+
+For a verified Linux/amd64 **gVisor release-20261116.0** capture, run once
+without a profile for raw numeric differences and again with
+`--target-profile gvisor-release-20261116_0 --profile-file profiles/gvisor-release-20261116.0.json`.
+This release's table implements `sched_rr_get_interval` with an unconditional
+EPERM stub. A release declaration may name one exact `constant_errno` for
+such a documented absent call (default: ENOSYS). Only a **calibrated numeric
+mismatch** with that exact return on the named syscall and target changes
+category. Success, another errno, a permission branch in a real
+implementation, a failed setup, and output from an unspecified release are
+not evidence for this classification. Unsupported is not a pass. Linux
+expectations, case selection, complete-stream requirements and the unprofiled
+run stay unchanged.

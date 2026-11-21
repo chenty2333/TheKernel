@@ -19,10 +19,22 @@ MAX_ERRNO = 4095
 
 
 @dataclass(frozen=True)
+class Absence:
+    errno: int
+    reason: str
+
+
+@dataclass(frozen=True)
 class Case:
     expected_errno: int | None
-    unsupported: dict[str, str] = field(default_factory=dict)
+    unsupported: dict[str, Absence] = field(default_factory=dict)
     unscored: str | None = None
+
+    def absence(self, profile, observed_errno):
+        declaration = self.unsupported.get(profile)
+        if declaration is not None and observed_errno == declaration.errno:
+            return declaration.reason
+        return None
 
 
 @dataclass(frozen=True)
@@ -73,7 +85,7 @@ def read_registry(path):
                 raise ValueError(f"{label}: unscored needs a reason and null expected_errno, without unsupported profiles")
         elif type(expected) is not int or not 0 <= expected <= MAX_ERRNO:
             raise ValueError(f"{label}: expected a supported Linux errno (or zero)")
-        cases[label] = Case(expected, unsupported, unscored)
+        cases[label] = Case(expected, {p: Absence(LINUX_ENOSYS, why) for p, why in unsupported.items()}, unscored)
     return cases
 
 
@@ -87,9 +99,13 @@ def attach_release_profile(cases, path, selected):
     declared = {}
     for syscall, details in doc["unsupported"].items():
         if (not re.fullmatch(r"[a-z][a-z0-9_]*", syscall) or not isinstance(details, dict)
-                or set(details) != {"reason", "source"} or not all(reason(v) for v in details.values())):
+                or not {"reason", "source"} <= details.keys() <= {"reason", "source", "constant_errno"}
+                or not reason(details["reason"]) or not reason(details["source"])):
             raise ValueError(f"{syscall}: invalid unsupported syscall declaration")
-        declared[syscall] = f'{details["reason"]} ({details["source"]})'
+        code = details.get("constant_errno", LINUX_ENOSYS)
+        if type(code) is not int or not 1 <= code <= MAX_ERRNO:
+            raise ValueError(f"{syscall}: the documented stub must return a single positive errno")
+        declared[syscall] = Absence(code, f'{details["reason"]} ({details["source"]})')
     result, used = {}, set()
     for label, case in cases.items():
         name = label.split(":", 1)[0]
@@ -165,9 +181,9 @@ def report(cases, linux, target, profile):
                 print(f"uncalibrated-difference {label} {numbers}")
         elif oracle.errno == actual.errno:
             counts["scored_match"] += 1
-        elif actual.errno == LINUX_ENOSYS and profile in case.unsupported:
+        elif why := case.absence(profile, actual.errno):
             counts["documented_unsupported"] += 1
-            print(f"documented-unsupported {label} {numbers} profile={profile}: {case.unsupported[profile]}")
+            print(f"documented-unsupported {label} {numbers} profile={profile}: {why}")
         else:
             counts["target_difference"] += 1
             kind = "target-unexpected-enosys" if actual.errno == LINUX_ENOSYS else "target-difference"

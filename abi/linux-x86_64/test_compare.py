@@ -93,6 +93,37 @@ class ComparatorTests(unittest.TestCase):
         self.assertIn("example", applied["open:FOO"].unsupported)
         self.assertFalse(cases["open:FOO"].unsupported)
 
+    def test_constant_stub_only_classifies_exact_release_call_and_numeric_mismatch(self):
+        release = "gvisor-release-20261116_0"
+        path = Path(__file__).with_name("profiles") / "gvisor-release-20261116.0.json"
+        rr, other = "sched_rr_get_interval:MISSING_PID", "sched_getparam:MISSING_PID"
+        cases = {label: compare.Case(3) for label in (rr, other)}
+        applied = compare.attach_release_profile(cases, path, release)
+        self.assertTrue(applied[rr].absence(release, 1))  # Constant EPERM, not ENOSYS.
+        for name, code, profile in ((rr, 38, release), (rr, 0, release), (rr, 1, None), (other, 1, release)):
+            self.assertIsNone(applied[name].absence(profile, code))
+        self.assertEqual(applied[rr].expected_errno, 3)
+        oracle = {label: compare.Observation(-1, 3) for label in cases}
+        actual = {label: compare.Observation(-1, 1) for label in cases}
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(compare.report(applied, oracle, actual, release), 1)
+        self.assertIn("target_difference=1", out.getvalue())
+        self.assertIn("documented_unsupported=1", out.getvalue())
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(compare.report(applied, oracle, actual, None), 1)
+        self.assertIn("target_difference=2", out.getvalue())
+
+    def test_release_profile_rejects_success_ranges_and_multiple_stub_returns(self):
+        cases = {"open:UNREADABLE_NAME": compare.Case(14)}
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profile.json"
+            for code in (0, -1, 4096, True, [1, 38]):
+                desc = {"profile": "target", "unsupported": {"open": {
+                    "constant_errno": code, "reason": "documented absence", "source": "release source"}}}
+                path.write_text(json.dumps(desc))
+                with self.subTest(code=code), self.assertRaises(ValueError):
+                    compare.attach_release_profile(cases, path, "target")
+
     def test_declared_unsupported_profile_cannot_mask_other_errnos(self):
         registry = {"cases": [dict(CASES["cases"][0], unsupported={"disabled": "CONFIG_EXAMPLE=n"}),
                               CASES["cases"][1]]}
