@@ -1,0 +1,213 @@
+# Native x86-64 Linux 7.2.3 syscall bodies; excludes entry interception,
+# compat syscall entries, libc wrappers, and failures of later syscalls.
+# LSM boundaries with raw hook returns use the built oracle configuration:
+# SELinux enabled; Smack, AppArmor and BPF LSM not built. Loaded SELinux policy
+# can deny an operation; this is a source audit, not a claim about boot policy.
+
+[[audit]]
+contract = "linux-getuid"
+boundary = "Native getuid reads the current credential and translates the UID with from_kuid_munged; an unmapped ID becomes overflowuid, not errno."
+providers = ["credentials", "user-namespace ID mapping"]
+status = "complete"
+sites = []
+
+[[audit]]
+contract = "linux-geteuid"
+boundary = "Native geteuid reads the effective credential ID and translates it with from_kuid_munged; an unmapped ID becomes overflowuid, not errno."
+providers = ["credentials", "user-namespace ID mapping"]
+status = "complete"
+sites = []
+
+[[audit]]
+contract = "linux-getgid"
+boundary = "Native getgid reads the current credential and translates the GID with from_kgid_munged; an unmapped ID becomes overflowgid, not errno."
+providers = ["credentials", "user-namespace ID mapping"]
+status = "complete"
+sites = []
+
+[[audit]]
+contract = "linux-getegid"
+boundary = "Native getegid reads the effective credential ID and translates it with from_kgid_munged; an unmapped ID becomes overflowgid, not errno."
+providers = ["credentials", "user-namespace ID mapping"]
+status = "complete"
+sites = []
+
+[[audit]]
+contract = "linux-getpid"
+boundary = "Native getpid returns task_tgid_vnr(current); PID namespace translation yields an ID or zero, not negative errno."
+providers = ["PID namespace lookup"]
+status = "complete"
+sites = []
+
+[[audit]]
+contract = "linux-getppid"
+boundary = "Native getppid reads real_parent under RCU and returns its translated TGID; an absent namespace mapping yields zero, not errno."
+providers = ["PID namespace lookup", "RCU parent lookup"]
+status = "complete"
+sites = []
+
+[[audit]]
+contract = "linux-gettid"
+boundary = "Native gettid returns task_pid_vnr(current); PID namespace translation yields an ID or zero, not negative errno."
+providers = ["PID namespace lookup"]
+status = "complete"
+sites = []
+
+[[audit]]
+contract = "linux-getpgrp"
+boundary = "Native getpgrp calls do_getpgid(0), bypassing nonzero target lookup and the task_getpgid LSM hook; pid_vnr yields an ID or zero."
+providers = ["PID namespace lookup"]
+status = "complete"
+sites = []
+
+[[audit]]
+contract = "linux-set_tid_address"
+boundary = "Native set_tid_address stores but does not dereference tidptr and returns task_pid_vnr(current). Any later exit-time user access is not part of this return."
+providers = ["task clear_child_tid", "PID namespace lookup"]
+status = "complete"
+sites = []
+
+[[audit]]
+contract = "linux-getresuid"
+boundary = "Native getresuid maps all three credential IDs without errno, then makes three ordered x86 put_user stores, stopping on the first fault."
+providers = ["credentials", "user-namespace ID mapping", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:798", checks = ["store_ruidp"] },
+    { at = "kernel/sys.c:800", checks = ["store_euidp"] },
+    { at = "kernel/sys.c:802", checks = ["store_suidp"] },
+]
+
+[[audit]]
+contract = "linux-getresgid"
+boundary = "Native getresgid maps all three credential IDs without errno, then makes three ordered x86 put_user stores, stopping on the first fault."
+providers = ["credentials", "user-namespace ID mapping", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:887", checks = ["store_rgidp"] },
+    { at = "kernel/sys.c:889", checks = ["store_egidp"] },
+    { at = "kernel/sys.c:891", checks = ["store_sgidp"] },
+]
+
+[[audit]]
+contract = "linux-getgroups"
+boundary = "Native getgroups validates count, reads the group credential and optionally stores each munged GID. The one loop fault origin is returned as EFAULT; repeating it across groups or re-encoding it in the caller does not add a site."
+providers = ["group credentials", "user-namespace ID mapping", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/groups.c:167", checks = ["negative"] },
+    { at = "kernel/groups.c:173", checks = ["short"] },
+    { at = "kernel/groups.c:48", checks = ["copy"] },
+]
+
+[[audit]]
+contract = "linux-getpgid"
+boundary = "Native getpgid: zero PID bypasses the LSM. Nonzero PID checks target and group under RCU, then dispatches task_getpgid. The oracle's SELinux hook propagates AVC denial for PROCESS__GETPGID."
+providers = ["PID namespace lookup", "SELinux process AVC"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:1197", checks = ["target"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux_getpgid"] },
+]
+
+[[audit]]
+contract = "linux-getsid"
+boundary = "Native getsid: zero PID bypasses the LSM. Nonzero PID checks target and session under RCU, then dispatches task_getsid. The oracle's SELinux hook propagates AVC denial for PROCESS__GETSESSION."
+providers = ["PID namespace lookup", "SELinux process AVC"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:1239", checks = ["target"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux_getsid"] },
+]
+
+# All of these SELinux process checks supply the valid SECCLASS_PROCESS and
+# nonzero permission bits to avc_has_perm; zero prlimit flags skip AVC entirely.
+# Its flags are 0, so the other (AVC_STRICT) denial and the invalid-class audit
+# errno are unreachable. Cache fill and audit logging do not propagate failures.
+
+[[audit]]
+contract = "linux-uname"
+boundary = "Native uname maps to sys_newuname: UTS snapshot copyout, then independent UNAME26 release and PER_LINUX32 architecture rewrite copyouts."
+providers = ["UTS namespace", "x86 personality", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:1359", checks = ["write_name"] },
+    { at = "kernel/sys.c:1362", checks = ["release"] },
+    { at = "kernel/sys.c:1364", checks = ["arch"] },
+]
+
+# No native x86-64 gethostname/getdomainname syscall entries. uname is the
+# native UTS read boundary; libc output-size errors are not Linux syscall sites.
+[[audit]]
+contract = "linux-sethostname"
+boundary = "Native sethostname checks CAP_SYS_ADMIN in the owning user namespace, validates len, then copies input. ns_capable maps every nonzero capable-hook result to false; all denials therefore reach the same EPERM site. UTS mutation and notification produce no returned errno."
+providers = ["UTS namespace", "commoncap", "SELinux capable hook", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:1425", checks = ["capability"] },
+    { at = "kernel/sys.c:1428", checks = ["length"] },
+    { at = "kernel/sys.c:1429", checks = ["input"] },
+]
+
+[[audit]]
+contract = "linux-setdomainname"
+boundary = "Native setdomainname checks CAP_SYS_ADMIN in the owning user namespace, validates len, then copies input. ns_capable maps every nonzero capable-hook result to false; all denials therefore reach the same EPERM site. UTS mutation and notification produce no returned errno."
+providers = ["UTS namespace", "commoncap", "SELinux capable hook", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:1479", checks = ["capability"] },
+    { at = "kernel/sys.c:1481", checks = ["length"] },
+    { at = "kernel/sys.c:1483", checks = ["input"] },
+]
+
+[[audit]]
+contract = "linux-getrlimit"
+boundary = "Native getrlimit reads the calling task's limit with do_prlimit(new_rlim=NULL), bypassing all limit-write and LSM checks, then copies the snapshot out."
+providers = ["task resource limits", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:1507", checks = ["resource"] },
+    { at = "kernel/sys.c:1570", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-getrusage"
+boundary = "Native getrusage validates the selector and copies out a snapshot populated by a void helper. The helper's retry for a changing stats snapshot does not return errno."
+providers = ["task resource accounting", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:1940", checks = ["selector"] },
+    { at = "kernel/sys.c:1943", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-setrlimit"
+boundary = "Native setrlimit imports the limit and calls do_prlimit on current. Capability-hook denial collapses to EPERM; the oracle's task_setrlimit hook can propagate an AVC denial for a hard-limit change. CPU-timer update errors are discarded."
+providers = ["task resource limits", "commoncap", "SELinux capable hook", "SELinux process AVC", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:1799", checks = ["input"] },
+    { at = "kernel/sys.c:1507", checks = ["resource"] },
+    { at = "kernel/sys.c:1512", checks = ["soft_above_hard"] },
+    { at = "kernel/sys.c:1515", checks = ["file_limit"] },
+    { at = "kernel/sys.c:1528", checks = ["raise_hard"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux_hard_change"] },
+]
+
+[[audit]]
+contract = "linux-prlimit64"
+boundary = "Native prlimit64: optional input, task lookup, non-self credential and task_prlimit checks, cross-group liveness check, do_prlimit and optional output. Both task_prlimit and hard-limit-changing task_setrlimit can propagate the oracle's same SELinux AVC denial site. Capability denials collapse to EPERM; CPU-timer update errors are discarded."
+providers = ["PID namespace lookup", "task resource limits", "commoncap", "SELinux capable hook", "SELinux process AVC", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:1745", checks = ["input"] },
+    { at = "kernel/sys.c:1754", checks = ["target"] },
+    { at = "kernel/sys.c:1724", checks = ["permission"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux_read", "selinux_write", "selinux_read_write", "selinux_hard_change"] },
+    { at = "kernel/sys.c:1773", checks = ["target_exit"] },
+    { at = "kernel/sys.c:1507", checks = ["resource"] },
+    { at = "kernel/sys.c:1512", checks = ["soft_above_hard"] },
+    { at = "kernel/sys.c:1515", checks = ["file_limit"] },
+    { at = "kernel/sys.c:1528", checks = ["raise_hard"] },
+    { at = "kernel/sys.c:1787", checks = ["output"] },
+]

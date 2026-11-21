@@ -20,6 +20,9 @@ from typing import Sequence
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from tools.ci.errno_priority import ERRNO_SPEC, load_contracts, validate as validate_errno_model
+
 MANIFEST = ROOT / "config/linux-abi.toml"
 CONTRACTS = ROOT / "config/linux-contracts.toml"
 SOURCE = Path.home() / ".cache/thekernel-targets/linux-v7.2.3"
@@ -490,7 +493,7 @@ def record_ratchet(definitions: dict[str, dict], baseline: dict[str, set[str]]) 
     """
     uncited = {
         ident for ident, definition in definitions.items()
-        if not any(LINUX_CITATION.search(item) for field, value in definition.items() if field not in {"id", "errno_model"} for item in value)
+        if not any(LINUX_CITATION.search(item) for field, value in definition.items() if field != "id" for item in value)
     }
     unreviewed = {
         ident for ident, definition in definitions.items()
@@ -603,32 +606,49 @@ def find_linux_tree(explicit: Path | None = None, fallback: Path | None = None) 
     return None
 
 
-def contract_cells(contracts_path: Path, entries: dict[int, str], dispatch: Path | None = None, linux_tree: Path | None = None) -> dict[int, dict]:
+def validate_errno_spec(errno_spec: Path, product_ids: set[str], linux_tree: Path | None) -> None:
+    try:
+        records = load_contracts(errno_spec)
+    except ValueError as error:
+        raise GateError(f"invalid structured errno: {error}") from error
+    models = {record["id"]: record["errno_model"] for record in records}
+    missing = sorted(product_ids - models.keys())
+    orphan = sorted(models.keys() - product_ids)
+    if missing or orphan:
+        raise GateError(f"Linux errno spec and product ledger IDs differ: missing models={missing}, orphan models={orphan}")
+    source_lengths = {}  # scoped to these exact release sources and this inventory run
+    for ident, model in models.items():
+        try:
+            validate_errno_model(ident, model, linux_tree, source_lengths=source_lengths)
+        except (ValueError, OSError) as error:
+            raise GateError(f"invalid structured errno: {error}") from error
+    scopes = Counter(model["scope"] for model in models.values())
+    print("linux-abi structured errno: "
+          f"{len(models)} models, {sum(len(model['checks']) for model in models.values())} checks; "
+          + ", ".join(f"{scope}={scopes[scope]}" for scope in sorted(scopes))
+          + "; entry_subset is not a complete errno audit")
+
+
+def contract_cells(
+    contracts_path: Path, entries: dict[int, str], dispatch: Path | None = None,
+    linux_tree: Path | None = None, *, errno_spec: Path = ERRNO_SPEC,
+) -> dict[int, dict]:
     data = load_toml(contracts_path, "contracts")
     if set(data) != {"schema", "linux_manifest", "progress", "ratchet", "contract", "cell"} or data["schema"] != 3:
         raise GateError("contracts schema is invalid")
     if data["linux_manifest"] != "linux-abi.toml":
         raise GateError("contracts must reference the pinned Linux manifest")
     ratchet = load_ratchet(data)
+    if not isinstance(data["contract"], list):
+        raise GateError("contracts must contain [[contract]] records")
     definitions: dict[str, dict] = {}
-    source_lengths = {}  # scoped to these exact release sources and this inventory run
-    from tools.ci.errno_priority import validate as validate_errno_model
     for item in data["contract"]:
-        if not isinstance(item, dict) or set(item) != CONTRACT_FIELDS | {"errno_model"} or not isinstance(item.get("id"), str) or item["id"] in definitions:
+        if not isinstance(item, dict) or set(item) != CONTRACT_FIELDS or not isinstance(item.get("id"), str) or item["id"] in definitions:
             raise GateError("contract definition is invalid or duplicate")
         for field in CONTRACT_FIELDS - {"id"}:
             graph_field(item[field], item["id"], field)
-        try:
-            validate_errno_model(item["id"], item["errno_model"], linux_tree, source_lengths=source_lengths)
-        except (ValueError, OSError) as error:
-            raise GateError(f"invalid structured errno: {error}") from error
         definitions[item["id"]] = item
-    models = [item["errno_model"] for item in definitions.values()]
-    scopes = Counter(model["scope"] for model in models)
-    print("linux-abi structured errno: "
-          f"{len(models)} models, {sum(len(model['checks']) for model in models)} checks; "
-          + ", ".join(f"{scope}={scopes[scope]}" for scope in sorted(scopes))
-          + "; entry_subset is not a complete errno audit")
+    validate_errno_spec(errno_spec, set(definitions), linux_tree)
     record_ratchet(definitions, ratchet)
     if linux_tree is not None:
         count = validate_citations(definitions, linux_tree)
@@ -731,11 +751,14 @@ def contract_cells(contracts_path: Path, entries: dict[int, str], dispatch: Path
     return cells
 
 
-def schema(manifest_path: Path, contracts_path: Path, source: Path, dispatch: Path = DISPATCH, *, final: bool = False, linux_tree: Path | None = None) -> None:
+def schema(
+    manifest_path: Path, contracts_path: Path, source: Path, dispatch: Path = DISPATCH,
+    *, final: bool = False, linux_tree: Path | None = None, errno_spec: Path = ERRNO_SPEC,
+) -> None:
     manifest = load_manifest(manifest_path)
     entries = parse_table(source / manifest["linux"]["table"])
     tree = find_linux_tree(linux_tree, source)
-    cells = contract_cells(contracts_path, entries, dispatch, linux_tree=tree)
+    cells = contract_cells(contracts_path, entries, dispatch, linux_tree=tree, errno_spec=errno_spec)
     routing = states(manifest, entries)
     ni_mismatch = sorted(number for number, cell in cells.items()
                          if (cell["status"] == "explicit-enosys") != (routing[number] == "explicit-enosys"))
@@ -776,6 +799,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__); parser.add_argument("command", choices=("materialize", "inventory", "schema", "all")); parser.add_argument("--manifest", type=Path, default=MANIFEST); parser.add_argument("--contracts", type=Path, default=CONTRACTS); parser.add_argument("--linux-src", type=Path, default=SOURCE); parser.add_argument("--dispatch", type=Path, default=DISPATCH)
     parser.add_argument("--linux-tree", type=Path, default=None, help="path to full Linux source tree for citation verification")
+    parser.add_argument("--errno-spec", type=Path, default=ERRNO_SPEC, help="path to the independent Linux errno spec")
     parser.add_argument("--final", action="store_true", help="require final static prerequisites within ratchet.final_static_allowlist; does not establish guest runtime acceptance")
     args = parser.parse_args(arguments)
     if args.final and args.command not in {"schema", "all"}:
@@ -783,7 +807,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command in {"materialize", "all"}: materialize(args.manifest, args.linux_src)
         if args.command in {"inventory", "all"}: inventory(args.manifest, args.linux_src, args.dispatch)
-        if args.command in {"schema", "all"}: schema(args.manifest, args.contracts, args.linux_src, args.dispatch, final=args.final, linux_tree=args.linux_tree)
+        if args.command in {"schema", "all"}:
+            schema(args.manifest, args.contracts, args.linux_src, args.dispatch,
+                   final=args.final, linux_tree=args.linux_tree, errno_spec=args.errno_spec)
     except (GateError, OSError, subprocess.CalledProcessError) as error:
         print(f"linux-abi: {error}", file=sys.stderr); return 1
     return 0

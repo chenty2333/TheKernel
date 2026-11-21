@@ -1,0 +1,378 @@
+# Native x86-64 Linux 7.2.3 socket syscall bodies in the oracle build
+# (modules off), excluding compat and syscall-entry interception. The core trace is bounded: LSM, cgroup BPF, and
+# family/protocol dispatch are not blanket-covered. AF_UNIX rows name just
+# the ordinary branches actually traced. Repeated calls to a helper are
+# counted once per physical source site in each syscall.
+# socket-cost.tsv clocks one contract-specific source/authoring pass per row.
+# Shared helper research, final cross-check and model repair are separate.
+
+[[audit]]
+contract = "linux-socket"
+boundary = "Native socket flags, family/type bounds, socket and file construction, fd reservation/growth, and AF_UNIX create protocol, type and allocation guards. With no attached socket-protocol rewrite and no modules in the oracle."
+providers = ["socket core","fdtable and file allocation","AF_UNIX create"]
+status = "bounded"
+omitted = ["Other address-family create methods; LSM create/post-create and file allocation; fdtable sysctl shrink race."]
+sites = [
+    { at = "net/socket.c:1743", checks = ["unknown_type_flags"] },
+    { at = "net/socket.c:1591", checks = ["family_range"] },
+    { at = "net/socket.c:1593", checks = ["type_range"] },
+    { at = "net/socket.c:1618", checks = ["socket_alloc"] },
+    { at = "net/socket.c:1637", checks = ["unknown_family"] },
+    { at = "net/unix/af_unix.c:1144", checks = [] }, # EPROTONOSUPPORT
+    { at = "net/unix/af_unix.c:1165", checks = [] }, # ESOCKTNOSUPPORT
+    { at = "net/unix/af_unix.c:1091", checks = [] }, # ENFILE
+    { at = "net/unix/af_unix.c:1101", checks = [] }, # ENOMEM
+    { at = "fs/file.c:590", checks = ["fd_limit"] },
+    { at = "fs/file.c:311", checks = ["fdtable_limit"] }, # EMFILE: system nr_open limits fdtable growth.
+    { at = "fs/file.c:213", checks = ["fdtable_byte_limit"] }, # EMFILE: fdtable byte limit.
+    { at = "fs/file.c:216", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth allocation.
+    { at = "fs/file.c:220", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth allocation.
+    { at = "fs/file.c:227", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth allocation.
+    { at = "fs/file_table.c:409", checks = ["pseudo_dentry"] },
+    { at = "fs/file_table.c:282", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:264", checks = ["file_alloc"] },
+]
+
+[[audit]]
+contract = "linux-socketpair"
+boundary = "Native socketpair checks type flags, reserves both descriptors, stores both numbers, creates the two sockets, and allocates their files. AF_UNIX ordinary create guards traced; provider pair results not expanded."
+providers = ["socket core","fdtable and file allocation","AF_UNIX create","x86 uaccess"]
+status = "bounded"
+omitted = ["Pair and other families' create callbacks, LSM hooks, and fdtable sysctl shrink race."]
+sites = [
+    { at = "net/socket.c:1823", checks = ["unknown_type_flags"] },
+    { at = "fs/file.c:590", checks = ["fd_limit"] },
+    { at = "fs/file.c:311", checks = ["fdtable_limit"] }, # EMFILE: nr_open limits growth.
+    { at = "fs/file.c:213", checks = ["fdtable_byte_limit"] }, # EMFILE: fdtable byte limit.
+    { at = "fs/file.c:216", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth.
+    { at = "fs/file.c:220", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth.
+    { at = "fs/file.c:227", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth.
+    { at = "net/socket.c:1843", checks = ["first_fd_copy"] },
+    { at = "net/socket.c:1847", checks = ["second_fd_copy"] },
+    { at = "net/socket.c:1591", checks = ["family_range"] },
+    { at = "net/socket.c:1593", checks = ["type_range"] },
+    { at = "net/socket.c:1618", checks = ["socket_alloc"] },
+    { at = "net/socket.c:1637", checks = ["unknown_family"] },
+    { at = "net/unix/af_unix.c:1144", checks = [] }, # EPROTONOSUPPORT
+    { at = "net/unix/af_unix.c:1165", checks = [] }, # ESOCKTNOSUPPORT
+    { at = "net/unix/af_unix.c:1091", checks = [] }, # ENFILE
+    { at = "net/unix/af_unix.c:1101", checks = [] }, # ENOMEM
+    { at = "fs/file_table.c:409", checks = ["pseudo_dentry"] }, # ENOMEM: pseudo dentry.
+    { at = "fs/file_table.c:282", checks = ["system_file_limit"] }, # ENFILE: system file limit.
+    { at = "fs/file_table.c:264", checks = ["file_alloc"] }, # ENOMEM: file allocation.
+]
+
+[[audit]]
+contract = "linux-bind"
+boundary = "Native bind looks up fd and requires a socket before importing any sockaddr. Zero length bypasses copy and audit."
+providers = ["socket fd admission","sockaddr import","syscall audit"]
+status = "bounded"
+omitted = ["security_socket_bind and family bind callbacks."]
+sites = [
+    { at = "net/socket.c:1942", checks = ["bad_fd"] },
+    { at = "net/socket.c:1945", checks = ["not_socket"] },
+    { at = "net/socket.c:252", checks = ["address_length"] },
+    { at = "net/socket.c:256", checks = ["address_copy"] },
+    { at = "kernel/auditsc.c:2656", checks = ["address_audit"] },
+]
+
+[[audit]]
+contract = "linux-connect"
+boundary = "Native connect first admits fd, imports sockaddr even for an admitted nonsocket OFD, then checks socket type and dispatches. Zero length bypasses copy and audit."
+providers = ["socket fd admission","sockaddr import","syscall audit"]
+status = "bounded"
+omitted = ["security_socket_connect and family connect callbacks, including TCP/UNIX state and waits."]
+sites = [
+    { at = "net/socket.c:2148", checks = ["bad_fd"] },
+    { at = "net/socket.c:252", checks = ["address_length"] },
+    { at = "net/socket.c:256", checks = ["address_copy"] },
+    { at = "kernel/auditsc.c:2656", checks = ["address_audit"] },
+    { at = "net/socket.c:2126", checks = ["not_socket"] },
+]
+
+[[audit]]
+contract = "linux-listen"
+boundary = "Native listen requires a socket; unsigned backlog above somaxconn is clamped, not rejected. AF_UNIX SOCK_STREAM/SEQPACKET listen rejects unbound and incompatible state separately."
+providers = ["socket fd admission","socket backlog clamp","AF_UNIX listener"]
+status = "bounded"
+omitted = ["Security listen hook, peercred preparation errors, and other socket ops including datagram listen stubs."]
+sites = [
+    { at = "net/socket.c:1984", checks = ["bad_fd"] },
+    { at = "net/socket.c:1987", checks = ["not_socket"] },
+    { at = "net/unix/af_unix.c:819", checks = [] }, # EINVAL: socket not bound.
+    { at = "net/unix/af_unix.c:826", checks = [] }, # EINVAL: socket already connected, not closed/listening.
+]
+
+[[audit]]
+contract = "linux-accept"
+boundary = "Native accept admits fd, reserves new fd before validating its socket type, builds new socket file, then accepts. AF_UNIX stream/seqpacket state and listener queue paths included; optional peer output can override success."
+providers = ["socket fd admission","fdtable and file allocation","AF_UNIX stream/seqpacket accept","sockaddr copyout","syscall audit"]
+status = "bounded"
+omitted = ["Security accept and file hooks, other protocol accepts/getname, active cgroup address hooks, signal/restart behavior and fdtable sysctl shrink race."]
+sites = [
+    { at = "net/socket.c:2089", checks = ["bad_fd"] },
+    { at = "fs/file.c:590", checks = ["fd_limit"] },
+    { at = "fs/file.c:311", checks = ["fdtable_limit"] }, # EMFILE: nr_open limits growth.
+    { at = "fs/file.c:213", checks = ["fdtable_byte_limit"] }, # EMFILE: fdtable byte limit.
+    { at = "fs/file.c:216", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth.
+    { at = "fs/file.c:220", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth.
+    { at = "fs/file.c:227", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth.
+    { at = "net/socket.c:2009", checks = ["not_socket"] },
+    { at = "net/socket.c:2013", checks = ["socket_alloc"] },
+    { at = "fs/file_table.c:409", checks = ["pseudo_dentry"] }, # ENOMEM: pseudo dentry.
+    { at = "fs/file_table.c:282", checks = ["system_file_limit"] }, # ENFILE: system file limit.
+    { at = "fs/file_table.c:264", checks = ["file_alloc"] }, # ENOMEM: file allocation.
+    { at = "net/unix/af_unix.c:1847", checks = [] }, # EINVAL: AF_UNIX stream/seqpacket not listening.
+    { at = "net/core/datagram.c:279", checks = [] }, # EAGAIN: no queued connection and listener is nonblocking or times out.
+    { at = "net/unix/af_unix.c:1860", checks = [] }, # EINVAL: blocking listener's receive shutdown.
+    { at = "net/socket.c:2041", checks = ["peer_name"] },
+    { at = "net/socket.c:308", checks = ["output_length_copy"] },
+    { at = "net/socket.c:299", checks = ["output_negative_length"] },
+    { at = "kernel/auditsc.c:2656", checks = ["output_address_audit"] },
+    { at = "net/socket.c:303", checks = ["output_address_copy"] },
+]
+
+[[audit]]
+contract = "linux-accept4"
+boundary = "Native accept4 admits fd, checks new-file flags, reserves fd then validates socket type and allocates the new file. SOCK_NONBLOCK here controls the new file, not waiting on the listener; AF_UNIX uses the listener's flags. Peer output follows provider success."
+providers = ["socket fd admission","fdtable and file allocation","AF_UNIX stream/seqpacket accept","sockaddr copyout","syscall audit"]
+status = "bounded"
+omitted = ["Security accept and file hooks, other protocol accepts/getname, active cgroup address hooks, signal/restart behavior and fdtable sysctl shrink race."]
+sites = [
+    { at = "net/socket.c:2089", checks = ["bad_fd"] },
+    { at = "net/socket.c:2063", checks = ["unknown_flags"] },
+    { at = "fs/file.c:590", checks = ["fd_limit"] },
+    { at = "fs/file.c:311", checks = ["fdtable_limit"] }, # EMFILE: nr_open limits growth.
+    { at = "fs/file.c:213", checks = ["fdtable_byte_limit"] }, # EMFILE: fdtable byte limit.
+    { at = "fs/file.c:216", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth.
+    { at = "fs/file.c:220", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth.
+    { at = "fs/file.c:227", checks = ["fdtable_alloc"] }, # ENOMEM: fdtable growth.
+    { at = "net/socket.c:2009", checks = ["not_socket"] },
+    { at = "net/socket.c:2013", checks = ["socket_alloc"] },
+    { at = "fs/file_table.c:409", checks = ["pseudo_dentry"] }, # ENOMEM: pseudo dentry.
+    { at = "fs/file_table.c:282", checks = ["system_file_limit"] }, # ENFILE: system file limit.
+    { at = "fs/file_table.c:264", checks = ["file_alloc"] }, # ENOMEM: file allocation.
+    { at = "net/unix/af_unix.c:1847", checks = [] }, # EINVAL: AF_UNIX stream/seqpacket not listening.
+    { at = "net/core/datagram.c:279", checks = [] }, # EAGAIN: no queued connection and listener is nonblocking or times out.
+    { at = "net/unix/af_unix.c:1860", checks = [] }, # EINVAL: blocking listener's receive shutdown.
+    { at = "net/socket.c:2041", checks = ["peer_name"] },
+    { at = "net/socket.c:308", checks = ["output_length_copy"] },
+    { at = "net/socket.c:299", checks = ["output_negative_length"] },
+    { at = "kernel/auditsc.c:2656", checks = ["output_address_audit"] },
+    { at = "net/socket.c:303", checks = ["output_address_copy"] },
+]
+
+[[audit]]
+contract = "linux-getsockname"
+boundary = "Native getsockname admits fd, then the returned successful provider name is clipped to the user's capacity. It writes actual length before any positive-sized address copy. AF_UNIX local getname without cgroup program returns either AF_UNIX-only length or a bound address."
+providers = ["socket fd admission","AF_UNIX local name","sockaddr copyout","syscall audit"]
+status = "bounded"
+omitted = ["Security getname hook, active cgroup address programs, and non-UNIX getname callbacks."]
+sites = [
+    { at = "net/socket.c:2193", checks = ["bad_fd"] },
+    { at = "net/socket.c:2196", checks = ["not_socket"] },
+    { at = "net/socket.c:308", checks = ["output_length_copy"] },
+    { at = "net/socket.c:299", checks = ["output_negative_length"] },
+    { at = "kernel/auditsc.c:2656", checks = ["output_address_audit"] },
+    { at = "net/socket.c:303", checks = ["output_address_copy"] },
+]
+
+[[audit]]
+contract = "linux-getpeername"
+boundary = "Native getpeername admits fd, then AF_UNIX missing peer and IPv4/IPv6 no-destination or early/closed-state getname branches precede shared address copyout. No active cgroup address rewriting in this trace."
+providers = ["socket fd admission","UNIX/IP peer name","sockaddr copyout","syscall audit"]
+status = "bounded"
+omitted = ["Security getpeername hook, active cgroup address programs and other getname providers."]
+sites = [
+    { at = "net/socket.c:2193", checks = ["bad_fd"] },
+    { at = "net/socket.c:2196", checks = ["not_socket"] },
+    { at = "net/unix/af_unix.c:1893", checks = ["unix_without_peer"] },
+    { at = "net/ipv4/af_inet.c:823", checks = ["inet_without_peer"] },
+    { at = "net/ipv6/af_inet6.c:523", checks = ["inet6_without_peer"] },
+    { at = "net/socket.c:308", checks = ["output_length_copy"] },
+    { at = "net/socket.c:299", checks = ["output_negative_length"] },
+    { at = "kernel/auditsc.c:2656", checks = ["output_address_audit"] },
+    { at = "net/socket.c:303", checks = ["output_address_copy"] },
+]
+
+[[audit]]
+contract = "linux-shutdown"
+boundary = "Native shutdown distinguishes missing/O_PATH fd and a nonsocket OFD. The AF_UNIX provider validates its SHUT_* mode after the security hook, then updates shutdown flags without requiring a peer."
+providers = ["socket fd admission","AF_UNIX shutdown"]
+status = "bounded"
+omitted = ["Security shutdown hook and non-UNIX shutdown providers."]
+sites = [
+    { at = "net/socket.c:2536", checks = ["bad_fd"] },
+    { at = "net/socket.c:2539", checks = ["not_socket"] },
+    { at = "net/unix/af_unix.c:3199", checks = [] }, # EINVAL: mode outside SHUT_RD through SHUT_RDWR.
+]
+
+[[audit]]
+contract = "linux-sendto"
+boundary = "Native sendto imports the capped single-buffer range before fd lookup, then imports destination sockaddr only if supplied. Payload pages are not fetched by import_ubuf."
+providers = ["native iov_iter","socket fd admission","sockaddr import","syscall audit"]
+status = "bounded"
+omitted = ["Send LSM, cgroup BPF, family send callbacks and actual payload transfer."]
+sites = [
+    { at = "lib/iov_iter.c:1450", checks = ["buffer_range"] },
+    { at = "net/socket.c:2231", checks = ["bad_fd"] },
+    { at = "net/socket.c:2234", checks = ["not_socket"] },
+    { at = "net/socket.c:252", checks = ["address_length"] },
+    { at = "net/socket.c:256", checks = ["address_copy"] },
+    { at = "kernel/auditsc.c:2656", checks = ["address_audit"] },
+]
+
+[[audit]]
+contract = "linux-recvfrom"
+boundary = "Native recvfrom imports the capped single-buffer range before fd lookup. On nonnegative provider result, non-NULL sockaddr output is marshalled and a late copyout error replaces the receive result."
+providers = ["native iov_iter","socket fd admission","sockaddr copyout","syscall audit"]
+status = "bounded"
+omitted = ["Receive LSM, family receive, actual payload transfer and ancillary data."]
+sites = [
+    { at = "lib/iov_iter.c:1450", checks = ["buffer_range"] },
+    { at = "net/socket.c:2295", checks = ["bad_fd"] },
+    { at = "net/socket.c:2298", checks = ["not_socket"] },
+    { at = "net/socket.c:308", checks = ["output_length_copy"] },
+    { at = "net/socket.c:299", checks = ["output_negative_length"] },
+    { at = "kernel/auditsc.c:2656", checks = ["output_address_audit"] },
+    { at = "net/socket.c:303", checks = ["output_address_copy"] },
+]
+
+[[audit]]
+contract = "linux-getsockopt"
+boundary = "Native fd admission, SOL_SOCKET input-length preamble, iterator option setup/copyback and no-provider dispatch. The early BPF length snapshot does not itself report failure. Iterator length writeback can replace a callback error."
+providers = ["socket fd admission","SOL_SOCKET length preamble","sockopt iterator glue"]
+status = "bounded"
+omitted = ["Security getsockopt, active cgroup BPF postprocessing, SOL_SOCKET option-specific bodies and family callbacks."]
+sites = [
+    { at = "net/socket.c:2500", checks = ["bad_fd"] },
+    { at = "net/socket.c:2503", checks = ["not_socket"] },
+    { at = "net/core/sock.c:1752", checks = ["sol_socket_length_copy"] },
+    { at = "net/core/sock.c:1754", checks = ["sol_socket_negative_length"] },
+    { at = "net/socket.c:2417", checks = ["iterator_length_copy"] },
+    { at = "net/socket.c:2420", checks = ["iterator_negative_length"] },
+    { at = "net/socket.c:2468", checks = ["iterator_length_copyout"] },
+    { at = "net/socket.c:2477", checks = ["missing_provider"] },
+]
+
+[[audit]]
+contract = "linux-setsockopt"
+boundary = "Native setsockopt admits fd and rejects signed negative optlen before security or option hooks. After hook admission, dispatch without an applicable callback returns EOPNOTSUPP."
+providers = ["socket fd admission","setsockopt dispatch"]
+status = "bounded"
+omitted = ["Security setsockopt, active cgroup BPF hooks, SOL_SOCKET option bodies and family setsockopt methods."]
+sites = [
+    { at = "net/socket.c:2388", checks = ["bad_fd"] },
+    { at = "net/socket.c:2391", checks = ["not_socket"] },
+    { at = "net/socket.c:2343", checks = ["negative_optlen"] },
+    { at = "net/socket.c:2366", checks = ["missing_provider"] },
+]
+
+[[audit]]
+contract = "linux-sendmsg"
+boundary = "Native sendmsg checks the compat-only flag, admits fd, snapshots message header, imports/clips destination, imports iovecs and stages native ancillary bytes. Control length limit and large-control allocation share one ENOBUFS origin."
+providers = ["socket fd admission","native msghdr and iovec import","x86 uaccess","socket control staging","syscall audit"]
+status = "bounded"
+omitted = ["Security sendmsg, ancillary payload consumers and family send providers."]
+sites = [
+    { at = "net/socket.c:2760", checks = ["compat_flag"] },
+    { at = "net/socket.c:2765", checks = ["bad_fd"] },
+    { at = "net/socket.c:2768", checks = ["not_socket"] },
+    { at = "net/socket.c:2615", checks = ["header_copy"] },
+    { at = "net/socket.c:2578", checks = ["negative_namelen"] },
+    { at = "net/socket.c:256", checks = ["destination_copy"] },
+    { at = "kernel/auditsc.c:2656", checks = ["destination_audit"] },
+    { at = "net/socket.c:2600", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1323", checks = ["iov_alloc"] },
+    { at = "lib/iov_iter.c:1278", checks = ["iov_entry_copy"] },
+    { at = "lib/iov_iter.c:1275", checks = ["iov_entry_copy"] },
+    { at = "lib/iov_iter.c:1289", checks = ["iov_entry_length"] },
+    { at = "lib/iov_iter.c:1450", checks = ["single_iov_data_range"] },
+    { at = "lib/iov_iter.c:1396", checks = ["iov_data_range"] },
+    { at = "net/socket.c:2638", checks = ["control_size","control_alloc"] },
+    { at = "net/socket.c:2660", checks = ["control_copy"] },
+]
+
+[[audit]]
+contract = "linux-sendmmsg"
+boundary = "Native sendmmsg rejects compat flag, clamps vlen, admits fd then processes entries through native sendmsg import/control. A successful send with failed msg_len store is not counted; an earlier counted entry masks later errno."
+providers = ["socket fd admission","native msghdr and iovec import","socket control staging","syscall audit","message-length copyout"]
+status = "bounded"
+omitted = ["Send LSM including repeated-address shortcut consequences, ancillary consumers and family send providers."]
+sites = [
+    { at = "net/socket.c:2794", checks = ["compat_flag"] },
+    { at = "net/socket.c:2804", checks = ["bad_fd"] },
+    { at = "net/socket.c:2807", checks = ["not_socket"] },
+    { at = "net/socket.c:2615", checks = ["header_copy"] },
+    { at = "net/socket.c:2578", checks = ["negative_namelen"] },
+    { at = "net/socket.c:256", checks = ["destination_copy"] },
+    { at = "kernel/auditsc.c:2656", checks = ["destination_audit"] },
+    { at = "net/socket.c:2600", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1323", checks = ["iov_alloc"] },
+    { at = "lib/iov_iter.c:1278", checks = ["iov_entry_copy"] },
+    { at = "lib/iov_iter.c:1275", checks = ["iov_entry_copy"] },
+    { at = "lib/iov_iter.c:1289", checks = ["iov_entry_length"] },
+    { at = "lib/iov_iter.c:1450", checks = ["single_iov_data_range"] },
+    { at = "lib/iov_iter.c:1396", checks = ["iov_data_range"] },
+    { at = "net/socket.c:2638", checks = ["control_size","control_alloc"] },
+    { at = "net/socket.c:2660", checks = ["control_copy"] },
+    { at = "net/socket.c:2832", checks = ["message_length_copy"] },
+]
+
+[[audit]]
+contract = "linux-recvmsg"
+boundary = "Native recvmsg checks the compat-only flag, admits fd, imports message header and IOVs without importing a source address. Following a nonnegative receive, address, msg_flags and msg_controllen writes can fail in that order."
+providers = ["socket fd admission","native msghdr and iovec import","sockaddr and header copyout","syscall audit"]
+status = "bounded"
+omitted = ["Receive LSM, provider wait, address/data acquisition and ancillary handling."]
+sites = [
+    { at = "net/socket.c:2969", checks = ["compat_flag"] },
+    { at = "net/socket.c:2974", checks = ["bad_fd"] },
+    { at = "net/socket.c:2977", checks = ["not_socket"] },
+    { at = "net/socket.c:2615", checks = ["header_copy"] },
+    { at = "net/socket.c:2578", checks = ["negative_namelen"] },
+    { at = "net/socket.c:2600", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1323", checks = ["iov_alloc"] },
+    { at = "lib/iov_iter.c:1278", checks = ["iov_entry_copy"] },
+    { at = "lib/iov_iter.c:1275", checks = ["iov_entry_copy"] },
+    { at = "lib/iov_iter.c:1289", checks = ["iov_entry_length"] },
+    { at = "lib/iov_iter.c:1450", checks = ["single_iov_data_range"] },
+    { at = "lib/iov_iter.c:1396", checks = ["iov_data_range"] },
+    { at = "net/socket.c:308", checks = ["output_length_copy"] },
+    { at = "net/socket.c:299", checks = ["output_negative_length"] },
+    { at = "kernel/auditsc.c:2656", checks = ["output_address_audit"] },
+    { at = "net/socket.c:303", checks = ["output_address_copy"] },
+    { at = "net/socket.c:2917", checks = ["message_flags_copy"] },
+    { at = "net/socket.c:2925", checks = ["control_length_copy"] },
+]
+
+[[audit]]
+contract = "linux-recvmmsg"
+boundary = "Native recvmmsg rejects compat flag, reads and validates optional timeout before fd lookup, then traces native recvmsg preparation/copyout and per-entry msg_len. Once a count is published, timeout copyback failure can replace positive count with EFAULT."
+providers = ["native timeout marshal","socket fd admission","native msghdr and iovec import","sockaddr and header copyout","syscall audit"]
+status = "bounded"
+omitted = ["Pending/deferrable socket errors, receive LSM and family waits/receive/cmsg providers; only timeout value and native copy paths are counted."]
+sites = [
+    { at = "net/socket.c:3136", checks = ["compat_flag"] },
+    { at = "kernel/time/time.c:875", checks = ["timeout_copy"] },
+    { at = "fs/select.c:276", checks = ["timeout_value"] },
+    { at = "net/socket.c:3014", checks = ["bad_fd"] },
+    { at = "net/socket.c:3017", checks = ["not_socket"] },
+    { at = "net/socket.c:2615", checks = ["header_copy"] },
+    { at = "net/socket.c:2578", checks = ["negative_namelen"] },
+    { at = "net/socket.c:2600", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1323", checks = ["iov_alloc"] },
+    { at = "lib/iov_iter.c:1278", checks = ["iov_entry_copy"] },
+    { at = "lib/iov_iter.c:1275", checks = ["iov_entry_copy"] },
+    { at = "lib/iov_iter.c:1289", checks = ["iov_entry_length"] },
+    { at = "lib/iov_iter.c:1450", checks = ["single_iov_data_range"] },
+    { at = "lib/iov_iter.c:1396", checks = ["iov_data_range"] },
+    { at = "net/socket.c:308", checks = ["output_length_copy"] },
+    { at = "net/socket.c:299", checks = ["output_negative_length"] },
+    { at = "kernel/auditsc.c:2656", checks = ["output_address_audit"] },
+    { at = "net/socket.c:303", checks = ["output_address_copy"] },
+    { at = "net/socket.c:2917", checks = ["message_flags_copy"] },
+    { at = "net/socket.c:2925", checks = ["control_length_copy"] },
+    { at = "net/socket.c:3047", checks = ["message_length_copy"] },
+    { at = "kernel/time/time.c:906", checks = ["timeout_copyback"] },
+]

@@ -1,0 +1,413 @@
+# Native x86-64 Linux v7.2.3 fd errno source census.
+# The unit is a physical errno-producing predicate per syscall. A shared
+# source predicate is counted once even when reached twice (e.g. pipe fd
+# reservation); checked failure transforms are described in the boundary.
+# Complete means the syscall implementation under the pinned oracle config
+# after dispatch, excluding common seccomp/ptrace or fault injection.
+
+[[audit]]
+contract = "linux-close"
+boundary = "Native close through fd removal and restart-class flush errno conversion."
+providers = ["VFS fdtable", "VFS close"]
+status = "bounded"
+omitted = ["Arbitrary file_operations.flush providers can generate directly returned errors."]
+sites = [
+    { at = "fs/open.c:1502", checks = ["missing_fd"] },
+    { at = "fs/open.c:1517", checks = ["nonrestartable_flush"] },
+]
+
+[[audit]]
+contract = "linux-close_range"
+boundary = "Native x86-64 close_range kernel body across configurations. Optional shared fdtable clone (fs/file.c:364-472) calls alloc_fdtable directly, not expand_files. Range mutation is after successful cloning; both direct per-file closes and old-table cleanup discard provider flush errors (fs/file.c:474-516,775-805,851-867)."
+providers = ["VFS fdtable"]
+status = "complete"
+sites = [
+    { at = "fs/file.c:824", checks = ["flags"] },
+    { at = "fs/file.c:827", checks = ["reversed_range"] },
+    { at = "fs/file.c:391", checks = ["unshare_alloc"] },
+    { at = "fs/file.c:196", checks = ["unshare_table_capacity"] },
+    { at = "fs/file.c:212", checks = ["unshare_array_size"] },
+    { at = "fs/file.c:216", checks = ["unshare_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["unshare_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["unshare_table_allocation"] },
+]
+
+[[audit]]
+contract = "linux-dup"
+boundary = "Native x86-64 dup kernel body across configurations. Raw lookup accepts O_PATH; alloc_fd, expand_files and alloc_fdtable are the only report paths after lookup. Publication and file-reference cleanup return void, so there is no provider errno."
+providers = ["VFS fdtable"]
+status = "complete"
+sites = [
+    { at = "fs/file.c:1486", checks = ["source_fd"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_memory"] },
+    { at = "fs/file.c:220", checks = ["fd_memory"] },
+    { at = "fs/file.c:227", checks = ["fd_memory"] },
+]
+
+[[audit]]
+contract = "linux-dup2"
+boundary = "Native x86-64 dup2 kernel body across configurations. Equal fds only require a live raw source, with no target-limit check; the unequal path fixes flags to zero. A missing source overrides saved target expansion failure; with a live source, expansion EMFILE becomes EBADF and ENOMEM is unchanged. The reserved-target EBUSY check follows successful expansion, and replaced-file provider flush status is ignored (fs/file.c:1327-1342)."
+providers = ["VFS fdtable"]
+status = "complete"
+sites = [
+    { at = "fs/file.c:1471", checks = ["equal_missing_source"] },
+    { at = "fs/file.c:1435", checks = ["target_limit"] },
+    { at = "fs/file.c:1441", checks = ["source_fd"] },
+    { at = "fs/file.c:310", checks = ["target_capacity"] },
+    { at = "fs/file.c:196", checks = ["target_capacity"] },
+    { at = "fs/file.c:212", checks = ["target_capacity"] },
+    { at = "fs/file.c:216", checks = ["expansion_memory"] },
+    { at = "fs/file.c:220", checks = ["expansion_memory"] },
+    { at = "fs/file.c:227", checks = ["expansion_memory"] },
+    { at = "fs/file.c:1328", checks = ["reserved_target"] },
+]
+
+[[audit]]
+contract = "linux-dup3"
+boundary = "Native x86-64 dup3 kernel body across configurations. Invalid flags precede equal-descriptor rejection; both precede the target-limit check. A missing source overrides saved target expansion failure; with a live source, expansion EMFILE becomes EBADF and ENOMEM is unchanged. The reserved-target EBUSY check follows successful expansion, and replaced-file provider flush status is ignored (fs/file.c:1327-1342)."
+providers = ["VFS fdtable"]
+status = "complete"
+sites = [
+    { at = "fs/file.c:1429", checks = ["flags"] },
+    { at = "fs/file.c:1432", checks = ["same_descriptor"] },
+    { at = "fs/file.c:1435", checks = ["target_limit"] },
+    { at = "fs/file.c:1441", checks = ["source_fd"] },
+    { at = "fs/file.c:310", checks = ["target_capacity"] },
+    { at = "fs/file.c:196", checks = ["target_capacity"] },
+    { at = "fs/file.c:212", checks = ["target_capacity"] },
+    { at = "fs/file.c:216", checks = ["expansion_memory"] },
+    { at = "fs/file.c:220", checks = ["expansion_memory"] },
+    { at = "fs/file.c:227", checks = ["expansion_memory"] },
+    { at = "fs/file.c:1328", checks = ["reserved_target"] },
+]
+
+[[audit]]
+contract = "linux-pipe"
+boundary = "Native pipe, after pipefs boot initialization: inode and pipe buffer/accounting failures collapse to ENFILE; fixed FIFO inode and short pseudo-dentry name; original and cloned file preparation use the same file allocation sites. Both fd reservations share physical checks before the two-fd usercopy and publication. Legacy entry fixes flags to zero and cannot reach the notification branch."
+providers = ["pipefs inode, buffer accounting and allocation; compiled SELinux inode_alloc_security hook returns success", "pipefs dentry and two file objects", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success", "VFS fdtable", "native usercopy"]
+status = "complete"
+sites = [
+    { at = "fs/inode.c:342", checks = ["pipe_inode"] },
+    { at = "security/security.c:255", checks = ["pipe_inode"] },
+    { at = "fs/pipe.c:899", checks = ["pipe_inode"] },
+    { at = "fs/pipe.c:912", checks = ["pipe_inode"] },
+    { at = "fs/pipe.c:918", checks = ["pipe_inode"] },
+    { at = "fs/file_table.c:408", checks = ["write_dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["write_system_file_limit", "read_system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["write_file_allocation", "read_file_allocation"] },
+    { at = "security/security.c:172", checks = ["write_file_lsm_blob", "read_file_lsm_blob"] },
+    { at = "fs/file.c:591", checks = ["read_fd_limit", "write_fd_limit"] },
+    { at = "fs/file.c:310", checks = ["read_fd_growth_limit", "write_fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["read_fd_growth_capacity", "write_fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["read_fd_array_size", "write_fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["read_fd_memory", "write_fd_memory"] },
+    { at = "fs/file.c:220", checks = ["read_fd_memory", "write_fd_memory"] },
+    { at = "fs/file.c:227", checks = ["read_fd_memory", "write_fd_memory"] },
+    { at = "fs/pipe.c:1138", checks = ["fd_pair_copyout"] },
+]
+
+[[audit]]
+contract = "linux-pipe2"
+boundary = "Native pipe2, after pipefs boot initialization: inode and pipe buffer/accounting failures collapse to ENFILE; fixed FIFO inode and short pseudo-dentry name; original and cloned file preparation use the same file allocation sites. Both fd reservations share physical checks before the two-fd usercopy and publication. Oracle CONFIG_WATCH_QUEUE=n, so notification admission uses the ENOPKG stub."
+providers = ["pipefs inode, buffer accounting and allocation; compiled SELinux inode_alloc_security hook returns success", "pipefs dentry and two file objects", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success", "VFS fdtable", "native usercopy"]
+status = "complete"
+sites = [
+    { at = "fs/pipe.c:1085", checks = ["flags"] },
+    { at = "fs/inode.c:342", checks = ["pipe_inode"] },
+    { at = "security/security.c:255", checks = ["pipe_inode"] },
+    { at = "fs/pipe.c:899", checks = ["pipe_inode"] },
+    { at = "fs/pipe.c:912", checks = ["pipe_inode"] },
+    { at = "fs/pipe.c:918", checks = ["pipe_inode"] },
+    { at = "include/linux/watch_queue.h:128", checks = ["notification_unconfigured"] },
+    { at = "fs/file_table.c:408", checks = ["write_dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["write_system_file_limit", "read_system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["write_file_allocation", "read_file_allocation"] },
+    { at = "security/security.c:172", checks = ["write_file_lsm_blob", "read_file_lsm_blob"] },
+    { at = "fs/file.c:591", checks = ["read_fd_limit", "write_fd_limit"] },
+    { at = "fs/file.c:310", checks = ["read_fd_growth_limit", "write_fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["read_fd_growth_capacity", "write_fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["read_fd_array_size", "write_fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["read_fd_memory", "write_fd_memory"] },
+    { at = "fs/file.c:220", checks = ["read_fd_memory", "write_fd_memory"] },
+    { at = "fs/file.c:227", checks = ["read_fd_memory", "write_fd_memory"] },
+    { at = "fs/pipe.c:1138", checks = ["fd_pair_copyout"] },
+]
+
+[[audit]]
+contract = "linux-eventfd"
+boundary = "Native eventfd, from context allocation through fd reservation and pseudo-file publication. Legacy flags are zero. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory. The IDA result is stored as context bookkeeping, not reported."
+providers = ["VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+status = "complete"
+sites = [
+    { at = "fs/eventfd.c:392", checks = ["context"] },
+    { at = "fs/file.c:591", checks = ["descriptor_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+    { at = "fs/file_table.c:408", checks = ["dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["file_allocation"] },
+    { at = "security/security.c:172", checks = ["file_lsm_blob"] },
+]
+
+[[audit]]
+contract = "linux-eventfd2"
+boundary = "Native eventfd2, from context allocation through fd reservation and pseudo-file publication. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory. The IDA result is stored as context bookkeeping, not reported."
+providers = ["VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+status = "complete"
+sites = [
+    { at = "fs/eventfd.c:388", checks = ["flags"] },
+    { at = "fs/eventfd.c:392", checks = ["context"] },
+    { at = "fs/file.c:591", checks = ["descriptor_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+    { at = "fs/file_table.c:408", checks = ["dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["file_allocation"] },
+    { at = "security/security.c:172", checks = ["file_lsm_blob"] },
+]
+
+[[audit]]
+contract = "linux-signalfd"
+boundary = "Native signalfd mask import then create (ufd = -1) or retarget an existing signalfd. Legacy flags are zero. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory."
+providers = ["native sigset usercopy", "VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+status = "complete"
+sites = [
+    { at = "fs/signalfd.c:316", checks = ["sigset_size"] },
+    { at = "fs/signalfd.c:318", checks = ["read_mask"] },
+    { at = "fs/signalfd.c:268", checks = ["allocate"] },
+    { at = "fs/file.c:591", checks = ["descriptor_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+    { at = "fs/file_table.c:408", checks = ["dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["file_allocation"] },
+    { at = "security/security.c:172", checks = ["file_lsm_blob"] },
+    { at = "fs/signalfd.c:284", checks = ["fd"] },
+    { at = "fs/signalfd.c:287", checks = ["wrong_type"] },
+]
+
+[[audit]]
+contract = "linux-signalfd4"
+boundary = "Native signalfd4 mask import then create (ufd = -1) or retarget an existing signalfd. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory."
+providers = ["native sigset usercopy", "VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+status = "complete"
+sites = [
+    { at = "fs/signalfd.c:304", checks = ["sigset_size"] },
+    { at = "fs/signalfd.c:306", checks = ["read_mask"] },
+    { at = "fs/signalfd.c:257", checks = ["flags"] },
+    { at = "fs/signalfd.c:268", checks = ["allocate"] },
+    { at = "fs/file.c:591", checks = ["descriptor_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+    { at = "fs/file_table.c:408", checks = ["dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["file_allocation"] },
+    { at = "security/security.c:172", checks = ["file_lsm_blob"] },
+    { at = "fs/signalfd.c:284", checks = ["fd"] },
+    { at = "fs/signalfd.c:287", checks = ["wrong_type"] },
+]
+
+[[audit]]
+contract = "linux-inotify_init"
+boundary = "Native inotify_init, from fsnotify group and overflow-event allocation through per-UID hierarchical instance charge, fd reservation and publication. Legacy flags are zero. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory."
+providers = ["fsnotify group and event allocation", "ucounts allocation and hierarchy", "VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+status = "complete"
+sites = [
+    { at = "fs/notify/group.c:121", checks = ["group_allocation"] },
+    { at = "fs/notify/inotify/inotify_user.c:665", checks = ["overflow_event"] },
+    { at = "kernel/ucount.c:167", checks = ["ucount_allocation"] },
+    { at = "kernel/ucount.c:207", checks = ["instances"] },
+    { at = "fs/file.c:591", checks = ["descriptor_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+    { at = "fs/file_table.c:408", checks = ["dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["file_allocation"] },
+    { at = "security/security.c:172", checks = ["file_lsm_blob"] },
+]
+
+[[audit]]
+contract = "linux-inotify_init1"
+boundary = "Native inotify_init1, from fsnotify group and overflow-event allocation through per-UID hierarchical instance charge, fd reservation and publication. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory."
+providers = ["fsnotify group and event allocation", "ucounts allocation and hierarchy", "VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+status = "complete"
+sites = [
+    { at = "fs/notify/inotify/inotify_user.c:704", checks = ["flags"] },
+    { at = "fs/notify/group.c:121", checks = ["group_allocation"] },
+    { at = "fs/notify/inotify/inotify_user.c:665", checks = ["overflow_event"] },
+    { at = "kernel/ucount.c:167", checks = ["ucount_allocation"] },
+    { at = "kernel/ucount.c:207", checks = ["instances"] },
+    { at = "fs/file.c:591", checks = ["descriptor_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+    { at = "fs/file_table.c:408", checks = ["dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["file_allocation"] },
+    { at = "security/security.c:172", checks = ["file_lsm_blob"] },
+]
+
+[[audit]]
+contract = "linux-inotify_rm_watch"
+boundary = "Native descriptor and IDR watch lookup; mark destruction, ignored-event queuing and release do not return an errno to the caller."
+providers = ["VFS fdtable", "inotify mark IDR and fsnotify destruction"]
+status = "complete"
+sites = [
+    { at = "fs/notify/inotify/inotify_user.c:793", checks = ["missing"] },
+    { at = "fs/notify/inotify/inotify_user.c:797", checks = ["not_inotify"] },
+    { at = "fs/notify/inotify/inotify_user.c:803", checks = ["no_watch"] },
+]
+
+[[audit]]
+contract = "linux-epoll_create"
+boundary = "Native epoll_create through eventpoll allocation, fd reservation and pseudo-file publication. Legacy flags are zero. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory."
+providers = ["eventpoll allocation", "VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+status = "complete"
+sites = [
+    { at = "fs/eventpoll.c:2530", checks = ["legacy_size"] },
+    { at = "fs/eventpoll.c:1440", checks = ["eventpoll_alloc"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+    { at = "fs/file_table.c:408", checks = ["dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["file_allocation"] },
+    { at = "security/security.c:172", checks = ["file_lsm_blob"] },
+]
+
+[[audit]]
+contract = "linux-epoll_create1"
+boundary = "Native epoll_create1 through eventpoll allocation, fd reservation and pseudo-file publication. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory."
+providers = ["eventpoll allocation", "VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+status = "complete"
+sites = [
+    { at = "fs/eventpoll.c:2500", checks = ["unknown_flags"] },
+    { at = "fs/eventpoll.c:1440", checks = ["eventpoll_alloc"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+    { at = "fs/file_table.c:408", checks = ["dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["file_allocation"] },
+    { at = "security/security.c:172", checks = ["file_lsm_blob"] },
+]
+
+[[audit]]
+contract = "linux-inotify_add_watch"
+boundary = "Native descriptor/mask admission, pathname import and post-resolution inotify mark update/new-watch path: existing-watch ENOENT is consumed to select creation; inode mark attachment uses the fixed inode object type and the group mutex serializes duplicate admission."
+providers = ["VFS fdtable", "VFS filename import", "inotify mark updates and fsnotify inode attachment", "IDR/radix-tree watch descriptor allocation", "hierarchical ucount charge"]
+status = "bounded"
+omitted = ["VFS path walk and filesystem callbacks after pathname import, including symlinks, revalidation and directory requirement", "Read permission (path_permission) and LSM security_path_notify denial sources"]
+sites = [
+    { at = "fs/notify/inotify/inotify_user.c:745", checks = ["invalid_mask"] },
+    { at = "fs/notify/inotify/inotify_user.c:752", checks = ["no_bits"] },
+    { at = "fs/notify/inotify/inotify_user.c:756", checks = ["fd"] },
+    { at = "fs/notify/inotify/inotify_user.c:760", checks = ["conflict"] },
+    { at = "fs/notify/inotify/inotify_user.c:764", checks = ["wrong_type"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["name_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/notify/inotify/inotify_user.c:550", checks = ["watch_exists"] },
+    { at = "fs/notify/inotify/inotify_user.c:600", checks = ["mark_alloc"] },
+    { at = "lib/radix-tree.c:1489", checks = ["watch_id_unavailable"] },
+    { at = "lib/radix-tree.c:427", checks = ["watch_id_alloc"] },
+    { at = "lib/radix-tree.c:1508", checks = ["watch_id_alloc"] },
+    { at = "lib/radix-tree.c:1523", checks = ["watch_id_unavailable"] },
+    { at = "fs/notify/inotify/inotify_user.c:613", checks = ["watch_quota"] },
+    { at = "fs/notify/mark.c:714", checks = ["watch_sb_info"] },
+    { at = "fs/notify/mark.c:804", checks = ["watch_connector"] },
+]
+
+[[audit]]
+contract = "linux-pidfd_open"
+boundary = "Native flags and PID lookup through pidfd_prepare, fd reservation, pidfs stashed path registration and final VFS file allocation."
+providers = ["PID namespace and pidfs task/linkage checks", "VFS fdtable", "pidfs stashed inode, dentry and attributes", "VFS file allocation and composite LSM file/inode blobs"]
+status = "bounded"
+omitted = ["dentry_open post-allocation path: write access, file_open LSM and fsnotify permissions, and lease breaking"]
+sites = [
+    { at = "kernel/pid.c:702", checks = ["flags"] },
+    { at = "kernel/pid.c:705", checks = ["pid"] },
+    { at = "kernel/pid.c:709", checks = ["lookup"] },
+    { at = "kernel/fork.c:1911", checks = ["reaped"] },
+    { at = "kernel/fork.c:1918", checks = ["not_thread_group_leader"] },
+    { at = "fs/file.c:591", checks = ["descriptor_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+    { at = "fs/inode.c:342", checks = ["pidfs_inode_allocation"] },
+    { at = "security/security.c:255", checks = ["pidfs_inode_allocation"] },
+    { at = "fs/libfs.c:2176", checks = ["pidfs_dentry_allocation"] },
+    { at = "fs/pidfs.c:1030", checks = ["pidfs_already_dead"] },
+    { at = "fs/pidfs.c:1036", checks = ["pidfs_attr_allocation"] },
+    { at = "fs/pidfs.c:1045", checks = ["pidfs_died_before_registration"] },
+    { at = "fs/file_table.c:258", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["file_allocation"] },
+    { at = "security/security.c:172", checks = ["file_lsm_blob"] },
+]
+
+[[audit]]
+contract = "linux-pidfd_getfd"
+boundary = "Native pidfd validation, task and remote-fd lookup under killable exec_update_lock, boolean ptrace authorization gate, SELinux receive policy denial and receive_fd reservation. Remote raw lookup admits O_PATH; there is no descriptor copyout (receive_fd gets NULL)."
+providers = ["pidfs type check", "non-RT killable rwsem", "ptrace_may_access boolean gate", "SELinux file_receive enforced denial", "VFS fdtable in remote lookup and receive_fd"]
+status = "bounded"
+omitted = ["Residual security_file_receive provider errors (including SELinux policy/audit helper errors other than modeled EACCES); ptrace provider branches collapse to the counted EPERM gate"]
+sites = [
+    { at = "kernel/pid.c:964", checks = ["flags"] },
+    { at = "kernel/pid.c:968", checks = ["pidfd"] },
+    { at = "fs/pidfs.c:708", checks = ["not_pidfd"] },
+    { at = "kernel/pid.c:928", checks = ["task"] },
+    { at = "kernel/locking/rwsem.c:1108", checks = ["exec_lock_interrupted"] },
+    { at = "kernel/pid.c:890", checks = ["attach"] },
+    { at = "kernel/pid.c:892", checks = ["exiting"] },
+    { at = "kernel/pid.c:912", checks = ["gone"] },
+    { at = "kernel/pid.c:915", checks = ["fd"] },
+    { at = "security/selinux/avc.c:1003", checks = ["receive_fd_use", "receive_bpf_map", "receive_bpf_prog", "receive_inode_access"] },
+    { at = "fs/file.c:591", checks = ["descriptor_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+]

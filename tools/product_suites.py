@@ -83,7 +83,12 @@ def host_test_selection(packages: list[dict]) -> list[dict]:
 def host_test_cmd() -> int:
     test_tmp = product_state.state_root() / "test-tmp"
     test_tmp.mkdir(parents=True, exist_ok=True)
-    product_build.run_checked([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."], env={**os.environ, "TMPDIR": str(test_tmp)})
+    python_env = {**os.environ, "TMPDIR": str(test_tmp)}
+    product_build.run_checked([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."], env=python_env)
+    # These tools must also be testable when distributed without the product.
+    # Separate discovery roots keep their standalone module namespaces isolated.
+    for root in ("abi/linux-x86_64", "abi/ltp"):
+        product_build.run_checked([sys.executable, "-m", "unittest", "discover", "-s", root], env=python_env)
     env = {**os.environ, "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS") or "2",
            "RUST_TEST_THREADS": "1", "TMPDIR": str(test_tmp),
            "CARGO_TARGET_DIR": str(product_state.state_root() / "target" / "thekernel" / "host")}

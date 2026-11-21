@@ -83,6 +83,7 @@ def plan(tier: str, state: Path) -> list[Stage]:
         # checks only for cells that claim verified runtime behavior, and that a
         # registered program no cell binds is named by the shrink-only
         # `ratchet.unbound_programs` baseline instead of running unattributed.
+        Stage("linux-errno-census", "static", (sys.executable, "abi/linux-x86_64/census.py", "--format", "summary"), 120),
         Stage("abi-contracts", "static", (sys.executable, "tools/ci/check_abi_contracts.py"), 120),
         Stage("graphics-config-seatd", "static", ("tools/build/build-graphics-rootfs.sh", "--flavor", "q35-graphics-seatd", "--check"), 120),
         Stage("graphics-config-desktop", "static", ("tools/build/build-graphics-rootfs.sh", "--flavor", "q35-software-desktop", "--check"), 120),

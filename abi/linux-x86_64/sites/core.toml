@@ -1,0 +1,162 @@
+# Native x86-64 Linux 7.2.3 syscall body after dispatch: no libc,
+# ptrace/seccomp interception, compat/x32 entry or errors in later syscalls.
+# A void downstream operation cannot propagate an ordinary syscall errno.
+
+[[audit]]
+contract = "linux-explicit-enosys"
+status = "complete"
+boundary = "After x64_sys_call dispatch, the 17 native NI table slots call the x86 wrapper directly, not the generic weak-provider fallback."
+providers = ["arch/x86/entry/syscall_64.c:34-40", "arch/x86/kernel/process.c:1085-1088"]
+sites = [{at="arch/x86/kernel/process.c:1087", checks=["ni"]}]
+
+[[audit]]
+contract = "linux-rseq-slice-disabled"
+status = "complete"
+boundary = "CONFIG_RSEQ_SLICE_EXTENSION=n, the sys_ni fallback in kernel/sys_ni.c:393; not the enabled implementation."
+providers = ["kernel/sys_ni.c:sys_ni_syscall"]
+sites = [{at="kernel/sys_ni.c:22", checks=["not_configured"]}]
+
+[[audit]]
+contract = "linux-umask"
+status = "complete"
+boundary = "Atomic mask exchange; returns the old mask, not a signed failure."
+providers = ["kernel/sys.c:1960-1964"]
+sites = []
+
+[[audit]]
+contract = "linux-personality"
+status = "complete"
+boundary = "Query or set personality; returns the zero-extended previous unsigned personality, not -errno."
+providers = ["kernel/exec_domain.c:38-46"]
+sites = []
+
+[[audit]]
+contract = "linux-setfsuid"
+status = "complete"
+boundary = "Invalid ID, credential allocation failure, capability or LSM rejection, and success all return old_fsuid."
+providers = ["kernel/sys.c:904-943"]
+sites = []
+
+[[audit]]
+contract = "linux-setfsgid"
+status = "complete"
+boundary = "Invalid ID, credential allocation failure, capability or LSM rejection, and success all return old_fsgid."
+providers = ["kernel/sys.c:948-987"]
+sites = []
+
+[[audit]]
+contract = "linux-exit"
+status = "complete"
+boundary = "do_exit does not return; the status passed to waiters is not a failure errno reported to the caller."
+providers = ["kernel/exit.c:929", "kernel/exit.c:1117-1120"]
+sites = []
+
+[[audit]]
+contract = "linux-exit_group"
+status = "complete"
+boundary = "do_group_exit unconditionally finishes with do_exit; the trailing zero in sys_exit_group is unreachable."
+providers = ["kernel/exit.c:1152", "kernel/exit.c:1161-1166"]
+sites = []
+
+[[audit]]
+contract = "linux-rt_sigreturn"
+status = "complete"
+boundary = "Restores saved registers, or reports a bad frame through signal_fault; not a negative-errno return protocol."
+providers = ["arch/x86/kernel/signal_64.c:246-279"]
+sites = []
+
+[[audit]]
+contract = "linux-sync"
+status = "complete"
+boundary = "ksys_sync returns void; the native entry returns zero irrespective of filesystem writeback errors."
+providers = ["fs/sync.c:97-113"]
+sites = []
+
+[[audit]]
+contract = "linux-sched_yield"
+status = "complete"
+boundary = "Native entry calls the scheduler and unconditionally returns zero."
+providers = ["kernel/sched/syscalls.c:1360-1364"]
+sites = []
+
+[[audit]]
+contract = "linux-sched_get_priority_max"
+status = "complete"
+boundary = "Pure policy switch; only unrecognized values leave the default negative return in place."
+providers = ["kernel/sched/syscalls.c:1469-1487"]
+sites = [{at="kernel/sched/syscalls.c:1471", checks=["policy"]}]
+
+[[audit]]
+contract = "linux-sched_get_priority_min"
+status = "complete"
+boundary = "Pure policy switch; only unrecognized values leave the default negative return in place."
+providers = ["kernel/sched/syscalls.c:1497-1514"]
+sites = [{at="kernel/sched/syscalls.c:1499", checks=["policy"]}]
+
+[[audit]]
+contract = "linux-vhangup"
+status = "complete"
+boundary = "All CAP_SYS_TTY_CONFIG rejection collapses to one EPERM; tty_vhangup_self has no reportable result."
+providers = ["fs/open.c:1530-1537"]
+sites = [{at="fs/open.c:1536", checks=["capability"]}]
+
+[[audit]]
+contract = "linux-pkey_free"
+status = "complete"
+boundary = "Oracle CONFIG_X86_INTEL_MEMORY_PROTECTION_KEYS=y; uninterruptible mmap lock, then a single allocation check; the bit clear cannot report errno."
+providers = ["mm/mprotect.c:1029-1042", "arch/x86/include/asm/pkeys.h:mm_pkey_free"]
+sites = [{at="arch/x86/include/asm/pkeys.h:110", checks=["unallocated_pkey"]}]
+
+[[audit]]
+contract = "linux-setsid"
+status = "complete"
+boundary = "Two independent tests branch to the same saved EPERM. Sending connector events and attaching an autogroup cannot replace the return value."
+providers = ["kernel/sys.c:1268-1306"]
+sites = [{at="kernel/sys.c:1278", checks=["session_leader"]}, {at="kernel/sys.c:1284", checks=["group_exists"]}]
+
+[[audit]]
+contract = "linux-iopl"
+status = "complete"
+boundary = "Oracle CONFIG_X86_IOPL_IOPERM=y; capability and lockdown are collapsed to EPERM. The mutually exclusive disabled implementation is not in this denominator."
+providers = ["arch/x86/kernel/ioport.c:179-203"]
+sites = [{at="arch/x86/kernel/ioport.c:185", checks=["level"]}, {at="arch/x86/kernel/ioport.c:197", checks=["permission"]}]
+
+[[audit]]
+contract = "linux-ioperm"
+status = "complete"
+boundary = "Oracle CONFIG_X86_IOPL_IOPERM=y; native bitmap range, CAP_SYS_RAWIO/lockdown, initial allocation, shared bitmap duplication. No device I/O or arbitrary provider errors are forwarded."
+providers = ["arch/x86/kernel/ioport.c:ksys_ioperm"]
+sites = [
+    {at="arch/x86/kernel/ioport.c:78", checks=["range"]},
+    {at="arch/x86/kernel/ioport.c:81", checks=["permission"]},
+    {at="arch/x86/kernel/ioport.c:95", checks=["initial_allocation"]},
+    {at="arch/x86/kernel/ioport.c:109", checks=["copy_allocation"]},
+]
+
+[[audit]]
+contract = "linux-set_robust_list"
+status = "complete"
+boundary = "Only the supplied length is checked here; later uses of the stored pointer are not errno returns of this call."
+providers = ["kernel/futex/syscalls.c:28-36"]
+sites = [{at="kernel/futex/syscalls.c:32", checks=["head_size"]}]
+
+[[audit]]
+contract = "linux-get_robust_list"
+status = "bounded"
+boundary = "PID lookup, interruption of the target exec lock, boolean access permission, and the two distinct native stores. No fixture attempts to force fatal process signals."
+providers = ["kernel/futex/syscalls.c:47-106", "kernel/locking/rwsem.c:1595-1606"]
+omitted = ["The wrapper interprets the returned robust-list head using IS_ERR; this census does not model arbitrary pointer-encoded return values."]
+sites = [
+    {at="kernel/futex/syscalls.c:57", checks=["task"]},
+    {at="kernel/locking/rwsem.c:1603", checks=["exec_lock_interrupted"]},
+    {at="kernel/futex/syscalls.c:71", checks=["access"]},
+    {at="kernel/futex/syscalls.c:103", checks=["length_output"]},
+    {at="kernel/futex/syscalls.c:105", checks=["head_output"]},
+]
+
+[[audit]]
+contract = "linux-getcpu"
+status = "complete"
+boundary = "Two optional stores, not two precedence decisions: the syscall attempts both stores and ORs the failure flags into one EFAULT."
+providers = ["kernel/sys.c:2918-2928"]
+sites = [{at="kernel/sys.c:2924", checks=["outputs"]}, {at="kernel/sys.c:2926", checks=["outputs"]}]

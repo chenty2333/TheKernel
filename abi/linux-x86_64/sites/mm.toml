@@ -1,0 +1,41 @@
+# Native x86-64 Linux 7.2.3 memory syscalls after dispatch.
+# Generic prefixes do not imply backing filesystem or VMA callback coverage.
+
+[[audit]]
+contract = "linux-brk"
+boundary = "After killable mmap write-lock admission, every bound, policy, allocator and partial shrinking failure restores and returns the old break, not its internal errno. Expansion population is void; only lock acquisition reports a negative errno."
+providers = ["native x86 MMU break, VMA map and mmap lock"]
+status = "complete"
+sites = [
+    { at = "mm/mmap.c:127", checks = ["mmap_lock"] },
+]
+
+[[audit]]
+contract = "linux-mmap"
+boundary = "Native byte-offset wrapper through file or anonymous-huge selection, generic map admission and file-backed MAP_TYPE permissions. Generic pgoff-plus-pages ULONG wrap is unreachable: both operands have at most 64-PAGE_SHIFT significant bits."
+providers = ["x86 byte-offset wrapper", "VFS descriptor and inode metadata", "native mmap lock and address admission"]
+status = "bounded"
+omitted = ["Hugetlb backing construction, security/fsnotify and address-selection providers", "Anonymous mapping subtypes, file seals, mmap_region and VMA/filesystem callbacks"]
+sites = [
+    { at = "arch/x86/kernel/sys_x86_64.c:87", checks = ["offset_alignment"] },
+    { at = "mm/mmap.c:579", checks = ["file_descriptor"] },
+    { at = "mm/mmap.c:583", checks = ["nonhugetlb_file"] },
+    { at = "mm/mmap.c:591", checks = ["huge_size"] },
+    { at = "mm/util.c:580", checks = ["mmap_lock"] },
+    { at = "mm/mmap.c:350", checks = ["zero_length"] },
+    { at = "mm/mmap.c:372", checks = ["rounded_length"] },
+    { at = "mm/mmap.c:380", checks = ["map_count"] },
+    { at = "mm/mmap.c:414", checks = ["noreplace_collision"] },
+    { at = "mm/mmap.c:419", checks = ["locked_permission"] },
+    { at = "mm/mmap.c:422", checks = ["future_memlock"] },
+    { at = "mm/mmap.c:430", checks = ["file_range"] },
+    { at = "mm/mmap.c:449", checks = ["shared_validate_flags"] },
+    { at = "mm/mmap.c:452", checks = ["shared_write_mode"] },
+    { at = "mm/mmap.c:454", checks = ["shared_swap"] },
+    { at = "mm/mmap.c:462", checks = ["shared_append"] },
+    { at = "mm/mmap.c:470", checks = ["file_read_mode"] },
+    { at = "mm/mmap.c:473", checks = ["file_noexec"] },
+    { at = "mm/mmap.c:478", checks = ["file_no_mmap"] },
+    { at = "mm/mmap.c:480", checks = ["file_growth"] },
+    { at = "mm/mmap.c:484", checks = ["file_mapping_type"] },
+]

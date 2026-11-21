@@ -8,10 +8,13 @@ separate facts. None should be inferred from the others.
 
 - `config/linux-abi.toml` pins the release and its syscall table, independently
   declares ordinary/ENOSYS routing, and records routing totals.
-- `config/linux-contracts.toml` owns semantic contracts, per-syscall claims,
+- `abi/linux-x86_64/errno.toml` owns the structured Linux errno oracle, with
+  no TheKernel implementation or test claims.
+- `config/linux-contracts.toml` owns product contracts, per-syscall claims,
   validation gaps, implementation limitations, and shrink-only baselines.
 - `tools/ci/linux_abi_gate.py` checks the table, dispatch, contract schema,
-  bindings, source citations, and static prerequisites.
+  bindings, source citations, and static prerequisites. It requires an exact
+  contract-ID join between the product ledger and the independent errno oracle.
 - `tools/qemu_runner/abi_differential.py` owns the registered guest programs,
   required cases/assertions, completion markers, and syscall-to-case bindings.
 - `tools/ci/check_abi_contracts.py` checks markers in both directions and
@@ -141,7 +144,7 @@ matching configured Linux image and the same root filesystem for both guests.
 Build/cache directories and guest images belong under `/home`, never tmpfs.
 
 ### Executable errno priority
-In `config/linux-contracts.toml`, the required `[contract.errno_model]`
+In `abi/linux-x86_64/errno.toml`, the required `[contract.errno_model]`
 describes **report** order, not the order values are fetched. Each check names
 its errno, argument (or named process resource), condition, and a Linux 7.2.3
 source line. `report_at` locates a deferred result consumer. For example,
@@ -155,7 +158,7 @@ source location. `restores_context` covers trampolines whose nominal return regi
 A supported `fixture` builds a fixed invalid input or process state; it does
 not supply the expected errno. `python3 tools/ci/errno_priority.py --write`
 regenerates the portable program. Single conditions check the fixture;
-compatible pairs with distinct errors test the order in the ledger. Cases
+compatible pairs with distinct errors test the order in the spec. Cases
 whose outcomes are indistinguishable or unspecified do not count as priority
 comparisons. The runner has an independent inventory: removing a check or
 assertion must not silently shrink acceptance. The standard ABI gate rejects

@@ -1,0 +1,360 @@
+# Native x86-64 Linux 7.2.3 IPC after dispatch. Excludes compat and syscall
+# interception. The oracle enables SYSVIPC, POSIX_MQUEUE, CHECKPOINT_RESTORE,
+# shmem, hugetlbfs and SELinux; arbitrary LSM/provider behavior is not implied.
+
+[[audit]]
+contract = "linux-shmat"
+boundary = "Native signed-long syscall result: returns mapped address directly on success, ordinary negative errno on failure. On x86 force_successful_syscall_return is a no-op. Inventory through IPC admission, attach-file creation and local mapping admission; mmap providers remain open."
+providers = ["SysV shared memory", "IPC ID table and permissions", "VFS cloned file", "x86 address-space admission"]
+status = "bounded"
+omitted = ["Raw IPC, file security and mmap LSM results", "do_mmap error paths including shmem or hugetlb mapping providers"]
+sites = [
+    { at = "ipc/shm.c:1537", checks = ["negative_id"] },
+    { at = "ipc/shm.c:1552", checks = ["alignment"] },
+    { at = "ipc/shm.c:1557", checks = ["alignment"] },
+    { at = "ipc/shm.c:1562", checks = ["alignment"] },
+    { at = "ipc/util.c:633", checks = ["object"] },
+    { at = "ipc/util.c:655", checks = ["object"] },
+    { at = "ipc/shm.c:1590", checks = ["permission"] },
+    { at = "ipc/shm.c:1603", checks = ["removed"] },
+    { at = "ipc/shm.c:1622", checks = ["attach_allocation"] },
+    { at = "fs/file_table.c:282", checks = ["file_limit"] },
+    { at = "fs/file_table.c:264", checks = ["file_allocation"] },
+    { at = "ipc/shm.c:1651", checks = ["map_lock"] },
+    { at = "ipc/shm.c:1658", checks = ["map_overlap"] },
+    { at = "ipc/shm.c:1661", checks = ["map_overlap"] },
+]
+
+[[audit]]
+contract = "linux-shmdt"
+boundary = "Native x86-64 MMU VMA scan follows the origin offset and backing file across fragments. Both unmaps discard internal errors; no usercopy or LSM error is propagated."
+providers = ["x86 MMU attachment scan and unmap"]
+status = "complete"
+sites = [
+    { at = "ipc/shm.c:1743", checks = ["alignment"] },
+    { at = "ipc/shm.c:1746", checks = ["lock_interrupt"] },
+    { at = "ipc/shm.c:1833", checks = ["no_attachment"] },
+]
+
+[[audit]]
+contract = "linux-shmget"
+boundary = "Key lookup or new segment creation through native size, namespace limits, huge-page selector, and the common IPC ID quota. The default backing uses shmem; SHM_HUGETLB selects hugetlbfs."
+providers = ["IPC key and ID tables","IPC permissions","shared-memory namespace limits","shmem/hugetlbfs backing selection"]
+status = "bounded"
+omitted = ["Raw associate/allocate security hook results","shmem/hugetlbfs backing construction and reservation failures","IDR and key-hash insertion failures after the object-count quota"]
+sites = [
+    { at = "ipc/util.c:413", checks = ["absent_key"] },
+    { at = "ipc/util.c:420", checks = ["exclusive"] },
+    { at = "ipc/shm.c:825", checks = ["existing_size"] },
+    { at = "ipc/util.c:373", checks = ["existing_permission"] },
+    { at = "ipc/shm.c:718", checks = ["new_size"] },
+    { at = "ipc/shm.c:721", checks = ["new_pages_overflow"] },
+    { at = "ipc/shm.c:725", checks = ["new_pages_limit"] },
+    { at = "ipc/shm.c:729", checks = ["new_allocation"] },
+    { at = "ipc/shm.c:749", checks = ["huge_size"] },
+    { at = "ipc/util.c:291", checks = ["new_id_limit"] },
+]
+
+[[audit]]
+contract = "linux-shmctl"
+boundary = "Native IPC_64 switch: selector admission and user input/output at the command boundary. Helpers for owner checks, object lookup, security and lock policy remain separate."
+providers = ["native IPC_64 usercopy","SysV shared-memory control switch"]
+status = "bounded"
+omitted = ["IPC_INFO/SHM_INFO and object-specific security hooks","STAT and control-helper lookup/ownership/revalidation errors","SHM_LOCK/UNLOCK capability and shmem lock accounting"]
+sites = [
+    { at = "ipc/shm.c:1251", checks = ["negative_id"] },
+    { at = "ipc/shm.c:1262", checks = ["ipc_info_output"] },
+    { at = "ipc/shm.c:1271", checks = ["shm_info_output"] },
+    { at = "ipc/shm.c:1281", checks = ["stat_output"] },
+    { at = "ipc/shm.c:1286", checks = ["set_input"] },
+    { at = "ipc/shm.c:1294", checks = ["unknown_command"] },
+]
+
+[[audit]]
+contract = "linux-mq_getsetattr"
+boundary = "Native attribute copy, O_NONBLOCK-only validation, queue descriptor admission, atomic flag update and optional old-attribute copyout. Auditing and timestamp updates return no errno."
+providers = ["x86 uaccess","file descriptor lookup","mqueue attributes"]
+status = "complete"
+sites = [
+    { at = "ipc/mqueue.c:1438", checks = ["attributes_input"] },
+    { at = "ipc/mqueue.c:1393", checks = ["flags"] },
+    { at = "ipc/mqueue.c:1397", checks = ["descriptor"] },
+    { at = "ipc/mqueue.c:1400", checks = ["descriptor"] },
+    { at = "ipc/mqueue.c:1448", checks = ["attributes_output"] },
+]
+
+[[audit]]
+contract = "linux-mq_timedreceive"
+boundary = "Native timeout admission, descriptor/mode/size, receive or realtime-clock wait, and priority before payload copyout. Speculative cache allocation cannot fail the call, and failed sender insertion in pipelined_receive leaves the sender asleep. Only native x86 restart conversion reports EINTR."
+providers = ["mqueue descriptor and wait queue","x86 signal restart","priority and payload usercopy"]
+status = "complete"
+sites = [
+    { at = "ipc/mqueue.c:842", checks = ["timeout_input"] },
+    { at = "ipc/mqueue.c:844", checks = ["timeout_value"] },
+    { at = "ipc/mqueue.c:1163", checks = ["descriptor"] },
+    { at = "ipc/mqueue.c:1167", checks = ["descriptor"] },
+    { at = "ipc/mqueue.c:1172", checks = ["access_mode"] },
+    { at = "ipc/mqueue.c:1176", checks = ["message_size"] },
+    { at = "ipc/mqueue.c:1199", checks = ["would_block"] },
+    { at = "arch/x86/kernel/signal.c:274", checks = ["interrupted"] },
+    { at = "ipc/mqueue.c:743", checks = ["timeout"] },
+    { at = "ipc/mqueue.c:1224", checks = ["priority_output"] },
+    { at = "ipc/mqueue.c:1225", checks = ["payload_output"] },
+]
+
+[[audit]]
+contract = "linux-mq_timedsend"
+boundary = "Native timeout, priority/FD/mode/size, payload and composite security blob, full-queue wait, and insertion if no direct receiver. The pinned SELinux message allocation hook only initializes its blob and succeeds; notification errors do not propagate."
+providers = ["mqueue descriptor and priority tree","message memory and SELinux blob","x86 realtime-clock waits and restart","x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "ipc/mqueue.c:842", checks = ["timeout_input"] },
+    { at = "ipc/mqueue.c:844", checks = ["timeout_value"] },
+    { at = "ipc/mqueue.c:1052", checks = ["priority"] },
+    { at = "ipc/mqueue.c:1063", checks = ["descriptor"] },
+    { at = "ipc/mqueue.c:1067", checks = ["descriptor"] },
+    { at = "ipc/mqueue.c:1072", checks = ["access_mode"] },
+    { at = "ipc/mqueue.c:1075", checks = ["message_size"] },
+    { at = "ipc/msgutil.c:101", checks = ["message_allocation"] },
+    { at = "ipc/msgutil.c:105", checks = ["message_input"] },
+    { at = "ipc/msgutil.c:112", checks = ["message_input"] },
+    { at = "security/security.c:220", checks = ["security_blob_allocation"] },
+    { at = "ipc/mqueue.c:1106", checks = ["would_block"] },
+    { at = "arch/x86/kernel/signal.c:274", checks = ["interrupted"] },
+    { at = "ipc/mqueue.c:743", checks = ["timeout"] },
+    { at = "ipc/mqueue.c:215", checks = ["priority_node_allocation"] },
+]
+
+[[audit]]
+contract = "linux-mq_notify"
+boundary = "Native sigevent import, notification type selector, SIGEV_SIGNAL number check, SIGEV_THREAD local cookie preparation, mqueue descriptor, and owner admission. Null unregister with non-owner is a no-op."
+providers = ["x86 uaccess","mqueue notification owner","skbuff cookie"]
+status = "bounded"
+omitted = ["Netlink socket lookup/attachment and their provider errors for SIGEV_THREAD"]
+sites = [
+    { at = "ipc/mqueue.c:1381", checks = ["notification_input"] },
+    { at = "ipc/mqueue.c:1282", checks = ["notification_mode"] },
+    { at = "ipc/mqueue.c:1285", checks = ["signal"] },
+    { at = "ipc/mqueue.c:1293", checks = ["thread_allocation"] },
+    { at = "ipc/mqueue.c:1299", checks = ["thread_cookie"] },
+    { at = "ipc/mqueue.c:1323", checks = ["descriptor"] },
+    { at = "ipc/mqueue.c:1329", checks = ["descriptor"] },
+    { at = "ipc/mqueue.c:1343", checks = ["busy"] },
+]
+
+[[audit]]
+contract = "linux-mq_open"
+boundary = "Native optional attribute copy, complete filename import, FD reservation before evaluating file constructor, then local queue-existence and exclusive/access-mode gates. A mount write-acquisition error is captured earlier but used only on the absent O_CREAT route."
+providers = ["x86 uaccess","VFS filename, FD reservation and mqueue mount","mqueue existence and access mode"]
+status = "bounded"
+omitted = ["FD-table allocation/capacity failures other than the descriptor limit","One-component VFS lookup, mount write error, VFS create/open and inode permission/LSM providers, and mqueue attribute/accounting checks on creation"]
+sites = [
+    { at = "ipc/mqueue.c:935", checks = ["attributes_input"] },
+    { at = "fs/namei.c:189", checks = ["name_allocation"] },
+    { at = "fs/namei.c:198", checks = ["name_input"] },
+    { at = "fs/namei.c:205", checks = ["empty_name"] },
+    { at = "fs/namei.c:166", checks = ["long_name_allocation"] },
+    { at = "fs/namei.c:173", checks = ["long_name_input"] },
+    { at = "fs/namei.c:175", checks = ["name_too_long"] },
+    { at = "fs/file.c:592", checks = ["descriptor_limit"] },
+    { at = "ipc/mqueue.c:871", checks = ["absent"] },
+    { at = "ipc/mqueue.c:881", checks = ["exclusive"] },
+    { at = "ipc/mqueue.c:883", checks = ["access_mode"] },
+]
+
+[[audit]]
+contract = "linux-mq_unlink"
+boundary = "Native complete filename import, then mount write acquisition before entering one-component removal lookup. VFS provider errors downstream remain open."
+providers = ["x86 uaccess","VFS filename and mqueue mount write access"]
+status = "bounded"
+omitted = ["One-component removal lookup and VFS unlink admission, filesystem policy and LSM hooks"]
+sites = [
+    { at = "fs/namei.c:189", checks = ["name_allocation"] },
+    { at = "fs/namei.c:198", checks = ["name_input"] },
+    { at = "fs/namei.c:205", checks = ["empty_name"] },
+    { at = "fs/namei.c:166", checks = ["long_name_allocation"] },
+    { at = "fs/namei.c:173", checks = ["long_name_input"] },
+    { at = "fs/namei.c:175", checks = ["name_too_long"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+]
+
+[[audit]]
+contract = "linux-msgget"
+boundary = "Native keyed lookup and creation through the namespace queue quota. The msgget ipc_ops has no size check for an existing queue."
+providers = ["IPC key and ID tables","SysV queue metadata","IPC permissions"]
+status = "bounded"
+omitted = ["Raw IPC associate and allocate security hook results","IDR and key-hash insertion failures after the queue quota"]
+sites = [
+    { at = "ipc/util.c:413", checks = ["absent_key"] },
+    { at = "ipc/util.c:420", checks = ["exclusive"] },
+    { at = "ipc/util.c:373", checks = ["existing_permission"] },
+    { at = "ipc/msg.c:153", checks = ["new_allocation"] },
+    { at = "ipc/util.c:291", checks = ["new_id_limit"] },
+]
+
+[[audit]]
+contract = "linux-msgsnd"
+boundary = "Native type copy precedes size and queue ID admission; payload and composite security blob predate lookup. A full-queue waiter checks removal before restart on wake; pipelined receiver denial only affects receiver selection. The defensive refcount check is inventoried as written."
+providers = ["x86 usercopy and restart","message allocations","IPC object and queue waits"]
+status = "bounded"
+omitted = ["Raw message allocation and send security hook results"]
+sites = [
+    { at = "ipc/msg.c:967", checks = ["type_input"] },
+    { at = "ipc/msg.c:860", checks = ["size_or_id"] },
+    { at = "ipc/msg.c:862", checks = ["type_value"] },
+    { at = "ipc/msgutil.c:101", checks = ["message_allocation"] },
+    { at = "ipc/msgutil.c:105", checks = ["payload_input"] },
+    { at = "ipc/msgutil.c:112", checks = ["payload_input"] },
+    { at = "security/security.c:220", checks = ["security_blob_allocation"] },
+    { at = "ipc/util.c:633", checks = ["object"] },
+    { at = "ipc/util.c:655", checks = ["object"] },
+    { at = "ipc/msg.c:883", checks = ["permission"] },
+    { at = "ipc/msg.c:889", checks = ["removed"] },
+    { at = "ipc/msg.c:902", checks = ["full_nowait"] },
+    { at = "ipc/msg.c:910", checks = ["removed_before_wait"] },
+    { at = "ipc/msg.c:924", checks = ["removed_after_wait"] },
+    { at = "arch/x86/kernel/signal.c:269", checks = ["interrupted"] },
+]
+
+[[audit]]
+contract = "linux-msgrcv"
+boundary = "Native buffer bound and optional MSG_COPY setup, object and permission, selection/size, waiter results, and ordered type and payload copyout. Raw receive LSM decisions only filter candidates. The configured SELinux message allocation hook succeeds after the composite blob is allocated; CONFIG_CHECKPOINT_RESTORE=n is the alternate ENOSYS row."
+providers = ["x86 usercopy and restart","SysV message queues","checkpoint copy and SELinux message blob","RCU receiver handoff"]
+status = "complete"
+sites = [
+    { at = "ipc/msg.c:1110", checks = ["id_or_size"] },
+    { at = "ipc/msg.c:1114", checks = ["copy_flags"] },
+    { at = "ipc/msg.c:1066", checks = ["copy_disabled"] },
+    { at = "ipc/msgutil.c:101", checks = ["copy_allocation"] },
+    { at = "ipc/msgutil.c:105", checks = ["copy_input"] },
+    { at = "ipc/msgutil.c:112", checks = ["copy_input"] },
+    { at = "security/security.c:220", checks = ["copy_security_blob"] },
+    { at = "ipc/util.c:633", checks = ["object"] },
+    { at = "ipc/util.c:655", checks = ["object"] },
+    { at = "ipc/msg.c:1132", checks = ["permission"] },
+    { at = "ipc/msg.c:1140", checks = ["removed"] },
+    { at = "ipc/msg.c:1151", checks = ["message_size"] },
+    { at = "ipc/msgutil.c:133", checks = ["copy_capacity"] },
+    { at = "ipc/msg.c:1177", checks = ["empty_nowait"] },
+    { at = "ipc/msg.c:281", checks = ["wait_removed"] },
+    { at = "ipc/msg.c:831", checks = ["wait_message_size"] },
+    { at = "arch/x86/kernel/signal.c:269", checks = ["interrupted"] },
+    { at = "ipc/msg.c:1032", checks = ["type_output"] },
+    { at = "ipc/msg.c:1036", checks = ["payload_output"] },
+]
+
+[[audit]]
+contract = "linux-msgctl"
+boundary = "Native IPC_64 command selector, INFO and STAT result copies, and IPC_SET input copy. Helper admission is outside this boundary."
+providers = ["native IPC_64 usercopy","SysV queue command switch"]
+status = "bounded"
+omitted = ["Raw control security hook results","STAT/SET/RMID object lookup, ownership, revalidation, capacity and permission-update checks"]
+sites = [
+    { at = "ipc/msg.c:604", checks = ["negative_id"] },
+    { at = "ipc/msg.c:616", checks = ["info_output"] },
+    { at = "ipc/msg.c:626", checks = ["stat_output"] },
+    { at = "ipc/msg.c:630", checks = ["set_input"] },
+    { at = "ipc/msg.c:636", checks = ["unknown_command"] },
+]
+
+[[audit]]
+contract = "linux-semget"
+boundary = "Native global count validation precedes key route selection. Existing array count and IPC permissions, versus creation minimum, namespace total and object count limits, are separate paths."
+providers = ["IPC key and ID tables","semaphore arrays and namespace limits","IPC permissions"]
+status = "bounded"
+omitted = ["Raw IPC associate and allocation hooks","IDR and key-hash insertion after the object quota"]
+sites = [
+    { at = "ipc/sem.c:615", checks = ["count_range"] },
+    { at = "ipc/util.c:413", checks = ["absent_key"] },
+    { at = "ipc/util.c:420", checks = ["exclusive"] },
+    { at = "ipc/sem.c:597", checks = ["existing_size"] },
+    { at = "ipc/util.c:373", checks = ["existing_permission"] },
+    { at = "ipc/sem.c:541", checks = ["new_count"] },
+    { at = "ipc/sem.c:543", checks = ["new_total_limit"] },
+    { at = "ipc/sem.c:547", checks = ["new_allocation"] },
+    { at = "ipc/util.c:291", checks = ["new_id_limit"] },
+]
+
+[[audit]]
+contract = "linux-semop"
+boundary = "Native operation-array import and generic semaphore admission. Atomic evaluation returns the first failing operation in array order, then may wait and consume published completion or interruption."
+providers = ["x86 operation-array copy","IPC ID/perms and semaphore locking","atomic semaphore operations and wait queues"]
+status = "bounded"
+omitted = ["SEM_UNDO allocation and relookup results","Raw security_sem_semop results","Interleavings of concurrent removal and completion beyond the modeled result publication"]
+sites = [
+    { at = "ipc/sem.c:2232", checks = ["count_limit"] },
+    { at = "ipc/sem.c:2234", checks = ["empty_operations"] },
+    { at = "ipc/sem.c:2239", checks = ["operation_allocation"] },
+    { at = "ipc/sem.c:2243", checks = ["operations_input"] },
+    { at = "ipc/sem.c:1999", checks = ["negative_id"] },
+    { at = "ipc/util.c:633", checks = ["object"] },
+    { at = "ipc/util.c:655", checks = ["object"] },
+    { at = "ipc/sem.c:2054", checks = ["index"] },
+    { at = "ipc/sem.c:2060", checks = ["permission"] },
+    { at = "ipc/sem.c:2083", checks = ["removed"] },
+    { at = "ipc/sem.c:2092", checks = ["removed"] },
+    { at = "ipc/sem.c:695", checks = ["operation_range"] },
+    { at = "ipc/sem.c:755", checks = ["operation_range"] },
+    { at = "ipc/sem.c:762", checks = ["operation_range"] },
+    { at = "ipc/sem.c:702", checks = ["operation_nowait"] },
+    { at = "ipc/sem.c:783", checks = ["operation_nowait"] },
+    { at = "ipc/sem.c:1165", checks = ["wait_removed"] },
+    { at = "ipc/sem.c:1170", checks = ["wait_removed"] },
+    { at = "ipc/sem.c:1176", checks = ["wait_removed"] },
+    { at = "ipc/sem.c:1180", checks = ["wait_removed"] },
+    { at = "ipc/sem.c:2158", checks = ["interrupted"] },
+]
+
+[[audit]]
+contract = "linux-semtimedop"
+boundary = "Native timeout import precedes operation count, while timeout value checks follow operation import and nonnegative ID. A valid relative timeout becomes a monotonic deadline. After normal waiter revalidation and absent a completed result, expiration is selected before pending-signal interruption."
+providers = ["native timespec and operation-array copy","IPC ID/perms and semaphore locking","atomic operations and monotonic waiter"]
+status = "bounded"
+omitted = ["SEM_UNDO allocation and relookup results","Raw security_sem_semop results","Interleavings of concurrent removal and completion beyond the modeled result publication"]
+sites = [
+    { at = "ipc/sem.c:2262", checks = ["timeout_input"] },
+    { at = "ipc/sem.c:2232", checks = ["count_limit"] },
+    { at = "ipc/sem.c:2234", checks = ["empty_operations"] },
+    { at = "ipc/sem.c:2239", checks = ["operation_allocation"] },
+    { at = "ipc/sem.c:2243", checks = ["operations_input"] },
+    { at = "ipc/sem.c:1999", checks = ["negative_id"] },
+    { at = "ipc/sem.c:2005", checks = ["timeout_value"] },
+    { at = "ipc/util.c:633", checks = ["object"] },
+    { at = "ipc/util.c:655", checks = ["object"] },
+    { at = "ipc/sem.c:2054", checks = ["index"] },
+    { at = "ipc/sem.c:2060", checks = ["permission"] },
+    { at = "ipc/sem.c:2083", checks = ["removed"] },
+    { at = "ipc/sem.c:2092", checks = ["removed"] },
+    { at = "ipc/sem.c:695", checks = ["operation_range"] },
+    { at = "ipc/sem.c:755", checks = ["operation_range"] },
+    { at = "ipc/sem.c:762", checks = ["operation_range"] },
+    { at = "ipc/sem.c:702", checks = ["operation_nowait"] },
+    { at = "ipc/sem.c:783", checks = ["operation_nowait"] },
+    { at = "ipc/sem.c:1165", checks = ["wait_removed"] },
+    { at = "ipc/sem.c:1170", checks = ["wait_removed"] },
+    { at = "ipc/sem.c:1176", checks = ["wait_removed"] },
+    { at = "ipc/sem.c:1180", checks = ["wait_removed"] },
+    { at = "ipc/sem.c:2210", checks = ["timeout"] },
+    { at = "ipc/sem.c:2158", checks = ["interrupted"] },
+]
+
+[[audit]]
+contract = "linux-semctl"
+boundary = "Native IPC_64 command selection, INFO/STAT copies, IPC_SET import, and full SETVAL helper through revalidation. Native x86-64 reads SETVAL as a signed low-32-bit scalar and normalizes its command-specific LSM denial to EACCES."
+providers = ["native IPC_64 usercopy","SysV semaphore command switch","SETVAL array admission"]
+status = "bounded"
+omitted = ["Raw INFO security hook","STAT/SET/RMID and GET*/SETALL helper errors beyond the mapped ABI copies"]
+sites = [
+    { at = "ipc/sem.c:1659", checks = ["negative_id"] },
+    { at = "ipc/sem.c:1339", checks = ["info_output"] },
+    { at = "ipc/sem.c:1674", checks = ["stat_output"] },
+    { at = "ipc/sem.c:1353", checks = ["setval_range"] },
+    { at = "ipc/util.c:633", checks = ["setval_object"] },
+    { at = "ipc/util.c:655", checks = ["setval_object"] },
+    { at = "ipc/sem.c:1364", checks = ["setval_index"] },
+    { at = "ipc/sem.c:1370", checks = ["setval_permission"] },
+    { at = "ipc/sem.c:1376", checks = ["setval_security"] },
+    { at = "ipc/sem.c:1384", checks = ["setval_removed"] },
+    { at = "ipc/sem.c:1696", checks = ["set_input"] },
+    { at = "ipc/sem.c:1701", checks = ["unknown_command"] },
+]

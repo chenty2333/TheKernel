@@ -420,11 +420,15 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_ledger:
         errors.extend(ledger_errors())
     if "errno-priority" in programs:
-        from tools.ci.errno_priority import generate
+        from tools.ci.errno_priority import expected_errnos, generate, load_contracts
+        from tools.qemu_runner.abi_differential import registered_priority_labels
         try:
             current = (PORTABLE / "errno-priority-differential.c").read_text()
-            if current != generate(tomllib.loads(LEDGER.read_text())["contract"]):
-                errors.append("errno-priority: generated guest differs from ledger; run tools/ci/errno_priority.py --write")
+            contracts = load_contracts()
+            if expected_errnos(contracts).keys() != registered_priority_labels():
+                errors.append("errno-priority: qualified model observations differ from the independent registry")
+            if current != generate(contracts):
+                errors.append("errno-priority: generated guest differs from Linux errno spec; run tools/ci/errno_priority.py --write")
         except (OSError, ValueError) as error:
             errors.append(f"errno-priority: {error}")
     if not args.program:

@@ -330,6 +330,7 @@ ROOTFS_INPUT_GLOBS = (
     "tests/guest/tools/*.h",
     "tests/guest/portable/*.c",
     "tests/guest/errno_priority_fixture.h",
+    "abi/linux-x86_64/errno_fixture.h",
     "tests/guest/apps/*.sh",
     "tests/guest/apps/*.py",
 )

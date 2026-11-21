@@ -1,0 +1,188 @@
+# Native x86-64 Linux 7.2.3 syscall bodies in the built oracle configuration.
+# Excludes syscall-entry interception, compat entries and libc translation.
+# sched-cost.tsv times one contract-specific source/authoring pass per row;
+# common helper research and final cross-check are not attributed to rows.
+# The first seven UTC intervals are reconstructed to milliseconds from a
+# paired realtime/monotonic sample; the last four have direct UTC samples.
+
+[[audit]]
+contract = "linux-getpriority"
+boundary = "Native getpriority validates which then reads task nice values in the PID, process-group or user branch. All no-match cases retain the same initial ESRCH; raw success is 1..40, not a signed nice value. No scheduler LSM check is called by this reader."
+providers = ["PID namespace lookup", "user-namespace ID mapping", "scheduler nice value"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:339", checks = ["selector"] },
+    { at = "kernel/sys.c:334", checks = ["no_target"] },
+]
+
+[[audit]]
+contract = "linux-setpriority"
+boundary = "Native setpriority includes process, group and user scans. All scans share the initial ESRCH and the ownership and nice gates; a successful change clears only ESRCH, and a later denial replaces prior errors. In the oracle, task_setnice checks commoncap and SELinux; nested capable-hook errors are booleanized."
+providers = ["PID namespace lookup", "user-namespace ID mapping", "scheduler nice limits", "commoncap", "SELinux process AVC"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:264", checks = ["selector"] },
+    { at = "kernel/sys.c:272", checks = ["process_target"] },
+    { at = "kernel/sys.c:240", checks = ["process_owner"] },
+    { at = "kernel/sys.c:244", checks = ["process_priority"] },
+    { at = "security/commoncap.c:1216", checks = ["commoncap"] }, # EPERM
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES
+]
+
+# Scheduler read hooks in this oracle use SELinux (not Smack or BPF LSM).
+# PROCESS__GETSCHED/SETSCHED with valid SECCLASS_PROCESS reaches the AVC's
+# enforcing denial branch, not its invalid-class or strict-mode branches.
+[[audit]]
+contract = "linux-sched_getscheduler"
+boundary = "Native sched_getscheduler validates PID, resolves the target, dispatches task_getscheduler, and returns the policy with the optional RESET_ON_FORK bit."
+providers = ["PID namespace lookup", "SELinux process AVC", "scheduler policy"]
+status = "complete"
+sites = [
+    { at = "kernel/sched/syscalls.c:1001", checks = ["pid"] },
+    { at = "kernel/sched/syscalls.c:1006", checks = ["target"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES
+]
+
+[[audit]]
+contract = "linux-sched_getparam"
+boundary = "Native sched_getparam checks arguments and target, propagates task_getscheduler denial, reads real-time priority or zero, then copies out sched_param."
+providers = ["PID namespace lookup", "SELinux process AVC", "scheduler RT state", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sched/syscalls.c:1032", checks = ["arguments"] },
+    { at = "kernel/sched/syscalls.c:1037", checks = ["target"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES
+    { at = "kernel/sched/syscalls.c:1050", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-sched_rr_get_interval"
+boundary = "Native sched_rr_get_interval resolves the task and checks task_getscheduler before obtaining an unsigned interval under the runqueue lock. Class interval callbacks supply time slices, not errno; the native timespec store has one fault origin."
+providers = ["PID namespace lookup", "SELinux process AVC", "scheduler class interval", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sched/syscalls.c:1522", checks = ["pid"] },
+    { at = "kernel/sched/syscalls.c:1527", checks = ["target"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES
+    { at = "kernel/time/time.c:906", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-sched_getattr"
+boundary = "Native sched_getattr checks arguments, resolves the task, checks flag/policy compatibility then task_getscheduler. The scheduler snapshot is void and copy_struct_to_user clears the excess user tail before copying the common prefix; the kernel object-size guard cannot fail for &kattr,sizeof(kattr)."
+providers = ["PID namespace lookup", "SELinux process AVC", "scheduler policy state", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sched/syscalls.c:1069", checks = ["arguments"] },
+    { at = "kernel/sched/syscalls.c:1074", checks = ["target"] },
+    { at = "kernel/sched/syscalls.c:1079", checks = ["flags_policy", "flags_bits"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES
+    { at = "include/linux/uaccess.h:503", checks = ["output_tail"] },
+    { at = "include/linux/uaccess.h:510", checks = ["output_prefix"] },
+]
+
+[[audit]]
+contract = "linux-sched_getaffinity"
+boundary = "Native sched_getaffinity has distinct bit-capacity and word-alignment guards, then target lookup, task_getscheduler and copyout. With CONFIG_CPUMASK_OFFSTACK disabled in the oracle, zalloc_cpumask_var is an infallible stack-mask initializer; the modeled ENOMEM is not reachable here."
+providers = ["PID namespace lookup", "stack cpumask", "SELinux process AVC", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/sched/syscalls.c:1314", checks = ["size"] },
+    { at = "kernel/sched/syscalls.c:1316", checks = ["size"] },
+    { at = "kernel/sched/syscalls.c:1286", checks = ["target"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES
+    { at = "kernel/sched/syscalls.c:1326", checks = ["output"] },
+]
+
+# The legacy setters synthesize sched_attr rather than accepting arbitrary
+# sched_flags: unknown attributes, SUGOV and UTIL_CLAMP cannot reach the helper.
+# Neither legacy setter supplies a nonzero deadline. A non-deadline-policy
+# task can nevertheless have deadline-effective priority due to PI, so the
+# bandwidth failure is not excluded solely by the legacy parameter format.
+[[audit]]
+contract = "linux-sched_setscheduler"
+boundary = "Native sched_setscheduler validates raw policy, imports sched_param, resolves the target, normalizes RESET_ON_FORK, then enters the shared setter through validation, capability and LSM, stop-thread guard, and deadline accounting. Oracle sched_ext and RT group admission are disabled."
+providers = ["PID namespace lookup", "x86 uaccess", "scheduler policy and deadline accounting", "commoncap", "SELinux process AVC"]
+status = "complete"
+sites = [
+    { at = "kernel/sched/syscalls.c:937", checks = ["negative_policy"] },
+    { at = "kernel/sched/syscalls.c:858", checks = ["arguments"] },
+    { at = "kernel/sched/syscalls.c:860", checks = ["input"] },
+    { at = "kernel/sched/syscalls.c:864", checks = ["target"] },
+    { at = "kernel/sched/syscalls.c:518", checks = ["policy"] },
+    { at = "kernel/sched/syscalls.c:530", checks = ["priority"] },
+    { at = "kernel/sched/syscalls.c:533", checks = ["priority"] },
+    { at = "kernel/sched/syscalls.c:488", checks = ["privilege"] },
+    { at = "security/commoncap.c:1216", checks = ["commoncap"] }, # EPERM
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES
+    { at = "kernel/sched/syscalls.c:578", checks = ["stop_thread"] }, # EINVAL
+    { at = "kernel/sched/syscalls.c:654", checks = ["deadline_bandwidth"] }, # EBUSY
+]
+
+[[audit]]
+contract = "linux-sched_setparam"
+boundary = "Native sched_setparam always uses SETPARAM_POLICY, bypassing valid_policy and deliberately retaining current policy/reset state. After importing sched_param and resolving the task, shared priority, privilege/LSM, stop-thread and deadline checks can fail."
+providers = ["PID namespace lookup", "x86 uaccess", "scheduler policy and deadline accounting", "commoncap", "SELinux process AVC"]
+status = "complete"
+sites = [
+    { at = "kernel/sched/syscalls.c:858", checks = ["arguments"] },
+    { at = "kernel/sched/syscalls.c:860", checks = ["input"] },
+    { at = "kernel/sched/syscalls.c:864", checks = ["target"] },
+    { at = "kernel/sched/syscalls.c:530", checks = ["priority"] },
+    { at = "kernel/sched/syscalls.c:533", checks = ["priority"] },
+    { at = "kernel/sched/syscalls.c:488", checks = ["privilege"] },
+    { at = "security/commoncap.c:1216", checks = ["commoncap"] }, # EPERM
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES
+    { at = "kernel/sched/syscalls.c:578", checks = ["stop_thread"] }, # EINVAL
+    { at = "kernel/sched/syscalls.c:654", checks = ["deadline_bandwidth"] }, # EBUSY
+]
+
+[[audit]]
+contract = "linux-sched_setattr"
+boundary = "Native sched_setattr traces attribute size, tail and prefix reads, legacy and extension guards, target lookup, then shared scheduler policy, priority, capability/LSM, util-clamp, stop-thread and deadline admission. Tail E2BIG is re-reported by sched_copy_attr; size-range E2BIG originates there. Sched_ext and RT group admission are off, and util-clamp requests reach the disabled-feature stub."
+providers = ["PID namespace lookup", "x86 uaccess", "scheduler attribute validation", "scheduler policy and deadline accounting", "commoncap", "SELinux process AVC"]
+status = "complete"
+sites = [
+    { at = "kernel/sched/syscalls.c:967", checks = ["arguments"] },
+    { at = "kernel/sched/syscalls.c:880", checks = ["size_input"] },
+    { at = "kernel/sched/syscalls.c:911", checks = ["size_range"] },
+    { at = "lib/usercopy.c:55", checks = ["tail_input"] },
+    { at = "lib/usercopy.c:79", checks = ["tail_input"] },
+    { at = "include/linux/uaccess.h:409", checks = ["tail_nonzero"] },
+    { at = "include/linux/uaccess.h:413", checks = ["input"] },
+    { at = "kernel/sched/syscalls.c:899", checks = ["clamp_size"] },
+    { at = "kernel/sched/syscalls.c:974", checks = ["negative_policy"] },
+    { at = "kernel/sched/syscalls.c:980", checks = ["target"] },
+    { at = "kernel/sched/syscalls.c:518", checks = ["policy"] },
+    { at = "kernel/sched/syscalls.c:522", checks = ["attribute_flags"] },
+    { at = "kernel/sched/syscalls.c:530", checks = ["priority"] },
+    { at = "kernel/sched/syscalls.c:533", checks = ["priority"] },
+    { at = "kernel/sched/syscalls.c:488", checks = ["privilege"] },
+    { at = "kernel/sched/syscalls.c:541", checks = ["sugov"] },
+    { at = "security/commoncap.c:1216", checks = ["commoncap"] }, # EPERM
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES
+    { at = "kernel/sched/syscalls.c:424", checks = ["uclamp_disabled"] }, # EOPNOTSUPP
+    { at = "kernel/sched/syscalls.c:578", checks = ["stop_thread"] }, # EINVAL
+    { at = "kernel/sched/syscalls.c:633", checks = ["deadline_domain"] }, # EPERM
+    { at = "kernel/sched/syscalls.c:654", checks = ["deadline_bandwidth"] }, # EBUSY
+]
+
+[[audit]]
+contract = "linux-sched_setaffinity"
+boundary = "Native sched_setaffinity imports the mask, resolves and admits the task, allocates a persistent user mask, intersects with cpuset, checks deadline affinity, then updates under the runqueue lock and possibly retries after a cpuset race. Oracle scratch cpumasks are stack-backed, so only persistent mask allocation can return ENOMEM. The second update discards its errno; the first uses SCA_USER|SCA_CHECK and installs a pending move if necessary."
+providers = ["PID namespace lookup", "x86 uaccess", "commoncap", "SELinux process AVC", "cpuset and deadline admission", "scheduler affinity migration", "slab allocator"]
+status = "bounded"
+omitted = ["Reachability of the current-task migrate-disabled warning/EBUSY at kernel/sched/core.c:3159-3163 from a native userspace entry was not independently closed."]
+sites = [
+    { at = "kernel/sched/syscalls.c:1251", checks = ["mask_input"] },
+    { at = "kernel/sched/syscalls.c:1205", checks = ["target"] },
+    { at = "kernel/sched/syscalls.c:1208", checks = ["fixed_task"] },
+    { at = "kernel/sched/syscalls.c:1213", checks = ["owner"] },
+    { at = "security/commoncap.c:1216", checks = ["commoncap"] }, # EPERM
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES
+    { at = "kernel/sched/syscalls.c:1228", checks = ["user_mask_allocation"] },
+    { at = "kernel/sched/syscalls.c:1131", checks = ["deadline_affinity"] },
+    { at = "kernel/sched/core.c:3148", checks = ["fixed_task_recheck"] }, # EINVAL: PF_NO_SETAFFINITY recheck.
+    { at = "kernel/sched/core.c:3174", checks = ["no_destination"] }, # EINVAL: no valid destination CPU.
+    { at = "kernel/sched/syscalls.c:1187", checks = ["cpuset_race"] },
+]

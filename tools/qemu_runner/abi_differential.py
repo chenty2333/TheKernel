@@ -400,20 +400,127 @@ CONTRACTS.update({"ptrace-threads": ("raw-differential", "pass", "TASK_EXACT_STO
 CONTRACTS.update({
     "priority-access": ("raw-differential", "pass", "INVALID_MODE UNREADABLE_NAME EMPTY_NAME INVALID_MODE_AND_UNREADABLE_NAME INVALID_MODE_AND_EMPTY_NAME"),
     "priority-clock_getres": ("raw-differential", "pass", "INVALID_CLOCK UNWRITABLE_RESOLUTION INVALID_CLOCK_AND_UNWRITABLE_RESOLUTION"),
+    "priority-clock_gettime": ("raw-differential", "pass", "INVALID_CLOCK UNWRITABLE_RESOLUTION INVALID_CLOCK_AND_UNWRITABLE_RESOLUTION"),
+    "priority-clock_nanosleep": ("raw-differential", "pass", "INVALID_CLOCK UNSLEEPABLE_CLOCK UNREADABLE_SLEEP INVALID_SLEEP INVALID_CLOCK_AND_UNREADABLE_SLEEP UNSLEEPABLE_CLOCK_AND_UNREADABLE_SLEEP UNSLEEPABLE_CLOCK_AND_INVALID_SLEEP"),
+    "priority-close": ("raw-differential", "pass", "MISSING_FD"),
     "priority-creat": ("raw-differential", "pass", "FULL_TABLE UNREADABLE_NAME EMPTY_NAME FULL_TABLE_AND_UNREADABLE_NAME FULL_TABLE_AND_EMPTY_NAME"),
+    "priority-dup": ("raw-differential", "pass", "MISSING_SOURCE_FD FULL_TABLE MISSING_SOURCE_FD_AND_FULL_TABLE"),
+    "priority-dup3": ("raw-differential", "pass", "INVALID_FD_FLAGS SAME_DUP_FD INVALID_NEW_FD MISSING_SOURCE_FD INVALID_FD_FLAGS_AND_INVALID_NEW_FD INVALID_FD_FLAGS_AND_MISSING_SOURCE_FD"),
+    "priority-epoll_create": ("raw-differential", "pass", "NONPOSITIVE_EPOLL_SIZE FULL_TABLE NONPOSITIVE_EPOLL_SIZE_AND_FULL_TABLE"),
+    "priority-epoll_create1": ("raw-differential", "pass", "INVALID_FD_FLAGS FULL_TABLE INVALID_FD_FLAGS_AND_FULL_TABLE"),
+    "priority-eventfd": ("raw-differential", "pass", "FULL_TABLE"),
     "priority-eventfd2": ("raw-differential", "pass", "INVALID_FD_FLAGS FULL_TABLE INVALID_FD_FLAGS_AND_FULL_TABLE"),
     "priority-faccessat": ("raw-differential", "pass", "INVALID_MODE UNREADABLE_NAME EMPTY_NAME INVALID_MODE_AND_UNREADABLE_NAME INVALID_MODE_AND_EMPTY_NAME"),
     "priority-faccessat2": ("raw-differential", "pass", "INVALID_MODE INVALID_AT_FLAGS UNREADABLE_NAME EMPTY_NAME INVALID_MODE_AND_UNREADABLE_NAME INVALID_MODE_AND_EMPTY_NAME INVALID_AT_FLAGS_AND_UNREADABLE_NAME INVALID_AT_FLAGS_AND_EMPTY_NAME"),
+    "priority-fchdir": ("raw-differential", "pass", "MISSING_FD NOT_DIR_FD"),
+    "priority-fcntl": ("raw-differential", "pass", "MISSING_FD UNSUPPORTED_FCNTL_CMD MISSING_FD_AND_UNSUPPORTED_FCNTL_CMD"),
+    "priority-fdatasync": ("raw-differential", "pass", "MISSING_FD NON_FSYNC_FD"),
+    "priority-fstat": ("raw-differential", "pass", "MISSING_FD UNWRITABLE_STAT MISSING_FD_AND_UNWRITABLE_STAT"),
+    "priority-fstatfs": ("raw-differential", "pass", "MISSING_FD UNWRITABLE_STATFS MISSING_FD_AND_UNWRITABLE_STATFS"),
+    "priority-fsync": ("raw-differential", "pass", "MISSING_FD NON_FSYNC_FD"),
+    "priority-ftruncate": ("raw-differential", "pass", "NEGATIVE_LENGTH MISSING_FD NOT_REGULAR_FD NEGATIVE_LENGTH_AND_MISSING_FD"),
+    "priority-getcpu": ("raw-differential", "pass", "UNWRITABLE_CPU"),
+    "priority-getdents": ("raw-differential", "pass", "MISSING_FD NOT_DIR_FD SHORT_DIRENT_BUFFER UNWRITABLE_DIRENT MISSING_FD_AND_SHORT_DIRENT_BUFFER MISSING_FD_AND_UNWRITABLE_DIRENT NOT_DIR_FD_AND_SHORT_DIRENT_BUFFER NOT_DIR_FD_AND_UNWRITABLE_DIRENT SHORT_DIRENT_BUFFER_AND_UNWRITABLE_DIRENT"),
+    "priority-getdents64": ("raw-differential", "pass", "MISSING_FD NOT_DIR_FD SHORT_DIRENT_BUFFER UNWRITABLE_DIRENT MISSING_FD_AND_SHORT_DIRENT_BUFFER MISSING_FD_AND_UNWRITABLE_DIRENT NOT_DIR_FD_AND_SHORT_DIRENT_BUFFER NOT_DIR_FD_AND_UNWRITABLE_DIRENT SHORT_DIRENT_BUFFER_AND_UNWRITABLE_DIRENT"),
+    "priority-getgroups": ("raw-differential", "pass", "NEGATIVE_GROUP_COUNT"),
+    "priority-getitimer": ("raw-differential", "pass", "INVALID_ITIMER UNWRITABLE_ITIMER INVALID_ITIMER_AND_UNWRITABLE_ITIMER"),
+    "priority-getpgid": ("raw-differential", "pass", "MISSING_PID"),
+    "priority-getpriority": ("raw-differential", "pass", "INVALID_PRIORITY_SELECTOR MISSING_PRIORITY_PID INVALID_PRIORITY_SELECTOR_AND_MISSING_PRIORITY_PID"),
+    "priority-getrandom": ("raw-differential", "pass", "INVALID_FD_FLAGS CONFLICTING_RANDOM_FLAGS UNWRITABLE_RANDOM INVALID_FD_FLAGS_AND_UNWRITABLE_RANDOM CONFLICTING_RANDOM_FLAGS_AND_UNWRITABLE_RANDOM"),
+    "priority-getresgid": ("raw-differential", "pass", "UNWRITABLE_RGID UNWRITABLE_EGID UNWRITABLE_SGID"),
+    "priority-getresuid": ("raw-differential", "pass", "UNWRITABLE_RUID UNWRITABLE_EUID UNWRITABLE_SUID"),
+    "priority-getrlimit": ("raw-differential", "pass", "INVALID_RESOURCE UNWRITABLE_RLIMIT INVALID_RESOURCE_AND_UNWRITABLE_RLIMIT"),
     "priority-getrusage": ("raw-differential", "pass", "INVALID_WHO UNWRITABLE_USAGE INVALID_WHO_AND_UNWRITABLE_USAGE"),
+    "priority-getsid": ("raw-differential", "pass", "MISSING_PID"),
+    "priority-gettimeofday": ("raw-differential", "pass", "UNWRITABLE_TIMEVAL UNWRITABLE_TIMEZONE"),
+    "priority-inotify_init1": ("raw-differential", "pass", "INVALID_FD_FLAGS FULL_TABLE INVALID_FD_FLAGS_AND_FULL_TABLE"),
+    "priority-lseek": ("raw-differential", "pass", "MISSING_FD INVALID_WHENCE NONSEEKABLE_FD MISSING_FD_AND_INVALID_WHENCE INVALID_WHENCE_AND_NONSEEKABLE_FD"),
+    "priority-lstat": ("raw-differential", "pass", "UNREADABLE_NAME EMPTY_NAME UNWRITABLE_STAT EMPTY_NAME_AND_UNWRITABLE_STAT"),
+    "priority-memfd_create": ("raw-differential", "pass", "INVALID_FD_FLAGS CONFLICTING_MEMFD_FLAGS UNREADABLE_MEMFD_NAME LONG_MEMFD_NAME FULL_TABLE INVALID_FD_FLAGS_AND_UNREADABLE_MEMFD_NAME INVALID_FD_FLAGS_AND_FULL_TABLE CONFLICTING_MEMFD_FLAGS_AND_UNREADABLE_MEMFD_NAME CONFLICTING_MEMFD_FLAGS_AND_FULL_TABLE UNREADABLE_MEMFD_NAME_AND_FULL_TABLE LONG_MEMFD_NAME_AND_FULL_TABLE"),
+    "priority-nanosleep": ("raw-differential", "pass", "UNREADABLE_SLEEP INVALID_SLEEP"),
+    "priority-newfstatat": ("raw-differential", "pass", "INVALID_STAT_FLAG UNREADABLE_NAME EMPTY_NAME UNWRITABLE_STAT INVALID_STAT_FLAG_AND_UNREADABLE_NAME INVALID_STAT_FLAG_AND_EMPTY_NAME INVALID_STAT_FLAG_AND_UNWRITABLE_STAT EMPTY_NAME_AND_UNWRITABLE_STAT"),
     "priority-open": ("raw-differential", "pass", "CREATE_DIRECTORY FULL_TABLE UNREADABLE_NAME EMPTY_NAME CREATE_DIRECTORY_AND_FULL_TABLE CREATE_DIRECTORY_AND_UNREADABLE_NAME CREATE_DIRECTORY_AND_EMPTY_NAME FULL_TABLE_AND_UNREADABLE_NAME FULL_TABLE_AND_EMPTY_NAME"),
     "priority-openat": ("raw-differential", "pass", "CREATE_DIRECTORY FULL_TABLE UNREADABLE_NAME EMPTY_NAME CREATE_DIRECTORY_AND_FULL_TABLE CREATE_DIRECTORY_AND_UNREADABLE_NAME CREATE_DIRECTORY_AND_EMPTY_NAME FULL_TABLE_AND_UNREADABLE_NAME FULL_TABLE_AND_EMPTY_NAME"),
+    "priority-pidfd_open": ("raw-differential", "pass", "INVALID_FD_FLAGS NONPOSITIVE_PID MISSING_PID FULL_TABLE INVALID_FD_FLAGS_AND_MISSING_PID INVALID_FD_FLAGS_AND_FULL_TABLE NONPOSITIVE_PID_AND_FULL_TABLE MISSING_PID_AND_FULL_TABLE"),
+    "priority-pipe": ("raw-differential", "pass", "FULL_TABLE UNWRITABLE_FD_PAIR FULL_TABLE_AND_UNWRITABLE_FD_PAIR"),
+    "priority-pipe2": ("raw-differential", "pass", "INVALID_FD_FLAGS FULL_TABLE UNWRITABLE_FD_PAIR INVALID_FD_FLAGS_AND_FULL_TABLE INVALID_FD_FLAGS_AND_UNWRITABLE_FD_PAIR FULL_TABLE_AND_UNWRITABLE_FD_PAIR"),
+    "priority-poll": ("raw-differential", "pass", "UNREADABLE_POLLFDS"),
+    "priority-ppoll": ("raw-differential", "pass", "UNREADABLE_POLL_TIMEOUT INVALID_POLL_TIMEOUT WRONG_SIGSET_SIZE UNREADABLE_POLL_SIGSET UNREADABLE_POLLFDS UNREADABLE_POLL_TIMEOUT_AND_WRONG_SIGSET_SIZE INVALID_POLL_TIMEOUT_AND_UNREADABLE_POLL_SIGSET INVALID_POLL_TIMEOUT_AND_UNREADABLE_POLLFDS WRONG_SIGSET_SIZE_AND_UNREADABLE_POLL_SIGSET WRONG_SIGSET_SIZE_AND_UNREADABLE_POLLFDS"),
+    "priority-pread64": ("raw-differential", "pass", "NEGATIVE_OFFSET MISSING_FD NONSEEKABLE_FD NEGATIVE_OFFSET_AND_MISSING_FD NEGATIVE_OFFSET_AND_NONSEEKABLE_FD"),
+    "priority-prlimit64": ("raw-differential", "pass", "UNREADABLE_NEW_RLIMIT MISSING_PID INVALID_RESOURCE UNWRITABLE_OLD_RLIMIT UNREADABLE_NEW_RLIMIT_AND_MISSING_PID UNREADABLE_NEW_RLIMIT_AND_INVALID_RESOURCE MISSING_PID_AND_INVALID_RESOURCE MISSING_PID_AND_UNWRITABLE_OLD_RLIMIT INVALID_RESOURCE_AND_UNWRITABLE_OLD_RLIMIT"),
+    "priority-pwrite64": ("raw-differential", "pass", "NEGATIVE_OFFSET MISSING_FD NONSEEKABLE_FD NEGATIVE_OFFSET_AND_MISSING_FD NEGATIVE_OFFSET_AND_NONSEEKABLE_FD"),
+    "priority-readlink": ("raw-differential", "pass", "EMPTY_READLINK_BUFFER UNREADABLE_NAME REGULAR_PATH EMPTY_READLINK_BUFFER_AND_UNREADABLE_NAME"),
+    "priority-readlinkat": ("raw-differential", "pass", "EMPTY_READLINK_BUFFER UNREADABLE_NAME REGULAR_PATH EMPTY_READLINK_BUFFER_AND_UNREADABLE_NAME"),
+    "priority-readv": ("raw-differential", "pass", "MISSING_FD TOO_MANY_IOVECS UNREADABLE_IOVECS SIGNED_NEGATIVE_IOV_LEN MISSING_FD_AND_TOO_MANY_IOVECS MISSING_FD_AND_UNREADABLE_IOVECS MISSING_FD_AND_SIGNED_NEGATIVE_IOV_LEN TOO_MANY_IOVECS_AND_UNREADABLE_IOVECS"),
+    "priority-rt_sigaction": ("raw-differential", "pass", "WRONG_SIGSET_SIZE UNREADABLE_ACTION INVALID_SIGNAL UNWRITABLE_ACTION WRONG_SIGSET_SIZE_AND_UNREADABLE_ACTION WRONG_SIGSET_SIZE_AND_UNWRITABLE_ACTION UNREADABLE_ACTION_AND_INVALID_SIGNAL INVALID_SIGNAL_AND_UNWRITABLE_ACTION"),
     "priority-rt_sigpending": ("raw-differential", "pass", "OVERSIZE_OUTPUT_MASK UNWRITABLE_MASK OVERSIZE_OUTPUT_MASK_AND_UNWRITABLE_MASK"),
+    "priority-rt_sigprocmask": ("raw-differential", "pass", "WRONG_SIGSET_SIZE UNREADABLE_NEW_SIGSET INVALID_SIGMASK_OPERATION UNWRITABLE_OLD_SIGSET WRONG_SIGSET_SIZE_AND_UNREADABLE_NEW_SIGSET WRONG_SIGSET_SIZE_AND_UNWRITABLE_OLD_SIGSET UNREADABLE_NEW_SIGSET_AND_INVALID_SIGMASK_OPERATION INVALID_SIGMASK_OPERATION_AND_UNWRITABLE_OLD_SIGSET"),
+    "priority-rt_sigtimedwait": ("raw-differential", "pass", "WRONG_SIGSET_SIZE UNREADABLE_WAIT_SIGSET UNREADABLE_WAIT_TIMEOUT INVALID_WAIT_TIMEOUT WRONG_SIGSET_SIZE_AND_UNREADABLE_WAIT_SIGSET WRONG_SIGSET_SIZE_AND_UNREADABLE_WAIT_TIMEOUT UNREADABLE_WAIT_SIGSET_AND_INVALID_WAIT_TIMEOUT"),
+    "priority-sched_get_priority_max": ("raw-differential", "pass", "UNSUPPORTED_SCHED_POLICY"),
+    "priority-sched_get_priority_min": ("raw-differential", "pass", "UNSUPPORTED_SCHED_POLICY"),
+    "priority-sched_getaffinity": ("raw-differential", "pass", "MISALIGNED_AFFINITY_SIZE MISSING_PID UNWRITABLE_AFFINITY MISALIGNED_AFFINITY_SIZE_AND_MISSING_PID MISALIGNED_AFFINITY_SIZE_AND_UNWRITABLE_AFFINITY MISSING_PID_AND_UNWRITABLE_AFFINITY"),
+    "priority-sched_getattr": ("raw-differential", "pass", "MISSING_SCHED_ATTRS MISSING_PID UNWRITABLE_SCHED_ATTRS MISSING_SCHED_ATTRS_AND_MISSING_PID MISSING_PID_AND_UNWRITABLE_SCHED_ATTRS"),
+    "priority-sched_getparam": ("raw-differential", "pass", "NULL_SCHED_PARAM MISSING_PID UNWRITABLE_SCHED_PARAM NULL_SCHED_PARAM_AND_MISSING_PID MISSING_PID_AND_UNWRITABLE_SCHED_PARAM"),
+    "priority-sched_getscheduler": ("raw-differential", "pass", "NEGATIVE_PID MISSING_PID"),
+    "priority-sched_rr_get_interval": ("raw-differential", "pass", "NEGATIVE_PID MISSING_PID UNWRITABLE_INTERVAL NEGATIVE_PID_AND_UNWRITABLE_INTERVAL MISSING_PID_AND_UNWRITABLE_INTERVAL"),
+    "priority-select": ("raw-differential", "pass", "UNREADABLE_SELECT_TIMEOUT INVALID_SELECT_TIMEOUT NEGATIVE_SELECT_NFDS UNREADABLE_SELECT_FDSET UNREADABLE_SELECT_TIMEOUT_AND_NEGATIVE_SELECT_NFDS INVALID_SELECT_TIMEOUT_AND_UNREADABLE_SELECT_FDSET NEGATIVE_SELECT_NFDS_AND_UNREADABLE_SELECT_FDSET"),
+    "priority-setitimer": ("raw-differential", "pass", "UNREADABLE_ITIMER INVALID_ITIMER_VALUE INVALID_ITIMER UNWRITABLE_OLD_ITIMER UNREADABLE_ITIMER_AND_INVALID_ITIMER INVALID_ITIMER_VALUE_AND_UNWRITABLE_OLD_ITIMER INVALID_ITIMER_AND_UNWRITABLE_OLD_ITIMER"),
+    "priority-sigaltstack": ("raw-differential", "pass", "UNREADABLE_ALTSTACK INVALID_ALTSTACK_FLAGS TINY_ALTSTACK UNWRITABLE_ALTSTACK INVALID_ALTSTACK_FLAGS_AND_UNWRITABLE_ALTSTACK TINY_ALTSTACK_AND_UNWRITABLE_ALTSTACK"),
     "priority-signalfd": ("raw-differential", "pass", "WRONG_SIGNAL_SIZE UNREADABLE_MASK FULL_TABLE WRONG_SIGNAL_SIZE_AND_UNREADABLE_MASK WRONG_SIGNAL_SIZE_AND_FULL_TABLE UNREADABLE_MASK_AND_FULL_TABLE"),
     "priority-signalfd4": ("raw-differential", "pass", "WRONG_SIGNAL_SIZE UNREADABLE_MASK INVALID_FD_FLAGS FULL_TABLE WRONG_SIGNAL_SIZE_AND_UNREADABLE_MASK WRONG_SIGNAL_SIZE_AND_FULL_TABLE UNREADABLE_MASK_AND_INVALID_FD_FLAGS UNREADABLE_MASK_AND_FULL_TABLE INVALID_FD_FLAGS_AND_FULL_TABLE"),
+    "priority-socket": ("raw-differential", "pass", "INVALID_SOCKET_BITS INVALID_SOCKET_FAMILY INVALID_SOCKET_TYPE FULL_TABLE INVALID_SOCKET_BITS_AND_INVALID_SOCKET_FAMILY INVALID_SOCKET_BITS_AND_FULL_TABLE INVALID_SOCKET_FAMILY_AND_INVALID_SOCKET_TYPE INVALID_SOCKET_FAMILY_AND_FULL_TABLE INVALID_SOCKET_TYPE_AND_FULL_TABLE"),
+    "priority-socketpair": ("raw-differential", "pass", "INVALID_SOCKET_BITS FULL_TABLE UNWRITABLE_SOCKET_PAIR INVALID_SOCKET_FAMILY INVALID_SOCKET_TYPE INVALID_SOCKET_BITS_AND_FULL_TABLE INVALID_SOCKET_BITS_AND_UNWRITABLE_SOCKET_PAIR INVALID_SOCKET_BITS_AND_INVALID_SOCKET_FAMILY FULL_TABLE_AND_UNWRITABLE_SOCKET_PAIR FULL_TABLE_AND_INVALID_SOCKET_FAMILY FULL_TABLE_AND_INVALID_SOCKET_TYPE UNWRITABLE_SOCKET_PAIR_AND_INVALID_SOCKET_FAMILY UNWRITABLE_SOCKET_PAIR_AND_INVALID_SOCKET_TYPE INVALID_SOCKET_FAMILY_AND_INVALID_SOCKET_TYPE"),
+    "priority-stat": ("raw-differential", "pass", "UNREADABLE_NAME EMPTY_NAME UNWRITABLE_STAT EMPTY_NAME_AND_UNWRITABLE_STAT"),
+    "priority-statfs": ("raw-differential", "pass", "UNREADABLE_PATHNAME EMPTY_PATHNAME UNWRITABLE_STATFS EMPTY_PATHNAME_AND_UNWRITABLE_STATFS"),
+    "priority-statx": ("raw-differential", "pass", "STATX_RESERVED_MASK STATX_BAD_SYNC INVALID_FD_FLAGS UNREADABLE_NAME EMPTY_NAME UNWRITABLE_STATX STATX_RESERVED_MASK_AND_UNREADABLE_NAME STATX_RESERVED_MASK_AND_EMPTY_NAME STATX_RESERVED_MASK_AND_UNWRITABLE_STATX STATX_BAD_SYNC_AND_UNREADABLE_NAME STATX_BAD_SYNC_AND_EMPTY_NAME STATX_BAD_SYNC_AND_UNWRITABLE_STATX INVALID_FD_FLAGS_AND_UNREADABLE_NAME INVALID_FD_FLAGS_AND_EMPTY_NAME INVALID_FD_FLAGS_AND_UNWRITABLE_STATX EMPTY_NAME_AND_UNWRITABLE_STATX"),
+    "priority-syncfs": ("raw-differential", "pass", "MISSING_FD"),
+    "priority-sysinfo": ("raw-differential", "pass", "UNWRITABLE_SYSINFO"),
+    "priority-timer_delete": ("raw-differential", "pass", "MISSING_TIMER"),
+    "priority-timer_getoverrun": ("raw-differential", "pass", "MISSING_TIMER"),
+    "priority-timer_gettime": ("raw-differential", "pass", "MISSING_TIMER UNWRITABLE_TIMER_SETTING MISSING_TIMER_AND_UNWRITABLE_TIMER_SETTING"),
+    "priority-timerfd_create": ("raw-differential", "pass", "INVALID_FD_FLAGS INVALID_TIMER_CLOCK FULL_TIMER_TABLE INVALID_FD_FLAGS_AND_FULL_TIMER_TABLE INVALID_TIMER_CLOCK_AND_FULL_TIMER_TABLE"),
+    "priority-timerfd_gettime": ("raw-differential", "pass", "MISSING_TIMER_FD NON_TIMER_FD UNWRITABLE_TIMER MISSING_TIMER_FD_AND_UNWRITABLE_TIMER NON_TIMER_FD_AND_UNWRITABLE_TIMER"),
+    "priority-timerfd_settime": ("raw-differential", "pass", "UNREADABLE_NEW_TIMER INVALID_FD_FLAGS INVALID_TIMER_INTERVAL INVALID_TIMER_EXPIRATION MISSING_TIMER_FD NON_TIMER_FD UNWRITABLE_TIMER UNREADABLE_NEW_TIMER_AND_INVALID_FD_FLAGS UNREADABLE_NEW_TIMER_AND_MISSING_TIMER_FD UNREADABLE_NEW_TIMER_AND_NON_TIMER_FD INVALID_FD_FLAGS_AND_MISSING_TIMER_FD INVALID_FD_FLAGS_AND_UNWRITABLE_TIMER INVALID_TIMER_INTERVAL_AND_MISSING_TIMER_FD INVALID_TIMER_INTERVAL_AND_UNWRITABLE_TIMER INVALID_TIMER_EXPIRATION_AND_MISSING_TIMER_FD INVALID_TIMER_EXPIRATION_AND_UNWRITABLE_TIMER MISSING_TIMER_FD_AND_UNWRITABLE_TIMER NON_TIMER_FD_AND_UNWRITABLE_TIMER"),
+    "priority-times": ("raw-differential", "pass", "UNWRITABLE_TMS"),
+    "priority-truncate": ("raw-differential", "pass", "NEGATIVE_LENGTH DIRECTORY_PATH NONREGULAR_PATH NEGATIVE_LENGTH_AND_DIRECTORY_PATH"),
+    "priority-uname": ("raw-differential", "pass", "UNWRITABLE_UTSNAME"),
+    "priority-wait4": ("raw-differential", "pass", "INVALID_WAIT_OPTIONS MINIMUM_WAIT_PID ABSENT_WAIT_PID INVALID_WAIT_OPTIONS_AND_MINIMUM_WAIT_PID INVALID_WAIT_OPTIONS_AND_ABSENT_WAIT_PID"),
+    "priority-writev": ("raw-differential", "pass", "MISSING_FD TOO_MANY_IOVECS UNREADABLE_IOVECS SIGNED_NEGATIVE_IOV_LEN MISSING_FD_AND_TOO_MANY_IOVECS MISSING_FD_AND_UNREADABLE_IOVECS MISSING_FD_AND_SIGNED_NEGATIVE_IOV_LEN TOO_MANY_IOVECS_AND_UNREADABLE_IOVECS"),
 })
 
 PROGRAM_CASES = {
-    "errno-priority": ("priority-access", "priority-clock_getres", "priority-creat", "priority-eventfd2", "priority-faccessat", "priority-faccessat2", "priority-getrusage", "priority-open", "priority-openat", "priority-rt_sigpending", "priority-signalfd", "priority-signalfd4"),
+    "errno-priority": (
+        "priority-access", "priority-clock_getres", "priority-clock_gettime",
+        "priority-clock_nanosleep", "priority-close", "priority-creat",
+        "priority-dup", "priority-dup3", "priority-epoll_create",
+        "priority-epoll_create1", "priority-eventfd", "priority-eventfd2",
+        "priority-faccessat", "priority-faccessat2", "priority-fchdir",
+        "priority-fcntl", "priority-fdatasync", "priority-fstat",
+        "priority-fstatfs", "priority-fsync", "priority-ftruncate",
+        "priority-getcpu", "priority-getdents", "priority-getdents64",
+        "priority-getgroups", "priority-getitimer", "priority-getpgid",
+        "priority-getpriority", "priority-getrandom", "priority-getresgid",
+        "priority-getresuid", "priority-getrlimit", "priority-getrusage",
+        "priority-getsid", "priority-gettimeofday", "priority-inotify_init1",
+        "priority-lseek", "priority-lstat", "priority-memfd_create",
+        "priority-nanosleep", "priority-newfstatat", "priority-open",
+        "priority-openat", "priority-pidfd_open", "priority-pipe",
+        "priority-pipe2", "priority-poll", "priority-ppoll",
+        "priority-pread64", "priority-prlimit64", "priority-pwrite64",
+        "priority-readlink", "priority-readlinkat", "priority-readv",
+        "priority-rt_sigaction", "priority-rt_sigpending", "priority-rt_sigprocmask",
+        "priority-rt_sigtimedwait", "priority-sched_get_priority_max", "priority-sched_get_priority_min",
+        "priority-sched_getaffinity", "priority-sched_getattr", "priority-sched_getparam",
+        "priority-sched_getscheduler", "priority-sched_rr_get_interval", "priority-select",
+        "priority-setitimer", "priority-sigaltstack", "priority-signalfd",
+        "priority-signalfd4", "priority-socket", "priority-socketpair",
+        "priority-stat", "priority-statfs", "priority-statx",
+        "priority-syncfs", "priority-sysinfo", "priority-timer_delete",
+        "priority-timer_getoverrun", "priority-timer_gettime", "priority-timerfd_create",
+        "priority-timerfd_gettime", "priority-timerfd_settime", "priority-times",
+        "priority-truncate", "priority-uname", "priority-wait4",
+        "priority-writev",
+    ),
     "sysfs-catalog": ("sysfs",),
     "kexec-file-admission": ("kexec_file_load",),
     "shadow-stack": ("map_shadow_stack",),
@@ -914,6 +1021,12 @@ class AbiConfig:
     rseq_slice_extension: bool = False
 
 
+def registered_priority_labels() -> set[str]:
+    """Return qualified case/marker identities; a shared marker alone is not coverage."""
+    return {f"{case.removeprefix('priority-')}:{marker}" for case in PROGRAM_CASES["errno-priority"]
+            for marker in CONTRACTS[case][2].split()}
+
+
 def expected_records(programs: tuple[str, ...] | None = None) -> list[str]:
     wanted = {case for name in (PROGRAMS if programs is None else programs) for case in program_cases(name)}
     records = []
@@ -1002,9 +1115,7 @@ def run_abi_differential(config: AbiConfig) -> Path:
             priority_expected = load_expected_errnos()
         except (OSError, ValueError) as error:
             raise RunnerError(f"cannot read errno model: {error}") from error
-        registered = {f"{case.removeprefix('priority-')}:{marker}"
-                      for case in PROGRAM_CASES["errno-priority"] for marker in CONTRACTS[case][2].split()}
-        if priority_expected.keys() != registered:
+        if priority_expected.keys() != registered_priority_labels():
             raise RunnerError("errno model observations differ from the independent ABI registry")
     config.workdir.mkdir(parents=True, exist_ok=True)
     prefix = "abi-rseq-slice-" if config.rseq_slice_extension else "abi-"

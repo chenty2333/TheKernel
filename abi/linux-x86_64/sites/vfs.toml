@@ -1,0 +1,353 @@
+# Native x86-64 Linux v7.2.3 VFS entry/generic-helper source census.
+# These are bounded source traversals, not full pathname/operation-provider audits.
+
+[[audit]]
+contract = "linux-stat"
+boundary = "Native stat from fd/path admission, through selected filename-import and path_init/negative-dentry checks, to native result marshalling. Native stat device, inode, length and nlink fields do not hit the compat-width cp_new_stat overflows."
+providers = ["generic filename import and selected namei checks", "native copy_to_user"]
+status = "bounded"
+omitted = ["security_inode_getattr and filesystem inode_operations.getattr", "Remaining pathwalk, VFS/FS lookup, revalidation and automount, intermediate permission/LSM checks and symlink providers"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/stat.c:502", checks = ["result"] },
+]
+
+[[audit]]
+contract = "linux-lstat"
+boundary = "Native lstat from fd/path admission, through selected filename-import and path_init/negative-dentry checks, to native result marshalling. Native stat device, inode, length and nlink fields do not hit the compat-width cp_new_stat overflows."
+providers = ["generic filename import and selected namei checks", "native copy_to_user"]
+status = "bounded"
+omitted = ["security_inode_getattr and filesystem inode_operations.getattr", "Remaining pathwalk, VFS/FS lookup, revalidation and automount, intermediate permission/LSM checks and symlink providers"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/stat.c:502", checks = ["result"] },
+]
+
+[[audit]]
+contract = "linux-fstat"
+boundary = "Native fstat raw-file lookup (including O_PATH) and native result marshalling. Native stat device, inode, length and nlink fields do not hit the compat-width cp_new_stat overflows."
+providers = ["raw fd lookup", "native copy_to_user"]
+status = "bounded"
+omitted = ["security_inode_getattr and filesystem inode_operations.getattr"]
+sites = [
+    { at = "fs/stat.c:279", checks = ["bad_fd"] },
+    { at = "fs/stat.c:502", checks = ["result"] },
+]
+
+[[audit]]
+contract = "linux-newfstatat"
+boundary = "Native newfstatat from fd/path admission, through selected filename-import and path_init/negative-dentry checks, to native result marshalling. AT_EMPTY_PATH plus a null or empty name and nonnegative dfd selects a raw-fd route; unsupported pathname flags are only checked on the remaining pathname route. Filename import can happen before flag validation but import errors are not returned before those checks. Native stat device, inode, length and nlink fields do not hit the compat-width cp_new_stat overflows."
+providers = ["generic filename import and selected namei checks", "native copy_to_user"]
+status = "bounded"
+omitted = ["security_inode_getattr and filesystem inode_operations.getattr", "Remaining pathwalk, VFS/FS lookup, revalidation and automount, intermediate permission/LSM checks and symlink providers"]
+sites = [
+    { at = "fs/stat.c:348", checks = ["path_flags"] },
+    { at = "fs/stat.c:279", checks = ["empty_fd"] },
+    { at = "fs/namei.c:245", checks = ["first_byte"] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2747", checks = ["dirfd"] },
+    { at = "fs/namei.c:2758", checks = ["dirfd_type"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/stat.c:502", checks = ["result"] },
+]
+
+[[audit]]
+contract = "linux-statx"
+boundary = "Native statx from fd/path admission, through selected filename-import and path_init/negative-dentry checks, to native result marshalling. AT_EMPTY_PATH plus a null or empty name and nonnegative dfd selects a raw-fd route; unsupported pathname flags are only checked on the remaining pathname route. Filename import can happen before flag validation but import errors are not returned before those checks. "
+providers = ["generic filename import and selected namei checks", "native copy_to_user"]
+status = "bounded"
+omitted = ["security_inode_getattr and filesystem inode_operations.getattr", "Remaining pathwalk, VFS/FS lookup, revalidation and automount, intermediate permission/LSM checks and symlink providers"]
+sites = [
+    { at = "fs/stat.c:750", checks = ["reserved_mask"] },
+    { at = "fs/stat.c:774", checks = ["reserved_mask"] },
+    { at = "fs/stat.c:752", checks = ["sync_type"] },
+    { at = "fs/stat.c:776", checks = ["sync_type"] },
+    { at = "fs/stat.c:348", checks = ["path_flags"] },
+    { at = "fs/stat.c:321", checks = ["empty_fd"] },
+    { at = "fs/namei.c:245", checks = ["first_byte"] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2747", checks = ["dirfd"] },
+    { at = "fs/namei.c:2758", checks = ["dirfd_type"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/stat.c:741", checks = ["result"] },
+]
+
+[[audit]]
+contract = "linux-readlink"
+boundary = "Native readlink uses signed int size, admits empty strings in filename import, and reaches the ordinary cached/get_link-copy path after lookup and security. Unsupported target uses one conditional expression with different negative results for empty and nonempty names."
+providers = ["filename import, selected namei checks", "generic vfs_readlink and readlink_copy"]
+status = "bounded"
+omitted = ["Remaining pathwalk, VFS/FS lookup, revalidation and automount, intermediate permission/LSM checks and symlink providers", "security_inode_readlink; direct readlink provider errors and failures from get_link"]
+sites = [
+    { at = "fs/stat.c:566", checks = ["size"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["name_copy"] },
+    { at = "fs/namei.c:165", checks = ["name_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["name_tail_fault"] },
+    { at = "fs/namei.c:174", checks = ["name_too_long"] },
+    { at = "fs/namei.c:2144", checks = ["target_missing"] },
+    { at = "fs/namei.c:2115", checks = ["target_missing"] },
+    { at = "fs/stat.c:586", checks = ["empty_not_link", "nonempty_not_link"] },
+    { at = "fs/namei.c:6246", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-readlinkat"
+boundary = "Native readlinkat uses signed int size, admits empty strings in filename import, and reaches the ordinary cached/get_link-copy path after lookup and security. Unsupported target uses one conditional expression with different negative results for empty and nonempty names."
+providers = ["filename import, selected namei checks", "generic vfs_readlink and readlink_copy"]
+status = "bounded"
+omitted = ["Remaining pathwalk, VFS/FS lookup, revalidation and automount, intermediate permission/LSM checks and symlink providers", "security_inode_readlink; direct readlink provider errors and failures from get_link"]
+sites = [
+    { at = "fs/stat.c:566", checks = ["size"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["name_copy"] },
+    { at = "fs/namei.c:165", checks = ["name_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["name_tail_fault"] },
+    { at = "fs/namei.c:174", checks = ["name_too_long"] },
+    { at = "fs/namei.c:2747", checks = ["target_bad_fd"] },
+    { at = "fs/namei.c:2758", checks = ["target_not_dir"] },
+    { at = "fs/namei.c:2144", checks = ["target_missing"] },
+    { at = "fs/namei.c:2115", checks = ["target_missing"] },
+    { at = "fs/stat.c:586", checks = ["empty_not_link", "nonempty_not_link"] },
+    { at = "fs/namei.c:6246", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-access"
+boundary = "Native access through mode and credential admission, filename import, selected namei checks and generic mount/inode permission guard conditions; checks distinguish superblock readonly at inode admission from a later mount-readonly snapshot after permission succeeds."
+providers = ["VFS credential override", "filename import and selected namei checks", "VFS inode/mount guards"]
+status = "bounded"
+omitted = ["Remaining pathwalk, VFS/FS lookup, revalidation and automount, intermediate permission/LSM checks and symlink providers", "inode_operations.permission, generic DAC/ACL computation and ACL providers, device-cgroup and LSM permission hooks", "prepare_creds allocator and credential-specific LSM hook internals collapsed to the single override ENOMEM"]
+sites = [
+    { at = "fs/open.c:471", checks = ["mode"] },
+    { at = "fs/open.c:482", checks = ["override_creds"] },
+    { at = "fs/namei.c:188", checks = [] },
+    { at = "fs/namei.c:198", checks = ["unreadable"] },
+    { at = "fs/namei.c:204", checks = ["empty"] },
+    { at = "fs/namei.c:165", checks = [] },
+    { at = "fs/namei.c:169", checks = [] },
+    { at = "fs/namei.c:174", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/open.c:500", checks = ["noexec"] },
+    { at = "fs/namei.c:610", checks = ["super_readonly"] },
+    { at = "fs/namei.c:641", checks = ["immutable"] },
+    { at = "fs/namei.c:649", checks = ["unmapped_id"] },
+    { at = "fs/open.c:518", checks = ["mount_readonly"] },
+]
+
+[[audit]]
+contract = "linux-faccessat"
+boundary = "Native faccessat through mode and credential admission, filename import, selected namei checks and generic mount/inode permission guard conditions; checks distinguish superblock readonly at inode admission from a later mount-readonly snapshot after permission succeeds."
+providers = ["VFS credential override", "filename import and selected namei checks", "VFS inode/mount guards"]
+status = "bounded"
+omitted = ["Remaining pathwalk, VFS/FS lookup, revalidation and automount, intermediate permission/LSM checks and symlink providers", "inode_operations.permission, generic DAC/ACL computation and ACL providers, device-cgroup and LSM permission hooks", "prepare_creds allocator and credential-specific LSM hook internals collapsed to the single override ENOMEM"]
+sites = [
+    { at = "fs/open.c:471", checks = ["mode"] },
+    { at = "fs/open.c:482", checks = ["override_creds"] },
+    { at = "fs/namei.c:188", checks = [] },
+    { at = "fs/namei.c:198", checks = ["unreadable"] },
+    { at = "fs/namei.c:204", checks = ["empty"] },
+    { at = "fs/namei.c:165", checks = [] },
+    { at = "fs/namei.c:169", checks = [] },
+    { at = "fs/namei.c:174", checks = [] },
+    { at = "fs/namei.c:2747", checks = [] },
+    { at = "fs/namei.c:2758", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/open.c:500", checks = ["noexec"] },
+    { at = "fs/namei.c:610", checks = ["super_readonly"] },
+    { at = "fs/namei.c:641", checks = ["immutable"] },
+    { at = "fs/namei.c:649", checks = ["unmapped_id"] },
+    { at = "fs/open.c:518", checks = ["mount_readonly"] },
+]
+
+[[audit]]
+contract = "linux-faccessat2"
+boundary = "Native faccessat2 through mode and credential admission, filename import, selected namei checks and generic mount/inode permission guard conditions; checks distinguish superblock readonly at inode admission from a later mount-readonly snapshot after permission succeeds."
+providers = ["VFS credential override", "filename import and selected namei checks", "VFS inode/mount guards"]
+status = "bounded"
+omitted = ["Remaining pathwalk, VFS/FS lookup, revalidation and automount, intermediate permission/LSM checks and symlink providers", "inode_operations.permission, generic DAC/ACL computation and ACL providers, device-cgroup and LSM permission hooks", "prepare_creds allocator and credential-specific LSM hook internals collapsed to the single override ENOMEM"]
+sites = [
+    { at = "fs/open.c:471", checks = ["mode"] },
+    { at = "fs/open.c:474", checks = ["flags"] },
+    { at = "fs/open.c:482", checks = ["override_creds"] },
+    { at = "fs/namei.c:188", checks = [] },
+    { at = "fs/namei.c:198", checks = ["unreadable"] },
+    { at = "fs/namei.c:204", checks = ["empty"] },
+    { at = "fs/namei.c:165", checks = [] },
+    { at = "fs/namei.c:169", checks = [] },
+    { at = "fs/namei.c:174", checks = [] },
+    { at = "fs/namei.c:2747", checks = [] },
+    { at = "fs/namei.c:2758", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/open.c:500", checks = ["noexec"] },
+    { at = "fs/namei.c:610", checks = ["super_readonly"] },
+    { at = "fs/namei.c:641", checks = ["immutable"] },
+    { at = "fs/namei.c:649", checks = ["unmapped_id"] },
+    { at = "fs/open.c:518", checks = ["mount_readonly"] },
+]
+
+[[audit]]
+contract = "linux-read"
+boundary = "Native read through fd lookup and vfs_read, rw_verify_area common admission. Native variable-size access_ok rejects size>=2^63 before the generic signed-count check (arch/x86/include/asm/uaccess_64.h:98-106; arch/x86/kernel/cpu/common.c:2634-2639). File-position checks only run for nonstreams. Narrow provider slices account for already-modeled direct failures and eventfd interrupt/restart."
+providers = ["ordinary fd lookup", "generic VFS admission", "generic directory and eventfd read"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify_file_area_perm", "Other file_operations.read/read_iter and generic data paths, provider changes that can violate the access-mode/callback invariant"]
+sites = [
+    { at = "fs/read_write.c:710", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:558", checks = ["access_mode"] },
+    { at = "fs/read_write.c:560", checks = ["data_capability"] },
+    { at = "fs/read_write.c:562", checks = ["buffer_range"] },
+    { at = "fs/read_write.c:465", checks = ["negative_position"] },
+    { at = "fs/read_write.c:467", checks = ["unsigned_position_wrap"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+    { at = "fs/libfs.c:225", checks = ["directory_provider"] },
+    { at = "fs/eventfd.c:220", checks = ["eventfd_size"] },
+    { at = "fs/eventfd.c:224", checks = ["eventfd_empty"] },
+    { at = "fs/eventfd.c:230", checks = [] },
+    { at = "fs/eventfd.c:241", checks = ["eventfd_copy"] },
+]
+
+[[audit]]
+contract = "linux-write"
+boundary = "Native write through fd lookup and vfs_write, rw_verify_area common admission. Native variable-size access_ok rejects size>=2^63 before the generic signed-count check (arch/x86/include/asm/uaccess_64.h:98-106; arch/x86/kernel/cpu/common.c:2634-2639). File-position checks only run for nonstreams. Narrow provider slices account for already-modeled direct failures and eventfd interrupt/restart."
+providers = ["ordinary fd lookup", "generic VFS admission", "eventfd write and initial pipe reader check"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify_file_area_perm", "Other file_operations.write/write_iter and generic data paths, provider changes that can violate the access-mode/callback invariant", "Further pipe writes after initial reader check, including wait, buffer allocation, partial writes and pipe buffer provider callbacks"]
+sites = [
+    { at = "fs/read_write.c:733", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:671", checks = ["access_mode"] },
+    { at = "fs/read_write.c:673", checks = ["data_capability"] },
+    { at = "fs/read_write.c:675", checks = ["buffer_range"] },
+    { at = "fs/read_write.c:465", checks = ["negative_position"] },
+    { at = "fs/read_write.c:467", checks = ["unsigned_position_wrap"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+    { at = "fs/eventfd.c:254", checks = ["eventfd_size"] },
+    { at = "fs/eventfd.c:256", checks = ["eventfd_copy"] },
+    { at = "fs/eventfd.c:258", checks = ["eventfd_value"] },
+    { at = "fs/eventfd.c:264", checks = ["eventfd_full"] },
+    { at = "kernel/sched/wait.c:356", checks = [] },
+    { at = "fs/pipe.c:555", checks = ["pipe_no_reader"] },
+]
+
+[[audit]]
+contract = "linux-pread64"
+boundary = "Native pread64 through fd lookup and vfs_read, rw_verify_area common admission. Native variable-size access_ok rejects size>=2^63 before the generic signed-count check (arch/x86/include/asm/uaccess_64.h:98-106; arch/x86/kernel/cpu/common.c:2634-2639). Explicit offset is nonnegative before VFS dispatch; its negative-position clauses are unreachable."
+providers = ["ordinary fd lookup", "generic VFS admission"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify_file_area_perm", "Other file_operations.read/read_iter and generic data paths, provider changes that can violate the access-mode/callback invariant"]
+sites = [
+    { at = "fs/read_write.c:756", checks = ["negative_offset"] },
+    { at = "fs/read_write.c:760", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:763", checks = ["positioned_capability"] },
+    { at = "fs/read_write.c:558", checks = ["access_mode"] },
+    { at = "fs/read_write.c:560", checks = ["data_capability"] },
+    { at = "fs/read_write.c:562", checks = ["buffer_range"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+]
+
+[[audit]]
+contract = "linux-pwrite64"
+boundary = "Native pwrite64 through fd lookup and vfs_write, rw_verify_area common admission. Native variable-size access_ok rejects size>=2^63 before the generic signed-count check (arch/x86/include/asm/uaccess_64.h:98-106; arch/x86/kernel/cpu/common.c:2634-2639). Explicit offset is nonnegative before VFS dispatch; its negative-position clauses are unreachable."
+providers = ["ordinary fd lookup", "generic VFS admission"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify_file_area_perm", "Other file_operations.write/write_iter and generic data paths, provider changes that can violate the access-mode/callback invariant"]
+sites = [
+    { at = "fs/read_write.c:786", checks = ["negative_offset"] },
+    { at = "fs/read_write.c:790", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:793", checks = ["positioned_capability"] },
+    { at = "fs/read_write.c:671", checks = ["access_mode"] },
+    { at = "fs/read_write.c:673", checks = ["data_capability"] },
+    { at = "fs/read_write.c:675", checks = ["buffer_range"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+]
+
+[[audit]]
+contract = "linux-lseek"
+boundary = "Native lseek through descriptor, unsigned whence and FMODE_LSEEK admission plus generic_file_llseek_size/must_set_pos/vfs_setpos. off_t and loff_t are both 64-bit here, so the entry conversion overflow does not apply."
+providers = ["ordinary fd_pos lookup", "generic_file_llseek_size and vfs_setpos"]
+status = "bounded"
+omitted = ["Other llseek providers, including default_llseek, directory cookie seeks, sparse-filesystem extent lookup and device callbacks"]
+sites = [
+    { at = "fs/read_write.c:399", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:403", checks = ["whence"] },
+    { at = "fs/read_write.c:389", checks = ["nonseekable"] },
+    { at = "fs/read_write.c:127", checks = ["generic_no_data"] },
+    { at = "fs/read_write.c:135", checks = ["generic_no_hole"] },
+    { at = "fs/read_write.c:60", checks = ["generic_negative_offset"] },
+    { at = "fs/read_write.c:62", checks = ["generic_offset_limit"] },
+]
+
+[[audit]]
+contract = "linux-truncate"
+boundary = "Native truncate entry through pathname import, selected namei checks, basic resolved-target and generic write-admission checks plus the conditional killable lock and locked retained UID/GID validity checks."
+providers = ["filename import and selected namei checks", "VFS regular-file and write-admission guards"]
+status = "bounded"
+omitted = ["Remaining pathwalk, VFS/FS lookup, revalidation and automount, intermediate permission/LSM checks and symlink providers", "inode_operations.permission, generic DAC/ACL computation and ACL providers, device-cgroup and LSM permission hooks", "fsnotify_truncate_perm, break_lease and security_path_truncate", "do_truncate privilege-stripping hooks and notify_change security/delegation, then filesystem or simple_setattr resize"]
+sites = [
+    { at = "fs/open.c:135", checks = ["negative_length"] },
+    { at = "fs/namei.c:188", checks = [] },
+    { at = "fs/namei.c:198", checks = [] },
+    { at = "fs/namei.c:204", checks = [] },
+    { at = "fs/namei.c:165", checks = [] },
+    { at = "fs/namei.c:169", checks = [] },
+    { at = "fs/namei.c:174", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/open.c:82", checks = ["directory"] },
+    { at = "fs/open.c:84", checks = ["nonregular"] },
+    { at = "fs/namei.c:610", checks = ["super_readonly"] },
+    { at = "fs/namei.c:641", checks = ["immutable"] },
+    { at = "fs/namei.c:649", checks = ["unmapped_id"] },
+    { at = "fs/namespace.c:471", checks = ["mount_readonly"] },
+    { at = "fs/open.c:101", checks = ["append_only"] },
+    { at = "include/linux/fs.h:2815", checks = ["write_denied"] },
+    { at = "kernel/locking/rwsem.c:1196", checks = ["inode_lock_interrupted"] },
+    { at = "fs/attr.c:534", checks = ["invalid_preserved_uid"] },
+    { at = "fs/attr.c:537", checks = ["invalid_preserved_gid"] },
+]
+
+[[audit]]
+contract = "linux-ftruncate"
+boundary = "Native ftruncate through regular writable fd admission, largefile mode and append-only check, bounded generic inode write lock and retained UID/GID validity checks."
+providers = ["ordinary fd lookup", "VFS fd-based truncate admission"]
+status = "bounded"
+omitted = ["security_file_truncate and fsnotify_truncate_perm", "do_truncate privilege-stripping hooks and notify_change security/delegation, then filesystem or simple_setattr resize"]
+sites = [
+    { at = "fs/open.c:200", checks = ["negative_length"] },
+    { at = "fs/open.c:203", checks = ["missing_fd"] },
+    { at = "fs/open.c:170", checks = ["type_or_access"] },
+    { at = "fs/open.c:177", checks = ["largefile_mode"] },
+    { at = "fs/open.c:182", checks = ["append_only"] },
+    { at = "kernel/locking/rwsem.c:1196", checks = ["inode_lock_interrupted"] },
+    { at = "fs/attr.c:534", checks = ["invalid_preserved_uid"] },
+    { at = "fs/attr.c:537", checks = ["invalid_preserved_gid"] },
+]

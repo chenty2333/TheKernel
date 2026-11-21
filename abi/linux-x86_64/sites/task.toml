@@ -1,0 +1,57 @@
+# Native x86-64 Linux 7.2.3 task lifecycle; no syscall-entry interception,
+# compat ABI or libc wrapping. Scope and omitted providers are per contract.
+# task-cost.tsv clocks one contract-specific source/authoring pass per row.
+# Shared helper research and canonical model repair are timed separately.
+
+[[audit]]
+contract = "linux-setpgid"
+boundary = "Native setpgid normalizes IDs then checks target relation, exec and session state and destination group under tasklist lock. SELinux is the oracle's only task_setpgid hook; it propagates enforcing PROCESS__SETPGID denial. Smack and BPF LSM are not built."
+providers = ["PID namespace","tasklist and process groups","SELinux process AVC"]
+status = "complete"
+omitted = []
+sites = [
+    { at = "kernel/sys.c:1127", checks = ["negative_group"] },
+    { at = "kernel/sys.c:1135", checks = ["target"] },
+    { at = "kernel/sys.c:1140", checks = ["not_leader"] },
+    { at = "kernel/sys.c:1145", checks = ["child_session"] },
+    { at = "kernel/sys.c:1148", checks = ["child_exec"] },
+    { at = "kernel/sys.c:1152", checks = ["unrelated"] },
+    { at = "kernel/sys.c:1157", checks = ["session_leader","destination_group"] },
+    { at = "security/selinux/avc.c:1005", checks = [] }, # EACCES from PROCESS__SETPGID.
+]
+
+[[audit]]
+contract = "linux-wait4"
+boundary = "Native wait4 checks options and INT_MIN, selects by any child, PID or process group, then shares one ECHILD origin for missing/ineligible children. Positive child result permits status then rusage copyout; reaping can precede a late fault."
+providers = ["PID namespace child selection","kernel wait core","x86 uaccess"]
+status = "bounded"
+omitted = ["Signal interruption/restart translation and detailed ptrace event eligibility."]
+sites = [
+    { at = "kernel/exit.c:1890", checks = ["options"] },
+    { at = "kernel/exit.c:1894", checks = ["minimum_pid"] },
+    { at = "kernel/exit.c:1707", checks = ["no_child"] },
+    { at = "kernel/exit.c:1918", checks = ["status_output"] },
+    { at = "kernel/exit.c:1947", checks = ["usage_output"] },
+]
+
+[[audit]]
+contract = "linux-waitid"
+boundary = "Native waitid validates event bits and selector/PID, selects child or pidfd, then applies implicit WNOHANG for nonblocking pidfd. Positive event may copy rusage; subsequent optional siginfo access/copy can override a saved wait errno."
+providers = ["PID namespace child selection","pidfd operations","kernel wait core","x86 uaccess"]
+status = "bounded"
+omitted = ["Signal interruption/restart translation and detailed ptrace event eligibility."]
+sites = [
+    { at = "kernel/exit.c:1859", checks = ["usage_output"] },
+    { at = "kernel/exit.c:1865", checks = ["info_output"] },
+    { at = "kernel/exit.c:1877", checks = ["info_output"] },
+    { at = "kernel/exit.c:1779", checks = ["options"] },
+    { at = "kernel/exit.c:1781", checks = ["options"] },
+    { at = "kernel/exit.c:1790", checks = ["selector"] },
+    { at = "kernel/exit.c:1797", checks = ["selector"] },
+    { at = "kernel/exit.c:1807", checks = ["selector"] },
+    { at = "kernel/exit.c:1815", checks = ["selector"] },
+    { at = "kernel/pid.c:600", checks = ["pidfd_descriptor"] },
+    { at = "fs/pidfs.c:709", checks = ["pidfd_type"] },
+    { at = "kernel/exit.c:1707", checks = ["no_child"] },
+    { at = "kernel/exit.c:1841", checks = ["pidfd_would_block"] },
+]

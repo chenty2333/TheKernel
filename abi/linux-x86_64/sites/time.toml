@@ -1,0 +1,359 @@
+# Linux 7.2.3 native x86_64 syscall bodies in the built oracle configuration.
+# Common entry interception, fault injection, x32/i386 and libc/vDSO are out of scope.
+# Separate failure predicates are separate sites even if they converge on one
+# errno assignment; repeated calls to the same source predicate are one site.
+
+[[audit]]
+contract = "linux-time"
+boundary = "Native sys_time from seconds sampling through optional copyout."
+providers = ["kernel/time/time.c:sys_time", "kernel/time/timekeeping.c:ktime_get_real_seconds"]
+status = "complete"
+sites = [
+    { at = "kernel/time/time.c:68", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-sysinfo"
+boundary = "Native syscall snapshot and copyout; counter scaling overflow retains unscaled counters rather than failing."
+providers = ["kernel/sys.c:sys_sysinfo", "kernel/sys.c:do_sysinfo", "kernel/time/timekeeping.c:boottime sampling", "kernel/sched/loadavg.c:get_avenrun", "mm/show_mem.c:si_meminfo", "mm/swapfile.c:si_swapinfo"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:3004", checks = ["write_info"] },
+]
+
+[[audit]]
+contract = "linux-times"
+boundary = "Native accounting snapshot, optional output, and elapsed tick conversion."
+providers = ["kernel/sys.c:sys_times", "kernel/sched/cputime.c:thread_group_cputime_adjusted", "kernel/time/time.c:jiffies_64_to_clock_t"]
+status = "complete"
+sites = [
+    { at = "kernel/sys.c:1071", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-gettimeofday"
+boundary = "Native optional timeval and timezone outputs; both timeval writes share one errno-producing return."
+providers = ["kernel/time/time.c:sys_gettimeofday", "kernel/time/timekeeping.c:ktime_get_real_ts64"]
+status = "complete"
+sites = [
+    { at = "kernel/time/time.c:149", checks = ["time_output"] },
+    { at = "kernel/time/time.c:153", checks = ["zone_output"] },
+]
+
+[[audit]]
+contract = "linux-getitimer"
+boundary = "All native selector branches and mandatory final output."
+providers = ["kernel/time/itimer.c:do_getitimer", "kernel/time/hrtimer.c:remaining realtime timer", "kernel/time/posix-cpu-timers.c:thread_group_sample_cputime", "kernel/time/itimer.c:put_itimerval"]
+status = "complete"
+sites = [
+    { at = "kernel/time/itimer.c:95", checks = ["selector"] },
+    { at = "kernel/time/itimer.c:109", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-setitimer"
+boundary = "Optional native input, all setter selector branches, cancel/retry and optional old-value output."
+providers = ["kernel/time/itimer.c:get_itimerval", "kernel/time/itimer.c:do_setitimer", "kernel/time/hrtimer.c:cancel and rearm", "kernel/time/posix-cpu-timers.c:set_process_cpu_timer", "kernel/time/itimer.c:put_itimerval"]
+status = "complete"
+sites = [
+    { at = "kernel/time/itimer.c:337", checks = ["input"] },
+    { at = "kernel/time/itimer.c:342", checks = ["timeval"] },
+    { at = "kernel/time/itimer.c:266", checks = ["selector"] },
+    { at = "kernel/time/itimer.c:109", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-alarm"
+boundary = "Native unsigned input, fixed ITIMER_REAL setter and rounded remainder; no other selector or user memory access is reachable."
+providers = ["kernel/time/itimer.c:alarm_setitimer", "kernel/time/itimer.c:do_setitimer(ITIMER_REAL)", "kernel/time/hrtimer.c:cancel and rearm"]
+status = "complete"
+sites = []
+
+[[audit]]
+contract = "linux-timerfd_gettime"
+boundary = "Native descriptor/type checks, alarmtimer and hrtimer snapshot/rearm and ordered itimerspec copyout; neither backend reports restart/rearm failures."
+providers = ["fs/file.c:fdget", "fs/timerfd.c:do_timerfd_gettime", "kernel/time/alarmtimer.c:alarm backend", "kernel/time/hrtimer.c:hrtimer backend", "kernel/time/time.c:put_itimerspec64"]
+status = "complete"
+sites = [
+    { at = "fs/timerfd.c:551", checks = ["descriptor"] },
+    { at = "fs/timerfd.c:553", checks = ["file_type"] },
+    { at = "kernel/time/time.c:906", checks = ["output_interval", "output_value"] },
+]
+
+[[audit]]
+contract = "linux-timerfd_settime"
+boundary = "Native ordered import/export, validation, descriptor/type checks, both timer backends and cancellation; alarm authorization is a Boolean capable() check."
+providers = ["kernel/time/time.c:get_itimerspec64", "fs/file.c:fdget", "fs/timerfd.c:do_timerfd_settime", "kernel/time/alarmtimer.c:alarm backend", "kernel/time/hrtimer.c:hrtimer backend", "kernel/time/time.c:put_itimerspec64"]
+status = "complete"
+sites = [
+    { at = "kernel/time/time.c:875", checks = ["input_interval", "input_value"] },
+    { at = "fs/timerfd.c:482", checks = ["flags", "interval", "value"] },
+    { at = "fs/timerfd.c:486", checks = ["descriptor"] },
+    { at = "fs/timerfd.c:489", checks = ["file_type"] },
+    { at = "fs/timerfd.c:494", checks = ["alarm_capability"] },
+    { at = "fs/timerfd.c:263", checks = ["canceled"] },
+    { at = "kernel/time/time.c:906", checks = ["output_interval", "output_value"] },
+]
+
+[[audit]]
+contract = "linux-adjtimex"
+boundary = "Core wall-clock timekeeper only; copyout overrides a provider error. A core clock is always valid after boot; the ADJ_ADJTIME bit itself intersects ADJ_OFFSET_SINGLESHOT, and the validated fractional field cannot fail the repeated injection check."
+providers = ["kernel/time/time.c:sys_adjtimex", "kernel/time/timekeeping.c:do_adjtimex", "kernel/time/timekeeping.c:timekeeping_validate_timex", "kernel/time/timekeeping.c:__timekeeping_inject_offset", "kernel/time/ntp.c:ntp_adjtimex"]
+status = "complete"
+sites = [
+    { at = "kernel/time/time.c:279", checks = ["input"] },
+    { at = "kernel/time/timekeeping.c:2840", checks = ["adjtime_capability"] },
+    { at = "kernel/time/timekeeping.c:2844", checks = ["change_capability"] },
+    { at = "kernel/time/timekeeping.c:2852", checks = ["tick"] },
+    { at = "kernel/time/timekeeping.c:2858", checks = ["offset_capability"] },
+    { at = "kernel/time/timekeeping.c:2869", checks = ["offset_fraction"] },
+    { at = "kernel/time/timekeeping.c:2873", checks = ["offset_fraction"] },
+    { at = "kernel/time/timekeeping.c:2876", checks = ["offset_fraction"] },
+    { at = "kernel/time/timekeeping.c:2886", checks = ["frequency"] },
+    { at = "kernel/time/timekeeping.c:2888", checks = ["frequency"] },
+    { at = "kernel/time/timekeeping.c:1720", checks = ["offset_floor", "offset_range"] },
+    { at = "kernel/time/time.c:281", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-settimeofday"
+boundary = "Native timeval and timezone import, wall-clock setting and first-time timezone warp. In the pinned oracle configuration commoncap is the only settime hook (BPF LSM disabled), and its capable() call converts all capability denials to EPERM. The timezone warp does not forward injection errors."
+providers = ["kernel/time/time.c:do_sys_settimeofday64", "security/security.c:security_settime64", "security/commoncap.c:cap_settime", "kernel/time/timekeeping.c:do_settimeofday64", "kernel/time/timekeeping.c:timekeeping_warp_clock"]
+status = "complete"
+sites = [
+    { at = "kernel/time/time.c:208", checks = ["time_input"] },
+    { at = "kernel/time/time.c:211", checks = ["microseconds"] },
+    { at = "kernel/time/time.c:217", checks = ["zone_input"] },
+    { at = "kernel/time/time.c:175", checks = ["time_range"] },
+    { at = "security/commoncap.c:145", checks = ["capability"] },
+    { at = "kernel/time/time.c:184", checks = ["zone_range"] },
+    { at = "kernel/time/timekeeping.c:1675", checks = ["monotonic_floor"] },
+]
+
+[[audit]]
+contract = "linux-timer_getoverrun"
+boundary = "Native lookup/ownership guard and cached overrun saturation; no provider dispatch or copyout."
+providers = ["kernel/time/posix-timers.c:lock_timer", "kernel/time/posix-timers.c:timer_overrun_to_int"]
+status = "complete"
+sites = [
+    { at = "kernel/time/posix-timers.c:77", checks = ["timer"] },
+]
+
+[[audit]]
+contract = "linux-timer_gettime"
+boundary = "Native lookup, all creatable timer backends (hrtimer, alarmtimer, POSIX CPU) and ordered itimerspec export. Snapshot callbacks are void; a missing CPU target produces zeroed output, not ESRCH."
+providers = ["kernel/time/posix-timers.c:lock_timer", "kernel/time/posix-timers.c:common_timer_get", "kernel/time/alarmtimer.c:alarm backend", "kernel/time/posix-cpu-timers.c:posix_cpu_timer_get", "kernel/time/time.c:put_itimerspec64"]
+status = "complete"
+sites = [
+    { at = "kernel/time/posix-timers.c:77", checks = ["timer"] },
+    { at = "kernel/time/time.c:906", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-timer_delete"
+boundary = "Native lookup, invalidation, all creatable timer backends and final unhash. No backend can propagate TIMER_RETRY or a missing CPU target as errno."
+providers = ["kernel/time/posix-timers.c:lock_timer", "kernel/time/posix-timers.c:posix_timer_delete", "kernel/time/posix-timers.c:common_timer_del", "kernel/time/alarmtimer.c:alarm backend", "kernel/time/posix-cpu-timers.c:posix_cpu_timer_del"]
+status = "complete"
+sites = [
+    { at = "kernel/time/posix-timers.c:77", checks = ["timer"] },
+]
+
+[[audit]]
+contract = "linux-timer_settime"
+boundary = "Native ordered import and export, lookup including retry, and all creatable timer backends. The ktime_t value returned by alarm clock_get_ktime is snapshot data, not syscall errno; TIMER_RETRY is consumed."
+providers = ["kernel/time/time.c:get_itimerspec64", "kernel/time/posix-timers.c:lock_timer", "kernel/time/posix-timers.c:common_timer_set", "kernel/time/alarmtimer.c:alarm_timer_arm", "kernel/time/posix-cpu-timers.c:posix_cpu_timer_set", "kernel/time/time.c:put_itimerspec64"]
+status = "complete"
+sites = [
+    { at = "kernel/time/posix-timers.c:970", checks = ["null_input"] },
+    { at = "kernel/time/time.c:875", checks = ["input"] },
+    { at = "kernel/time/posix-timers.c:932", checks = ["timespec"] },
+    { at = "kernel/time/posix-timers.c:77", checks = ["timer"] },
+    { at = "kernel/time/posix-cpu-timers.c:723", checks = ["cpu_target_reaped"] },
+    { at = "kernel/time/time.c:906", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-timer_create"
+boundary = "Native event import, clock selection, restore-ID mode, allocation/queue admission, validation, publication, and all supported providers. Dynamic and resolution-only clocks have no timer_create callback; POSIX auxiliary clocks are disabled in the pinned oracle."
+providers = ["kernel/time/posix-timers.c:do_timer_create", "kernel/time/posix-timers.c:posix_timer_add", "kernel/signal.c:posixtimer_init_sigqueue", "kernel/time/posix-timers.c:common_timer_create", "kernel/time/posix-cpu-timers.c:posix_cpu_timer_create", "kernel/time/alarmtimer.c:alarm_timer_create"]
+status = "complete"
+sites = [
+    { at = "kernel/time/posix-timers.c:582", checks = ["event_input"] },
+    { at = "kernel/time/posix-timers.c:475", checks = ["clock"] },
+    { at = "kernel/time/posix-timers.c:477", checks = ["timer_support"] },
+    { at = "kernel/time/posix-timers.c:482", checks = ["restore_input"] },
+    { at = "kernel/time/posix-timers.c:485", checks = ["restore_id"] },
+    { at = "kernel/time/posix-timers.c:490", checks = ["allocation"] },
+    { at = "kernel/time/posix-timers.c:163", checks = ["restore_busy"] },
+    { at = "kernel/time/posix-timers.c:184", checks = ["ids_exhausted"] },
+    { at = "kernel/time/posix-timers.c:512", checks = ["event"] },
+    { at = "kernel/time/posix-timers.c:534", checks = ["id_output"] },
+    { at = "kernel/time/posix-cpu-timers.c:395", checks = ["cpu_target"] },
+    { at = "kernel/time/alarmtimer.c:656", checks = ["alarm_device"] },
+    { at = "kernel/time/alarmtimer.c:659", checks = ["alarm_capability"] },
+]
+
+[[audit]]
+contract = "linux-nanosleep"
+boundary = "Native request import and relative hrtimer sleep, including remainder copyout, restart-block retry and x86 signal-handler EINTR conversion."
+providers = ["kernel/time/hrtimer.c:sys_nanosleep", "kernel/time/hrtimer.c:hrtimer_nanosleep", "kernel/time/hrtimer.c:hrtimer_nanosleep_restart", "kernel/time/hrtimer.c:nanosleep_copyout", "arch/x86/kernel/signal.c:handle_signal"]
+status = "complete"
+sites = [
+    { at = "kernel/time/time.c:875", checks = ["input"] },
+    { at = "kernel/time/hrtimer.c:2475", checks = ["timespec"] },
+    { at = "kernel/time/time.c:906", checks = ["remainder"] },
+    { at = "arch/x86/kernel/signal.c:269", checks = ["interrupted"] },
+]
+
+[[audit]]
+contract = "linux-clock_nanosleep"
+boundary = "Native dispatch plus all sleep providers (including relative restart and signal-handler conversion). FD clocks have no sleep callback; POSIX auxiliary clocks are disabled in the pinned oracle."
+providers = ["kernel/time/posix-timers.c:clockid_to_kclock", "kernel/time/posix-timers.c:common_nsleep", "kernel/time/posix-timers.c:common_nsleep_timens", "kernel/time/hrtimer.c:hrtimer_nanosleep", "kernel/time/posix-cpu-timers.c:posix_cpu_nsleep", "kernel/time/alarmtimer.c:alarm_timer_nsleep", "kernel/time/hrtimer.c:nanosleep_copyout", "arch/x86/kernel/signal.c:handle_signal"]
+status = "complete"
+sites = [
+    { at = "kernel/time/posix-timers.c:1391", checks = ["clock"] },
+    { at = "kernel/time/posix-timers.c:1393", checks = ["sleep_support"] },
+    { at = "kernel/time/time.c:875", checks = ["input"] },
+    { at = "kernel/time/posix-timers.c:1399", checks = ["timespec"] },
+    { at = "kernel/time/posix-cpu-timers.c:1642", checks = ["self_cpu_clock"] },
+    { at = "kernel/time/posix-cpu-timers.c:395", checks = ["cpu_target"] },
+    { at = "kernel/time/posix-cpu-timers.c:723", checks = ["cpu_target_reaped"] },
+    { at = "kernel/time/alarmtimer.c:775", checks = ["alarm_device"] },
+    { at = "kernel/time/alarmtimer.c:778", checks = ["alarm_flags"] },
+    { at = "kernel/time/alarmtimer.c:781", checks = ["alarm_capability"] },
+    { at = "kernel/time/time.c:906", checks = ["remainder", "alarm_remainder", "cpu_remainder"] },
+    { at = "arch/x86/kernel/signal.c:269", checks = ["relative_interrupted", "absolute_interrupted"] },
+]
+
+[[audit]]
+contract = "linux-timerfd_create"
+boundary = "Native flag/clock/context admission through fd reservation, shared anonymous inode, pseudo-dentry, file and LSM blob allocation. Timerfd fops have no module owner. The successful boot singleton is neither an error pointer nor a directory; Landlock and SELinux file_alloc_security hooks only initialize their blobs in the pinned configuration."
+providers = ["fs/timerfd.c:sys_timerfd_create", "fs/file.c:alloc_fd", "fs/file.c:expand_files", "fs/file.c:alloc_fdtable", "fs/anon_inodes.c:anon_inode_getfile_fmode", "fs/file_table.c:alloc_path_pseudo", "fs/file_table.c:alloc_empty_file", "security/security.c:lsm_file_alloc", "security/landlock/fs.c:hook_file_alloc_security", "security/selinux/hooks.c:selinux_file_alloc_security"]
+status = "complete"
+sites = [
+    { at = "fs/timerfd.c:439", checks = ["flags", "clock"] },
+    { at = "fs/timerfd.c:444", checks = ["alarm_capability"] },
+    { at = "fs/timerfd.c:448", checks = ["allocation"] },
+    { at = "fs/file.c:591", checks = ["descriptor_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_array_size"] },
+    { at = "fs/file.c:216", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_table_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_table_allocation"] },
+    { at = "fs/file_table.c:408", checks = ["dentry_allocation"] },
+    { at = "fs/file_table.c:258", checks = ["system_file_limit"] },
+    { at = "fs/file_table.c:263", checks = ["file_allocation"] },
+    { at = "security/security.c:172", checks = ["file_lsm_blob"] },
+]
+
+# With CONFIG_MODULES=n, the only registered dynamic POSIX clock class is PTP.
+# The pinned image's PTP registrations are e1000e, TG3, KVM PTP, VMClock and
+# PTP virtual clocks. Every such registration installs the same PTP class
+# clock_getres/gettime/settime/adjtime callbacks.
+
+[[audit]]
+contract = "linux-clock_getres"
+boundary = "Native clock dispatch, basic/CPU/alarm clocks, FD validation, shared PTP getres, and optional copyout. PTP getres always succeeds and there is no missing dynamic getres callback in this oracle."
+providers = ["kernel/time/posix-timers.c:clockid_to_kclock", "kernel/time/posix-timers.c:coarse and hrtimer resolution", "kernel/time/posix-cpu-timers.c:posix_cpu_clock_getres", "kernel/time/alarmtimer.c:alarm_clock_getres", "kernel/time/posix-clock.c:pc_clock_getres", "drivers/ptp/ptp_clock.c:ptp_clock_getres", "kernel/time/time.c:put_timespec64"]
+status = "complete"
+sites = [
+    { at = "kernel/time/posix-timers.c:1270", checks = ["clock"] },
+    { at = "kernel/time/posix-cpu-timers.c:102", checks = ["cpu_target"] },
+    { at = "kernel/time/alarmtimer.c:603", checks = ["alarm_device"] },
+    { at = "kernel/time/posix-clock.c:202", checks = ["dynamic_descriptor"] },
+    { at = "kernel/time/posix-clock.c:205", checks = ["dynamic_descriptor"] },
+    { at = "kernel/time/posix-clock.c:211", checks = ["dynamic_removed"] },
+    { at = "kernel/time/time.c:906", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-clock_gettime"
+boundary = "Native clock dispatch, all built-in time providers, dynamic FD checks, all pinned PTP read callbacks and final usercopy. Virtual PTP can forward parent gettimex errors. PTP always supplies the class gettime callback."
+providers = ["kernel/time/posix-timers.c:clockid_to_kclock and built-in snapshot clocks", "kernel/time/posix-cpu-timers.c:posix_cpu_clock_get", "kernel/time/alarmtimer.c:alarm_clock_get_timespec", "kernel/time/posix-clock.c:pc_clock_gettime", "drivers/ptp/ptp_clock.c:ptp_clock_gettime", "drivers/net/ethernet/intel/e1000e/ptp.c:e1000e_phc_gettimex", "drivers/net/ethernet/broadcom/tg3.c:tg3_ptp_gettimex", "drivers/ptp/ptp_kvm_x86.c:kvm_arch_ptp_get_clock", "drivers/ptp/ptp_vmclock.c:vmclock_get_crosststamp", "drivers/ptp/ptp_vclock.c:ptp_vclock_gettime and ptp_vclock_gettimex", "kernel/time/time.c:put_timespec64"]
+status = "complete"
+sites = [
+    { at = "kernel/time/posix-timers.c:1150", checks = ["clock"] },
+    { at = "kernel/time/posix-cpu-timers.c:368", checks = ["cpu_target"] },
+    { at = "kernel/time/alarmtimer.c:622", checks = ["alarm_device"] },
+    { at = "kernel/time/posix-clock.c:202", checks = ["dynamic_descriptor"] },
+    { at = "kernel/time/posix-clock.c:205", checks = ["dynamic_descriptor"] },
+    { at = "kernel/time/posix-clock.c:211", checks = ["dynamic_removed"] },
+    { at = "drivers/ptp/ptp_kvm_x86.c:86", checks = ["ptp_kvm_read"] },
+    { at = "drivers/ptp/ptp_vmclock.c:112", checks = ["ptp_vmclock_unusable"] },
+    { at = "drivers/ptp/ptp_vmclock.c:125", checks = ["ptp_vmclock_unusable"] },
+    { at = "drivers/ptp/ptp_vmclock.c:165", checks = ["ptp_vmclock_unusable"] },
+    { at = "drivers/ptp/ptp_vmclock.c:176", checks = ["ptp_vmclock_timeout"] },
+    { at = "drivers/ptp/ptp_vclock.c:81", checks = ["ptp_vclock_read_interrupted"] },
+    { at = "drivers/ptp/ptp_vclock.c:104", checks = ["ptp_vclock_read_interrupted"] },
+    { at = "kernel/time/time.c:906", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-clock_settime"
+boundary = "Native clock dispatch and input, realtime commoncap/timekeeper, encoded CPU target validation and denial, dynamic descriptor/range/access and all pinned PTP setters. PTP always supplies the class setter even when device implementation denies setting."
+providers = ["kernel/time/posix-timers.c:clockid_to_kclock", "kernel/time/time.c:do_sys_settimeofday64", "security/commoncap.c:cap_settime", "kernel/time/timekeeping.c:do_settimeofday64", "kernel/time/posix-cpu-timers.c:posix_cpu_clock_set", "kernel/time/posix-clock.c:pc_clock_settime", "drivers/ptp/ptp_clock.c:ptp_clock_settime", "drivers/net/ethernet/intel/e1000e/ptp.c:e1000e_phc_settime", "drivers/net/ethernet/broadcom/tg3.c:tg3_ptp_settime", "drivers/ptp/ptp_kvm_common.c:ptp_kvm_settime", "drivers/ptp/ptp_vmclock.c:ptp_vmclock_settime", "drivers/ptp/ptp_vclock.c:ptp_vclock_settime"]
+status = "complete"
+sites = [
+    { at = "kernel/time/posix-timers.c:1130", checks = ["clock"] },
+    { at = "kernel/time/time.c:875", checks = ["input"] },
+    { at = "kernel/time/time.c:175", checks = ["realtime_range"] },
+    { at = "security/commoncap.c:145", checks = ["realtime_capability"] },
+    { at = "kernel/time/timekeeping.c:1675", checks = ["realtime_floor"] },
+    { at = "kernel/time/posix-cpu-timers.c:102", checks = ["cpu_target"] },
+    { at = "kernel/time/posix-cpu-timers.c:188", checks = ["cpu_read_only"] },
+    { at = "kernel/time/posix-clock.c:292", checks = ["dynamic_range"] },
+    { at = "kernel/time/posix-clock.c:202", checks = ["dynamic_descriptor"] },
+    { at = "kernel/time/posix-clock.c:205", checks = ["dynamic_descriptor"] },
+    { at = "kernel/time/posix-clock.c:211", checks = ["dynamic_removed"] },
+    { at = "kernel/time/posix-clock.c:299", checks = ["dynamic_read_only"] },
+    { at = "drivers/ptp/ptp_clock.c:101", checks = ["ptp_freerun"] },
+    { at = "drivers/ptp/ptp_clock.c:105", checks = ["ptp_settod_range"] },
+    { at = "drivers/ptp/ptp_kvm_common.c:82", checks = ["ptp_kvm_set_unsupported"] },
+    { at = "drivers/ptp/ptp_vmclock.c:300", checks = ["ptp_vmclock_set_unsupported"] },
+    { at = "drivers/ptp/ptp_vclock.c:120", checks = ["ptp_vclock_set_interrupted"] },
+]
+
+[[audit]]
+contract = "linux-clock_adjtime"
+boundary = "Native timex copy, realtime core NTP, dynamic FD/access, every pinned PTP read and adjust callback, then success-only copyout. PTP always supplies the class adjust callback but no pinned device implements adjphase. PTP-capable e1000e MAC types all have a base TIMINCA case."
+providers = ["kernel/time/posix-timers.c:do_clock_adjtime", "kernel/time/timekeeping.c:do_adjtimex and timekeeping_validate_timex", "kernel/time/ntp.c:ntp_adjtimex", "kernel/time/posix-clock.c:pc_clock_adjtime", "drivers/ptp/ptp_clock.c:ptp_clock_adjtime and ptp_clock_gettime", "drivers/net/ethernet/intel/e1000e/ptp.c:e1000e PHC read and adjust", "drivers/net/ethernet/broadcom/tg3.c:tg3 PTP read and adjust", "drivers/ptp/ptp_kvm_common.c:KVM PTP read and adjust", "drivers/ptp/ptp_kvm_x86.c:kvm_arch_ptp_get_clock", "drivers/ptp/ptp_vmclock.c:VMClock read and adjust", "drivers/ptp/ptp_vclock.c:virtual PTP read and adjust"]
+status = "complete"
+sites = [
+    { at = "kernel/time/posix-timers.c:1179", checks = ["input"] },
+    { at = "kernel/time/posix-timers.c:1165", checks = ["clock"] },
+    { at = "kernel/time/posix-timers.c:1167", checks = ["adjust_support"] },
+    { at = "kernel/time/timekeeping.c:2840", checks = ["adjtime_capability"] },
+    { at = "kernel/time/timekeeping.c:2844", checks = ["change_capability"] },
+    { at = "kernel/time/timekeeping.c:2852", checks = ["tick"] },
+    { at = "kernel/time/timekeeping.c:2858", checks = ["offset_capability"] },
+    { at = "kernel/time/timekeeping.c:2869", checks = ["offset_fraction"] },
+    { at = "kernel/time/timekeeping.c:2873", checks = ["offset_fraction"] },
+    { at = "kernel/time/timekeeping.c:2876", checks = ["offset_fraction"] },
+    { at = "kernel/time/timekeeping.c:2886", checks = ["frequency"] },
+    { at = "kernel/time/timekeeping.c:2888", checks = ["frequency"] },
+    { at = "kernel/time/timekeeping.c:1720", checks = ["offset_floor", "offset_range"] },
+    { at = "kernel/time/posix-clock.c:202", checks = ["dynamic_descriptor"] },
+    { at = "kernel/time/posix-clock.c:205", checks = ["dynamic_descriptor"] },
+    { at = "kernel/time/posix-clock.c:211", checks = ["dynamic_removed"] },
+    { at = "kernel/time/posix-clock.c:234", checks = ["dynamic_read_only"] },
+    { at = "drivers/ptp/ptp_clock.c:126", checks = ["ptp_mode_unsupported"] },
+    { at = "drivers/ptp/ptp_clock.c:131", checks = ["ptp_freerun"] },
+    { at = "drivers/ptp/ptp_clock.c:148", checks = ["ptp_offset_fraction"] },
+    { at = "drivers/ptp/ptp_kvm_x86.c:86", checks = ["ptp_kvm_read"] },
+    { at = "drivers/ptp/ptp_vmclock.c:112", checks = ["ptp_vmclock_unusable"] },
+    { at = "drivers/ptp/ptp_vmclock.c:125", checks = ["ptp_vmclock_unusable"] },
+    { at = "drivers/ptp/ptp_vmclock.c:165", checks = ["ptp_vmclock_unusable"] },
+    { at = "drivers/ptp/ptp_vmclock.c:176", checks = ["ptp_vmclock_timeout"] },
+    { at = "drivers/ptp/ptp_vclock.c:81", checks = ["ptp_vclock_read_interrupted"] },
+    { at = "drivers/ptp/ptp_vclock.c:104", checks = ["ptp_vclock_read_interrupted"] },
+    { at = "drivers/ptp/ptp_clock.c:156", checks = ["ptp_offset_range"] },
+    { at = "drivers/ptp/ptp_clock.c:164", checks = ["ptp_frequency_range"] },
+    { at = "drivers/ptp/ptp_kvm_common.c:71", checks = ["ptp_kvm_frequency_unsupported"] },
+    { at = "drivers/ptp/ptp_kvm_common.c:76", checks = ["ptp_kvm_offset_unsupported"] },
+    { at = "drivers/ptp/ptp_vmclock.c:289", checks = ["ptp_vmclock_frequency_unsupported"] },
+    { at = "drivers/ptp/ptp_vmclock.c:294", checks = ["ptp_vmclock_offset_unsupported"] },
+    { at = "drivers/ptp/ptp_vclock.c:54", checks = ["ptp_vclock_frequency_interrupted"] },
+    { at = "drivers/ptp/ptp_vclock.c:67", checks = ["ptp_vclock_offset_interrupted"] },
+    { at = "kernel/time/posix-timers.c:1184", checks = ["output"] },
+]

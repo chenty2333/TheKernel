@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 import unittest
 from pathlib import Path
@@ -775,6 +776,8 @@ class SystemTestGateTests(unittest.TestCase):
                 patch.object(product_build, "run_checked") as commands:
             self.assertEqual(product_suites.host_test_cmd(), 0)
         invocations = [call.args[0] for call in commands.call_args_list]
+        for root in ("abi/linux-x86_64", "abi/ltp"):
+            self.assertIn([sys.executable, "-m", "unittest", "discover", "-s", root], invocations)
         for package in ("mechanism-example", "linux-example"):
             self.assertIn(["cargo", "test", "--locked", "-p", package, "--target", "x86_64-unknown-linux-gnu"], invocations)
         self.assertFalse(any("platform-example" in command for command in invocations))

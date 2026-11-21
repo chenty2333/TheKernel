@@ -609,34 +609,49 @@ fn dispatch_later_syscall(syscall: LaterSyscall) {
             'state = ["explicit-none"]\n'
             'concurrency = ["explicit-none"]\n'
             'teardown = ["explicit-none"]\n'
+        )
+
+    def probe_errno_model(self) -> str:
+        return (
             '[contract.errno_model]\nscope = "entry_subset"\nsource = "security/landlock/syscalls.c:172"\n'
             'checks = [{ id="flags", errno="EINVAL", arg="flags", when="unsupported query bits", source="security/landlock/syscalls.c:233" }]\n'
         )
 
+    def errno_spec_with_probe(self, root: Path, identifier: str) -> Path:
+        spec = root / "errno.toml"
+        spec.write_text(gate.ERRNO_SPEC.read_text(encoding="utf-8")
+                        + f'\n[[contract]]\nid = "{identifier}"\n'
+                        + self.probe_errno_model(), encoding="utf-8")
+        return spec
+
     def test_a_new_contract_must_cite_the_pinned_linux_release(self) -> None:
         with test_tmpdir() as temporary:
             root = Path(temporary); _, entries = self.source(root / "linux")
-            probe = self.probe_contract("linux-probe-cited", "(Linux security/landlock/syscalls.c:172)",
+            identifier = "linux-probe-cited"
+            spec = self.errno_spec_with_probe(root, identifier)
+            probe = self.probe_contract(identifier, "(Linux security/landlock/syscalls.c:172)",
                                         "errno:VERSION reports landlock_abi_version before any copy")
             path = root / "probe.toml"
             path.write_text(self.contracts(root).read_text(encoding="utf-8") + probe, encoding="utf-8")
-            gate.contract_cells(path, entries)
+            gate.contract_cells(path, entries, errno_spec=spec)
             path.write_text(path.read_text(encoding="utf-8").replace("Linux security/landlock/syscalls.c:172", "the pinned release"), encoding="utf-8")
             with self.assertRaisesRegex(gate.GateError, "citation and are not baselined"):
-                gate.contract_cells(path, entries)
+                gate.contract_cells(path, entries, errno_spec=spec)
 
     def test_a_cited_contract_may_not_keep_the_unreviewed_errno_order(self) -> None:
         with test_tmpdir() as temporary:
             root = Path(temporary); _, entries = self.source(root / "linux")
             path = root / "unreviewed.toml"
+            identifier = "linux-probe-cited-placeholder"
+            spec = self.errno_spec_with_probe(root, identifier)
             # Cited, so it leaves the citation backlog - and therefore may not
             # keep the sentence that says nobody compared the ordering.
             path.write_text(self.contracts(root).read_text(encoding="utf-8") + self.probe_contract(
-                "linux-probe-cited-placeholder",
+                identifier,
                 "(Linux security/landlock/syscalls.c:172)",
                 gate.UNREVIEWED_ERRNO_ORDER), encoding="utf-8")
             with self.assertRaisesRegex(gate.GateError, "unreviewed errno_order"):
-                gate.contract_cells(path, entries)
+                gate.contract_cells(path, entries, errno_spec=spec)
             # Exercise historical debt explicitly; no real syscall needs to
             # remain unreviewed merely to keep this test meaningful.
             identifier = "linux-probe-baselined-placeholder"
@@ -644,6 +659,44 @@ fn dispatch_later_syscall(syscall: LaterSyscall) {
                 "errno_order": [gate.UNREVIEWED_ERRNO_ORDER]}}, {
                 **{field: set() for field in gate.RATCHET_FIELDS},
                 "uncited_contracts": {identifier}, "unreviewed_errno_order": {identifier}})
+
+    def test_linux_errno_spec_and_product_ledger_require_an_exact_join(self) -> None:
+        with test_tmpdir() as temporary:
+            root = Path(temporary); _, entries = self.source(root / "linux")
+            contracts = self.contracts(root)
+            spec = self.errno_spec_with_probe(root, "linux-explicit-enosys")
+            with self.assertRaisesRegex(gate.GateError, "duplicate errno model id linux-explicit-enosys"):
+                gate.contract_cells(contracts, entries, errno_spec=spec)
+
+            spec.write_text(gate.ERRNO_SPEC.read_text(encoding="utf-8").replace(
+                'id = "linux-explicit-enosys"', 'id = "linux-orphan-test"', 1), encoding="utf-8")
+            with self.assertRaisesRegex(
+                gate.GateError, r"missing models=\['linux-explicit-enosys'\], orphan models=\['linux-orphan-test'\]",
+            ):
+                gate.contract_cells(contracts, entries, errno_spec=spec)
+
+            # A product-local model must not be accepted as a second oracle.
+            contracts.write_text(contracts.read_text(encoding="utf-8")
+                                 + self.probe_contract("linux-product-probe", "", "errno:probe")
+                                 + self.probe_errno_model(), encoding="utf-8")
+            with self.assertRaisesRegex(gate.GateError, "contract definition is invalid or duplicate"):
+                gate.contract_cells(contracts, entries)
+
+    def test_linux_errno_spec_rejects_product_fields_and_invalid_models(self) -> None:
+        with test_tmpdir() as temporary:
+            root = Path(temporary); _, entries = self.source(root / "linux")
+            contracts = self.contracts(root)
+            spec = root / "errno.toml"
+            original = gate.ERRNO_SPEC.read_text(encoding="utf-8")
+            for change, message in (
+                (('id = "linux-explicit-enosys"', 'id = "linux-explicit-enosys"\nstatus = "implemented"'),
+                 "must contain a Linux id and errno_model table only"),
+                (('scope = "all_reported"', 'scope = "invalid"'), "linux-explicit-enosys: invalid scope"),
+            ):
+                with self.subTest(change=change):
+                    spec.write_text(original.replace(*change, 1), encoding="utf-8")
+                    with self.assertRaisesRegex(gate.GateError, message):
+                        gate.contract_cells(contracts, entries, errno_spec=spec)
 
     def test_the_unreviewed_placeholder_may_not_enter_the_ledger(self) -> None:
         placeholder = gate.UNREVIEWED_ERRNO_ORDER

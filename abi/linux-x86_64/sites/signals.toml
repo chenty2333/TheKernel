@@ -1,0 +1,137 @@
+# Native x86-64 Linux 7.2.3 signal syscall bodies and x86 restart handling.
+# Excludes compat/x32, entry interception, libc, and later signal-frame faults.
+# The three signal-sending audits use the configured audit, Landlock and
+# SELinux providers (Smack, AppArmor and BPF LSM disabled). LSM stacking
+# returns the first denial; the release-wide models do not fix a boot order.
+
+[[audit]]
+contract = "linux-sigaltstack"
+boundary = "Import, current-stack admission, flags, separate generic and architecture stack size checks, installation and old-stack copyout. Strict sizing and dynamic xstate may change the architecture predicate, not the errno. Later frame delivery is outside this syscall."
+providers = ["x86 uaccess", "alternate stack state", "x86 FPU frame sizing"]
+status = "complete"
+sites = [
+    { at = "kernel/signal.c:4461", checks = ["input"] },
+    { at = "kernel/signal.c:4420", checks = ["active_stack"] },
+    { at = "kernel/signal.c:4425", checks = ["flags"] },
+    { at = "kernel/signal.c:4442", checks = ["size"] },
+    { at = "kernel/signal.c:4444", checks = ["arch_frame_size"] },
+    { at = "kernel/signal.c:4466", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-rt_sigaction"
+boundary = "Native sigset width, action import, signal and immutable-action validation, action update and old-action copyout. Unknown flags are masked; compat-ABI tagging and pending-queue maintenance do not return errors."
+providers = ["x86 uaccess", "sighand action table", "pending signal queues"]
+status = "complete"
+sites = [
+    { at = "kernel/signal.c:4649", checks = ["size"] },
+    { at = "kernel/signal.c:4652", checks = ["input"] },
+    { at = "kernel/signal.c:4319", checks = ["signal"] },
+    { at = "kernel/signal.c:4326", checks = ["immutable"] },
+    { at = "kernel/signal.c:4659", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-rt_sigprocmask"
+boundary = "Native sigset width, new-mask import, optional mask operation, and old-mask copyout. Null new mask bypasses the operation check. Unblockable bits are cleared without errno; retarget and mask update are void."
+providers = ["x86 uaccess", "blocked signal mask", "pending signal queues"]
+status = "complete"
+sites = [
+    { at = "kernel/signal.c:3336", checks = ["size"] },
+    { at = "kernel/signal.c:3342", checks = ["input"] },
+    { at = "kernel/signal.c:3265", checks = ["operation"] },
+    { at = "kernel/signal.c:3352", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-rt_sigpending"
+boundary = "Native width admits zero and short lengths. The void snapshot merges pending sets and intersects the blocked mask. Copyout reports only a nonzero uncopied length."
+providers = ["thread and shared pending signals", "blocked signal mask", "x86 uaccess"]
+status = "complete"
+sites = [
+    { at = "kernel/signal.c:3405", checks = ["size"] },
+    { at = "kernel/signal.c:3410", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-rt_sigtimedwait"
+boundary = "Mask width and user imports, native timeout validation, dequeue before and after sleep, and ordered siginfo prefix copy and expansion zeroing after consumption. Timeout or early wake is interpreted only if no requested signal was dequeued."
+providers = ["x86 uaccess", "thread and shared pending signals", "monotonic hrtimer sleeper"]
+status = "complete"
+sites = [
+    { at = "kernel/signal.c:3826", checks = ["size"] },
+    { at = "kernel/signal.c:3829", checks = ["mask_input"] },
+    { at = "kernel/time/time.c:875", checks = ["timeout_input"] },
+    { at = "kernel/signal.c:3766", checks = ["timeout_value"] },
+    { at = "kernel/signal.c:3803", checks = ["interrupted", "no_signal"] },
+    { at = "kernel/signal.c:3514", checks = ["info_output"] },
+    { at = "kernel/signal.c:3516", checks = ["info_expansion"] },
+]
+
+[[audit]]
+contract = "linux-rt_sigsuspend"
+boundary = "Native sigset width and import, then temporary blocked-mask installation and wait. The body returns an internal restart code, converted to EINTR in a delivered user handler's saved context independently of SA_RESTART. With no handler, x86 restarts instead."
+providers = ["x86 uaccess", "temporary signal mask", "scheduler wait", "x86 signal/restart exit"]
+status = "complete"
+sites = [
+    { at = "kernel/signal.c:4868", checks = ["size"] },
+    { at = "kernel/signal.c:4871", checks = ["input"] },
+    { at = "arch/x86/kernel/signal.c:269", checks = ["handled_signal"] },
+]
+
+[[audit]]
+contract = "linux-pause"
+boundary = "Wait for a pending signal. The internal ERESTARTNOHAND becomes EINTR in the delivered user handler's saved context regardless of SA_RESTART; without a handler, x86 restarts the syscall instead."
+providers = ["scheduler wait", "x86 signal/restart exit"]
+status = "complete"
+sites = [
+    { at = "arch/x86/kernel/signal.c:269", checks = ["handled_signal"] },
+]
+
+[[audit]]
+contract = "linux-kill"
+boundary = "INT_MIN, empty process-group/broadcast selection, and positive-PID lookup, retry, admission and reporting with the configured Landlock/SELinux hooks. A vanished sighand triggers positive-PID retry, not a second direct errno. SI_USER allocation shortfall drops siginfo without EAGAIN. Nonempty group aggregation keeps success or the last failure; broadcast picks the last per-recipient result other than EPERM (initially zero). Nonempty group/broadcast conditions are not modeled as a syscall-wide report order."
+providers = ["PID namespace and group lookup", "syscall audit PID accounting", "credentials and CAP_KILL", "Landlock signal scope", "SELinux process AVC", "signal queue"]
+status = "bounded"
+omitted = ["Nonempty group and broadcast aggregation can mask earlier per-recipient errors; it has no single per-recipient total priority for the syscall."]
+sites = [
+    { at = "kernel/signal.c:1588", checks = ["minimum_pid"] },
+    { at = "kernel/signal.c:1439", checks = ["group_empty"] },
+    { at = "kernel/signal.c:1608", checks = ["broadcast_empty"] },
+    { at = "kernel/signal.c:1459", checks = ["positive_target"] },
+    { at = "kernel/signal.c:806", checks = ["positive_signal"] },
+    { at = "kernel/auditsc.c:2709", checks = ["positive_audit_aux"] },
+    { at = "kernel/signal.c:828", checks = ["positive_credentials"] },
+    { at = "security/landlock/task.c:389", checks = ["positive_landlock"] },
+    { at = "security/selinux/avc.c:1005", checks = ["positive_selinux"] },
+]
+
+[[audit]]
+contract = "linux-tkill"
+boundary = "Positive thread ID, single target lookup, signal and credential admission, configured Landlock/SELinux hooks, and real-time SI_TKILL enqueue. The first and only audit recipient uses existing context storage, so auxiliary audit allocation is not reached. Signal 0 skips enqueue; an exit that removes the target sighand after admission is translated to success."
+providers = ["PID namespace lookup", "syscall audit context", "credentials and CAP_KILL", "Landlock signal scope", "SELinux process AVC", "signal queue and accounting"]
+status = "complete"
+sites = [
+    { at = "kernel/signal.c:4197", checks = ["positive_ids"] },
+    { at = "kernel/signal.c:4132", checks = ["target"] },
+    { at = "kernel/signal.c:806", checks = ["signal"] },
+    { at = "kernel/signal.c:828", checks = ["credentials"] },
+    { at = "security/landlock/task.c:389", checks = ["landlock_scope"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux_signal"] },
+    { at = "kernel/signal.c:1123", checks = ["realtime_queue"] },
+]
+
+[[audit]]
+contract = "linux-tgkill"
+boundary = "Both IDs must be positive and the single visible thread must match the supplied group ID. The first and only audit recipient uses existing context storage. Signal and credential checks and the configured Landlock/SELinux hooks precede optional real-time SI_TKILL enqueue; signal 0 or a vanished sighand after admission does not report an enqueue failure."
+providers = ["PID namespace lookup", "syscall audit context", "credentials and CAP_KILL", "Landlock signal scope", "SELinux process AVC", "signal queue and accounting"]
+status = "complete"
+sites = [
+    { at = "kernel/signal.c:4181", checks = ["positive_ids"] },
+    { at = "kernel/signal.c:4132", checks = ["target"] },
+    { at = "kernel/signal.c:806", checks = ["signal"] },
+    { at = "kernel/signal.c:828", checks = ["credentials"] },
+    { at = "security/landlock/task.c:389", checks = ["landlock_scope"] },
+    { at = "security/selinux/avc.c:1005", checks = ["selinux_signal"] },
+    { at = "kernel/signal.c:1123", checks = ["realtime_queue"] },
+]
