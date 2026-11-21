@@ -91,9 +91,10 @@ def classify(status, retval, counters, duration, log, annotated_timeout):
     # The LTP result is a bitset. Kirk exports unrecognized combinations as
     # "fail", including WARN|CONF without any failed assertion. Preserve its
     # raw status separately; don't launder unknown nonzero exits as warnings.
-    if retval < 0 or counters["broken"] or retval & 2:
+    known_bits = not (retval & ~(1 | 2 | 4 | 32))
+    if retval < 0 or counters["broken"] or (known_bits and retval & 2):
         return "BROK", None
-    if counters["failed"] or retval & ~(1 | 2 | 4 | 32) or retval & 1:
+    if counters["failed"] or not known_bits or retval & 1:
         return "FAIL", None
     if counters["warnings"] or retval & 4:
         return "WARN", None

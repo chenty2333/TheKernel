@@ -52,8 +52,10 @@ logs remain in the original files.
   distinguish PASS, FAIL, BROK, CONF, WARN and TIMEOUT. A raw PASS with no
   positive pass count is BROK; negative return codes or reported broken
   sub-results are also BROK unless there is explicit timeout evidence.
-  Reported fails/warnings prevent PASS. A PASS may still contain skipped
-  sub-results; per-case PASS/PASS is not proof of identical subtest coverage.
+  Reported fails/warnings prevent PASS. A successful process that both passed and skipped
+  subcases is PARTIAL. These are Kirk-derived counts: for legacy programs Kirk may synthesize
+  one pass for a silent successful exit. Its JSON lacks scheduler taint events; an all-PASS
+  import cannot establish that the guest was untainted or never rebooted.
 - Kirk's [scheduler][scheduler] gives a per-test timeout, guest panic and
   guest timeout the same return code `-1`; the [LTP adapter][adapter] exports
   it as BROK. With no corroboration the tool leaves it BROK, not TIMEOUT.

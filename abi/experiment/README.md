@@ -45,18 +45,23 @@ tests as a local development aid; passing those is not a scored outcome.
 
 ## Candidate handler set and exact reconstruction boundary
 
-The following three existing handlers span different entry decisions.
+The following eight existing handlers span different entry decisions.
 Each has a source-linked contract row in [the spec](../linux-x86_64/errno.toml)
 and ordinary candidates in the [pinned LTP syscall inventory][ltp-cases].
 This nominates the set, not a verified final inventory. Admit it only after
 both treatment excerpts are recoverable and independent Linux holdouts exist
-for all three. Do not choose candidates based on trial performance.
+for all eight. Do not choose candidates based on trial performance.
 
 | Handler to replace with an identical explicit ENOSYS stub in all arms | Remove in the common trial tree | Keep as substrate |
 | --- | --- | --- |
 | `sys_pipe2` in `kernel/src/syscall/fs/pipe.rs` | Its whole body, the `PipeFlags` declaration and derived policy comments, the private `copy_then_install` helper, and the in-file test module that spells out the transaction | Dispatch for `pipe2` and the `pipe` alias; `Pipe` backend, generic descriptor reservation/publication and usercopy APIs |
 | `sys_readlinkat` in `kernel/src/syscall/fs/ctl.rs` | Its whole body, including nested `write_readlink_result` and source/order comments | Dispatch/signature, the forwarding `sys_readlink` wrapper, generic pathname lookup, VFS location and usercopy APIs |
 | `sys_eventfd2` in `kernel/src/syscall/fs/event.rs` | Its whole body and handler-private `EventFdFlags` declaration and comments | Dispatch including `eventfd` alias; `EventFd` / `EventFdSnapshot` backend, generic fd installation and readiness APIs |
+| `sys_dup3` in `kernel/src/syscall/fs/fd_ops.rs` | Native body, handler-private flag definitions/tests, plus any unequal-fd dispatch branch in `dup2` that independently spells out the target policy rather than forwarding | Shared managed-fd-table replacement and close notifications; retain the independent equal-fd behavior of dup2 |
+| `sys_rt_sigpending` in `kernel/src/syscall/signal.rs` | Native adapter, its size policy helper and tests; ensure no copy of the size/empty rules is reachable through another entry | Signal-state APIs (thread/process, mask), generic usercopy |
+| `sys_getrusage` in `kernel/src/syscall/resources.rs` | Native adapter and tests revealing validation order/selector behavior; exclude fixtures and docs with expected errors | Generic CPU, fault and usage accounting; shared type and ABI encodings |
+| `sys_timerfd_create` in `kernel/src/syscall/fs/timerfd.rs` | Native creation adapter, private creation flags and creation-specific tests; do not expose its transaction as a convenience wrapper | Shared timerfd backend, timer clock and fd-table APIs |
+| `sys_getitimer` in `kernel/src/syscall/time.rs` | Native adapter and tests revealing lookup/copy order. Withhold any alias containing an intact copy | Timer-value conversion, shared process timer state and generic usercopy |
 
 Aliases remain as forwarding entry points, not alternate implementations.
 The assignment permits only these handlers and new handler-private helpers,
@@ -163,7 +168,11 @@ predicates using Linux only, before exposing A or running any agents.
   wired to the stub is eligible. A workload with no matching call is not
   coverage. Freeze file content, exit-status and state predicates, not FD
   numbers or timing. The current apps packaging contains nginx, not proof
-  that its selected binary or profile reaches the path.
+  that its selected binary or profile reaches the path. For the additional five
+  handlers, screen a shell redirected pipeline (`dup3` vs `dup2` matters), Python's
+  `signal.sigpending` and `signal.getitimer`, GNU time's rusage reporting,
+  and an existing event-loop program with timerfd enabled. An app-level
+  substitute that never enters the syscall is not an eligible hidden check.
 - **New spec-derived inputs:** an evaluator-only author constructs fresh
   benign inputs that are neither calibration probes nor emitted A/B tests.
   Audit overlap by normalized syscall, argument equivalence class,
