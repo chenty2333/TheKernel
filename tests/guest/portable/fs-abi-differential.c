@@ -2425,6 +2425,8 @@ int main(void) {
         check(pread(fd, buf, 1, 9) == 1 && buf[0] == 0, "ftruncate-grow-zero-fills");
         check(truncate(path, 6) == 0, "truncate-path");
         check(fstat(fd, &st) == 0 && st.st_size == 6, "truncate-path-size");
+        ERROR(syscall(SYS_truncate, root, 0L), EISDIR, "truncate-directory-type");
+        ERROR(syscall(SYS_truncate, "/dev/null", 0L), EINVAL, "truncate-device-type");
         check(fsync(fd) == 0, "fsync");
         check(fdatasync(fd) == 0, "fdatasync");
         ERROR(syscall(SYS_truncate, BAD, -1L), EINVAL, "truncate-length-before-path");

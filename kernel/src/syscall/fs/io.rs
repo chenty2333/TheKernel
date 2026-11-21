@@ -4244,6 +4244,12 @@ pub fn sys_truncate(
     let loc = current_fs_context()
         .lock()
         .resolve_security(path, &security)?;
+    // Linux vfs_truncate checks the resolved inode type before write admission.
+    match loc.node_type() {
+        NodeType::Directory => return Err(AxError::IsADirectory),
+        NodeType::RegularFile => {}
+        _ => return Err(AxError::InvalidInput),
+    }
     check_open_permissions_with_security(
         &loc,
         W_OK,
