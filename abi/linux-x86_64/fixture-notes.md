@@ -44,3 +44,36 @@ A resource setup or teardown failure is not a syscall observation and
 currently terminates the bare capture; no later case in that capture is
 therefore claimed as run. Missing kernel syscall support is not inferred
 from such a setup failure.
+
+## Separate nominal controls
+
+The standalone generator can emit a second program that constructs and
+verifies four clean controls. It does not read the errno spec or write a
+registry in this mode:
+
+```sh
+python3 generate_errno.py --controls --output /private/work/errno-controls.c
+cd /private/work
+cc -std=c11 -O2 -Wall -Wextra -Werror errno-controls.c -o errno-controls
+./errno-controls
+```
+
+Run in a private, writable working directory with standard descriptors open
+and no external sends of the fixture's signal. The controls do not need
+root. Temporary files and directories are private to the invocation; in
+particular, the file used for the write test is unlinked before any write.
+
+| Control | Evidence the program requires |
+| --- | --- |
+| `rt_sigtimedwait` | The raw call returns the seeded `SIGUSR1` and consumes it with zero timeout. The harness then independently checks the restored disposition and blocked state for that signal. |
+| `fd_table` | All slots below the temporary limit are independently accounted for with `F_GETFD`. The harness closes one fixture-owned descriptor and confirms the hole, then an ordinary `dup` must refill it. It checks restoration of the original limits and slot flags. This tests the table construction, not successful allocation by every syscall using the pressure fixture. |
+| `pwrite64` | On an independently identified private regular file, write and reread a single byte by positioned calls while the ordinary file position stays unchanged. Separately confirm writable/readable ends and a one-byte transfer on a private pipe; only this roundtrip uses nonblocking mode. This is not a claim that positioned writes on pipes should succeed. |
+| `fchdir` | The raw call selects a private directory and then restores the original directory; independent device/inode checks distinguish both results. The control removes the new directory relative to the saved directory descriptor, even if restoring the working directory fails. |
+
+No other syscall or construction is covered by this control program. It
+emits one `ERRNO_CONTROL <label> pass` per verified control. On failure it
+reports the failing step on stderr, exits nonzero, and does not emit the
+terminal `ERRNO_CONTROLS_COMPLETE` record. Require all four records, the
+terminal record, and exit status 0 before crediting a complete control run.
+These are not errno observations and do not enter the registry, calibration,
+or acceptance counts.

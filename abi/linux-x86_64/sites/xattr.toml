@@ -1,0 +1,479 @@
+# Native x86-64 Linux v7.2.3 bounded xattr source census.
+# Selected generic entry/helper and ordinary ext4 outcomes; no filesystem or security provider closure.
+
+[[audit]]
+contract = "linux-setxattr"
+boundary = "Native setxattr through entry admission, filename and target conversion, legacy path entry has fixed lookup flags. Generic mount-write and inode write gates precede handler dispatch. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic mount-writer and inode xattr mutation guards", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers", "File capability conversion and lease/delegation retry and errors"]
+sites = [
+    { at = "fs/xattr.c:634", checks = ["set_flags"] },
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/xattr.c:642", checks = ["value_size"] },
+    { at = "mm/util.c:248", checks = ["value_alloc"] },
+    { at = "mm/util.c:251", checks = ["value_copy"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namespace.c:471", checks = ["mount_write"] },
+    { at = "fs/xattr.c:105", checks = ["immutable"] },
+    { at = "fs/xattr.c:107", checks = ["append_only"] },
+    { at = "fs/xattr.c:109", checks = ["unmapped_id"] },
+    { at = "fs/xattr.c:265", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:268", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:219", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:2420", checks = ["replace_missing"] },
+    { at = "fs/ext4/xattr.c:2427", checks = ["create_exists"] },
+]
+
+[[audit]]
+contract = "linux-lsetxattr"
+boundary = "Native lsetxattr through entry admission, filename and target conversion, legacy path entry has fixed lookup flags. Generic mount-write and inode write gates precede handler dispatch. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic mount-writer and inode xattr mutation guards", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers", "File capability conversion and lease/delegation retry and errors"]
+sites = [
+    { at = "fs/xattr.c:634", checks = ["set_flags"] },
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/xattr.c:642", checks = ["value_size"] },
+    { at = "mm/util.c:248", checks = ["value_alloc"] },
+    { at = "mm/util.c:251", checks = ["value_copy"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namespace.c:471", checks = ["mount_write"] },
+    { at = "fs/xattr.c:105", checks = ["immutable"] },
+    { at = "fs/xattr.c:107", checks = ["append_only"] },
+    { at = "fs/xattr.c:109", checks = ["unmapped_id"] },
+    { at = "fs/xattr.c:265", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:268", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:219", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:2420", checks = ["replace_missing"] },
+    { at = "fs/ext4/xattr.c:2427", checks = ["create_exists"] },
+]
+
+[[audit]]
+contract = "linux-fsetxattr"
+boundary = "Native fsetxattr through entry admission and descriptor selection, nonnegative empty-path dfd uses ordinary fd lookup; negative dfd takes pathname lookup (AT_FDCWD means current directory). Generic mount-write and inode write gates precede handler dispatch. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic mount-writer and inode xattr mutation guards", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "File capability conversion and lease/delegation retry and errors"]
+sites = [
+    { at = "fs/xattr.c:634", checks = ["set_flags"] },
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/xattr.c:642", checks = ["value_size"] },
+    { at = "mm/util.c:248", checks = ["value_alloc"] },
+    { at = "mm/util.c:251", checks = ["value_copy"] },
+    { at = "fs/xattr.c:729", checks = ["fd"] },
+    { at = "fs/namei.c:2747", checks = ["negative_fd"] },
+    { at = "fs/namespace.c:471", checks = ["mount_write"] },
+    { at = "fs/namespace.c:518", checks = ["readonly_existing_writer"] },
+    { at = "fs/xattr.c:105", checks = ["immutable"] },
+    { at = "fs/xattr.c:107", checks = ["append_only"] },
+    { at = "fs/xattr.c:109", checks = ["unmapped_id"] },
+    { at = "fs/xattr.c:265", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:268", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:219", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:2420", checks = ["replace_missing"] },
+    { at = "fs/ext4/xattr.c:2427", checks = ["create_exists"] },
+]
+
+[[audit]]
+contract = "linux-setxattrat"
+boundary = "Native setxattrat through size-versioned args import (extension inspected before prefix), entry admission, filename and target conversion, nonnegative empty-path dfd uses ordinary fd lookup; negative dfd takes pathname lookup (AT_FDCWD means current directory). Generic mount-write and inode write gates precede handler dispatch. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic mount-writer and inode xattr mutation guards", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers", "File capability conversion and lease/delegation retry and errors"]
+sites = [
+    { at = "fs/xattr.c:750", checks = ["args_short"] },
+    { at = "fs/xattr.c:752", checks = ["args_large"] },
+    { at = "lib/usercopy.c:54", checks = ["tail_fault"] },
+    { at = "lib/usercopy.c:57", checks = ["tail_fault"] },
+    { at = "lib/usercopy.c:68", checks = ["tail_fault"] },
+    { at = "include/linux/uaccess.h:409", checks = ["tail_nonzero"] },
+    { at = "include/linux/uaccess.h:412", checks = ["prefix_fault"] },
+    { at = "fs/xattr.c:716", checks = ["at_flags"] },
+    { at = "fs/xattr.c:634", checks = ["set_flags"] },
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/xattr.c:642", checks = ["value_size"] },
+    { at = "mm/util.c:248", checks = ["value_alloc"] },
+    { at = "mm/util.c:251", checks = ["value_copy"] },
+    { at = "fs/namei.c:245", checks = ["first_byte"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/xattr.c:729", checks = ["empty_fd"] },
+    { at = "fs/namei.c:2747", checks = ["relative_fd"] },
+    { at = "fs/namei.c:2758", checks = ["relative_type"] },
+    { at = "fs/namespace.c:471", checks = ["mount_write", "mount_write_fd"] },
+    { at = "fs/namespace.c:518", checks = ["readonly_existing_writer"] },
+    { at = "fs/xattr.c:105", checks = ["immutable"] },
+    { at = "fs/xattr.c:107", checks = ["append_only"] },
+    { at = "fs/xattr.c:109", checks = ["unmapped_id"] },
+    { at = "fs/xattr.c:265", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:268", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:219", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:2420", checks = ["replace_missing"] },
+    { at = "fs/ext4/xattr.c:2427", checks = ["create_exists"] },
+]
+
+[[audit]]
+contract = "linux-getxattr"
+boundary = "Native getxattr through entry admission, filename and target conversion, legacy path entry has fixed lookup flags. Positive requested capacity is clamped; zero capacity does not allocate or copy out. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers"]
+sites = [
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/xattr.c:801", checks = ["result_alloc"] },
+    { at = "fs/xattr.c:810", checks = ["result_fault"] },
+    { at = "fs/xattr.c:812", checks = ["result_large"] },
+    { at = "fs/xattr.c:68", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:67", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:444", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:349", checks = ["missing_attr"] },
+    { at = "fs/ext4/xattr.c:588", checks = ["missing_attr"] },
+    { at = "fs/ext4/xattr.c:611", checks = ["result_range"] },
+    { at = "fs/ext4/xattr.c:663", checks = ["result_range"] },
+]
+
+[[audit]]
+contract = "linux-lgetxattr"
+boundary = "Native lgetxattr through entry admission, filename and target conversion, legacy path entry has fixed lookup flags. Positive requested capacity is clamped; zero capacity does not allocate or copy out. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers"]
+sites = [
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/xattr.c:801", checks = ["result_alloc"] },
+    { at = "fs/xattr.c:810", checks = ["result_fault"] },
+    { at = "fs/xattr.c:812", checks = ["result_large"] },
+    { at = "fs/xattr.c:68", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:67", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:444", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:349", checks = ["missing_attr"] },
+    { at = "fs/ext4/xattr.c:588", checks = ["missing_attr"] },
+    { at = "fs/ext4/xattr.c:611", checks = ["result_range"] },
+    { at = "fs/ext4/xattr.c:663", checks = ["result_range"] },
+]
+
+[[audit]]
+contract = "linux-fgetxattr"
+boundary = "Native fgetxattr through entry admission and descriptor selection, nonnegative empty-path dfd uses ordinary fd lookup; negative dfd takes pathname lookup (AT_FDCWD means current directory). Positive requested capacity is clamped; zero capacity does not allocate or copy out. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details"]
+sites = [
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/xattr.c:869", checks = ["fd"] },
+    { at = "fs/namei.c:2747", checks = ["negative_fd"] },
+    { at = "fs/xattr.c:801", checks = ["result_alloc"] },
+    { at = "fs/xattr.c:810", checks = ["result_fault"] },
+    { at = "fs/xattr.c:812", checks = ["result_large"] },
+    { at = "fs/xattr.c:68", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:67", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:444", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:349", checks = ["missing_attr"] },
+    { at = "fs/ext4/xattr.c:588", checks = ["missing_attr"] },
+    { at = "fs/ext4/xattr.c:611", checks = ["result_range"] },
+    { at = "fs/ext4/xattr.c:663", checks = ["result_range"] },
+]
+
+[[audit]]
+contract = "linux-getxattrat"
+boundary = "Native getxattrat through size-versioned args import (extension inspected before prefix), entry admission, filename and target conversion, nonnegative empty-path dfd uses ordinary fd lookup; negative dfd takes pathname lookup (AT_FDCWD means current directory). Positive requested capacity is clamped; zero capacity does not allocate or copy out. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers"]
+sites = [
+    { at = "fs/xattr.c:889", checks = ["args_short"] },
+    { at = "fs/xattr.c:891", checks = ["args_large"] },
+    { at = "lib/usercopy.c:54", checks = ["tail_fault"] },
+    { at = "lib/usercopy.c:57", checks = ["tail_fault"] },
+    { at = "lib/usercopy.c:68", checks = ["tail_fault"] },
+    { at = "include/linux/uaccess.h:409", checks = ["tail_nonzero"] },
+    { at = "include/linux/uaccess.h:412", checks = ["prefix_fault"] },
+    { at = "fs/xattr.c:898", checks = ["get_flags"] },
+    { at = "fs/xattr.c:859", checks = ["at_flags"] },
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/namei.c:245", checks = ["first_byte"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/xattr.c:869", checks = ["empty_fd"] },
+    { at = "fs/namei.c:2747", checks = ["relative_fd"] },
+    { at = "fs/namei.c:2758", checks = ["relative_type"] },
+    { at = "fs/xattr.c:801", checks = ["result_alloc"] },
+    { at = "fs/xattr.c:810", checks = ["result_fault"] },
+    { at = "fs/xattr.c:812", checks = ["result_large"] },
+    { at = "fs/xattr.c:68", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:67", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:444", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:349", checks = ["missing_attr"] },
+    { at = "fs/ext4/xattr.c:588", checks = ["missing_attr"] },
+    { at = "fs/ext4/xattr.c:611", checks = ["result_range"] },
+    { at = "fs/ext4/xattr.c:663", checks = ["result_range"] },
+]
+
+[[audit]]
+contract = "linux-listxattr"
+boundary = "Native listxattr through entry admission, filename and target conversion, legacy path entry has fixed lookup flags. Positive requested capacity is clamped; zero capacity does not allocate or copy out. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic list byte accumulation", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/xattr.c:937", checks = ["result_alloc"] },
+    { at = "fs/xattr.c:943", checks = ["result_fault"] },
+    { at = "fs/xattr.c:945", checks = ["result_large"] },
+    { at = "fs/ext4/xattr.c:733", checks = ["result_range"] },
+    { at = "fs/xattr.c:1129", checks = ["generic_result_range"] },
+]
+
+[[audit]]
+contract = "linux-llistxattr"
+boundary = "Native llistxattr through entry admission, filename and target conversion, legacy path entry has fixed lookup flags. Positive requested capacity is clamped; zero capacity does not allocate or copy out. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic list byte accumulation", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/xattr.c:937", checks = ["result_alloc"] },
+    { at = "fs/xattr.c:943", checks = ["result_fault"] },
+    { at = "fs/xattr.c:945", checks = ["result_large"] },
+    { at = "fs/ext4/xattr.c:733", checks = ["result_range"] },
+    { at = "fs/xattr.c:1129", checks = ["generic_result_range"] },
+]
+
+[[audit]]
+contract = "linux-flistxattr"
+boundary = "Native flistxattr through entry admission and descriptor selection, empty-path selection uses ordinary fd lookup even for negative dfd. Positive requested capacity is clamped; zero capacity does not allocate or copy out. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "ordinary fd admission", "generic list byte accumulation", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details"]
+sites = [
+    { at = "fs/xattr.c:995", checks = ["fd"] },
+    { at = "fs/xattr.c:937", checks = ["result_alloc"] },
+    { at = "fs/xattr.c:943", checks = ["result_fault"] },
+    { at = "fs/xattr.c:945", checks = ["result_large"] },
+    { at = "fs/ext4/xattr.c:733", checks = ["result_range"] },
+    { at = "fs/xattr.c:1129", checks = ["generic_result_range"] },
+]
+
+[[audit]]
+contract = "linux-listxattrat"
+boundary = "Native listxattrat through entry admission, filename and target conversion, empty-path selection uses ordinary fd lookup even for negative dfd. Positive requested capacity is clamped; zero capacity does not allocate or copy out. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic list byte accumulation", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers"]
+sites = [
+    { at = "fs/xattr.c:989", checks = ["at_flags"] },
+    { at = "fs/namei.c:245", checks = ["first_byte"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/xattr.c:995", checks = ["empty_fd"] },
+    { at = "fs/namei.c:2747", checks = ["relative_fd"] },
+    { at = "fs/namei.c:2758", checks = ["relative_type"] },
+    { at = "fs/xattr.c:937", checks = ["result_alloc"] },
+    { at = "fs/xattr.c:943", checks = ["result_fault"] },
+    { at = "fs/xattr.c:945", checks = ["result_large"] },
+    { at = "fs/ext4/xattr.c:733", checks = ["result_range"] },
+    { at = "fs/xattr.c:1129", checks = ["generic_result_range"] },
+]
+
+[[audit]]
+contract = "linux-removexattr"
+boundary = "Native removexattr through entry admission, filename and target conversion, legacy path entry has fixed lookup flags. Generic mount-write and inode write gates precede handler dispatch. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic mount-writer and inode xattr mutation guards", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers", "File capability conversion and lease/delegation retry and errors"]
+sites = [
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namespace.c:471", checks = ["mount_write"] },
+    { at = "fs/xattr.c:105", checks = ["immutable"] },
+    { at = "fs/xattr.c:107", checks = ["append_only"] },
+    { at = "fs/xattr.c:109", checks = ["unmapped_id"] },
+    { at = "fs/xattr.c:68", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:67", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:542", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:2420", checks = ["missing_attr"] },
+]
+
+[[audit]]
+contract = "linux-lremovexattr"
+boundary = "Native lremovexattr through entry admission, filename and target conversion, legacy path entry has fixed lookup flags. Generic mount-write and inode write gates precede handler dispatch. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic mount-writer and inode xattr mutation guards", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers", "File capability conversion and lease/delegation retry and errors"]
+sites = [
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namespace.c:471", checks = ["mount_write"] },
+    { at = "fs/xattr.c:105", checks = ["immutable"] },
+    { at = "fs/xattr.c:107", checks = ["append_only"] },
+    { at = "fs/xattr.c:109", checks = ["unmapped_id"] },
+    { at = "fs/xattr.c:68", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:67", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:542", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:2420", checks = ["missing_attr"] },
+]
+
+[[audit]]
+contract = "linux-fremovexattr"
+boundary = "Native fremovexattr through entry admission and descriptor selection, empty-path selection uses ordinary fd lookup even for negative dfd. Generic mount-write and inode write gates precede handler dispatch. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "ordinary fd admission", "generic mount-writer and inode xattr mutation guards", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "File capability conversion and lease/delegation retry and errors"]
+sites = [
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/xattr.c:1092", checks = ["fd"] },
+    { at = "fs/namespace.c:471", checks = ["mount_write"] },
+    { at = "fs/namespace.c:518", checks = ["readonly_existing_writer"] },
+    { at = "fs/xattr.c:105", checks = ["immutable"] },
+    { at = "fs/xattr.c:107", checks = ["append_only"] },
+    { at = "fs/xattr.c:109", checks = ["unmapped_id"] },
+    { at = "fs/xattr.c:68", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:67", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:542", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:2420", checks = ["missing_attr"] },
+]
+
+[[audit]]
+contract = "linux-removexattrat"
+boundary = "Native removexattrat through entry admission, filename and target conversion, empty-path selection uses ordinary fd lookup even for negative dfd. Generic mount-write and inode write gates precede handler dispatch. Only selected ordinary ext4 lookup/size/existence branches are included."
+providers = ["core xattr syscall and usercopy", "selected namei and fd admission", "generic mount-writer and inode xattr mutation guards", "generic xattr name-handler dispatch", "selected ordinary ext4 xattr verdicts"]
+status = "bounded"
+omitted = ["Other filesystem xattr handlers and ext4 journal, quota, storage, I/O and damaged-metadata branches", "Security hooks, ACL-specific conversion and callbacks, namespace permission/ordinary inode permission details", "Remaining pathname traversal, permissions, symlink, revalidation and filesystem lookup providers", "File capability conversion and lease/delegation retry and errors"]
+sites = [
+    { at = "fs/xattr.c:1082", checks = ["at_flags"] },
+    { at = "fs/xattr.c:619", checks = ["attribute_range"] },
+    { at = "fs/xattr.c:617", checks = ["attribute_fault"] },
+    { at = "fs/namei.c:245", checks = ["first_byte"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/xattr.c:1092", checks = ["empty_fd"] },
+    { at = "fs/namei.c:2747", checks = ["relative_fd"] },
+    { at = "fs/namei.c:2758", checks = ["relative_type"] },
+    { at = "fs/namespace.c:471", checks = ["mount_write", "mount_write_fd"] },
+    { at = "fs/namespace.c:518", checks = ["readonly_existing_writer"] },
+    { at = "fs/xattr.c:105", checks = ["immutable"] },
+    { at = "fs/xattr.c:107", checks = ["append_only"] },
+    { at = "fs/xattr.c:109", checks = ["unmapped_id"] },
+    { at = "fs/xattr.c:68", checks = ["bad_inode"] },
+    { at = "fs/xattr.c:67", checks = ["inode_no_xattrs"] },
+    { at = "fs/xattr.c:77", checks = ["handler_empty_suffix"] },
+    { at = "fs/xattr.c:86", checks = ["handler_missing"] },
+    { at = "fs/xattr.c:542", checks = ["handler_method_missing"] },
+    { at = "fs/ext4/xattr.c:2420", checks = ["missing_attr"] },
+]

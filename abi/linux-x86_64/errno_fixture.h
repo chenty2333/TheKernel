@@ -21,10 +21,11 @@
 
 /* The native kernel uses a one-word signal set and signed 64-bit time
  * fields. Keep zero input storage separate from scratch copyout buffers. */
-static unsigned long scratch[512];
-static const unsigned long empty_sigset;
 static const unsigned long wait_sigset = 1UL << (SIGUSR1 - 1);
 static const long zero_time[4];
+#ifndef ERRNO_CONTROLS
+static unsigned long scratch[512];
+static const unsigned long empty_sigset;
 static const long negative_time[4] = {-1, 0, 0, 0};
 static const long negative_expiration[4] = {0, 0, -1, 0};
 static const long invalid_nsec[2] = {0, 1000000000L};
@@ -37,6 +38,7 @@ static unsigned int ids[3];
 /* Even a target which forgets the iovcnt check sees bounded zero-length I/O. */
 static const struct iovec empty_iovs[1025];
 static const struct iovec negative_iov[] = {{.iov_base = scratch, .iov_len = (size_t)-1}};
+#endif
 
 static struct rlimit original;
 static int filled[32], count, limited;
@@ -153,6 +155,7 @@ static int prepare_wait_signal(struct wait_signal_state *state) {
     return 0;
 }
 
+#ifndef ERRNO_CONTROLS
 static pid_t fixture_child(void) {
     pid_t child = fork();
     if (!child) _exit(0);
@@ -183,3 +186,4 @@ static int check_result(const char *label, long rc, int expected, int returns_fd
     return -1;
 }
 #endif
+#endif /* !ERRNO_CONTROLS */

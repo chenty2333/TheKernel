@@ -1,0 +1,194 @@
+# Native x86-64 Linux 7.2.3 oracle. Source-only public ABI entry checks.
+# Excludes compat, entry interception, policy enforcement internals and
+# command/provider results except where the boundary identifies them.
+
+[[audit]]
+contract = "linux-lsm_list_modules"
+boundary = "CONFIG_SECURITY-enabled native lsm_list_modules checks zero flags, reads capacity, writes required size before short-buffer errno, then exports active IDs. It does not dispatch a module callback."
+providers = ["LSM active ID list","x86 uaccess"]
+status = "complete"
+omitted = []
+sites = [
+    { at = "security/lsm_syscalls.c:113", checks = ["flags"] },
+    { at = "security/lsm_syscalls.c:116", checks = ["size_input"] },
+    { at = "security/lsm_syscalls.c:119", checks = ["size_output"] },
+    { at = "security/lsm_syscalls.c:122", checks = ["short"] },
+    { at = "security/lsm_syscalls.c:126", checks = ["ids"] },
+]
+
+[[audit]]
+contract = "linux-lsm_get_self_attr"
+boundary = "Native LSM self-attribute getter checks attr and size, reads capacity, then validates SINGLE flags and header ID. On nonfatal hook enumeration return, size writeback precedes the core too-small/no-result outcome."
+providers = ["LSM syscall iteration glue","x86 uaccess"]
+status = "bounded"
+omitted = ["Registered LSM getselfattr providers, their context formats, and raw errors other than the core enumeration outcomes."]
+sites = [
+    { at = "security/security.c:3743", checks = ["attr"] },
+    { at = "security/security.c:3745", checks = ["null_size"] },
+    { at = "security/security.c:3747", checks = ["size"] },
+    { at = "security/security.c:3754", checks = ["flags"] },
+    { at = "security/security.c:3756", checks = ["header"] },
+    { at = "security/security.c:3761", checks = ["id"] },
+    { at = "security/security.c:3793", checks = ["size_out"] },
+    { at = "security/security.c:3795", checks = ["small"] },
+    { at = "security/security.c:3797", checks = ["no_hook"] },
+]
+
+[[audit]]
+contract = "linux-lsm_set_self_attr"
+boundary = "Native LSM setter acquires the interruptible credential guard before generic flags/size validation, imports a bounded context record, validates its lengths and dispatches on module ID. No matching hook leaves the default result."
+providers = ["credential guard mutex","LSM syscall dispatch","memdup_user"]
+status = "bounded"
+omitted = ["Registered LSM setselfattr provider decisions and context-format rules."]
+sites = [
+    { at = "kernel/locking/mutex.c:714", checks = ["cred_lock"] },
+    { at = "security/security.c:3828", checks = ["flags"] },
+    { at = "security/security.c:3830", checks = ["header_size"] },
+    { at = "security/security.c:3832", checks = ["large"] },
+    { at = "mm/util.c:223", checks = ["ctx_alloc"] },
+    { at = "mm/util.c:227", checks = ["ctx_copy"] },
+    { at = "security/security.c:3841", checks = ["length"] },
+    { at = "security/security.c:3824", checks = ["no_hook"] },
+]
+
+[[audit]]
+contract = "linux-landlock_create_ruleset"
+boundary = "Native Landlock create checks initialization, validates query shape before returning VERSION/ERRATA, or imports and validates a versioned ruleset record. A validated created ruleset is published through anonymous FD reservation subject to the ordinary descriptor limit."
+providers = ["Landlock public ABI wrapper","versioned structure import","fdtable reservation"]
+status = "bounded"
+omitted = ["Ruleset construction and policy internals, fdtable expansion, and anonymous inode/file allocation outcomes."]
+sites = [
+    { at = "security/landlock/syscalls.c:221", checks = ["disabled"] },
+    { at = "security/landlock/syscalls.c:225", checks = ["query_args"] },
+    { at = "security/landlock/syscalls.c:233", checks = ["query_flags"] },
+    { at = "security/landlock/syscalls.c:74", checks = ["null"] },
+    { at = "security/landlock/syscalls.c:80", checks = ["small"] },
+    { at = "security/landlock/syscalls.c:82", checks = ["large"] },
+    { at = "lib/usercopy.c:55", checks = ["tail_fault"] },
+    { at = "lib/usercopy.c:79", checks = ["tail_fault"] },
+    { at = "include/linux/uaccess.h:409", checks = ["tail"] },
+    { at = "include/linux/uaccess.h:413", checks = ["prefix"] },
+    { at = "security/landlock/syscalls.c:247", checks = ["fs_mask"] },
+    { at = "security/landlock/syscalls.c:252", checks = ["net_mask"] },
+    { at = "security/landlock/syscalls.c:256", checks = ["scoped"] },
+    { at = "security/landlock/syscalls.c:265", checks = ["quiet_fs"] },
+    { at = "security/landlock/syscalls.c:268", checks = ["quiet_net"] },
+    { at = "security/landlock/syscalls.c:271", checks = ["quiet_scope"] },
+    { at = "fs/file.c:590", checks = ["fd_limit"] }, # EMFILE: RLIMIT_NOFILE descriptor limit.
+]
+
+[[audit]]
+contract = "linux-landlock_add_rule"
+boundary = "Native Landlock add-rule checks initialization, flags and descriptor lookup/type, then selects PATH_BENEATH/NET_PORT and imports public rule fields through their shape checks. This trace stops before resolving rule objects or mutating the ruleset."
+providers = ["Landlock public ABI wrapper","fd lookup/type","public rule field import"]
+status = "bounded"
+omitted = ["Reachability of defensive ruleset mode/layer checks, path target resolution, rule insertion/allocation and policy internals."]
+sites = [
+    { at = "security/landlock/syscalls.c:473", checks = ["disabled"] },
+    { at = "security/landlock/syscalls.c:476", checks = ["flags"] },
+    { at = "security/landlock/syscalls.c:303", checks = ["bad_fd"] },
+    { at = "security/landlock/syscalls.c:307", checks = ["wrong_type"] },
+    { at = "security/landlock/syscalls.c:489", checks = ["rule_type"] },
+    { at = "security/landlock/syscalls.c:359", checks = ["path_copy"] },
+    { at = "security/landlock/syscalls.c:367", checks = ["empty_path"] },
+    { at = "security/landlock/syscalls.c:372", checks = ["fs_rights"] },
+    { at = "security/landlock/syscalls.c:376", checks = ["fs_quiet"] },
+    { at = "security/landlock/syscalls.c:400", checks = ["net_copy"] },
+    { at = "security/landlock/syscalls.c:408", checks = ["empty_net"] },
+    { at = "security/landlock/syscalls.c:413", checks = ["net_rights"] },
+    { at = "security/landlock/syscalls.c:417", checks = ["net_quiet"] },
+    { at = "security/landlock/syscalls.c:421", checks = ["port"] },
+]
+
+[[audit]]
+contract = "linux-landlock_restrict_self"
+boundary = "Native Landlock restrict-self traces initialization, public no_new_privs/capability admission, flag mask, ordinary ruleset fd selection or documented no-ruleset log-setting case, and credential preparation. Stops before any policy application."
+providers = ["Landlock public ABI wrapper","credentials","fd lookup/type"]
+status = "bounded"
+omitted = ["Reachability of defensive ruleset mode/layer checks, policy domain merge/application, any thread synchronization and audit providers."]
+sites = [
+    { at = "security/landlock/syscalls.c:536", checks = ["disabled"] },
+    { at = "security/landlock/syscalls.c:544", checks = ["privilege"] },
+    { at = "security/landlock/syscalls.c:548", checks = ["flags"] },
+    { at = "security/landlock/syscalls.c:303", checks = ["bad_fd"] },
+    { at = "security/landlock/syscalls.c:307", checks = ["wrong_type"] },
+    { at = "security/landlock/syscalls.c:575", checks = ["creds"] },
+]
+
+[[audit]]
+contract = "linux-seccomp"
+boundary = "Native seccomp selects the public operation. It validates strict-mode and query argument shapes, imports GET_ACTION_AVAIL's word, and exports GET_NOTIF_SIZES. Filter installation and strict-mode state changes are outside this trace."
+providers = ["seccomp public operation dispatch","x86 uaccess"]
+status = "bounded"
+omitted = ["Strict-mode installation state, filter handlers, notification backend and enforcement."]
+sites = [
+    { at = "kernel/seccomp.c:2122", checks = ["operation"] },
+    { at = "kernel/seccomp.c:2107", checks = ["strict_args"] },
+    { at = "kernel/seccomp.c:2113", checks = ["query_flags"] },
+    { at = "kernel/seccomp.c:2067", checks = ["action_copy"] },
+    { at = "kernel/seccomp.c:2080", checks = ["action"] },
+    { at = "kernel/seccomp.c:2118", checks = ["sizes_flags"] },
+    { at = "kernel/seccomp.c:2095", checks = ["sizes_out"] },
+]
+
+[[audit]]
+contract = "linux-bpf"
+boundary = "Native BPF syscall imports its main and optional common attribute prefixes after size and extension checks, calls security_bpf, then selects the command. Only the general public wrapper and default command case are audited."
+providers = ["BPF public ABI wrapper","versioned attribute usercopy","command selector"]
+status = "bounded"
+omitted = ["Security BPF hooks, all command implementations, verifier and other subsystems."]
+sites = [
+    { at = "kernel/bpf/syscall.c:99", checks = ["size","common_size"] },
+    { at = "lib/usercopy.c:55", checks = ["tail_read","common_tail_read"] },
+    { at = "lib/usercopy.c:79", checks = ["tail_read","common_tail_read"] },
+    { at = "kernel/bpf/syscall.c:112", checks = ["tail","common_tail"] },
+    { at = "kernel/bpf/syscall.c:6371", checks = ["prefix"] },
+    { at = "kernel/bpf/syscall.c:6384", checks = ["common_prefix"] },
+    { at = "kernel/bpf/syscall.c:6527", checks = ["command"] },
+]
+
+[[audit]]
+contract = "linux-keyctl"
+boundary = "Native CONFIG_KEYS-enabled keyctl only: the top-level command switch returns EOPNOTSUPP for its default after selecting supported handlers by option."
+providers = ["keyctl public command selector"]
+status = "bounded"
+omitted = ["All named commands and key/keyring providers."]
+sites = [
+    { at = "security/keys/keyctl.c:2036", checks = ["unsupported_command"] },
+]
+
+[[audit]]
+contract = "linux-add_key"
+boundary = "Native add_key validates payload length, then imports the type, optional description and payload. Bounded string import has distinct length-probe, size, allocation and copy results. This trace stops before keyring lookup and key creation/update."
+providers = ["key syscall ABI wrapper","bounded user string import","payload allocation and copy"]
+status = "bounded"
+omitted = ["Keyring lookup, key-type providers, quota, policy and key creation/update."]
+sites = [
+    { at = "security/keys/keyctl.c:85", checks = ["length"] },
+    { at = "lib/strncpy_from_user.c:92", checks = ["type_input"] },
+    { at = "security/keys/keyctl.c:55", checks = ["type_len"] },
+    { at = "security/keys/keyctl.c:57", checks = ["reserved"] },
+    { at = "mm/util.c:275", checks = ["description_read"] },
+    { at = "mm/util.c:278", checks = ["description_length"] }, # EINVAL: description exceeds the bound.
+    { at = "mm/util.c:223", checks = ["description_alloc"] }, # ENOMEM: description allocation.
+    { at = "mm/util.c:227", checks = ["description_copy"] }, # EFAULT: description copy after length probe.
+    { at = "security/keys/keyctl.c:106", checks = ["reserved_name"] },
+    { at = "security/keys/keyctl.c:115", checks = ["payload_alloc"] },
+    { at = "security/keys/keyctl.c:120", checks = ["payload_copy"] },
+]
+
+[[audit]]
+contract = "linux-request_key"
+boundary = "Native request_key imports the type, required description and optional callout string before destination lookup. The two bounded string imports share length-probe, size, allocation and copy origins."
+providers = ["key syscall ABI wrapper","bounded user string import"]
+status = "bounded"
+omitted = ["Destination keyring lookup, key-type providers, search, callout dispatch and construction wait."]
+sites = [
+    { at = "lib/strncpy_from_user.c:92", checks = ["type_input"] },
+    { at = "security/keys/keyctl.c:55", checks = ["type_len"] },
+    { at = "security/keys/keyctl.c:57", checks = ["reserved"] },
+    { at = "mm/util.c:275", checks = ["description","callout_info"] },
+    { at = "mm/util.c:278", checks = ["description_length", "callout_info_length"] }, # EINVAL: description or callout exceeds its bound.
+    { at = "mm/util.c:223", checks = ["description_alloc", "callout_info_alloc"] }, # ENOMEM: description or callout allocation.
+    { at = "mm/util.c:227", checks = ["description_copy", "callout_info_copy"] }, # EFAULT: description or callout copy after length probe.
+]

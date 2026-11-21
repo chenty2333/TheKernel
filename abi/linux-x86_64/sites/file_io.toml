@@ -1,0 +1,454 @@
+# Native x86-64 Linux v7.2.3 file-I/O source census.
+# Bounded native entry/common helpers with named provider frontiers.
+
+[[audit]]
+contract = "linux-readv"
+boundary = "Native vector I/O through fd dispatch, import_iovec and rw_verify_area. Imported total is capped, so the shared signed-count check cannot fire. An empty imported vector returns without position validation or provider I/O."
+providers = ["ordinary fd admission", "native iovec copy/range and shared position verification"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify permission callbacks", "file read/write/iter operations, filesystem data and payload faults after dispatch"]
+sites = [
+    { at = "fs/read_write.c:1075", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:1000", checks = ["access_mode"] },
+    { at = "fs/read_write.c:1002", checks = ["data_capability"] },
+    { at = "lib/iov_iter.c:1318", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1322", checks = ["iov_memory"] },
+    { at = "lib/iov_iter.c:1277", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1284", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1285", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1288", checks = ["iov_signed_length"] },
+    { at = "lib/iov_iter.c:1449", checks = ["iov_payload_range"] },
+    { at = "lib/iov_iter.c:1392", checks = ["iov_payload_range"] },
+    { at = "fs/read_write.c:465", checks = ["negative_position"] },
+    { at = "fs/read_write.c:467", checks = ["unsigned_position_wrap"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+]
+
+[[audit]]
+contract = "linux-writev"
+boundary = "Native vector I/O through fd dispatch, import_iovec and rw_verify_area. Imported total is capped, so the shared signed-count check cannot fire. An empty imported vector returns without position validation or provider I/O."
+providers = ["ordinary fd admission", "native iovec copy/range and shared position verification"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify permission callbacks", "file read/write/iter operations, filesystem data and payload faults after dispatch"]
+sites = [
+    { at = "fs/read_write.c:1098", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:1038", checks = ["access_mode"] },
+    { at = "fs/read_write.c:1040", checks = ["data_capability"] },
+    { at = "lib/iov_iter.c:1318", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1322", checks = ["iov_memory"] },
+    { at = "lib/iov_iter.c:1277", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1284", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1285", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1288", checks = ["iov_signed_length"] },
+    { at = "lib/iov_iter.c:1449", checks = ["iov_payload_range"] },
+    { at = "lib/iov_iter.c:1392", checks = ["iov_payload_range"] },
+    { at = "fs/read_write.c:465", checks = ["negative_position"] },
+    { at = "fs/read_write.c:467", checks = ["unsigned_position_wrap"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+]
+
+[[audit]]
+contract = "linux-preadv"
+boundary = "Native vector I/O through fd dispatch, import_iovec and rw_verify_area. Imported total is capped, so the shared signed-count check cannot fire. An empty imported vector returns without position validation or provider I/O."
+providers = ["ordinary fd admission", "native iovec copy/range and shared position verification"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify permission callbacks", "file read/write/iter operations, filesystem data and payload faults after dispatch"]
+sites = [
+    { at = "fs/read_write.c:1126", checks = ["negative_offset"] },
+    { at = "fs/read_write.c:1130", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:1132", checks = ["positioned_capability"] },
+    { at = "fs/read_write.c:1000", checks = ["access_mode"] },
+    { at = "fs/read_write.c:1002", checks = ["data_capability"] },
+    { at = "lib/iov_iter.c:1318", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1322", checks = ["iov_memory"] },
+    { at = "lib/iov_iter.c:1277", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1284", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1285", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1288", checks = ["iov_signed_length"] },
+    { at = "lib/iov_iter.c:1449", checks = ["iov_payload_range"] },
+    { at = "lib/iov_iter.c:1392", checks = ["iov_payload_range"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+]
+
+[[audit]]
+contract = "linux-pwritev"
+boundary = "Native vector I/O through fd dispatch, import_iovec and rw_verify_area. Imported total is capped, so the shared signed-count check cannot fire. An empty imported vector returns without position validation or provider I/O."
+providers = ["ordinary fd admission", "native iovec copy/range and shared position verification"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify permission callbacks", "file read/write/iter operations, filesystem data and payload faults after dispatch"]
+sites = [
+    { at = "fs/read_write.c:1147", checks = ["negative_offset"] },
+    { at = "fs/read_write.c:1151", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:1153", checks = ["positioned_capability"] },
+    { at = "fs/read_write.c:1038", checks = ["access_mode"] },
+    { at = "fs/read_write.c:1040", checks = ["data_capability"] },
+    { at = "lib/iov_iter.c:1318", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1322", checks = ["iov_memory"] },
+    { at = "lib/iov_iter.c:1277", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1284", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1285", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1288", checks = ["iov_signed_length"] },
+    { at = "lib/iov_iter.c:1449", checks = ["iov_payload_range"] },
+    { at = "lib/iov_iter.c:1392", checks = ["iov_payload_range"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+]
+
+[[audit]]
+contract = "linux-preadv2"
+boundary = "Native vector I/O through fd dispatch, import_iovec and rw_verify_area. Imported total is capped, so the shared signed-count check cannot fire. For v2, offset -1 follows current-position semantics; flags are checked only for nonempty vectors, with separate iterator and old callback paths."
+providers = ["ordinary fd admission", "native iovec copy/range and shared position verification", "kiocb flags and scalar callback fallback"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify permission callbacks", "file read/write/iter operations, filesystem data and payload faults after dispatch"]
+sites = [
+    { at = "fs/read_write.c:1126", checks = ["negative_offset"] },
+    { at = "fs/read_write.c:1130", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:1132", checks = ["positioned_capability"] },
+    { at = "fs/read_write.c:1075", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:1000", checks = ["access_mode"] },
+    { at = "fs/read_write.c:1002", checks = ["data_capability"] },
+    { at = "lib/iov_iter.c:1318", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1322", checks = ["iov_memory"] },
+    { at = "lib/iov_iter.c:1277", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1284", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1285", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1288", checks = ["iov_signed_length"] },
+    { at = "lib/iov_iter.c:1449", checks = ["iov_payload_range"] },
+    { at = "lib/iov_iter.c:1392", checks = ["iov_payload_range"] },
+    { at = "fs/read_write.c:465", checks = ["negative_position"] },
+    { at = "fs/read_write.c:467", checks = ["unsigned_position_wrap"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+    { at = "include/linux/fs.h:3437", checks = ["rwf_unknown"] },
+    { at = "include/linux/fs.h:3439", checks = ["rwf_append_conflict"] },
+    { at = "include/linux/fs.h:3443", checks = ["rwf_nowait"] },
+    { at = "include/linux/fs.h:3447", checks = ["rwf_atomic"] },
+    { at = "include/linux/fs.h:3454", checks = ["rwf_dontcache"] },
+    { at = "include/linux/fs.h:3457", checks = ["rwf_dontcache"] },
+    { at = "include/linux/fs.h:3465", checks = ["rwf_noappend"] },
+    { at = "fs/read_write.c:841", checks = ["legacy_provider_flags"] },
+]
+
+[[audit]]
+contract = "linux-pwritev2"
+boundary = "Native vector I/O through fd dispatch, import_iovec and rw_verify_area. Imported total is capped, so the shared signed-count check cannot fire. For v2, offset -1 follows current-position semantics; flags are checked only for nonempty vectors, with separate iterator and old callback paths."
+providers = ["ordinary fd admission", "native iovec copy/range and shared position verification", "kiocb flags and scalar callback fallback"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify permission callbacks", "file read/write/iter operations, filesystem data and payload faults after dispatch"]
+sites = [
+    { at = "fs/read_write.c:1147", checks = ["negative_offset"] },
+    { at = "fs/read_write.c:1151", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:1153", checks = ["positioned_capability"] },
+    { at = "fs/read_write.c:1098", checks = ["missing_fd"] },
+    { at = "fs/read_write.c:1038", checks = ["access_mode"] },
+    { at = "fs/read_write.c:1040", checks = ["data_capability"] },
+    { at = "lib/iov_iter.c:1318", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1322", checks = ["iov_memory"] },
+    { at = "lib/iov_iter.c:1277", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1284", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1285", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1288", checks = ["iov_signed_length"] },
+    { at = "lib/iov_iter.c:1449", checks = ["iov_payload_range"] },
+    { at = "lib/iov_iter.c:1392", checks = ["iov_payload_range"] },
+    { at = "fs/read_write.c:465", checks = ["negative_position"] },
+    { at = "fs/read_write.c:467", checks = ["unsigned_position_wrap"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+    { at = "include/linux/fs.h:3437", checks = ["rwf_unknown"] },
+    { at = "include/linux/fs.h:3439", checks = ["rwf_append_conflict"] },
+    { at = "include/linux/fs.h:3443", checks = ["rwf_nowait"] },
+    { at = "include/linux/fs.h:3449", checks = ["rwf_atomic"] },
+    { at = "include/linux/fs.h:3454", checks = ["rwf_dontcache"] },
+    { at = "include/linux/fs.h:3457", checks = ["rwf_dontcache"] },
+    { at = "include/linux/fs.h:3465", checks = ["rwf_noappend"] },
+    { at = "fs/read_write.c:841", checks = ["legacy_provider_flags"] },
+]
+
+[[audit]]
+contract = "linux-fsync"
+boundary = "Native fsync through ordinary fd lookup and vfs_fsync_range callback-presence admission; fsync touches lazytime first."
+providers = ["ordinary fd and fsync admission"]
+status = "bounded"
+omitted = ["filesystem ->fsync, including ext4 journal, writeback, barrier and file error cursor"]
+sites = [
+    { at = "fs/sync.c:208", checks = ["missing_fd"] },
+    { at = "fs/sync.c:182", checks = ["no_provider"] },
+]
+
+[[audit]]
+contract = "linux-fdatasync"
+boundary = "Native fdatasync through ordinary fd lookup and vfs_fsync_range callback-presence admission; fsync touches lazytime first."
+providers = ["ordinary fd and fsync admission"]
+status = "bounded"
+omitted = ["filesystem ->fsync, including ext4 journal, writeback, barrier and file error cursor"]
+sites = [
+    { at = "fs/sync.c:208", checks = ["missing_fd"] },
+    { at = "fs/sync.c:182", checks = ["no_provider"] },
+]
+
+[[audit]]
+contract = "linux-syncfs"
+boundary = "Native ordinary fd identifies a superblock. Filesystem/underlying writeback is attempted before file-specific superblock error-cursor sampling; existing sync failure wins although cursor is still advanced."
+providers = ["ordinary fd and superblock sync dispatch"]
+status = "bounded"
+omitted = ["super_operations.sync_fs, block-device and filesystem writeback errno generators; recorded superblock errors"]
+sites = [
+    { at = "fs/sync.c:154", checks = ["descriptor"] },
+]
+
+[[audit]]
+contract = "linux-sync_file_range"
+boundary = "Native fd admission before bitmask, signed range and target-kind admission; flags select writeback and file-specific wait operations."
+providers = ["ordinary fd and generic range admission"]
+status = "bounded"
+omitted = ["writeback providers, page-cache I/O and remembered file errors"]
+sites = [
+    { at = "fs/sync.c:353", checks = ["descriptor"] },
+    { at = "fs/sync.c:233", checks = ["flags"] },
+    { at = "fs/sync.c:238", checks = ["range"] },
+    { at = "fs/sync.c:240", checks = ["range"] },
+    { at = "fs/sync.c:242", checks = ["range"] },
+    { at = "fs/sync.c:269", checks = ["file_type"] },
+]
+
+[[audit]]
+contract = "linux-statfs"
+boundary = "Native filesystem stat via filename import and selected lookup checks; statfs callback presence, then native-width marshalling. Compatibility narrow-field overflows are not included."
+providers = ["filename import/namei or raw fd", "generic statfs dispatch and usercopy"]
+status = "bounded"
+omitted = ["Full pathwalk, symlink, automount, revalidation and VFS permissions", "security_sb_statfs and super_operations.statfs"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/statfs.c:59", checks = ["no_provider"] },
+    { at = "fs/statfs.c:162", checks = ["result"] },
+]
+
+[[audit]]
+contract = "linux-fstatfs"
+boundary = "Native filesystem stat via raw fd lookup (accepts O_PATH); statfs callback presence, then native-width marshalling. Compatibility narrow-field overflows are not included."
+providers = ["filename import/namei or raw fd", "generic statfs dispatch and usercopy"]
+status = "bounded"
+omitted = ["security_sb_statfs and super_operations.statfs"]
+sites = [
+    { at = "fs/statfs.c:120", checks = ["bad_fd"] },
+    { at = "fs/statfs.c:59", checks = ["no_provider"] },
+    { at = "fs/statfs.c:162", checks = ["result"] },
+]
+
+[[audit]]
+contract = "linux-getdents"
+boundary = "Native directory iteration and dirent actor. Callback failures only determine the report if no complete record was accepted and iterate_dir did not return an error. Otherwise final d_off usercopy can override earlier errors, or accepted byte count masks them. Native ino width cannot overflow."
+providers = ["ordinary fd, generic iterate_dir and killable rwsem", "generic dirent validation and record/final offset usercopy"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify permission hooks", "filesystem iterate_shared providers, including ext4 I/O, block decoding and recovery"]
+sites = [
+    { at = "fs/readdir.c:316", checks = ["descriptor"] },
+    { at = "fs/readdir.c:92", checks = ["iterator"] },
+    { at = "kernel/locking/rwsem.c:1108", checks = ["inode_lock_interrupted"] },
+    { at = "fs/readdir.c:108", checks = ["dead_directory"] },
+    { at = "fs/readdir.c:152", checks = ["record_name"] },
+    { at = "fs/readdir.c:154", checks = ["record_name"] },
+    { at = "fs/readdir.c:274", checks = ["record_space"] },
+    { at = "fs/readdir.c:326", checks = ["final_offset"] },
+    { at = "fs/readdir.c:286", checks = ["record_copy"] },
+    { at = "fs/readdir.c:288", checks = ["record_copy"] },
+    { at = "fs/readdir.c:289", checks = ["record_copy"] },
+    { at = "fs/readdir.c:290", checks = ["record_copy"] },
+    { at = "fs/readdir.c:291", checks = ["record_copy"] },
+    { at = "fs/readdir.c:292", checks = ["record_copy"] },
+]
+
+[[audit]]
+contract = "linux-getdents64"
+boundary = "Native directory iteration and dirent actor. Callback failures only determine the report if no complete record was accepted and iterate_dir did not return an error. Otherwise final d_off usercopy can override earlier errors, or accepted byte count masks them. Native ino width cannot overflow."
+providers = ["ordinary fd, generic iterate_dir and killable rwsem", "generic dirent validation and record/final offset usercopy"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify permission hooks", "filesystem iterate_shared providers, including ext4 I/O, block decoding and recovery"]
+sites = [
+    { at = "fs/readdir.c:396", checks = ["descriptor"] },
+    { at = "fs/readdir.c:92", checks = ["iterator"] },
+    { at = "kernel/locking/rwsem.c:1108", checks = ["inode_lock_interrupted"] },
+    { at = "fs/readdir.c:108", checks = ["dead_directory"] },
+    { at = "fs/readdir.c:152", checks = ["record_name"] },
+    { at = "fs/readdir.c:154", checks = ["record_name"] },
+    { at = "fs/readdir.c:358", checks = ["record_space"] },
+    { at = "fs/readdir.c:407", checks = ["final_offset"] },
+    { at = "fs/readdir.c:365", checks = ["record_copy"] },
+    { at = "fs/readdir.c:367", checks = ["record_copy"] },
+    { at = "fs/readdir.c:368", checks = ["record_copy"] },
+    { at = "fs/readdir.c:369", checks = ["record_copy"] },
+    { at = "fs/readdir.c:370", checks = ["record_copy"] },
+    { at = "fs/readdir.c:371", checks = ["record_copy"] },
+]
+
+[[audit]]
+contract = "linux-fallocate"
+boundary = "Native ordinary descriptor followed by range and mode namespace/combination, write-state guard, type and final callback-presence admission. Security and notification hooks run between swapfile and type checks."
+providers = ["ordinary fd", "generic vfs_fallocate guards"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify_file_area_perm", "file_operations.fallocate, including ext4 extent alignment, allocation, block IO and journal"]
+sites = [
+    { at = "fs/open.c:359", checks = ["descriptor"] },
+    { at = "fs/open.c:256", checks = ["range"] },
+    { at = "fs/open.c:259", checks = ["mode_mask"] },
+    { at = "fs/open.c:275", checks = ["mode_combination"] },
+    { at = "fs/open.c:281", checks = ["mode_combination"] },
+    { at = "fs/open.c:285", checks = ["mode_combination"] },
+    { at = "fs/open.c:288", checks = ["write_mode"] },
+    { at = "fs/open.c:294", checks = ["append_only"] },
+    { at = "fs/open.c:297", checks = ["immutable"] },
+    { at = "fs/open.c:303", checks = ["swapfile"] },
+    { at = "fs/open.c:318", checks = ["pipe"] },
+    { at = "fs/open.c:321", checks = ["directory"] },
+    { at = "fs/open.c:324", checks = ["file_type"] },
+    { at = "fs/open.c:328", checks = ["range_overflow"] },
+    { at = "fs/open.c:331", checks = ["range_overflow"] },
+    { at = "fs/open.c:334", checks = ["provider"] },
+]
+
+[[audit]]
+contract = "linux-cachestat"
+boundary = "Native fd, range input, hugetlbfs classification, boolean permission gate, flags and output. Page index arithmetic has no additional errno; filemap xarray traversal returns statistics, not status."
+providers = ["ordinary fd, cachestat core and range/result copy", "boolean file permission admission"]
+status = "bounded"
+omitted = ["Underlying file_permission LSM/filesystem/credential decisions (collapsed to outer EPERM); page-cache snapshot consistency not an errno audit"]
+sites = [
+    { at = "mm/filemap.c:4762", checks = ["fd"] },
+    { at = "mm/filemap.c:4765", checks = ["range_input"] },
+    { at = "mm/filemap.c:4770", checks = ["hugetlbfs"] },
+    { at = "mm/filemap.c:4773", checks = ["permission"] },
+    { at = "mm/filemap.c:4776", checks = ["flags"] },
+    { at = "mm/filemap.c:4786", checks = ["copy"] },
+]
+
+[[audit]]
+contract = "linux-sendfile"
+boundary = "Native x86-64 sendfile resolves to sendfile64. Optional input offset copy precedes do_sendfile; its copyout happens even after do_sendfile failure and may override it. Input range sees unclamped count, output checks use adjusted count only on nonpipe route."
+providers = ["native 64-bit offset usercopy", "generic sendfile fd/mode, rw_verify_area and limit checks"]
+status = "bounded"
+omitted = ["security_file_permission and fsnotify permission hooks", "do_splice_direct, splice_file_to_pipe, internal pipe allocation and file/pipe callbacks"]
+sites = [
+    { at = "fs/read_write.c:1424", checks = ["offset_copyin"] },
+    { at = "fs/read_write.c:1427", checks = ["offset_copyout_override"] },
+    { at = "fs/read_write.c:1317", checks = ["input_fd"] },
+    { at = "fs/read_write.c:1319", checks = ["input_fd"] },
+    { at = "fs/read_write.c:1325", checks = ["input_positioned"] },
+    { at = "fs/read_write.c:458", checks = ["signed_count"] },
+    { at = "fs/read_write.c:465", checks = ["negative_position", "output_negative_position"] },
+    { at = "fs/read_write.c:467", checks = ["unsigned_position_wrap", "output_unsigned_position_wrap"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap", "output_signed_position_wrap"] },
+    { at = "fs/read_write.c:1338", checks = ["output_fd"] },
+    { at = "fs/read_write.c:1340", checks = ["output_fd"] },
+    { at = "fs/read_write.c:1350", checks = ["superblock_limit"] },
+    { at = "fs/read_write.c:1394", checks = ["final_input_limit"] },
+]
+
+[[audit]]
+contract = "linux-copy_file_range"
+boundary = "Both ordinary fds and the optional offset pairs are admitted before flags; generic copy admission includes file types/modes, cross-provider compatibility, wrap, file-size ceilings and overlap. Both offset copyouts occur on a positive transfer even if the first fails."
+providers = ["ordinary fd and offset uaccess", "generic copy admission and write size limits"]
+status = "bounded"
+omitted = ["Late rw_verify_area range and security/fsnotify errors, remap/copy/splice provider and filesystem-specific writeback or data errors"]
+sites = [
+    { at = "fs/read_write.c:1658", checks = ["input_fd"] },
+    { at = "fs/read_write.c:1662", checks = ["output_fd"] },
+    { at = "fs/read_write.c:1666", checks = ["input_offset_copy"] },
+    { at = "fs/read_write.c:1673", checks = ["output_offset_copy"] },
+    { at = "fs/read_write.c:1679", checks = ["flags"] },
+    { at = "fs/read_write.c:1791", checks = ["directory"] },
+    { at = "fs/read_write.c:1793", checks = ["nonregular"] },
+    { at = "fs/read_write.c:1796", checks = ["access_modes"] },
+    { at = "fs/read_write.c:1509", checks = ["cross_provider"] },
+    { at = "fs/read_write.c:1512", checks = ["cross_provider"] },
+    { at = "fs/read_write.c:1517", checks = ["immutable_output"] },
+    { at = "fs/read_write.c:1520", checks = ["swapfile"] },
+    { at = "fs/read_write.c:1524", checks = ["offset_wrap"] },
+    { at = "fs/read_write.c:1717", checks = ["file_size_rlimit"] },
+    { at = "fs/read_write.c:1727", checks = ["file_size_max"] },
+    { at = "fs/read_write.c:1539", checks = ["overlap"] },
+    { at = "fs/read_write.c:1689", checks = ["input_offset_store"] },
+    { at = "fs/read_write.c:1696", checks = ["output_offset_store"] },
+]
+
+[[audit]]
+contract = "linux-splice"
+boundary = "Native zero-length bypass, ordinary file lookup, pipe/offset compatibility and pointer stores. Pipe-end offset rejection precedes usercopy; nonpipe offset copied output-first. Ordinary pipe-to-pipe preparation and transfer failure sinks are traced; partial byte count survives later termination."
+providers = ["ordinary fd", "splice topology, offset uaccess, common position admission"]
+status = "bounded"
+omitted = ["Security/file area notifications, mixed file/pipe transfer callbacks, underlying pipe buffer operations and generic signal delivery/restart"]
+sites = [
+    { at = "fs/splice.c:1623", checks = ["flags"] },
+    { at = "fs/splice.c:1627", checks = ["input_fd"] },
+    { at = "fs/splice.c:1631", checks = ["output_fd"] },
+    { at = "fs/splice.c:1410", checks = ["input_pipe_offset"] },
+    { at = "fs/splice.c:1415", checks = ["output_pipe_offset"] },
+    { at = "fs/splice.c:1421", checks = ["output_offset_copy"] },
+    { at = "fs/splice.c:1426", checks = ["input_offset_copy"] },
+    { at = "fs/splice.c:1308", checks = ["access_modes"] },
+    { at = "fs/splice.c:1320", checks = ["same_pipe"] },
+    { at = "fs/splice.c:1331", checks = ["output_positioned"] },
+    { at = "fs/splice.c:1338", checks = ["output_append"] },
+    { at = "fs/splice.c:1360", checks = ["input_positioned"] },
+    { at = "fs/splice.c:1381", checks = ["no_pipe"] },
+    { at = "fs/splice.c:1435", checks = ["output_offset_store"] },
+    { at = "fs/splice.c:1437", checks = ["input_offset_store"] },
+    { at = "fs/read_write.c:458", checks = ["signed_count"] },
+    { at = "fs/read_write.c:465", checks = ["negative_position"] },
+    { at = "fs/read_write.c:467", checks = ["unsigned_position_wrap"] },
+    { at = "fs/read_write.c:470", checks = ["signed_position_wrap"] },
+    { at = "fs/splice.c:1657", checks = ["pipe_input_interrupted"] },
+    { at = "fs/splice.c:1663", checks = ["pipe_input_would_block"] },
+    { at = "fs/splice.c:1693", checks = ["pipe_output_full_no_readers"] },
+    { at = "fs/splice.c:1698", checks = ["pipe_output_would_block"] },
+    { at = "fs/splice.c:1702", checks = ["pipe_output_interrupted"] },
+    { at = "fs/splice.c:1751", checks = ["pipe_transfer_no_readers"] },
+    { at = "fs/splice.c:1772", checks = ["pipe_transfer_would_block"] },
+    { at = "fs/splice.c:1808", checks = ["pipe_buffer_reference"] },
+]
+
+[[audit]]
+contract = "linux-tee"
+boundary = "Native flags before zero-length success; otherwise both ordinary fds, modes and different splice-pipe topology. Traces both ordinary pipe preparations and link_pipe failure sinks; partial byte count survives later failure."
+providers = ["ordinary fd and generic pipe admission"]
+status = "bounded"
+omitted = ["Underlying pipe buffer reference callbacks; general signal delivery and restart machinery"]
+sites = [
+    { at = "fs/splice.c:1979", checks = ["flags"] },
+    { at = "fs/splice.c:1986", checks = ["input_fd"] },
+    { at = "fs/splice.c:1990", checks = ["output_fd"] },
+    { at = "fs/splice.c:1945", checks = ["access_modes"] },
+    { at = "fs/splice.c:1953", checks = ["pipe_topology"] },
+    { at = "fs/splice.c:1657", checks = ["pipe_input_interrupted"] },
+    { at = "fs/splice.c:1663", checks = ["pipe_input_would_block"] },
+    { at = "fs/splice.c:1693", checks = ["pipe_output_full_no_readers"] },
+    { at = "fs/splice.c:1698", checks = ["pipe_output_would_block"] },
+    { at = "fs/splice.c:1702", checks = ["pipe_output_interrupted"] },
+    { at = "fs/splice.c:1872", checks = ["pipe_transfer_no_readers"] },
+    { at = "fs/splice.c:1896", checks = ["pipe_buffer_reference"] },
+]
+
+[[audit]]
+contract = "linux-vmsplice"
+boundary = "Native flags, fd and direction, then native vector import. Empty imported vectors return without requiring a pipe; nonempty vectors proceed to pipe-type admission."
+providers = ["ordinary fd/native vector import", "ordinary vmsplice pipe shape/direction"]
+status = "bounded"
+omitted = ["Actual pipe waits and saturation, mapped-page import and pipe to user payload copy, pipe buffer and pinning internals"]
+sites = [
+    { at = "fs/splice.c:1587", checks = ["flags"] },
+    { at = "fs/splice.c:1591", checks = ["fd_direction"] },
+    { at = "fs/splice.c:1597", checks = ["fd_direction"] },
+    { at = "lib/iov_iter.c:1318", checks = ["iov_count"] },
+    { at = "lib/iov_iter.c:1322", checks = ["iov_memory"] },
+    { at = "lib/iov_iter.c:1277", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1284", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1285", checks = ["iov_copy"] },
+    { at = "lib/iov_iter.c:1288", checks = ["iov_signed_length"] },
+    { at = "lib/iov_iter.c:1449", checks = ["iov_payload_range"] },
+    { at = "lib/iov_iter.c:1392", checks = ["iov_payload_range"] },
+    { at = "fs/splice.c:1545", checks = ["nonpipe_write"] },
+    { at = "fs/splice.c:1512", checks = ["nonpipe_read"] },
+]

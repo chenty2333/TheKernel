@@ -1,0 +1,226 @@
+# Native Linux v7.2.3 classic AIO and bounded ordinary descriptor admission.
+# Static source only; no opcode-provider extrapolation, test or runtime claim.
+
+[[audit]]
+contract = "linux-io_setup"
+boundary = "Native CONFIG_AIO=y context setup through generic private-file, folio and mapping creation. Mapping and private-file errors become ENOMEM; count-to-page conversion cannot yield a negative int page count after the upstream event ceiling. The killable map lock's abort is fatal-signal exit, not a result seen by the calling program. Context-copyout failure cleanup preserves the saved result. Config-disabled weak NI is outside this profile."
+providers = ["Native AIO context and private ring mapping","Native userspace handle import/export"]
+status = "complete"
+sites = [
+    { at = "fs/aio.c:1441", checks = ["context_input"] },
+    { at = "fs/aio.c:1446", checks = ["initial_state"] },
+    { at = "fs/aio.c:813", checks = ["scaled_events"] },
+    { at = "fs/aio.c:817", checks = ["event_limit"] },
+    { at = "fs/aio.c:821", checks = ["context_allocation"] },
+    { at = "fs/aio.c:835", checks = ["context_refs"] },
+    { at = "fs/aio.c:838", checks = ["context_refs"] },
+    { at = "fs/aio.c:842", checks = ["context_refs"] },
+    { at = "fs/aio.c:558", checks = ["ring_file"] },
+    { at = "fs/aio.c:570", checks = ["ring_folio_table"] },
+    { at = "fs/aio.c:593", checks = ["ring_folios"] },
+    { at = "fs/aio.c:612", checks = ["ring_mmap"] },
+    { at = "fs/aio.c:859", checks = ["global_budget"] },
+    { at = "fs/aio.c:751", checks = ["context_table"] },
+    { at = "fs/aio.c:1455", checks = ["context_output"] },
+]
+
+[[audit]]
+contract = "linux-io_submit"
+boundary = "Native entry, first iocb admission, ordinary file and eventfd lookup, and opcode dispatch. Count is clamped to the ring capacity; after any accepted submission the positive prefix masks later admission errors."
+providers = ["Native AIO iocb admission","Ordinary VFS and eventfd lookup"]
+status = "bounded"
+omitted = ["Opcode bodies and per-file read, write, synchronization and poll providers are not traced.","Config-disabled weak NI is outside this profile."]
+sites = [
+    { at = "fs/aio.c:2144", checks = ["negative_count"] },
+    { at = "fs/aio.c:2149", checks = ["context"] },
+    { at = "fs/aio.c:2161", checks = ["pointer_copy"] },
+    { at = "fs/aio.c:2084", checks = ["iocb_copy"] },
+    { at = "fs/aio.c:2089", checks = ["reserved"] },
+    { at = "fs/aio.c:2099", checks = ["width"] },
+    { at = "fs/aio.c:2104", checks = ["request_budget"] },
+    { at = "fs/aio.c:2028", checks = ["file"] },
+    { at = "fs/eventfd.c:352", checks = ["notification_fd"] },
+    { at = "fs/eventfd.c:371", checks = ["notification_type"] },
+    { at = "fs/aio.c:2047", checks = ["key_output"] },
+    { at = "fs/aio.c:2072", checks = ["opcode"] },
+]
+
+[[audit]]
+contract = "linux-io_getevents"
+boundary = "Native CONFIG_AIO=y, CONFIG_64BIT=y timeout import, generic event ring reading and completion wait. The wait-loop ETIME and restart markers stop waiting but are not returned by read_events; the entry creates direct EINTR only for a zero result and pending signal. A prior event count can mask an error. No completion provider can supply a direct syscall errno here; event status is data."
+providers = ["Native AIO completion ring","Native timespec and signal handling"]
+status = "complete"
+sites = [
+    { at = "fs/aio.c:2314", checks = ["timeout_copy"] },
+    { at = "fs/aio.c:2279", checks = ["context","count_relation"] },
+    { at = "fs/aio.c:1328", checks = ["event_copyout"] },
+    { at = "fs/aio.c:1357", checks = ["context_dead"] },
+    { at = "fs/aio.c:2318", checks = ["signal"] },
+]
+
+[[audit]]
+contract = "linux-io_pgetevents"
+boundary = "Native CONFIG_AIO=y completion-ring wait with native timeout and mask descriptor imports. Native mask restore adds no errno. Only zero events plus pending signal produce ERESTARTNOHAND; x86 return either restarts or reports EINTR to a delivered handler; expiration is not ETIME to the caller."
+providers = ["Native AIO completion ring","Native timespec, sigmask and x86-64 signal return"]
+status = "complete"
+sites = [
+    { at = "fs/aio.c:2343", checks = ["timeout_copy"] },
+    { at = "fs/aio.c:2346", checks = ["sigset_descriptor"] },
+    { at = "kernel/signal.c:3289", checks = ["sigset_size"] },
+    { at = "kernel/signal.c:3291", checks = ["sigset_copy"] },
+    { at = "fs/aio.c:2279", checks = ["context","count_relation"] },
+    { at = "fs/aio.c:1328", checks = ["event_copyout"] },
+    { at = "fs/aio.c:1357", checks = ["context_dead"] },
+    { at = "fs/aio.c:2357", checks = ["signal"] },
+]
+
+[[audit]]
+contract = "linux-io_destroy"
+boundary = "Native CONFIG_AIO=y context destroy. Invalid or unreadable context resolves to invalid handle at the entry. Already-dead result comes from kill_ioctx. Completion waiting and cleanup do not replace the saved int result."
+providers = ["Native AIO context table and lifetime"]
+status = "complete"
+sites = [
+    { at = "fs/aio.c:1531", checks = ["context"] },
+    { at = "fs/aio.c:909", checks = ["already_dead"] },
+]
+
+[[audit]]
+contract = "linux-io_cancel"
+boundary = "Native request-key and context admission, missing-active-request default result, and accepted-cancellation result conversion. The native result pointer is unused; completion is ring data."
+providers = ["Native AIO request lookup and cancellation dispatch"]
+status = "bounded"
+omitted = ["Cancellation callback errors and completion behavior are outside this trace.","Config-disabled weak NI is outside this profile."]
+sites = [
+    { at = "fs/aio.c:2239", checks = ["key_copy"] },
+    { at = "fs/aio.c:2241", checks = ["key_value"] },
+    { at = "fs/aio.c:2245", checks = ["context"] },
+    { at = "fs/aio.c:2234", checks = ["not_active"] },
+    { at = "fs/aio.c:2263", checks = ["cancellation_started"] },
+]
+
+[[audit]]
+contract = "linux-io_uring_setup"
+boundary = "Native params import, generic flag/count admission, context-allocation report and params copyout followed by ordinary fd installation. The file exists before its fd slot is reserved. This is not a closure of io_uring setup."
+providers = ["Generic io_uring argument admission","Ordinary VFS fdtable"]
+status = "bounded"
+omitted = ["Policy/profile checks, backing-ring memory or offload setup, anonymous inode/file allocation, task attachment and registered-only installation were not traced."]
+sites = [
+    { at = "io_uring/io_uring.c:3113", checks = ["params_copy"] },
+    { at = "io_uring/io_uring.c:3116", checks = ["reserved"] },
+    { at = "io_uring/io_uring.c:2802", checks = ["flag_mask"] },
+    { at = "io_uring/io_uring.c:2807", checks = ["flag_combinations"] },
+    { at = "io_uring/io_uring.c:2813", checks = ["flag_combinations"] },
+    { at = "io_uring/io_uring.c:2820", checks = ["flag_combinations"] },
+    { at = "io_uring/io_uring.c:2826", checks = ["flag_combinations"] },
+    { at = "io_uring/io_uring.c:2831", checks = ["flag_combinations"] },
+    { at = "io_uring/io_uring.c:2839", checks = ["flag_combinations"] },
+    { at = "io_uring/io_uring.c:2847", checks = ["flag_combinations"] },
+    { at = "io_uring/io_uring.c:2854", checks = ["flag_combinations"] },
+    { at = "io_uring/io_uring.c:2864", checks = ["sq_entries"] },
+    { at = "io_uring/io_uring.c:2867", checks = ["sq_entries"] },
+    { at = "io_uring/io_uring.c:2887", checks = ["cq_entries"] },
+    { at = "io_uring/io_uring.c:2890", checks = ["cq_entries"] },
+    { at = "io_uring/io_uring.c:2895", checks = ["cq_entries"] },
+    { at = "io_uring/io_uring.c:2987", checks = ["context_allocation"] },
+    { at = "io_uring/io_uring.c:3061", checks = ["params_output"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:216", checks = ["fd_growth_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_growth_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_growth_allocation"] },
+]
+
+[[audit]]
+contract = "linux-io_uring_enter"
+boundary = "Native generic entry flags, normal fd or registered index lookup, file kind and disabled-ring admission only."
+providers = ["Generic io_uring file and ring admission"]
+status = "bounded"
+omitted = ["Submission, polling/offload, extension arguments, waiting, ring lifetime and completion paths were not traced."]
+sites = [
+    { at = "io_uring/io_uring.c:2604", checks = ["flags"] },
+    { at = "io_uring/io_uring.c:2578", checks = ["registered_index"] },
+    { at = "io_uring/io_uring.c:2586", checks = ["missing_file"] },
+    { at = "io_uring/io_uring.c:2591", checks = ["file_type"] },
+    { at = "io_uring/io_uring.c:2615", checks = ["disabled"] },
+]
+
+[[audit]]
+contract = "linux-io_uring_register"
+boundary = "Native generic opcode and ring lookup, plus ordinary IORING_REGISTER_FILES argument, count and initial table allocation. No per-file vector processing is traced."
+providers = ["Generic io_uring opcode and file admission","Ordinary initial fixed-file table"]
+status = "bounded"
+omitted = ["Ring lifetime/policy, blind operation bodies, per-file imports, descriptor updates and all other registration handlers were not traced."]
+sites = [
+    { at = "io_uring/register.c:1029", checks = ["opcode"] },
+    { at = "io_uring/register.c:1014", checks = ["blind_opcode"] },
+    { at = "io_uring/io_uring.c:2578", checks = ["registered_index"] },
+    { at = "io_uring/io_uring.c:2586", checks = ["missing_file"] },
+    { at = "io_uring/io_uring.c:2591", checks = ["file_type"] },
+    { at = "io_uring/register.c:787", checks = ["files_null"] },
+    { at = "io_uring/rsrc.c:625", checks = ["files_present"] },
+    { at = "io_uring/rsrc.c:627", checks = ["files_empty"] },
+    { at = "io_uring/rsrc.c:629", checks = ["files_limit"] },
+    { at = "io_uring/rsrc.c:631", checks = ["files_limit"] },
+    { at = "io_uring/rsrc.c:633", checks = ["files_allocation"] },
+]
+
+[[audit]]
+contract = "linux-memfd_create"
+boundary = "Native flag and name admission through ordinary descriptor reservation. FD_ADD reserves the slot before creating the backing file."
+providers = ["Native memfd flag/name admission","VFS fdtable"]
+status = "bounded"
+omitted = ["Configuration-specific noexec policy and backing shmem/hugetlb or anonymous file/inode callbacks were not traced."]
+sites = [
+    { at = "mm/memfd.c:415", checks = ["ordinary_flags"] },
+    { at = "mm/memfd.c:420", checks = ["hugetlb_flags"] },
+    { at = "mm/memfd.c:425", checks = ["exec_conflict"] },
+    { at = "mm/memfd.c:438", checks = ["name_allocation"] },
+    { at = "mm/memfd.c:444", checks = ["name_fault"] },
+    { at = "mm/memfd.c:447", checks = ["name_length"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:216", checks = ["fd_growth_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_growth_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_growth_allocation"] },
+]
+
+[[audit]]
+contract = "linux-memfd_secret"
+boundary = "Native secretmem initial fd creation, effective facility gate and generic fd reservation before file setup. This audit stops at reservation; no mapping or use paths."
+providers = ["Secretmem top-level facility and flags","VFS fdtable"]
+status = "bounded"
+omitted = ["Configuration-disabled weak NI and anonymous inode/file creation providers were not traced."]
+sites = [
+    { at = "mm/secretmem.c:230", checks = ["facility_disabled"] },
+    { at = "mm/secretmem.c:233", checks = ["unsupported_flags"] },
+    { at = "mm/secretmem.c:235", checks = ["global_user_overflow"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:216", checks = ["fd_growth_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_growth_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_growth_allocation"] },
+]
+
+[[audit]]
+contract = "linux-userfaultfd"
+boundary = "Native initial userspace-only descriptor creation, through generic flag validation, context allocation and ordinary descriptor reservation. This stops before provider creation and publication; no ioctl or fault handling."
+providers = ["Userspace-only userfaultfd context creation","VFS fdtable"]
+status = "bounded"
+omitted = ["Kernel-fault-mode permission, configuration-disabled weak NI and anonymous inode/file creation providers were not traced."]
+sites = [
+    { at = "mm/userfaultfd.c:4453", checks = ["unsupported_flags"] },
+    { at = "mm/userfaultfd.c:4457", checks = ["context_allocation"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["fd_growth_capacity"] },
+    { at = "fs/file.c:216", checks = ["fd_growth_allocation"] },
+    { at = "fs/file.c:220", checks = ["fd_growth_allocation"] },
+    { at = "fs/file.c:227", checks = ["fd_growth_allocation"] },
+]

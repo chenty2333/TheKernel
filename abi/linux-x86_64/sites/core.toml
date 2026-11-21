@@ -160,3 +160,48 @@ status = "complete"
 boundary = "Two optional stores, not two precedence decisions: the syscall attempts both stores and ORs the failure flags into one EFAULT."
 providers = ["kernel/sys.c:2918-2928"]
 sites = [{at="kernel/sys.c:2924", checks=["outputs"]}, {at="kernel/sys.c:2926", checks=["outputs"]}]
+
+[[audit]]
+contract = "linux-rseq"
+status = "bounded"
+boundary = "Native register/unregister/re-register decisions and individual ID stores in the oracle with slice extension disabled. A later signal on return to user mode is not a second ordinary errno."
+providers = ["kernel/rseq.c:rseq_register", "kernel/rseq.c:rseq_reregister", "kernel/rseq.c:rseq_unregister", "native x86 uaccess"]
+omitted = ["Independent reachability of the scoped uaccess range gates in addition to registration's access_ok, including the original-size registration at the edge of user address space. Optional slice control store is outside this oracle configuration."]
+sites = [
+    {at="kernel/rseq.c:493", checks=["unregister_flags"]},
+    {at="kernel/rseq.c:495", checks=["unregister_address"]},
+    {at="kernel/rseq.c:497", checks=["unregister_length"]},
+    {at="kernel/rseq.c:499", checks=["unregister_signature"]},
+    {at="kernel/rseq.c:400", checks=["reset_ids"]},
+    {at="kernel/rseq.c:401", checks=["reset_ids"]},
+    {at="kernel/rseq.c:402", checks=["reset_ids"]},
+    {at="kernel/rseq.c:403", checks=["reset_ids"]},
+    {at="kernel/rseq.c:553", checks=["register_flags"]},
+    {at="kernel/rseq.c:513", checks=["reregister_area"]},
+    {at="kernel/rseq.c:515", checks=["reregister_signature"]},
+    {at="kernel/rseq.c:517", checks=["reregister"]},
+    {at="kernel/rseq.c:559", checks=["length_alignment"]},
+    {at="kernel/rseq.c:421", checks=["register_range"]},
+    {at="kernel/rseq.c:448", checks=["init_user"]},
+    {at="kernel/rseq.c:449", checks=["init_user"]},
+    {at="kernel/rseq.c:451", checks=["init_user"]},
+    {at="kernel/rseq.c:452", checks=["init_user"]},
+    {at="kernel/rseq.c:453", checks=["init_user"]},
+    {at="kernel/rseq.c:454", checks=["init_user"]},
+]
+
+[[audit]]
+contract = "linux-uretprobe"
+status = "bounded"
+boundary = "Native trampoline resumes a register context, not an ordinary scalar return. No numeric errno oracle asserted for a saved AX. The invalid trampoline path forces SIGILL and returns a raw -1 (arch/x86/kernel/uprobes.c:436-438)."
+providers = ["arch/x86/kernel/uprobes.c:373-438"]
+omitted = ["Signal delivery/resumption and tracer-modified register states are not ordinary errno comparison. No inputs synthesizing these contexts."]
+sites = []
+
+[[audit]]
+contract = "linux-uprobe"
+status = "bounded"
+boundary = "Ordinary call from outside a kernel-provided uprobe trampoline returns ENXIO. No synthetic trampoline caller in scope."
+providers = ["arch/x86/kernel/uprobes.c:804-817"]
+omitted = ["Restored registers, probe consumer callbacks, and invalid-context SIGILL outcomes (arch/x86/kernel/uprobes.c:877-879)."]
+sites = [{at="arch/x86/kernel/uprobes.c:813", checks=["outside_trampoline"]}]

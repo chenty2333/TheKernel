@@ -1,0 +1,612 @@
+# Native x86-64 Linux v7.2.3 directory/name operations.
+# Each record counts reviewed generic sites, not every filesystem or policy provider.
+
+[[audit]]
+contract = "linux-mkdir"
+boundary = "Native mkdir with AT_FDCWD; import the name, resolve the parent, and reject a special terminal name. With LOOKUP_DIRECTORY, filename_create permits a trailing slash on a new directory. The stored mount-write error is reported only after the exclusive final lookup succeeds; generic mkdir checks follow."
+providers = ["Native filename import and selected VFS pathname sites","Generic mount writer and mkdir guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, directory delegation/retry, and filesystem mutation provider internals"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:4928", checks = ["special"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["final_alloc"] },
+    { at = "fs/namei.c:1824", checks = ["already_exists"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:5259", checks = ["no_mkdir"] },
+    { at = "fs/namei.c:5268", checks = ["parent_links"] },
+]
+
+[[audit]]
+contract = "linux-mkdirat"
+boundary = "Native mkdirat from its caller-supplied directory descriptor; import the name, resolve the parent, and reject a special terminal name. With LOOKUP_DIRECTORY, filename_create permits a trailing slash on a new directory. The stored mount-write error is reported only after the exclusive final lookup succeeds; generic mkdir checks follow."
+providers = ["Native filename import and selected VFS pathname sites","Generic mount writer and mkdir guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, directory delegation/retry, and filesystem mutation provider internals"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2747", checks = ["dirfd"] },
+    { at = "fs/namei.c:2758", checks = ["dirfd_type"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:4928", checks = ["special"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["final_alloc"] },
+    { at = "fs/namei.c:1824", checks = ["already_exists"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:5259", checks = ["no_mkdir"] },
+    { at = "fs/namei.c:5268", checks = ["parent_links"] },
+]
+
+[[audit]]
+contract = "linux-unlink"
+boundary = "Native unlink uses AT_FDCWD. Parent lookup and final-component classification precede the mount writer, which precedes existing-entry lookup. Trailing slash distinguishes a directory and a non-directory; VFS deletion guards precede the operation callback."
+providers = ["Native filename import and selected VFS pathname sites","Generic mount writer and non-directory deletion guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, directory and inode delegation/retry, and filesystem removal provider internals"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["name_copy"] },
+    { at = "fs/namei.c:204", checks = ["name_empty"] },
+    { at = "fs/namei.c:165", checks = ["name_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["name_tail_fault"] },
+    { at = "fs/namei.c:174", checks = ["name_too_long"] },
+    { at = "fs/namei.c:2115", checks = ["parent_missing"] },
+    { at = "fs/namei.c:2144", checks = ["parent_missing"] },
+    { at = "fs/namei.c:5558", checks = ["special_name"] },
+    { at = "fs/namespace.c:473", checks = ["mount_read_only"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = [] },
+    { at = "fs/namei.c:1820", checks = ["target_missing"] },
+    { at = "fs/namei.c:5574", checks = ["trailing_slash_directory"] },
+    { at = "fs/namei.c:5576", checks = ["trailing_slash_non_directory"] },
+    { at = "fs/namei.c:3693", checks = [] },
+    { at = "fs/namei.c:3701", checks = ["parent_append"] },
+    { at = "fs/namei.c:3706", checks = ["immutable_append"] },
+    { at = "fs/namei.c:3715", checks = [] },
+    { at = "fs/namei.c:3717", checks = [] },
+    { at = "fs/namei.c:3713", checks = ["directory_victim"] },
+    { at = "fs/namei.c:5499", checks = ["no_unlink"] },
+    { at = "fs/namei.c:5503", checks = [] },
+    { at = "fs/namei.c:5505", checks = ["mountpoint_busy"] },
+]
+
+[[audit]]
+contract = "linux-rmdir"
+boundary = "Native rmdir uses AT_FDCWD. Parent lookup and the dot/dotdot/root cases precede the mount writer, which precedes existing-entry lookup. The filesystem callback decides ordinary nonempty-directory failures; the special dotdot ENOTEMPTY is a separate generic site."
+providers = ["Native filename import and selected VFS pathname sites","Generic mount writer and directory deletion guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, directory and inode delegation/retry, and filesystem removal provider internals"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["name_copy"] },
+    { at = "fs/namei.c:204", checks = ["name_empty"] },
+    { at = "fs/namei.c:165", checks = ["name_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["name_tail_fault"] },
+    { at = "fs/namei.c:174", checks = ["name_too_long"] },
+    { at = "fs/namei.c:2115", checks = ["parent_missing"] },
+    { at = "fs/namei.c:2144", checks = ["parent_missing"] },
+    { at = "fs/namei.c:5417", checks = ["rmdir_dotdot"] },
+    { at = "fs/namei.c:5420", checks = ["rmdir_dot"] },
+    { at = "fs/namei.c:5423", checks = ["rmdir_root"] },
+    { at = "fs/namespace.c:473", checks = ["mount_read_only"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = [] },
+    { at = "fs/namei.c:1820", checks = ["target_missing"] },
+    { at = "fs/namei.c:3693", checks = [] },
+    { at = "fs/namei.c:3701", checks = ["parent_append"] },
+    { at = "fs/namei.c:3706", checks = ["immutable_append"] },
+    { at = "fs/namei.c:3715", checks = [] },
+    { at = "fs/namei.c:3717", checks = [] },
+    { at = "fs/namei.c:3709", checks = ["not_directory_victim"] },
+    { at = "fs/namei.c:5363", checks = ["no_rmdir"] },
+    { at = "fs/namei.c:5368", checks = ["mountpoint_or_kernel_file"] },
+]
+
+[[audit]]
+contract = "linux-unlinkat"
+boundary = "Native unlinkat rejects unsupported flags before importing the name; then AT_REMOVEDIR selects rmdir, otherwise unlink. The census is the union of the two branches; each common mount, lookup, or delete site is counted once."
+providers = ["Native flag dispatch and selected VFS pathname sites","Generic mount writer and union of directory/non-directory deletion guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, directory and inode delegation/retry, and filesystem removal provider internals"]
+sites = [
+    { at = "fs/namei.c:5609", checks = ["unknown_flags"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["name_copy"] },
+    { at = "fs/namei.c:204", checks = ["name_empty"] },
+    { at = "fs/namei.c:165", checks = ["name_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["name_tail_fault"] },
+    { at = "fs/namei.c:174", checks = ["name_too_long"] },
+    { at = "fs/namei.c:2747", checks = ["parent_bad_fd"] },
+    { at = "fs/namei.c:2758", checks = ["parent_not_dir"] },
+    { at = "fs/namei.c:2115", checks = ["parent_missing"] },
+    { at = "fs/namei.c:2144", checks = ["parent_missing"] },
+    { at = "fs/namei.c:5558", checks = ["special_name"] },
+    { at = "fs/namei.c:5417", checks = ["rmdir_dotdot"] },
+    { at = "fs/namei.c:5420", checks = ["rmdir_dot"] },
+    { at = "fs/namei.c:5423", checks = ["rmdir_root"] },
+    { at = "fs/namespace.c:473", checks = ["mount_read_only"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = [] },
+    { at = "fs/namei.c:1820", checks = ["target_missing"] },
+    { at = "fs/namei.c:5574", checks = ["trailing_slash_directory"] },
+    { at = "fs/namei.c:5576", checks = ["trailing_slash_non_directory"] },
+    { at = "fs/namei.c:3693", checks = [] },
+    { at = "fs/namei.c:3701", checks = ["parent_append"] },
+    { at = "fs/namei.c:3706", checks = ["immutable_append"] },
+    { at = "fs/namei.c:3715", checks = [] },
+    { at = "fs/namei.c:3717", checks = [] },
+    { at = "fs/namei.c:3713", checks = ["directory_victim"] },
+    { at = "fs/namei.c:5499", checks = ["no_unlink"] },
+    { at = "fs/namei.c:5503", checks = [] },
+    { at = "fs/namei.c:5505", checks = ["mountpoint_busy"] },
+    { at = "fs/namei.c:3709", checks = ["not_directory_victim"] },
+    { at = "fs/namei.c:5363", checks = ["no_rmdir"] },
+    { at = "fs/namei.c:5368", checks = ["mountpoint_or_kernel_file"] },
+]
+
+[[audit]]
+contract = "linux-symlink"
+boundary = "Native symlink supplies AT_FDCWD for the destination. Both strings are imported, but the body string's saved error is reported first; it is never walked. A trailing slash on a new non-directory destination suppresses creation, and an exclusive final lookup can outrank the saved mount-write error."
+providers = ["Native filename import and selected destination pathname sites","Generic mount writer and symlink guard"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, directory delegation/retry, and filesystem mutation provider internals"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["target_allocate_name","allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["target_pathname_copy","pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["target_empty_path","empty_path"] },
+    { at = "fs/namei.c:165", checks = ["target_long_name_alloc","long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["target_long_path_copy","long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["target_long_path","long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:4928", checks = ["special"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["final_alloc"] },
+    { at = "fs/namei.c:1820", checks = ["missing_trailing_entry"] },
+    { at = "fs/namei.c:1824", checks = ["already_exists"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:5650", checks = ["no_symlink"] },
+]
+
+[[audit]]
+contract = "linux-symlinkat"
+boundary = "Native symlinkat has an explicit destination dirfd. Both strings are imported, but the body string's saved error is reported first; it is never walked. A trailing slash on a new non-directory destination suppresses creation, and an exclusive final lookup can outrank the saved mount-write error."
+providers = ["Native filename import and selected destination pathname sites","Generic mount writer and symlink guard"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, directory delegation/retry, and filesystem mutation provider internals"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["target_allocate_name","allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["target_pathname_copy","pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["target_empty_path","empty_path"] },
+    { at = "fs/namei.c:165", checks = ["target_long_name_alloc","long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["target_long_path_copy","long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["target_long_path","long_path"] },
+    { at = "fs/namei.c:2747", checks = ["dirfd"] },
+    { at = "fs/namei.c:2758", checks = ["dirfd_type"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:4928", checks = ["special"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["final_alloc"] },
+    { at = "fs/namei.c:1820", checks = ["missing_trailing_entry"] },
+    { at = "fs/namei.c:1824", checks = ["already_exists"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:5650", checks = ["no_symlink"] },
+]
+
+[[audit]]
+contract = "linux-link"
+boundary = "Native link supplies AT_FDCWD for both names and zero flags. Source lookup is reported before destination creation. A saved mount-write error is reported only after final destination lookup succeeds. Distinct mounts fail before the generic hardlink guard and callback."
+providers = ["Native filename import and selected source/destination pathname sites","Generic mount writer and hardlink guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, directory delegation/retry, and filesystem mutation provider internals","Protected-hardlink policy computation and remaining source/destination special-provider behavior"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["old_alloc","new_alloc"] },
+    { at = "fs/namei.c:198", checks = ["old_copy","new_copy"] },
+    { at = "fs/namei.c:204", checks = ["old_empty","new_empty"] },
+    { at = "fs/namei.c:165", checks = ["old_long_alloc","new_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["old_tail_fault","new_tail_fault"] },
+    { at = "fs/namei.c:174", checks = ["old_too_long","new_too_long"] },
+    { at = "fs/namei.c:2115", checks = ["source_missing","new_parent_missing"] },
+    { at = "fs/namei.c:2144", checks = ["source_missing","new_parent_missing"] },
+    { at = "fs/namei.c:4928", checks = ["terminal_exists"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["nomem"] },
+    { at = "fs/namei.c:1820", checks = ["missing_trailing_entry"] },
+    { at = "fs/namei.c:1824", checks = ["existing"] },
+    { at = "fs/namespace.c:473", checks = ["mount_read_only"] },
+    { at = "fs/namei.c:5849", checks = ["cross_mount"] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:5763", checks = ["inode_flags"] },
+    { at = "fs/namei.c:5770", checks = [] },
+    { at = "fs/namei.c:5772", checks = ["no_link"] },
+    { at = "fs/namei.c:5774", checks = ["source_dir"] },
+    { at = "fs/namei.c:5783", checks = ["unlinked_source"] },
+    { at = "fs/namei.c:5785", checks = ["link_limit"] },
+]
+
+[[audit]]
+contract = "linux-linkat"
+boundary = "Native linkat imports both names and validates the flag word before consuming either saved result. Source lookup is reported before destination creation. A saved mount-write error is reported only after final destination lookup succeeds. Distinct mounts fail before the generic hardlink guard and callback."
+providers = ["Native filename import and selected source/destination pathname sites","Generic mount writer and hardlink guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, directory delegation/retry, and filesystem mutation provider internals","Protected-hardlink policy computation and remaining source/destination special-provider behavior"]
+sites = [
+    { at = "fs/namei.c:5826", checks = ["unknown_flags"] },
+    { at = "fs/namei.c:188", checks = ["old_alloc","new_alloc"] },
+    { at = "fs/namei.c:198", checks = ["old_copy","new_copy"] },
+    { at = "fs/namei.c:204", checks = ["old_empty","new_empty"] },
+    { at = "fs/namei.c:165", checks = ["old_long_alloc","new_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["old_tail_fault","new_tail_fault"] },
+    { at = "fs/namei.c:174", checks = ["old_too_long","new_too_long"] },
+    { at = "fs/namei.c:2747", checks = ["source_bad_fd","new_parent_bad_fd"] },
+    { at = "fs/namei.c:2752", checks = ["source_opener"] },
+    { at = "fs/namei.c:2758", checks = ["source_not_dir","new_parent_not_dir"] },
+    { at = "fs/namei.c:2115", checks = ["source_missing","new_parent_missing"] },
+    { at = "fs/namei.c:2144", checks = ["source_missing","new_parent_missing"] },
+    { at = "fs/namei.c:4928", checks = ["terminal_exists"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["nomem"] },
+    { at = "fs/namei.c:1820", checks = ["missing_trailing_entry"] },
+    { at = "fs/namei.c:1824", checks = ["existing"] },
+    { at = "fs/namespace.c:473", checks = ["mount_read_only"] },
+    { at = "fs/namei.c:5849", checks = ["cross_mount"] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:5763", checks = ["inode_flags"] },
+    { at = "fs/namei.c:5770", checks = [] },
+    { at = "fs/namei.c:5772", checks = ["no_link"] },
+    { at = "fs/namei.c:5774", checks = ["source_dir"] },
+    { at = "fs/namei.c:5783", checks = ["unlinked_source"] },
+    { at = "fs/namei.c:5785", checks = ["link_limit"] },
+]
+
+[[audit]]
+contract = "linux-rename"
+boundary = "Native rename imports both names, with zero rename flags; old parent then new parent, mount identity, special names, mount writer, locked final lookups, ancestor and slash checks precede path/provider rename. Shared checks of the two names are counted once per physical source site."
+providers = ["Native filename import and selected source/destination pathname sites","Generic mount writer, locked name lookup, and rename guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, rename locking/delegation/retry, and filesystem rename/provider-specific flags"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["old_alloc","new_alloc"] },
+    { at = "fs/namei.c:198", checks = ["old_copy","new_copy"] },
+    { at = "fs/namei.c:204", checks = ["old_empty","new_empty"] },
+    { at = "fs/namei.c:165", checks = ["old_long_alloc","new_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["old_tail_fault","new_tail_fault"] },
+    { at = "fs/namei.c:174", checks = ["old_too_long","new_too_long"] },
+    { at = "fs/namei.c:2115", checks = ["old_parent_missing","new_parent_missing"] },
+    { at = "fs/namei.c:2144", checks = ["old_parent_missing","new_parent_missing"] },
+    { at = "fs/namei.c:6143", checks = ["different_mounts"] },
+    { at = "fs/namei.c:6148", checks = ["old_special_name"] },
+    { at = "fs/namei.c:6153", checks = ["new_special_name"] },
+    { at = "fs/namespace.c:473", checks = ["write_admission"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["source_final_alloc", "target_final_alloc"] },
+    { at = "fs/namei.c:1820", checks = ["source_absent"] },
+    { at = "fs/namei.c:3896", checks = ["ancestor_source"] },
+    { at = "fs/namei.c:3905", checks = ["ancestor_target"] },
+    { at = "fs/namei.c:6181", checks = ["trailing_slash"] },
+    { at = "fs/namei.c:6183", checks = ["trailing_slash"] },
+    { at = "fs/namei.c:3693", checks = [] },
+    { at = "fs/namei.c:3701", checks = [] },
+    { at = "fs/namei.c:3706", checks = [] },
+    { at = "fs/namei.c:3709", checks = [] },
+    { at = "fs/namei.c:3713", checks = [] },
+    { at = "fs/namei.c:3715", checks = [] },
+    { at = "fs/namei.c:3717", checks = [] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:5981", checks = ["no_rename"] },
+    { at = "fs/namei.c:6037", checks = [] },
+    { at = "fs/namei.c:6041", checks = ["mountpoint_busy"] },
+    { at = "fs/namei.c:6047", checks = ["target_parent_links"] },
+]
+
+[[audit]]
+contract = "linux-renameat"
+boundary = "Native renameat imports both names, with zero rename flags; old parent then new parent, mount identity, special names, mount writer, locked final lookups, ancestor and slash checks precede path/provider rename. Shared checks of the two names are counted once per physical source site."
+providers = ["Native filename import and selected source/destination pathname sites","Generic mount writer, locked name lookup, and rename guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, rename locking/delegation/retry, and filesystem rename/provider-specific flags"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["old_alloc","new_alloc"] },
+    { at = "fs/namei.c:198", checks = ["old_copy","new_copy"] },
+    { at = "fs/namei.c:204", checks = ["old_empty","new_empty"] },
+    { at = "fs/namei.c:165", checks = ["old_long_alloc","new_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["old_tail_fault","new_tail_fault"] },
+    { at = "fs/namei.c:174", checks = ["old_too_long","new_too_long"] },
+    { at = "fs/namei.c:2747", checks = ["old_parent_bad_fd","new_parent_bad_fd"] },
+    { at = "fs/namei.c:2758", checks = ["old_parent_not_dir","new_parent_not_dir"] },
+    { at = "fs/namei.c:2115", checks = ["old_parent_missing","new_parent_missing"] },
+    { at = "fs/namei.c:2144", checks = ["old_parent_missing","new_parent_missing"] },
+    { at = "fs/namei.c:6143", checks = ["different_mounts"] },
+    { at = "fs/namei.c:6148", checks = ["old_special_name"] },
+    { at = "fs/namei.c:6153", checks = ["new_special_name"] },
+    { at = "fs/namespace.c:473", checks = ["write_admission"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["source_final_alloc", "target_final_alloc"] },
+    { at = "fs/namei.c:1820", checks = ["source_absent"] },
+    { at = "fs/namei.c:3896", checks = ["ancestor_source"] },
+    { at = "fs/namei.c:3905", checks = ["ancestor_target"] },
+    { at = "fs/namei.c:6181", checks = ["trailing_slash"] },
+    { at = "fs/namei.c:6183", checks = ["trailing_slash"] },
+    { at = "fs/namei.c:3693", checks = [] },
+    { at = "fs/namei.c:3701", checks = [] },
+    { at = "fs/namei.c:3706", checks = [] },
+    { at = "fs/namei.c:3709", checks = [] },
+    { at = "fs/namei.c:3713", checks = [] },
+    { at = "fs/namei.c:3715", checks = [] },
+    { at = "fs/namei.c:3717", checks = [] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:5981", checks = ["no_rename"] },
+    { at = "fs/namei.c:6037", checks = [] },
+    { at = "fs/namei.c:6041", checks = ["mountpoint_busy"] },
+    { at = "fs/namei.c:6047", checks = ["target_parent_links"] },
+]
+
+[[audit]]
+contract = "linux-renameat2"
+boundary = "Native renameat2 imports both names, then reports unknown/incompatible flags before consuming either result; old parent then new parent, mount identity, special names, mount writer, locked final lookups, ancestor and slash checks precede path/provider rename. Shared checks of the two names are counted once per physical source site."
+providers = ["Native filename import and selected source/destination pathname sites","Generic mount writer, locked name lookup, and rename guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, rename locking/delegation/retry, and filesystem rename/provider-specific flags"]
+sites = [
+    { at = "fs/namei.c:6126", checks = ["unknown_flags"] },
+    { at = "fs/namei.c:6130", checks = ["incompatible"] },
+    { at = "fs/namei.c:188", checks = ["old_alloc","new_alloc"] },
+    { at = "fs/namei.c:198", checks = ["old_copy","new_copy"] },
+    { at = "fs/namei.c:204", checks = ["old_empty","new_empty"] },
+    { at = "fs/namei.c:165", checks = ["old_long_alloc","new_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["old_tail_fault","new_tail_fault"] },
+    { at = "fs/namei.c:174", checks = ["old_too_long","new_too_long"] },
+    { at = "fs/namei.c:2747", checks = ["old_parent_bad_fd","new_parent_bad_fd"] },
+    { at = "fs/namei.c:2758", checks = ["old_parent_not_dir","new_parent_not_dir"] },
+    { at = "fs/namei.c:2115", checks = ["old_parent_missing","new_parent_missing"] },
+    { at = "fs/namei.c:2144", checks = ["old_parent_missing","new_parent_missing"] },
+    { at = "fs/namei.c:6143", checks = ["different_mounts"] },
+    { at = "fs/namei.c:6148", checks = ["old_special_name"] },
+    { at = "fs/namei.c:6153", checks = ["new_special_name","new_special_no_replace"] },
+    { at = "fs/namespace.c:473", checks = ["write_admission"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["source_final_alloc", "target_final_alloc"] },
+    { at = "fs/namei.c:1820", checks = ["source_absent","exchange_missing"] },
+    { at = "fs/namei.c:1824", checks = ["destination_exists"] },
+    { at = "fs/namei.c:3896", checks = ["ancestor_source"] },
+    { at = "fs/namei.c:3905", checks = ["ancestor_target"] },
+    { at = "fs/namei.c:3903", checks = ["ancestor_target_exchange"] },
+    { at = "fs/namei.c:6174", checks = ["exchange_slash"] },
+    { at = "fs/namei.c:6181", checks = ["trailing_slash"] },
+    { at = "fs/namei.c:6183", checks = ["trailing_slash"] },
+    { at = "fs/namei.c:3693", checks = [] },
+    { at = "fs/namei.c:3701", checks = [] },
+    { at = "fs/namei.c:3706", checks = [] },
+    { at = "fs/namei.c:3709", checks = [] },
+    { at = "fs/namei.c:3713", checks = [] },
+    { at = "fs/namei.c:3715", checks = [] },
+    { at = "fs/namei.c:3717", checks = [] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:5981", checks = ["no_rename"] },
+    { at = "fs/namei.c:6037", checks = [] },
+    { at = "fs/namei.c:6041", checks = ["mountpoint_busy"] },
+    { at = "fs/namei.c:6047", checks = ["target_parent_links"] },
+    { at = "fs/namei.c:6049", checks = ["source_parent_links_exchange"] },
+]
+
+[[audit]]
+contract = "linux-chdir"
+boundary = "Native chdir performs a followed directory lookup before the search permission check, then changes cwd."
+providers = ["Native filename import and selected generic LOOKUP_DIRECTORY sites"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","The terminal directory permission provider"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2824", checks = ["type"] },
+]
+
+[[audit]]
+contract = "linux-chroot"
+boundary = "Native chroot performs a followed directory lookup before the search permission check, then checks the chroot capability and path hook before changing the root."
+providers = ["Native filename import and selected generic LOOKUP_DIRECTORY sites"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","The terminal directory permission provider and chroot path hook"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:2824", checks = ["type"] },
+    { at = "fs/open.c:603", checks = ["capability"] },
+]
+
+[[audit]]
+contract = "linux-getcwd"
+boundary = "Native getcwd uses the internal dentry/mount walk, not a filesystem d_path provider callback. An unreachable cwd may receive a prefix; the resulting pathname must fit scratch then userspace capacity, before copyout."
+providers = ["Scratch filename cache","Native dentry/mount path walk and user copy"]
+status = "complete"
+sites = [
+    { at = "fs/d_path.c:420", checks = ["scratch"] },
+    { at = "fs/d_path.c:427", checks = ["unlinked"] },
+    { at = "fs/d_path.c:439", checks = ["path_length"] },
+    { at = "fs/d_path.c:441", checks = ["buffer_size"] },
+    { at = "fs/d_path.c:443", checks = ["copyout"] },
+]
+
+[[audit]]
+contract = "linux-chmod"
+boundary = "Native chmod uses followed lookup with zero flags. Mode changes request the mount writer, take the killable inode lock, then pass through path authorization and generic setattr guards."
+providers = ["Native filename import and selected VFS pathname sites","Mount writer, killable inode lock and generic setattr admission"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, delegation/retry, and inode setattr provider internals (including operation-specific preparation)"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "kernel/locking/rwsem.c:1648", checks = ["lock"] },
+    { at = "fs/attr.c:379", checks = ["immutable_append"] },
+    { at = "fs/attr.c:535", checks = ["retained_uid"] },
+    { at = "fs/attr.c:538", checks = ["retained_gid"] },
+]
+
+[[audit]]
+contract = "linux-fchmodat"
+boundary = "Native fchmodat uses followed lookup with zero flags. Mode changes request the mount writer, take the killable inode lock, then pass through path authorization and generic setattr guards."
+providers = ["Native filename import and selected VFS pathname sites","Mount writer, killable inode lock and generic setattr admission"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, delegation/retry, and inode setattr provider internals (including operation-specific preparation)"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2747", checks = ["dirfd"] },
+    { at = "fs/namei.c:2758", checks = ["dirfd_type"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "kernel/locking/rwsem.c:1648", checks = ["lock"] },
+    { at = "fs/attr.c:379", checks = ["immutable_append"] },
+    { at = "fs/attr.c:535", checks = ["retained_uid"] },
+    { at = "fs/attr.c:538", checks = ["retained_gid"] },
+]
+
+[[audit]]
+contract = "linux-fchmodat2"
+boundary = "Native fchmodat2 validates the AT flag word before importing the name; the selected follow/empty-path options feed generic lookup. Mode changes request the mount writer, take the killable inode lock, then pass through path authorization and generic setattr guards."
+providers = ["Native filename import and selected VFS pathname sites","Mount writer, killable inode lock and generic setattr admission"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, delegation/retry, and inode setattr provider internals (including operation-specific preparation)"]
+sites = [
+    { at = "fs/open.c:675", checks = ["flags"] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2747", checks = ["dirfd"] },
+    { at = "fs/namei.c:2758", checks = ["dirfd_type"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "kernel/locking/rwsem.c:1648", checks = ["lock"] },
+    { at = "fs/attr.c:379", checks = ["immutable_append"] },
+    { at = "fs/attr.c:458", checks = ["symlink_mode"] },
+    { at = "fs/attr.c:535", checks = ["retained_uid"] },
+    { at = "fs/attr.c:538", checks = ["retained_gid"] },
+]
+
+[[audit]]
+contract = "linux-chown"
+boundary = "Native chown uses followed lookup with zero flags. Ownership changes request the mount writer, check supplied UID then GID in the caller namespace, take the killable inode lock, then pass through path authorization and generic setattr guards. Mapping into the destination filesystem namespace is a different check from the caller namespace conversion."
+providers = ["Native filename import and selected VFS pathname sites","Mount writer, killable inode lock and generic setattr admission"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, delegation/retry, and inode setattr provider internals (including operation-specific preparation)"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "fs/open.c:761", checks = ["uid"] },
+    { at = "fs/open.c:763", checks = ["gid"] },
+    { at = "kernel/locking/rwsem.c:1648", checks = ["lock"] },
+    { at = "fs/attr.c:379", checks = ["immutable_append"] },
+    { at = "fs/attr.c:524", checks = ["uid_mapping"] },
+    { at = "fs/attr.c:528", checks = ["gid_mapping"] },
+    { at = "fs/attr.c:535", checks = ["retained_uid"] },
+    { at = "fs/attr.c:538", checks = ["retained_gid"] },
+]
+
+[[audit]]
+contract = "linux-lchown"
+boundary = "Native lchown starts at AT_FDCWD and leaves the final symlink unresolved. Ownership changes request the mount writer, check supplied UID then GID in the caller namespace, take the killable inode lock, then pass through path authorization and generic setattr guards. Mapping into the destination filesystem namespace is a different check from the caller namespace conversion."
+providers = ["Native filename import and selected VFS pathname sites","Mount writer, killable inode lock and generic setattr admission"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, delegation/retry, and inode setattr provider internals (including operation-specific preparation)"]
+sites = [
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "fs/open.c:761", checks = ["uid"] },
+    { at = "fs/open.c:763", checks = ["gid"] },
+    { at = "kernel/locking/rwsem.c:1648", checks = ["lock"] },
+    { at = "fs/attr.c:379", checks = ["immutable_append"] },
+    { at = "fs/attr.c:524", checks = ["uid_mapping"] },
+    { at = "fs/attr.c:528", checks = ["gid_mapping"] },
+    { at = "fs/attr.c:535", checks = ["retained_uid"] },
+    { at = "fs/attr.c:538", checks = ["retained_gid"] },
+]
+
+[[audit]]
+contract = "linux-fchownat"
+boundary = "Native fchownat validates the AT flag word before importing the name; the selected follow/empty-path options feed generic lookup. Ownership changes request the mount writer, check supplied UID then GID in the caller namespace, take the killable inode lock, then pass through path authorization and generic setattr guards. Mapping into the destination filesystem namespace is a different check from the caller namespace conversion."
+providers = ["Native filename import and selected VFS pathname sites","Mount writer, killable inode lock and generic setattr admission"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission checks, lookup/revalidation callbacks, and symlink/automount providers","Path/inode authorization hooks, delegation/retry, and inode setattr provider internals (including operation-specific preparation)"]
+sites = [
+    { at = "fs/open.c:795", checks = ["flags"] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2747", checks = ["dirfd"] },
+    { at = "fs/namei.c:2758", checks = ["dirfd_type"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "fs/open.c:761", checks = ["uid"] },
+    { at = "fs/open.c:763", checks = ["gid"] },
+    { at = "kernel/locking/rwsem.c:1648", checks = ["lock"] },
+    { at = "fs/attr.c:379", checks = ["immutable_append"] },
+    { at = "fs/attr.c:524", checks = ["uid_mapping"] },
+    { at = "fs/attr.c:528", checks = ["gid_mapping"] },
+    { at = "fs/attr.c:535", checks = ["retained_uid"] },
+    { at = "fs/attr.c:538", checks = ["retained_gid"] },
+]

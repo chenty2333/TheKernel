@@ -27,9 +27,22 @@ class CensusTests(unittest.TestCase):
 
     def test_no_errno_paths_do_not_add_vacuous_site(self):
         self.a.update(sites=[])
+        with self.assertRaisesRegex(ValueError, 'zero denominator'):
+            list(join(self.c, [self.a]))
+        self.model.update(scope='no_errno', checks=[])
         r = list(join(self.c, [self.a]))
         self.assertEqual(totals(r)['known_zero_denominators'], 1)
         self.assertEqual(totals(r)['reviewed_sites'], 0)
+
+    def test_complete_label_cannot_hide_a_known_gap(self):
+        self.model['scope'] = 'all_reported'
+        with self.assertRaisesRegex(ValueError, "unmodeled"):
+            list(join(self.c, [self.a]))
+        self.model['scope'] = 'no_errno'
+        self.model['checks'] = []
+        self.a['sites'] = [dict(at='fs/mock.c:3', checks=[])]
+        with self.assertRaisesRegex(ValueError, "non-errno"):
+            list(join(self.c, [self.a]))
 
     def test_reject_unknown_duplicate_or_partial_without_bounds(self):
         with self.assertRaises(ValueError):

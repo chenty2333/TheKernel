@@ -67,6 +67,7 @@ def join(contracts, reviews, linux=None):
             raise ValueError(f'{ident}: ambiguous audit boundary')
         ids = {r['id'] for r in models[ident]['checks']}
         locations = set()
+        resolved_sites = set()
         for site in a['sites']:
             if not isinstance(site, dict) or set(site) != {'at', 'checks'}:
                 raise ValueError(f'{ident}: expected a physical site and check bindings')
@@ -76,9 +77,21 @@ def join(contracts, reviews, linux=None):
                     or '..' in Path(m[1]).parts or at in locations
                     or not strings(checks) or set(checks) - ids):
                 raise ValueError(f'{ident}: invalid/duplicate site or unknown check: {site}')
-            if linux is not None and int(m[2]) > line_count(m[1]):
-                raise ValueError(f'{ident}: outside Linux source: {at}')
+            if linux is not None:
+                if int(m[2]) > line_count(m[1]):
+                    raise ValueError(f'{ident}: outside Linux source: {at}')
+                physical = (linux.joinpath(m[1]).resolve(), int(m[2]))
+                if physical in resolved_sites:
+                    raise ValueError(f'{ident}: alias of a previously counted source site: {at}')
+                resolved_sites.add(physical)
             locations.add(at)
+        model_scope = models[ident]['scope']
+        if scope == 'complete' and not locations and models[ident]['checks']:
+            raise ValueError(f'{ident}: a model with reported errors cannot have an unexplained closed zero denominator')
+        if model_scope in ('no_errno', 'noreturn', 'restores_context') and locations:
+            raise ValueError(f'{ident}: errno origins contradict the declared non-errno result')
+        if model_scope == 'all_reported' and any(not site['checks'] for site in a['sites']):
+            raise ValueError(f'{ident}: all_reported contradicts a known, unmodeled errno site')
         seen[ident] = a
     for ident, model in models.items():
         a = seen.get(ident)
@@ -105,6 +118,10 @@ def totals(rows):
         'reviewed_sites': sum(row['reviewed_sites'] or 0 for row in rows),
         'covered_reviewed_sites': sum(row['covered_sites'] or 0 for row in rows),
         'known_zero_denominators': sum(row['full_sites'] == 0 for row in rows),
+        'closed_rows_with_all_sites_bound': sum(row['full_sites'] is not None
+                                                and row['covered_sites'] == row['full_sites'] for row in rows),
+        'all_reported_without_closed_site_count': sum(row['model'] == 'all_reported'
+                                                       and row['full_sites'] is None for row in rows),
         'conditions': sum(row['conditions'] for row in rows),
         'fixture_bindings': sum(row['fixture_bindings'] for row in rows),
     }
@@ -116,7 +133,7 @@ def table(rows):
     keys = ('contract', 'model', 'entry', 'conditions', 'fixture_bindings', 'audit',
             'covered_sites', 'reviewed_sites', 'full_sites', 'providers', 'boundary', 'omitted')
     if rows and 'entry_scan' in rows[0]:
-        keys += ('native_numbers', 'entry_scan', 'entry_literals', 'entry_citation_candidates')
+        keys += ('native_numbers', 'native_names', 'entry_scan', 'entry_literals', 'entry_citation_candidates')
     out.writerow(keys)
     for row in rows:
         out.writerow(' | '.join(v) if isinstance(v, list) else v for v in (row[k] for k in keys))
@@ -143,6 +160,7 @@ def main():
         for row in rows:
             entry = entry_index[row['contract']]
             row.update(native_numbers=[str(i['number']) for i in entry['native_entries']],
+                       native_names=[i['name'] for i in entry['native_entries']],
                        entry_scan=entry['status'], entry_literals=entry['entry_literal_sites'],
                        entry_citation_candidates=sum(bool(s['candidate_checks']) for s in entry['sites'])
                        if entry['entry_literal_sites'] is not None else None)

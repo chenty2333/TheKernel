@@ -77,6 +77,34 @@ def read_registry(path):
     return cases
 
 
+def attach_release_profile(cases, path, selected):
+    """Add declarations about a named target, without changing Linux expectations."""
+    doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
+    if (not isinstance(doc, dict) or set(doc) != {"profile", "unsupported"}
+            or not selected or doc["profile"] != selected or not PROFILE.fullmatch(selected)
+            or not isinstance(doc["unsupported"], dict) or not doc["unsupported"]):
+        raise ValueError("expected a release description matching the selected target profile")
+    declared = {}
+    for syscall, details in doc["unsupported"].items():
+        if (not re.fullmatch(r"[a-z][a-z0-9_]*", syscall) or not isinstance(details, dict)
+                or set(details) != {"reason", "source"} or not all(reason(v) for v in details.values())):
+            raise ValueError(f"{syscall}: invalid unsupported syscall declaration")
+        declared[syscall] = f'{details["reason"]} ({details["source"]})'
+    result, used = {}, set()
+    for label, case in cases.items():
+        name = label.split(":", 1)[0]
+        if name not in declared or case.unscored is not None or case.expected_errno == LINUX_ENOSYS:
+            result[label] = case
+            continue
+        used.add(name)
+        if selected in case.unsupported:
+            raise ValueError(f"{label}: conflicting unsupported declarations")
+        result[label] = Case(case.expected_errno, {**case.unsupported, selected: declared[name]})
+    if used != set(declared):
+        raise ValueError(f"unsupported declaration has no scored cases: {sorted(set(declared) - used)}")
+    return result
+
+
 def read_capture(path, status, cases):
     raw = path.read_bytes()
     if raw and not raw.endswith(b"\n"):
@@ -159,12 +187,16 @@ def main(argv=None):
     parser.add_argument("--registry", type=Path, required=True, help="JSON expectations generated with the fixture")
     parser.add_argument("--linux-exit", type=int, required=True, help="captured Linux process exit status")
     parser.add_argument("--target-exit", type=int, required=True, help="captured target process exit status")
-    parser.add_argument("--target-profile", help="named target profile documented in the registry")
+    parser.add_argument("--target-profile", help="verified target release/profile")
+    parser.add_argument("--profile-file", type=Path,
+                        help="optional independent, source-backed release declarations (never Linux expectations)")
     parser.add_argument("linux", type=Path, help="Linux fixture stdout")
     parser.add_argument("target", type=Path, help="target fixture stdout")
     args = parser.parse_args(argv)
     try:
         cases = read_registry(args.registry)
+        if args.profile_file:
+            cases = attach_release_profile(cases, args.profile_file, args.target_profile)
         if args.target_profile is not None and not any(args.target_profile in case.unsupported for case in cases.values()):
             raise ValueError(f"unknown target profile {args.target_profile!r}")
     except (OSError, ValueError) as error:

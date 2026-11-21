@@ -1,0 +1,93 @@
+# Native Linux 7.2.3. Count physical origins, not dispatch or propagation.
+
+[[audit]]
+contract = "linux-ioctl"
+status = "bounded"
+boundary = "Native fdget rejects absent and O_PATH descriptors before the ioctl LSM hook. After hook admission, scope includes local error origins in fs/ioctl.c command adapters and dispatch, including FIOCLEX/FIONCLEX (no local error), FIONBIO int copyin before O_NONBLOCK mutation, and the FIOASYNC input and missing-method decisions. For FIONREAD trace generic non-anonymous regular files and the ordinary pipe/FIFO provider. For TIOCGWINSZ trace the live tty/console path (PTY master selects its linked slave) and the hung-up tty file operation. Count distinct ENOTTY defaults at vfs_ioctl, not the internal ENOIOCTLCMD sentinels themselves. The native x86-64 entry does not use compat pointer translation."
+providers = [
+    "Generic native VFS ioctl entry and local command adapters",
+    "Generic non-anonymous regular-file FIONREAD",
+    "Anonymous pipe and ordinary FIFO FIONREAD via pipe_ioctl",
+    "Common live tty/console and hung-up tty TIOCGWINSZ",
+]
+omitted = [
+    "Configured security_file_ioctl file_ioctl LSM hooks and policy-specific returns",
+    "FIOASYNC provider fasync callbacks after the common dispatch",
+    "Filesystem and block mapping behind bmap, FIEMAP provider and its downstream helpers, freeze_super/thaw_super and filesystem freeze/thaw operations, vfs_fallocate and filesystem allocation, and vfs_clone_file_range/vfs_dedupe_file_range downstream validation and implementations",
+    "FS_IOC_GETFLAGS, FS_IOC_SETFLAGS, FS_IOC_FSGETXATTR and FS_IOC_FSSETXATTR after dispatch into fs/file_attr.c, including mount write admission, VFS attribute validation, attribute policy and inode callbacks",
+    "All other delegated unlocked_ioctl paths, including sockets, block/character and device drivers, filesystem-private commands, tty line disciplines and all tty commands except TIOCGWINSZ, socket/tty FIONREAD (TIOCINQ), and notification-pipe watch queue commands",
+    "TTY defensive NULL private tty branch (drivers/tty/tty_io.c:2676-2677), not a normal live/hung-up descriptor outcome; non-native compat entrypoints",
+]
+sites = [
+    { at = "fs/ioctl.c:589", checks = ["descriptor"] },
+    { at = "fs/ioctl.c:345", checks = ["fionbio_input"] },
+    { at = "fs/ioctl.c:369", checks = ["fioasync_input"] },
+    { at = "fs/ioctl.c:380", checks = ["fioasync_missing"] },
+    { at = "fs/ioctl.c:519", checks = ["qsize_output"] },
+    { at = "fs/ioctl.c:522", checks = ["qsize_type"] },
+    { at = "fs/ioctl.c:390", checks = ["freeze_permission"] },
+    { at = "fs/ioctl.c:394", checks = ["freeze_missing"] },
+    { at = "fs/ioctl.c:407", checks = ["thaw_permission"] },
+    { at = "fs/ioctl.c:207", checks = ["fiemap_missing"] },
+    { at = "fs/ioctl.c:210", checks = ["fiemap_input"] },
+    { at = "fs/ioctl.c:213", checks = ["fiemap_count"] },
+    { at = "fs/ioctl.c:225", checks = ["fiemap_output"] },
+    { at = "fs/ioctl.c:536", checks = ["blocksize_absent"] },
+    { at = "fs/ioctl.c:538", checks = ["blocksize_output"] },
+    { at = "fs/ioctl.c:256", checks = ["clone_range_input"] },
+    { at = "fs/ioctl.c:238", checks = ["clone_source_fd"] },
+    { at = "fs/ioctl.c:244", checks = ["clone_short"] },
+    { at = "fs/ioctl.c:424", checks = ["dedupe_count_input"] },
+    { at = "fs/ioctl.c:430", checks = ["dedupe_size"] },
+    { at = "mm/util.c:223", checks = ["dedupe_alloc"] },
+    { at = "mm/util.c:227", checks = ["dedupe_input"] },
+    { at = "fs/ioctl.c:448", checks = ["dedupe_output"] },
+    { at = "fs/ioctl.c:553", checks = ["fionread_regular_output"] },
+    { at = "fs/pipe.c:734", checks = ["fionread_pipe_output"] },
+    { at = "fs/ioctl.c:461", checks = ["fsuuid_missing"] },
+    { at = "fs/ioctl.c:465", checks = ["fsuuid_output"] },
+    { at = "fs/ioctl.c:473", checks = ["fssyspath_missing"] },
+    { at = "fs/ioctl.c:479", checks = ["fssyspath_output"] },
+    { at = "fs/ioctl.c:66", checks = ["fibmap_permission"] },
+    { at = "fs/ioctl.c:68", checks = ["fibmap_input"] },
+    { at = "fs/ioctl.c:73", checks = ["fibmap_negative"] },
+    { at = "fs/ioctl.c:79", checks = ["fibmap_range"] },
+    { at = "fs/ioctl.c:91", checks = ["fibmap_output"] },
+    { at = "fs/ioctl.c:274", checks = ["prealloc_input"] },
+    { at = "fs/ioctl.c:286", checks = ["prealloc_whence"] },
+    { at = "fs/ioctl.c:46", checks = ["unsupported"] },
+    { at = "fs/ioctl.c:53", checks = ["unsupported"] },
+    { at = "drivers/tty/tty_io.c:2311", checks = ["tty_winsize_output"] },
+    { at = "drivers/tty/tty_io.c:437", checks = ["tty_winsize_hungup"] },
+]
+
+[[audit]]
+contract = "linux-ustat"
+status = "bounded"
+boundary = "Native unsigned device decode and live superblock acquisition (fs/super.c:927-951), then statfs_by_dentry's missing-method check and the final native ustat copyout. The returned statfs counters are assigned to ustat fields without an overflow errno. The native filesystem callback and LSM are open provider edges, and failure from either precedes copyout."
+providers = ["Generic VFS superblock lookup and statfs dispatch", "Native ustat result conversion and copyout"]
+omitted = [
+    "Configured security_sb_statfs sb_statfs LSM hooks",
+    "Filesystem-specific super_operations.statfs callbacks after dispatch (including remote and layered filesystems)",
+]
+sites = [
+    { at = "fs/statfs.c:240", checks = ["bad_dev"] },
+    { at = "fs/statfs.c:60", checks = ["no_provider"] },
+    { at = "fs/statfs.c:262", checks = ["result"] },
+]
+
+[[audit]]
+contract = "linux-sysfs"
+status = "complete"
+boundary = "The enabled CONFIG_SYSFS_SYSCALL=y native obsolete filesystem-type catalog syscall, not the mounted sysfs filesystem. Option 1 duplicates a bounded userspace type name before lookup. Option 2 narrows arg1 to unsigned int and rejects missing/unretained entries before output. Option 3 counts RCU catalog entries and adds no errno. CONFIG_SYSFS_SYSCALL=n is outside this profile (weak NI fallback at kernel/sys_ni.c:364,22)."
+providers = ["Native filesystems registry with module retention", "Bounded strndup_user and generic memdup_user"]
+sites = [
+    { at = "fs/filesystems.c:201", checks = ["command"] },
+    { at = "mm/util.c:275", checks = ["name_probe"] },
+    { at = "mm/util.c:278", checks = ["long_name"] },
+    { at = "mm/util.c:223", checks = ["name_alloc"] },
+    { at = "mm/util.c:227", checks = ["name_copy"] },
+    { at = "fs/filesystems.c:158", checks = ["unregistered"] },
+    { at = "fs/filesystems.c:176", checks = ["index"] },
+    { at = "fs/filesystems.c:180", checks = ["output"] },
+]

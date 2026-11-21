@@ -1,0 +1,556 @@
+# Selected generic native x86-64 Linux v7.2.3 pathname/open and file-handle sites.
+# Selected physical producers and generic API result classifications; propagation is not a second site.
+# All records are bounded. No filesystem/provider closure or runtime outcome is asserted.
+
+[[audit]]
+contract = "linux-open"
+boundary = "Fixed AT_FDCWD; legacy flags and mode are normalized before the three reachable argument guards. The pathname object is constructed before FD_ADD, but a reserved fd is required before its saved pathname error is reported. After admission, file allocation precedes pathname walk. The review includes selected generic final lookup/open guards."
+providers = ["Native flag and filename import", "Generic descriptor and file allocation", "Selected VFS open and dentry admission"]
+status = "bounded"
+omitted = ["Remaining name-walk, symlink, scoped-lookup and cache/revalidation conditions", "Generic and provider permission checks, writes/leases, notify and LSM hooks, and filesystem lookup/open/create/truncate bodies", "Assertions enforcing internal provider contracts and retry-only intermediate errors"]
+sites = [
+    { at = "fs/open.c:1205", checks = ["create_dir"] },
+    { at = "fs/open.c:1215", checks = ["tmp_directory"] },
+    { at = "fs/open.c:1217", checks = ["tmp_access"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = [] },
+    { at = "fs/file.c:196", checks = [] },
+    { at = "fs/file.c:212", checks = [] },
+    { at = "fs/file.c:216", checks = [] },
+    { at = "fs/file.c:220", checks = [] },
+    { at = "fs/file.c:227", checks = [] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["unreadable"] },
+    { at = "fs/namei.c:204", checks = ["empty"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["too_long"] },
+    { at = "fs/file_table.c:258", checks = [] },
+    { at = "fs/file_table.c:263", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/namei.c:4534", checks = [] },
+    { at = "fs/namei.c:4416", checks = [] },
+    { at = "fs/namei.c:4328", checks = [] },
+    { at = "fs/namei.c:4467", checks = [] },
+    { at = "fs/namei.c:4503", checks = [] },
+    { at = "fs/namei.c:4672", checks = [] },
+    { at = "fs/namei.c:4247", checks = [] },
+    { at = "fs/namei.c:4250", checks = [] },
+    { at = "fs/namei.c:4257", checks = [] },
+    { at = "fs/namei.c:4282", checks = [] },
+    { at = "fs/namei.c:4284", checks = [] },
+    { at = "fs/namespace.c:471", checks = [] },
+    { at = "fs/namei.c:4670", checks = [] },
+    { at = "fs/namei.c:4683", checks = [] },
+    { at = "fs/namei.c:4289", checks = [] },
+    { at = "fs/namei.c:4740", checks = [] },
+    { at = "fs/namei.c:4747", checks = [] },
+    { at = "fs/namei.c:4750", checks = [] },
+    { at = "fs/open.c:968", checks = [] },
+]
+
+[[audit]]
+contract = "linux-openat"
+boundary = "Caller-supplied starting descriptor; legacy flags and mode are normalized before the three reachable argument guards. The pathname object is constructed before FD_ADD, but a reserved fd is required before its saved pathname error is reported. After admission, file allocation precedes pathname walk. The review includes selected generic final lookup/open guards."
+providers = ["Native flag and filename import", "Generic descriptor and file allocation", "Selected VFS open and dentry admission"]
+status = "bounded"
+omitted = ["Remaining name-walk, symlink, scoped-lookup and cache/revalidation conditions", "Generic and provider permission checks, writes/leases, notify and LSM hooks, and filesystem lookup/open/create/truncate bodies", "Assertions enforcing internal provider contracts and retry-only intermediate errors"]
+sites = [
+    { at = "fs/open.c:1205", checks = ["create_dir"] },
+    { at = "fs/open.c:1215", checks = ["tmp_directory"] },
+    { at = "fs/open.c:1217", checks = ["tmp_access"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = [] },
+    { at = "fs/file.c:196", checks = [] },
+    { at = "fs/file.c:212", checks = [] },
+    { at = "fs/file.c:216", checks = [] },
+    { at = "fs/file.c:220", checks = [] },
+    { at = "fs/file.c:227", checks = [] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["unreadable"] },
+    { at = "fs/namei.c:204", checks = ["empty"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["too_long"] },
+    { at = "fs/namei.c:2747", checks = [] },
+    { at = "fs/namei.c:2758", checks = [] },
+    { at = "fs/file_table.c:258", checks = [] },
+    { at = "fs/file_table.c:263", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/namei.c:4534", checks = [] },
+    { at = "fs/namei.c:4416", checks = [] },
+    { at = "fs/namei.c:4328", checks = [] },
+    { at = "fs/namei.c:4467", checks = [] },
+    { at = "fs/namei.c:4503", checks = [] },
+    { at = "fs/namei.c:4672", checks = [] },
+    { at = "fs/namei.c:4247", checks = [] },
+    { at = "fs/namei.c:4250", checks = [] },
+    { at = "fs/namei.c:4257", checks = [] },
+    { at = "fs/namei.c:4282", checks = [] },
+    { at = "fs/namei.c:4284", checks = [] },
+    { at = "fs/namespace.c:471", checks = [] },
+    { at = "fs/namei.c:4670", checks = [] },
+    { at = "fs/namei.c:4683", checks = [] },
+    { at = "fs/namei.c:4289", checks = [] },
+    { at = "fs/namei.c:4740", checks = [] },
+    { at = "fs/namei.c:4747", checks = [] },
+    { at = "fs/namei.c:4750", checks = [] },
+    { at = "fs/open.c:968", checks = [] },
+]
+
+[[audit]]
+contract = "linux-creat"
+boundary = "Fixed AT_FDCWD with O_CREAT|O_WRONLY|O_TRUNC; its fixed flags exclude caller-controlled flag admission, O_PATH and the tmpfile branch. The pathname object is constructed before FD_ADD, but a reserved fd is required before its saved pathname error is reported. After admission, file allocation precedes pathname walk. The review includes selected generic final lookup/open guards."
+providers = ["Native flag and filename import", "Generic descriptor and file allocation", "Selected VFS open and dentry admission"]
+status = "bounded"
+omitted = ["Remaining name-walk, symlink, scoped-lookup and cache/revalidation conditions", "Generic and provider permission checks, writes/leases, notify and LSM hooks, and filesystem lookup/open/create/truncate bodies", "Assertions enforcing internal provider contracts and retry-only intermediate errors"]
+sites = [
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = [] },
+    { at = "fs/file.c:196", checks = [] },
+    { at = "fs/file.c:212", checks = [] },
+    { at = "fs/file.c:216", checks = [] },
+    { at = "fs/file.c:220", checks = [] },
+    { at = "fs/file.c:227", checks = [] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["unreadable"] },
+    { at = "fs/namei.c:204", checks = ["empty"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["too_long"] },
+    { at = "fs/file_table.c:258", checks = [] },
+    { at = "fs/file_table.c:263", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/namei.c:4534", checks = [] },
+    { at = "fs/namei.c:4416", checks = [] },
+    { at = "fs/namei.c:4328", checks = [] },
+    { at = "fs/namei.c:4467", checks = [] },
+    { at = "fs/namei.c:4503", checks = [] },
+    { at = "fs/namei.c:4672", checks = [] },
+    { at = "fs/namei.c:4257", checks = [] },
+    { at = "fs/namei.c:4282", checks = [] },
+    { at = "fs/namespace.c:471", checks = [] },
+]
+
+[[audit]]
+contract = "linux-openat2"
+boundary = "Unlike the legacy forms, checks the exact size, extension before prefix, and normalized flag/mode/resolve admissions; includes selected final __O_REGULAR target-type rejection. The pathname object is constructed before FD_ADD, but a reserved fd is required before its saved pathname error is reported. After admission, file allocation precedes pathname walk. The review includes selected generic final lookup/open guards."
+providers = ["Native flag and filename import", "Generic descriptor and file allocation", "Selected VFS open and dentry admission"]
+status = "bounded"
+omitted = ["Remaining name-walk, symlink, scoped-lookup and cache/revalidation conditions", "Generic and provider permission checks, writes/leases, notify and LSM hooks, and filesystem lookup/open/create/truncate bodies", "Assertions enforcing internal provider contracts and retry-only intermediate errors"]
+sites = [
+    { at = "fs/open.c:1402", checks = ["size_short"] },
+    { at = "fs/open.c:1404", checks = ["size_large"] },
+    { at = "lib/usercopy.c:54", checks = ["tail_copy"] },
+    { at = "lib/usercopy.c:57", checks = ["tail_copy"] },
+    { at = "lib/usercopy.c:68", checks = ["tail_copy"] },
+    { at = "include/linux/uaccess.h:409", checks = ["tail_nonzero"] },
+    { at = "include/linux/uaccess.h:412", checks = ["prefix_copy"] },
+    { at = "fs/open.c:1180", checks = ["unknown_flags"] },
+    { at = "fs/open.c:1182", checks = ["unknown_resolve"] },
+    { at = "fs/open.c:1186", checks = ["scope_conflict"] },
+    { at = "fs/open.c:1191", checks = ["creation_mode"] },
+    { at = "fs/open.c:1195", checks = ["noncreation_mode"] },
+    { at = "fs/open.c:1205", checks = ["create_directory"] },
+    { at = "fs/open.c:1215", checks = ["tmpfile_directory"] },
+    { at = "fs/open.c:1217", checks = ["tmpfile_access"] },
+    { at = "fs/open.c:1224", checks = ["regular_directory"] },
+    { at = "fs/open.c:1230", checks = ["path_flags"] },
+    { at = "fs/open.c:1299", checks = ["cached_mutation"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/file.c:310", checks = ["fd_limit"] },
+    { at = "fs/file.c:196", checks = ["fd_limit"] },
+    { at = "fs/file.c:212", checks = [] },
+    { at = "fs/file.c:216", checks = ["fd_memory"] },
+    { at = "fs/file.c:220", checks = ["fd_memory"] },
+    { at = "fs/file.c:227", checks = ["fd_memory"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["name_copy"] },
+    { at = "fs/namei.c:204", checks = ["name_empty"] },
+    { at = "fs/namei.c:165", checks = ["name_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["name_long_copy"] },
+    { at = "fs/namei.c:174", checks = ["name_too_long"] },
+    { at = "fs/namei.c:2747", checks = [] },
+    { at = "fs/namei.c:2758", checks = [] },
+    { at = "fs/file_table.c:258", checks = [] },
+    { at = "fs/file_table.c:263", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/namei.c:4534", checks = [] },
+    { at = "fs/namei.c:4416", checks = [] },
+    { at = "fs/namei.c:4328", checks = [] },
+    { at = "fs/namei.c:4467", checks = [] },
+    { at = "fs/namei.c:4503", checks = [] },
+    { at = "fs/namei.c:4672", checks = [] },
+    { at = "fs/namei.c:4247", checks = [] },
+    { at = "fs/namei.c:4250", checks = [] },
+    { at = "fs/namei.c:4257", checks = [] },
+    { at = "fs/namei.c:4282", checks = [] },
+    { at = "fs/namei.c:4284", checks = [] },
+    { at = "fs/namespace.c:471", checks = [] },
+    { at = "fs/namei.c:4670", checks = [] },
+    { at = "fs/namei.c:4683", checks = [] },
+    { at = "fs/namei.c:4289", checks = [] },
+    { at = "fs/namei.c:4740", checks = [] },
+    { at = "fs/namei.c:4747", checks = [] },
+    { at = "fs/namei.c:4750", checks = [] },
+    { at = "fs/open.c:968", checks = [] },
+    { at = "fs/namei.c:4680", checks = [] },
+]
+
+[[audit]]
+contract = "linux-name_to_handle_at"
+boundary = "Native mask and connectability checks precede pathname import/lookup. On resolved paths, encoder capability and the fixed header are checked before allocation. The encoder overflow normalization is saved; two alternative mount-ID widths and the following handle copy can determine the final errno."
+providers = ["Native filename and handle import", "Generic VFS export admission and result copy"]
+status = "bounded"
+omitted = ["Remaining pathname lookup, permission and revalidation providers", "Filesystem-specific export encoding and its errno results before generic normalization"]
+sites = [
+    { at = "fs/fhandle.c:138", checks = ["flag_mask"] },
+    { at = "fs/fhandle.c:150", checks = ["connectable_conflict"] },
+    { at = "fs/namei.c:188", checks = [] },
+    { at = "fs/namei.c:198", checks = [] },
+    { at = "fs/namei.c:204", checks = [] },
+    { at = "fs/namei.c:165", checks = [] },
+    { at = "fs/namei.c:169", checks = [] },
+    { at = "fs/namei.c:174", checks = [] },
+    { at = "fs/namei.c:2747", checks = [] },
+    { at = "fs/namei.c:2758", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/fhandle.c:32", checks = ["encoding_support"] },
+    { at = "fs/fhandle.c:39", checks = ["disconnected"] },
+    { at = "fs/fhandle.c:43", checks = ["header_copy"] },
+    { at = "fs/fhandle.c:46", checks = ["handle_size"] },
+    { at = "fs/fhandle.c:50", checks = ["allocation"] },
+    { at = "fs/fhandle.c:71", checks = ["handle_overflow"] },
+    { at = "fs/fhandle.c:97", checks = ["mount_output"] },
+    { at = "fs/fhandle.c:101", checks = ["mount_output"] },
+    { at = "fs/fhandle.c:107", checks = ["handle_output"] },
+]
+
+[[audit]]
+contract = "linux-open_by_handle_at"
+boundary = "Fixed handle header import and size/type checks precede anchor selection, permission admission and variable-body copy. Generic decoder normalization keeps ENOMEM and reports ESTALE for other failures. A successful decode reaches descriptor reservation before a post-decode filesystem open callback or generic root-open fallback."
+providers = ["Native handle header and body copy", "Generic anchor and export admission/normalization", "Generic descriptor allocation after successful decode"]
+status = "bounded"
+omitted = ["Filesystem export permission and decode callbacks and provider-internal origins", "Post-decode generic and filesystem open returns after descriptor reservation"]
+sites = [
+    { at = "fs/fhandle.c:359", checks = ["header_copy"] },
+    { at = "fs/fhandle.c:362", checks = ["handle_size"] },
+    { at = "fs/fhandle.c:366", checks = ["handle_type"] },
+    { at = "fs/fhandle.c:174", checks = ["anchor"] },
+    { at = "fs/fhandle.c:196", checks = ["anchor"] },
+    { at = "fs/fhandle.c:330", checks = ["decode_privilege"] },
+    { at = "fs/fhandle.c:340", checks = ["decode_privilege"] },
+    { at = "fs/fhandle.c:343", checks = ["decode_privilege"] },
+    { at = "fs/fhandle.c:383", checks = ["allocation"] },
+    { at = "fs/fhandle.c:389", checks = ["body_copy"] },
+    { at = "fs/fhandle.c:279", checks = ["decode_allocation"] },
+    { at = "fs/fhandle.c:281", checks = ["stale"] },
+    { at = "fs/file.c:591", checks = [] },
+    { at = "fs/file.c:310", checks = [] },
+    { at = "fs/file.c:196", checks = [] },
+    { at = "fs/file.c:212", checks = [] },
+    { at = "fs/file.c:216", checks = [] },
+    { at = "fs/file.c:220", checks = [] },
+    { at = "fs/file.c:227", checks = [] },
+]
+
+[[audit]]
+contract = "linux-fchdir"
+boundary = "Raw fd lookup accepts a directory O_PATH file. Directory lookup capability is checked before file walk permission; successful permission is followed by void cwd installation."
+providers = ["Native fd lookup", "Generic VFS directory classification and file_permission interface"]
+status = "bounded"
+omitted = ["File-permission hook and generic inode/mount/ACL/provider permission results"]
+sites = [
+    { at = "fs/open.c:576", checks = ["bad_fd"] },
+    { at = "fs/open.c:579", checks = ["type"] },
+]
+
+[[audit]]
+contract = "linux-mknod"
+boundary = "Fixed AT_FDCWD. The filename object is constructed before may_mknod, but an unsupported type is reported first. The terminal slash suppresses file creation lookup; exclusive final lookup errors can win over a saved mount-writer refusal. Regular, FIFO and socket candidates proceed to ordinary VFS create/provider admission."
+providers = ["Native filename import and selected directory lookup", "Generic mount writer and creation guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission and lookup/revalidation", "Authorization for device creation, device policy, path/inode hooks, delegation and filesystem provider internals"]
+sites = [
+    { at = "fs/namei.c:5152", checks = ["directory"] },
+    { at = "fs/namei.c:5154", checks = ["unsupported_type"] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:4928", checks = ["special"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["final_alloc"] },
+    { at = "fs/namei.c:1820", checks = [] },
+    { at = "fs/namei.c:1824", checks = ["already_exists"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:4192", checks = [] },
+    { at = "fs/namei.c:5119", checks = [] },
+]
+
+[[audit]]
+contract = "linux-mknodat"
+boundary = "Caller-supplied starting descriptor. The filename object is constructed before may_mknod, but an unsupported type is reported first. The terminal slash suppresses file creation lookup; exclusive final lookup errors can win over a saved mount-writer refusal. Regular, FIFO and socket candidates proceed to ordinary VFS create/provider admission."
+providers = ["Native filename import and selected directory lookup", "Generic mount writer and creation guards"]
+status = "bounded"
+omitted = ["Remaining pathname walk, permission and lookup/revalidation", "Authorization for device creation, device policy, path/inode hooks, delegation and filesystem provider internals"]
+sites = [
+    { at = "fs/namei.c:5152", checks = ["directory"] },
+    { at = "fs/namei.c:5154", checks = ["unsupported_type"] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2747", checks = ["dirfd"] },
+    { at = "fs/namei.c:2758", checks = ["dirfd_type"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namei.c:4928", checks = ["special"] },
+    { at = "fs/namei.c:1804", checks = [] },
+    { at = "fs/namei.c:1808", checks = ["final_alloc"] },
+    { at = "fs/namei.c:1820", checks = [] },
+    { at = "fs/namei.c:1824", checks = ["already_exists"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "fs/namei.c:3740", checks = [] },
+    { at = "fs/namei.c:4192", checks = [] },
+    { at = "fs/namei.c:5119", checks = [] },
+]
+
+[[audit]]
+contract = "linux-file_getattr"
+boundary = "Flags and size are checked before pathname/fd selection; the attribute result is copied only after a successful provider read. A nonnegative empty-path descriptor is looked up as an ordinary fd; other inputs enter pathname lookup. Missing attribute callbacks and provider ENOTTY/ENOIOCTLCMD are reported as EOPNOTSUPP without counting the propagation again."
+providers = ["Native file_attr ABI", "Selected VFS pathname and fileattr callback admission"]
+status = "bounded"
+omitted = ["Remaining pathname/revalidation and filesystem getattr/setattr providers", "Configurable security hooks, id/capability and project-attribute policy, encryption and provider-specific validation"]
+sites = [
+    { at = "fs/file_attr.c:387", checks = ["at_flags"] },
+    { at = "fs/file_attr.c:393", checks = ["size_large"] },
+    { at = "fs/file_attr.c:396", checks = ["size_small"] },
+    { at = "fs/namei.c:245", checks = ["first_byte"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/file_attr.c:402", checks = ["empty_fd"] },
+    { at = "fs/namei.c:2747", checks = ["relative_fd"] },
+    { at = "fs/namei.c:2758", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/file_attr.c:91", checks = ["provider"] },
+    { at = "include/linux/uaccess.h:502", checks = ["result"] },
+    { at = "include/linux/uaccess.h:509", checks = ["result"] },
+]
+
+[[audit]]
+contract = "linux-file_setattr"
+boundary = "The extensible attribute input (tail before prefix) and xflags are admitted before any pathname/fd error can be reported. A nonnegative empty-path descriptor is looked up as an ordinary fd; other inputs enter pathname lookup. Missing attribute callbacks and provider ENOTTY/ENOIOCTLCMD are reported as EOPNOTSUPP without counting the propagation again."
+providers = ["Native file_attr ABI", "Selected VFS pathname and fileattr callback admission"]
+status = "bounded"
+omitted = ["Remaining pathname/revalidation and filesystem getattr/setattr providers", "Configurable security hooks, id/capability and project-attribute policy, encryption and provider-specific validation"]
+sites = [
+    { at = "fs/file_attr.c:440", checks = ["at_flags"] },
+    { at = "fs/file_attr.c:446", checks = ["size_large"] },
+    { at = "fs/file_attr.c:449", checks = ["size_small"] },
+    { at = "lib/usercopy.c:54", checks = ["tail_fault"] },
+    { at = "lib/usercopy.c:57", checks = ["tail_fault"] },
+    { at = "lib/usercopy.c:68", checks = ["tail_fault"] },
+    { at = "include/linux/uaccess.h:409", checks = ["tail_nonzero"] },
+    { at = "include/linux/uaccess.h:412", checks = ["prefix_fault"] },
+    { at = "fs/file_attr.c:146", checks = ["xflags"] },
+    { at = "fs/namei.c:245", checks = ["first_byte"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_name"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_name"] },
+    { at = "fs/file_attr.c:464", checks = ["empty_fd"] },
+    { at = "fs/namei.c:2747", checks = ["relative_fd"] },
+    { at = "fs/namei.c:2758", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+    { at = "fs/file_attr.c:275", checks = ["provider"] },
+    { at = "fs/file_attr.c:278", checks = [] },
+    { at = "fs/file_attr.c:91", checks = ["provider"] },
+    { at = "fs/file_attr.c:224", checks = [] },
+    { at = "fs/file_attr.c:227", checks = [] },
+    { at = "fs/file_attr.c:231", checks = [] },
+    { at = "fs/file_attr.c:239", checks = [] },
+]
+
+[[audit]]
+contract = "linux-utime"
+boundary = "The two scalar seconds loads are distinct origins; synthesized nanoseconds are zero. AT_FDCWD and zero flags select only the pathname route. The reviewed paths end at mount-write admission; the timestamp update then uses notify_change."
+providers = ["Native timestamp input ABI", "Selected VFS name/fd lookup and mount-write admission"]
+status = "bounded"
+omitted = ["Remaining name-walk, symlink and revalidation providers", "Post-admission notify_change permission, attributes, delegation, and filesystem setattr internals"]
+sites = [
+    { at = "fs/utimes.c:214", checks = ["times_copy"] },
+    { at = "fs/utimes.c:215", checks = ["times_copy"] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+]
+
+[[audit]]
+contract = "linux-utimes"
+boundary = "Copy the legacy timeval pair and validate microseconds before converting them to nanoseconds. AT_FDCWD and zero flags select only the pathname route. The reviewed paths end at mount-write admission; the timestamp update then uses notify_change."
+providers = ["Native timestamp input ABI", "Selected VFS name/fd lookup and mount-write admission"]
+status = "bounded"
+omitted = ["Remaining name-walk, symlink and revalidation providers", "Post-admission notify_change permission, attributes, delegation, and filesystem setattr internals"]
+sites = [
+    { at = "fs/utimes.c:175", checks = ["times_copy"] },
+    { at = "fs/utimes.c:183", checks = ["microseconds"] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+]
+
+[[audit]]
+contract = "linux-futimesat"
+boundary = "Copy the legacy timeval pair and validate microseconds before converting them to nanoseconds. A null filename with non-AT_FDCWD selects the ordinary fd route; flag rejection is unreachable because this wrapper fixes flags to zero. The reviewed paths end at mount-write admission; the timestamp update then uses notify_change."
+providers = ["Native timestamp input ABI", "Selected VFS name/fd lookup and mount-write admission"]
+status = "bounded"
+omitted = ["Remaining name-walk, symlink and revalidation providers", "Post-admission notify_change permission, attributes, delegation, and filesystem setattr internals"]
+sites = [
+    { at = "fs/utimes.c:175", checks = ["times_copy"] },
+    { at = "fs/utimes.c:183", checks = ["microseconds"] },
+    { at = "fs/utimes.c:114", checks = ["direct_fd"] },
+    { at = "fs/namei.c:2747", checks = ["dirfd"] },
+    { at = "fs/namei.c:2758", checks = ["dirfd_type"] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+]
+
+[[audit]]
+contract = "linux-utimensat"
+boundary = "Two ordered calls import timespec64 using one physical copy origin. Dual UTIME_OMIT is a success shortcut before path, fd and flags. Nonsentinel nsec validation happens after target resolution but before mount-write admission. The reviewed paths end at mount-write admission; the timestamp update then uses notify_change."
+providers = ["Native timestamp input ABI", "Selected VFS name/fd lookup and mount-write admission"]
+status = "bounded"
+omitted = ["Remaining name-walk, symlink and revalidation providers", "Post-admission notify_change permission, attributes, delegation, and filesystem setattr internals"]
+sites = [
+    { at = "kernel/time/time.c:873", checks = ["times_copy"] },
+    { at = "fs/utimes.c:110", checks = ["fd_flags"] },
+    { at = "fs/utimes.c:114", checks = ["direct_fd"] },
+    { at = "fs/utimes.c:88", checks = ["path_flags"] },
+    { at = "fs/namei.c:2747", checks = ["dirfd"] },
+    { at = "fs/namei.c:2758", checks = ["dirfd_type"] },
+    { at = "fs/namei.c:188", checks = ["allocate_name"] },
+    { at = "fs/namei.c:198", checks = ["pathname_copy"] },
+    { at = "fs/namei.c:204", checks = ["empty_path"] },
+    { at = "fs/namei.c:165", checks = ["long_name_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_path_copy"] },
+    { at = "fs/namei.c:174", checks = ["long_path"] },
+    { at = "fs/utimes.c:29", checks = ["nsec"] },
+    { at = "fs/namei.c:2115", checks = ["missing_component"] },
+    { at = "fs/namei.c:2144", checks = ["missing_component"] },
+    { at = "fs/namespace.c:473", checks = ["mount_write"] },
+]
+
+[[audit]]
+contract = "linux-fanotify_init"
+boundary = "Native CONFIG_FANOTIFY-enabled entry. Privilege, flag/class and event-open validation precede group allocation and accounting. The later class switch follows both independent allocations. FD_ADD reserves a descriptor before the anonymous-file constructor."
+providers = ["Generic fanotify init admission", "Group accounting and ordinary fdtable allocation"]
+status = "bounded"
+omitted = ["Disabled syscall stub outside the enabled implementation profile", "Anonymous-inode file constructor and configurable security allocation hooks after fd reservation"]
+sites = [
+    { at = "fs/notify/fanotify/fanotify_user.c:1599", checks = ["privilege"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1618", checks = ["flag_mask"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1622", checks = ["mount_mode"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1624", checks = ["mount_mode"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1628", checks = ["event_flags"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1636", checks = ["event_access"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1640", checks = ["fid_class"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1647", checks = ["name_parent"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1655", checks = ["target_fid"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1674", checks = ["group_limit"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1682", checks = ["event_storage"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1686", checks = ["event_storage"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1705", checks = ["class"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1717", checks = ["audit_privilege"] },
+    { at = "fs/notify/group.c:121", checks = [] },
+    { at = "fs/file.c:591", checks = [] },
+    { at = "fs/file.c:310", checks = [] },
+    { at = "fs/file.c:196", checks = [] },
+    { at = "fs/file.c:212", checks = [] },
+    { at = "fs/file.c:216", checks = [] },
+    { at = "fs/file.c:220", checks = [] },
+    { at = "fs/file.c:227", checks = [] },
+]
+
+[[audit]]
+contract = "linux-fanotify_mark"
+boundary = "Native 64-bit mask entry reaches the enabled generic helper directly. Argument and group/event acceptance precede path resolution. FLUSH returns before lookup. The null filename path uses ordinary fd lookup directly and independently verifies FAN_MARK_ONLYDIR."
+providers = ["Generic fanotify selector, descriptor and group admission", "Selected VFS path import and direct-path guard"]
+status = "bounded"
+omitted = ["Disabled syscall stub, remaining path resolution and provider/audit results", "All post-lookup fsid, mark-target attachment, accounting, allocation and add/remove provider internals"]
+sites = [
+    { at = "fs/notify/fanotify/fanotify_user.c:1878", checks = ["mask_width"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1881", checks = ["flag_mask"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1897", checks = ["mark_type"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1904", checks = ["mark_command"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1908", checks = ["mark_command"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1911", checks = ["mark_command"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1918", checks = ["event_mask"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1923", checks = ["ignore_modes"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1936", checks = ["descriptor"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1940", checks = ["file_type"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1946", checks = ["mount_group"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1948", checks = ["mount_group"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1951", checks = ["mount_group"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1953", checks = ["mount_group"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1961", checks = ["mark_privilege"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1969", checks = ["permission_class"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1972", checks = ["permission_class"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1976", checks = ["error_scope"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1984", checks = ["evictable_scope"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1996", checks = ["fid_requirement"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:2005", checks = ["rename_name"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:2009", checks = ["precontent_directory"] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1193", checks = [] },
+    { at = "fs/notify/fanotify/fanotify_user.c:1196", checks = [] },
+    { at = "fs/namei.c:188", checks = [] },
+    { at = "fs/namei.c:198", checks = [] },
+    { at = "fs/namei.c:204", checks = [] },
+    { at = "fs/namei.c:165", checks = [] },
+    { at = "fs/namei.c:169", checks = [] },
+    { at = "fs/namei.c:174", checks = [] },
+    { at = "fs/namei.c:2747", checks = [] },
+    { at = "fs/namei.c:2758", checks = [] },
+    { at = "fs/namei.c:2115", checks = [] },
+    { at = "fs/namei.c:2144", checks = [] },
+]

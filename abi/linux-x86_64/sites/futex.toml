@@ -1,0 +1,130 @@
+# Native x86-64 Linux 7.2.3. Counts exclude entry interception.
+
+[[audit]]
+contract = "linux-futex"
+status = "bounded"
+boundary = "Native optional-timeout import and dispatch before command-specific work. The pinned oracle has no fault-injection provider."
+providers = ["kernel/futex/syscalls.c", "get_timespec64"]
+omitted = ["Command-specific key lookup, PI, requeue, wait and wake backends."]
+sites = [
+    { at = "kernel/time/time.c:873", checks = ["timeout_copy"] },
+    { at = "kernel/futex/syscalls.c:181", checks = ["timeout_value"] },
+    { at = "kernel/futex/syscalls.c:118", checks = ["clock_command"] },
+    { at = "kernel/futex/syscalls.c:125", checks = ["unlock_command"] },
+    { at = "kernel/futex/syscalls.c:161", checks = ["unknown_command"] },
+]
+
+[[audit]]
+contract = "linux-futex_waitv"
+status = "bounded"
+boundary = "Native vector import and ordinary wait queue mismatch/timeout/signal outcomes. One descriptor import predicate is shared across array indices."
+providers = ["kernel/futex/syscalls.c", "kernel/futex/waitwake.c", "get_timespec64"]
+omitted = ["All private/shared futex key providers and NUMA or pinning callbacks, and alternate waiter wake interleavings."]
+sites = [
+    { at = "kernel/futex/syscalls.c:275", checks = ["timeout_clock"] },
+    { at = "kernel/futex/syscalls.c:181", checks = ["timeout_value"] },
+    { at = "kernel/time/time.c:873", checks = ["timeout_copy"] },
+    { at = "kernel/futex/syscalls.c:331", checks = ["flags"] },
+    { at = "kernel/futex/syscalls.c:334", checks = ["vector_shape"] },
+    { at = "kernel/futex/syscalls.c:341", checks = ["vector_allocation"] },
+    { at = "kernel/futex/syscalls.c:235", checks = ["descriptor_copy"] },
+    { at = "kernel/futex/syscalls.c:238", checks = ["descriptor_fields"] },
+    { at = "kernel/futex/syscalls.c:242", checks = ["descriptor_fields"] },
+    { at = "kernel/futex/syscalls.c:245", checks = ["descriptor_fields"] },
+    { at = "kernel/futex/waitwake.c:516", checks = ["word_copy"] },
+    { at = "kernel/futex/waitwake.c:524", checks = ["word_changed"] },
+    { at = "kernel/futex/waitwake.c:594", checks = ["expired"] },
+    { at = "kernel/futex/waitwake.c:596", checks = ["interrupted"] },
+]
+
+[[audit]]
+contract = "linux-futex_wait"
+status = "bounded"
+boundary = "Native argument/timeout admission and ordinary single-word wait, conditional restart. No PI waiter argument in this entry."
+providers = ["kernel/futex/syscalls.c", "kernel/futex/waitwake.c", "get_timespec64"]
+omitted = ["All key acquisition paths for shared/file-backed memory and NUMA placement are not closed."]
+sites = [
+    { at = "kernel/futex/syscalls.c:275", checks = ["timeout_clock"] },
+    { at = "kernel/futex/syscalls.c:181", checks = ["timeout_value"] },
+    { at = "kernel/time/time.c:873", checks = ["timeout_copy"] },
+    { at = "kernel/futex/syscalls.c:413", checks = ["flags_mask"] },
+    { at = "kernel/futex/syscalls.c:417", checks = ["flags_value"] },
+    { at = "kernel/futex/syscalls.c:421", checks = ["input_width"] },
+    { at = "kernel/futex/waitwake.c:708", checks = ["empty_mask"] },
+    { at = "kernel/futex/waitwake.c:665", checks = ["word_copy"] },
+    { at = "kernel/futex/waitwake.c:678", checks = ["word_changed"] },
+    { at = "kernel/futex/waitwake.c:729", checks = ["expired"] },
+    { at = "kernel/futex/waitwake.c:738", checks = ["interrupted"] },
+]
+
+[[audit]]
+contract = "linux-futex_wake"
+status = "bounded"
+boundary = "Native entry uses the strict wake mode. A zero count succeeds only after bitset and key admission."
+providers = ["kernel/futex/syscalls.c", "kernel/futex/waitwake.c"]
+omitted = ["Shared/NUMA key acquisition providers are not exhaustively traced."]
+sites = [
+    { at = "kernel/futex/syscalls.c:376", checks = ["flags_mask"] },
+    { at = "kernel/futex/syscalls.c:380", checks = ["flags_value"] },
+    { at = "kernel/futex/syscalls.c:383", checks = ["mask_width"] },
+    { at = "kernel/futex/waitwake.c:186", checks = ["empty_mask"] },
+    { at = "kernel/futex/waitwake.c:210", checks = ["waiter_kind"] },
+]
+
+[[audit]]
+contract = "linux-futex_requeue"
+status = "bounded"
+boundary = "Native two-descriptor non-PI compare-requeue; shared parser sites are counted once even though reached at two distinct indices."
+providers = ["kernel/futex/syscalls.c", "kernel/futex/requeue.c"]
+omitted = ["Futex key selection and all waiter queue/provider outcomes are not closed."]
+sites = [
+    { at = "kernel/futex/syscalls.c:456", checks = ["flags"] },
+    { at = "kernel/futex/syscalls.c:459", checks = ["null_vector"] },
+    { at = "kernel/futex/syscalls.c:235", checks = ["descriptor_0_copy", "descriptor_1_copy"] },
+    { at = "kernel/futex/syscalls.c:238", checks = ["descriptor_0_fields", "descriptor_1_fields"] },
+    { at = "kernel/futex/syscalls.c:242", checks = ["descriptor_0_fields", "descriptor_1_fields"] },
+    { at = "kernel/futex/syscalls.c:245", checks = ["descriptor_0_fields", "descriptor_1_fields"] },
+    { at = "kernel/futex/syscalls.c:471", checks = ["different_flags"] },
+    { at = "kernel/futex/requeue.c:393", checks = ["negative_counts"] },
+    { at = "kernel/futex/requeue.c:479", checks = ["compare_copy"] },
+    { at = "kernel/futex/requeue.c:489", checks = ["compare_changed"] },
+]
+
+[[audit]]
+contract = "linux-getrandom"
+status = "complete"
+boundary = "Native getrandom including initial entropy readiness, x86 restart decision, range import and output. A short copy after progress returns bytes; zero output gives EFAULT only for a nonempty request. No device file callbacks."
+providers = ["drivers/char/random.c", "lib/iov_iter.c:import_ubuf", "x86 signal return"]
+sites = [
+    { at = "drivers/char/random.c:1386", checks = ["flags"] },
+    { at = "drivers/char/random.c:1393", checks = ["entropy_source"] },
+    { at = "drivers/char/random.c:1397", checks = ["not_ready"] },
+    { at = "drivers/char/random.c:138", checks = ["init_interrupted"] },
+    { at = "drivers/char/random.c:453", checks = ["write_output"] },
+    { at = "drivers/char/random.c:462", checks = ["write_output"] },
+    { at = "lib/iov_iter.c:1450", checks = ["buffer_range"] },
+]
+
+[[audit]]
+contract = "linux-restart_syscall"
+status = "bounded"
+boundary = "Default do_no_restart_syscall implementation; entry invokes a callback already installed in the task restart block. Its failures are not all EINTR."
+providers = ["kernel/signal.c:3185-3194"]
+omitted = ["Previously installed per-operation restart callbacks, e.g. futex, nanosleep and poll."]
+sites = [
+    { at = "kernel/signal.c:3193", checks = ["no_restart"] },
+]
+
+[[audit]]
+contract = "linux-membarrier"
+status = "complete"
+boundary = "Pinned native oracle has ARCH_HAS_MEMBARRIER_SYNC_CORE and RSEQ, no NO_HZ_FULL; on-stack CPU masks do not fail to allocate. CPU-specific out-of-range or offline requests are intentional successes."
+providers = ["native command switch and registration", "kernel/sched/membarrier.c"]
+sites = [
+    { at = "kernel/sched/membarrier.c:639", checks = ["rseq_flags"] },
+    { at = "kernel/sched/membarrier.c:643", checks = ["other_flags"] },
+    { at = "kernel/sched/membarrier.c:684", checks = ["unsupported_command"] },
+    { at = "kernel/sched/membarrier.c:340", checks = ["private_registration"] },
+    { at = "kernel/sched/membarrier.c:348", checks = ["private_registration"] },
+    { at = "kernel/sched/membarrier.c:354", checks = ["private_registration"] },
+]

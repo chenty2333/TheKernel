@@ -39,3 +39,12 @@ include unspecified, indistinguishable and unconstructed pairs. Neither is a
 source-site coverage denominator. Use `census.py` for independent source-site
 review and [comparison.md](comparison.md) for runtime evidence. The focused
 exporter tests are in `test_obligations.py`.
+
+Identical cited Linux helper branches can be shared by many syscall models.
+For verified allocator sites and the global file table limit the classifier
+uses an exact (source range, Linux errno) pair and explains the missing
+prerequisite. These are **not constructible by the ordinary deterministic
+inputs used here**; this is not a statement of impossibility on Linux.
+Allocation, host-wide exhaustion and process-local EMFILE are not substitutes
+for one another. Unreviewed rows are still `not-implemented`, not silently
+promoted into a special-hardware/privilege exception.

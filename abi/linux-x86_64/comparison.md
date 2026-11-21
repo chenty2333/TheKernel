@@ -85,3 +85,11 @@ When Linux *itself* is specified to return ENOSYS, that is a scoreable Linux
 expectation, not a target exemption: the registry must explicitly document
 the condition in `reference_enosys`. An unsupported-target declaration cannot
 also apply to that expectation.
+
+Release-specific absence can be kept separate from the input/expectation
+registry. For a **verified** FreeBSD 15.1-RELEASE amd64 Linuxulator capture,
+add `--target-profile freebsd-15_1-linuxulator --profile-file profiles/freebsd-15.1-linuxulator.json`
+(paths relative to this directory). Its two source-backed DUMMY syscalls can
+then account for an observed ENOSYS as unsupported. This does not alter the
+ELF, the Linux calibration, or the original per-case numbers. It never
+classifies other errors, setup failure, or a missing capture as unsupported.

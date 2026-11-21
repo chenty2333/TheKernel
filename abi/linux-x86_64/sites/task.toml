@@ -1,7 +1,7 @@
 # Native x86-64 Linux 7.2.3 task lifecycle; no syscall-entry interception,
 # compat ABI or libc wrapping. Scope and omitted providers are per contract.
-# task-cost.tsv clocks one contract-specific source/authoring pass per row.
-# Shared helper research and canonical model repair are timed separately.
+# Clock receipts distinguish one contract-specific source/authoring pass
+# from shared model repair. Shared source preparation is unattributed.
 
 [[audit]]
 contract = "linux-setpgid"
@@ -17,7 +17,7 @@ sites = [
     { at = "kernel/sys.c:1148", checks = ["child_exec"] },
     { at = "kernel/sys.c:1152", checks = ["unrelated"] },
     { at = "kernel/sys.c:1157", checks = ["session_leader","destination_group"] },
-    { at = "security/selinux/avc.c:1005", checks = [] }, # EACCES from PROCESS__SETPGID.
+    { at = "security/selinux/avc.c:1005", checks = ["selinux"] }, # EACCES from PROCESS__SETPGID.
 ]
 
 [[audit]]
@@ -54,4 +54,160 @@ sites = [
     { at = "fs/pidfs.c:709", checks = ["pidfd_type"] },
     { at = "kernel/exit.c:1707", checks = ["no_child"] },
     { at = "kernel/exit.c:1841", checks = ["pidfd_would_block"] },
+]
+
+[[audit]]
+contract = "linux-fork"
+boundary = "Native MMU fork supplies no clone flags and SIGCHLD. Initial task duplication, fresh exec-state and credential preparation, NPROC and global thread-limit checks are traced through the first admission phase."
+providers = ["task allocation","exec-state allocation","credential preparation","resource limits"]
+status = "bounded"
+omitted = ["Restart handling, later subsystem copies, scheduler/cgroup/namespace/PID creation and LSM hooks."]
+sites = [
+    { at = "kernel/fork.c:2114", checks = ["task_allocation"] },
+    { at = "kernel/exec_state.c:78", checks = ["exec_state_alloc"] }, # ENOMEM: fresh non-CLONE_VM exec state.
+    { at = "kernel/cred.c:288", checks = ["credential_prepare"] }, # ENOMEM: new credential preparation.
+    { at = "kernel/fork.c:2157", checks = ["process_limit"] },
+    { at = "kernel/fork.c:2170", checks = ["thread_limit"] },
+]
+
+[[audit]]
+contract = "linux-vfork"
+boundary = "Native vfork supplies CLONE_VFORK|CLONE_VM and SIGCHLD. The initial admission phase shares exec state (no fresh allocation), can fail task/credential preparation and resource caps. The final vfork wait result is not returned as syscall errno."
+providers = ["task allocation","shared exec state","credential preparation","resource limits"]
+status = "bounded"
+omitted = ["Initial restart handling and later scheduler/cgroup/PID/resource provider errors."]
+sites = [
+    { at = "kernel/fork.c:2114", checks = ["task_allocation"] },
+    { at = "kernel/cred.c:288", checks = ["credential_prepare"] }, # ENOMEM: new credential preparation.
+    { at = "kernel/fork.c:2157", checks = ["process_limit"] },
+    { at = "kernel/fork.c:2170", checks = ["thread_limit"] },
+]
+
+[[audit]]
+contract = "linux-clone"
+boundary = "Native legacy clone splits low 32 bits into flags and exit signal, discarding high flags; it aliases pidfd and parent_tid by construction. Traces shared flag conflicts and initial task/credential/resource admission. Later ignored parent_tid write is not an errno site."
+providers = ["clone flag admission","task and exec-state allocation","credential preparation","resource limits"]
+status = "bounded"
+omitted = ["Signal restart, namespace/provider copies, scheduler/cgroup/PID and late pidfd output paths."]
+sites = [
+    { at = "kernel/fork.c:2725", checks = ["aliased_pidfd"] },
+    { at = "kernel/fork.c:2728", checks = ["exit_signal"] },
+    { at = "kernel/fork.c:2012", checks = ["mount_fs"] },
+    { at = "kernel/fork.c:2015", checks = ["user_fs"] },
+    { at = "kernel/fork.c:2022", checks = ["thread_sighand"] },
+    { at = "kernel/fork.c:2030", checks = ["sighand_vm"] },
+    { at = "kernel/fork.c:2040", checks = ["init_sibling"] },
+    { at = "kernel/fork.c:2049", checks = ["thread_namespace"] },
+    { at = "kernel/fork.c:2058", checks = ["pidfd_detached"] },
+    { at = "kernel/fork.c:2071", checks = ["autoreap_parent"] },
+    { at = "kernel/fork.c:2114", checks = ["task_allocation"] },
+    { at = "kernel/exec_state.c:78", checks = ["exec_state_alloc"] }, # ENOMEM: fresh non-CLONE_VM exec state.
+    { at = "kernel/cred.c:288", checks = ["credential_prepare"] }, # ENOMEM: new credential preparation.
+    { at = "kernel/fork.c:2157", checks = ["process_limit"] },
+    { at = "kernel/fork.c:2170", checks = ["thread_limit"] },
+]
+
+[[audit]]
+contract = "linux-clone3"
+boundary = "Native clone3 snapshots a versioned struct, checks tail/prefix, TID array and flag/stack shape, then shared flags and initial task admission. Multiple boolean rejection sites in clone3_args_valid converge on one errno origin. The legacy DETACHED conflict is unreachable after the earlier clone3 veto."
+providers = ["versioned userspace structure","clone flag admission","task and exec-state allocation","credential preparation","resource limits"]
+status = "bounded"
+omitted = ["Explicit PID allocation, PIDFD writes, namespace/cgroup policy, signal restart and post-admission subsystem errors."]
+sites = [
+    { at = "kernel/fork.c:2910", checks = ["large_size"] },
+    { at = "kernel/fork.c:2912", checks = ["small_size"] },
+    { at = "lib/usercopy.c:55", checks = ["tail_input"] },
+    { at = "lib/usercopy.c:79", checks = ["tail_input"] },
+    { at = "include/linux/uaccess.h:409", checks = ["tail_nonzero"] },
+    { at = "include/linux/uaccess.h:413", checks = ["input"] },
+    { at = "kernel/fork.c:2919", checks = ["tid_count"] },
+    { at = "kernel/fork.c:2922", checks = ["tid_pointer_count"] },
+    { at = "kernel/fork.c:2925", checks = ["tid_pointer_count"] },
+    { at = "kernel/fork.c:2931", checks = ["exit_signal_bits"] },
+    { at = "kernel/fork.c:2935", checks = ["cgroup"] },
+    { at = "kernel/fork.c:2953", checks = ["tid_input"] },
+    { at = "kernel/fork.c:3048", checks = ["unknown_flags","legacy_bits","clear_sighand","group_signal","stack"] },
+    { at = "kernel/fork.c:2725", checks = ["aliased_pidfd"] },
+    { at = "kernel/fork.c:2728", checks = ["exit_signal"] },
+    { at = "kernel/fork.c:2012", checks = ["mount_fs"] },
+    { at = "kernel/fork.c:2015", checks = ["user_fs"] },
+    { at = "kernel/fork.c:2022", checks = ["thread_sighand"] },
+    { at = "kernel/fork.c:2030", checks = ["sighand_vm"] },
+    { at = "kernel/fork.c:2040", checks = ["init_sibling"] },
+    { at = "kernel/fork.c:2049", checks = ["thread_namespace"] },
+    { at = "kernel/fork.c:2063", checks = ["autoreap"] },
+    { at = "kernel/fork.c:2065", checks = ["autoreap"] },
+    { at = "kernel/fork.c:2067", checks = ["autoreap"] },
+    { at = "kernel/fork.c:2071", checks = ["autoreap_parent"] },
+    { at = "kernel/fork.c:2075", checks = ["nnp_thread"] },
+    { at = "kernel/fork.c:2080", checks = ["autokill_flags"] },
+    { at = "kernel/fork.c:2082", checks = ["autokill_flags"] },
+    { at = "kernel/fork.c:2093", checks = ["autokill_capability"] },
+    { at = "kernel/fork.c:2114", checks = ["task_allocation"] },
+    { at = "kernel/exec_state.c:78", checks = ["exec_state_alloc"] }, # ENOMEM: fresh non-CLONE_VM exec state.
+    { at = "kernel/cred.c:288", checks = ["credential_prepare"] }, # ENOMEM: new credential preparation.
+    { at = "kernel/fork.c:2157", checks = ["process_limit"] },
+    { at = "kernel/fork.c:2170", checks = ["thread_limit"] },
+]
+
+[[audit]]
+contract = "linux-execve"
+boundary = "Native execve reports deferred NPROC before a saved filename error, then prepares the executable. Includes direct MAY_EXEC file type/noexec rejects and writer exclusion, initial binprm/mm allocation, argv/envp counts and stack copies before binfmt dispatch."
+providers = ["pathname acquisition","VFS exec type and mount guards","executable write exclusion","binprm and MM preparation","exec argument stack and x86 uaccess"]
+status = "bounded"
+omitted = ["Remaining VFS path/permission/open and LSM providers, concurrent mount changes, stack VMA setup, signal/restart and binary-format execution."]
+sites = [
+    { at = "fs/exec.c:1826", checks = ["deferred_nproc"] },
+    { at = "fs/namei.c:189", checks = ["name_alloc"] },
+    { at = "lib/strncpy_from_user.c:92", checks = ["name_copy","name_long_copy"] },
+    { at = "fs/namei.c:205", checks = ["name_empty"] },
+    { at = "fs/namei.c:166", checks = ["name_long_alloc"] },
+    { at = "fs/namei.c:175", checks = ["name_too_long"] },
+    { at = "fs/namei.c:4253", checks = ["nonregular_exec"] }, # EACCES: directory opened for execution.
+    { at = "fs/namei.c:4263", checks = ["nonregular_exec"] }, # EACCES: nonregular FIFO, socket or permitted device path.
+    { at = "fs/namei.c:4268", checks = ["noexec_path"] }, # EACCES: regular file on noexec path.
+    { at = "include/linux/fs.h:2820", checks = ["text_busy"] }, # ETXTBSY: executable inode has an active writer, without HSM bypass.
+    { at = "fs/exec.c:1441", checks = ["bprm_alloc"] },
+    { at = "fs/exec.c:264", checks = ["mm_alloc"] }, # ENOMEM: fresh exec mm allocation.
+    { at = "fs/exec.c:323", checks = ["argv_pointer","envp_pointer","environment_string_fault","argument_string_fault"] },
+    { at = "fs/exec.c:346", checks = ["argv_count","envp_count"] },
+    { at = "fs/exec.c:442", checks = ["pointer_stack_budget"] },
+    { at = "fs/exec.c:560", checks = ["filename_stack", "synthetic_argv_stack"] }, # E2BIG: filename or synthetic argv[0] exceeds stack budget.
+    { at = "fs/exec.c:573", checks = ["filename_stack", "synthetic_argv_stack"] }, # E2BIG: page unavailable for filename or synthetic argv[0].
+    { at = "fs/exec.c:466", checks = ["environment_string_fault","argument_string_fault"] },
+    { at = "fs/exec.c:475", checks = ["environment_string_size","argument_string_size"] },
+    { at = "fs/exec.c:513", checks = ["environment_string_page", "argument_string_page"] }, # E2BIG: destination page unavailable for an envp/argv string.
+    { at = "fs/exec.c:528", checks = ["environment_string_copy", "argument_string_copy"] }, # EFAULT: payload copy fails after pointer/length probe.
+]
+
+[[audit]]
+contract = "linux-execveat"
+boundary = "Native execveat reports deferred NPROC, then flag validation, before consuming saved filename errors. AT_EMPTY_PATH also permits an empty filename string; it does not make NULL a filename. Once executable opens, fd-relative display-name allocation precedes initial MM and argv/envp preparation. AT_EXECVE_CHECK still traverses these prepare stages."
+providers = ["pathname and execveat flags","VFS exec type and mount guards","executable write exclusion","binprm and MM preparation","exec argument stack and x86 uaccess"]
+status = "bounded"
+omitted = ["Remaining VFS path/fd resolution and permissions, LSM, concurrent mount changes, stack VMA setup, signal/restart and binary-format execution."]
+sites = [
+    { at = "fs/exec.c:1826", checks = ["deferred_nproc"] },
+    { at = "fs/exec.c:782", checks = ["flags"] },
+    { at = "fs/namei.c:189", checks = ["name_alloc"] },
+    { at = "lib/strncpy_from_user.c:92", checks = ["name_copy","name_long_copy"] },
+    { at = "fs/namei.c:205", checks = ["name_empty"] },
+    { at = "fs/namei.c:166", checks = ["name_long_alloc"] },
+    { at = "fs/namei.c:175", checks = ["name_too_long"] },
+    { at = "fs/namei.c:4253", checks = ["nonregular_exec"] }, # EACCES: directory opened for execution.
+    { at = "fs/namei.c:4263", checks = ["nonregular_exec"] }, # EACCES: nonregular FIFO, socket or permitted device path.
+    { at = "fs/namei.c:4268", checks = ["noexec_path"] }, # EACCES: regular file on noexec path.
+    { at = "include/linux/fs.h:2820", checks = ["text_busy"] }, # ETXTBSY: executable inode has an active writer, without HSM bypass.
+    { at = "fs/exec.c:1441", checks = ["bprm_alloc"] },
+    { at = "fs/exec.c:1432", checks = ["fdpath_alloc"] }, # ENOMEM: fd-relative executable display name allocation.
+    { at = "fs/exec.c:264", checks = ["mm_alloc"] }, # ENOMEM: fresh exec mm allocation.
+    { at = "fs/exec.c:323", checks = ["argv_pointer","envp_pointer","environment_string_fault","argument_string_fault"] },
+    { at = "fs/exec.c:346", checks = ["argv_count","envp_count"] },
+    { at = "fs/exec.c:442", checks = ["pointer_stack_budget"] },
+    { at = "fs/exec.c:560", checks = ["filename_stack", "synthetic_argv_stack"] }, # E2BIG: filename or synthetic argv[0] exceeds stack budget.
+    { at = "fs/exec.c:573", checks = ["filename_stack", "synthetic_argv_stack"] }, # E2BIG: page unavailable for filename or synthetic argv[0].
+    { at = "fs/exec.c:466", checks = ["environment_string_fault","argument_string_fault"] },
+    { at = "fs/exec.c:475", checks = ["environment_string_size","argument_string_size"] },
+    { at = "fs/exec.c:513", checks = ["environment_string_page", "argument_string_page"] }, # E2BIG: destination page unavailable for an envp/argv string.
+    { at = "fs/exec.c:528", checks = ["environment_string_copy", "argument_string_copy"] }, # EFAULT: payload copy fails after pointer/length probe.
 ]

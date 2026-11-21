@@ -67,6 +67,16 @@ class ObligationsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale blocker"):
             obligations([model], reviewed=blocker)
 
+    def test_shared_allocation_prerequisite_is_source_and_errno_specific(self):
+        c = contract("custom", check("long_buffer", "ENOMEM", "path"),
+                     check("elsewhere", "ENOMEM", "other"), check("different_error", "EFAULT", "buffer"))
+        checks = c["errno_model"]["checks"]
+        for r in (checks[0], checks[2]):
+            r["source"] = "fs/namei.c:164-166"
+        row, = obligations([c])
+        self.assertEqual([r["reason"]["kind"] for r in row["conditions"]],
+                         ["allocation-failure", "not-implemented", "not-implemented"])
+
     def test_nonstandard_result_encoding_and_empty_models_do_not_add_fake_obligations(self):
         encoded = contract("encoded", check("err", "EINVAL", "n"), result_encoding="zero_extended_i32")
         empty = contract("void", scope="no_errno")

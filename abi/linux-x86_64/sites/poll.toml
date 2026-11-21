@@ -1,0 +1,199 @@
+# Native Linux v7.2.3 multiplexing and ordinary lock/descriptor boundaries.
+# List a shared origin once, even when one errno can propagate or be transformed
+# at several return boundaries. Do not count a provider's readiness bits as errno.
+
+[[audit]]
+contract = "linux-poll"
+boundary = "Native poll, including generic poll callbacks and native interruption conversion. Callbacks return readiness masks, not errno; missing fds set POLLNVAL. The milliseconds argument is normalized before the wait and does not yield a timeout-argument error. Revents copyout can override the saved wait result. On signal interruption poll installs a restart block; x86 completes EINTR on handler delivery or calls restart_syscall on the no-handler path (fs/select.c:1042-1057,1072-1089; include/linux/thread_info.h:83-89; arch/x86/kernel/signal.c:264-279,343-357)."
+providers = ["Generic VFS poll masks and wait-table registration", "Native x86-64 signal-return ABI"]
+status = "complete"
+sites = [
+    { at = "fs/select.c:989", checks = ["nfds_limit"] },
+    { at = "fs/select.c:998", checks = ["pollfd_copy", "later_pollfd_copy"] },
+    { at = "fs/select.c:1009", checks = ["later_pollfd_alloc"] },
+    { at = "fs/select.c:170", checks = ["waiter_alloc"] },
+    { at = "fs/select.c:939", checks = ["interrupted"] },
+    { at = "fs/select.c:1018", checks = ["revents_copyout"] },
+    { at = "fs/select.c:1026", checks = ["revents_copyout"] },
+]
+
+[[audit]]
+contract = "linux-ppoll"
+boundary = "Native ppoll with 64-bit time and native mask. Generic providers return poll masks only. Pending signal yields ERESTARTNOHAND after successful revents copyout, not a restart block. Failed remaining-time copyout and STICKY_TIMEOUTS preserve nonrestart results and turn only ERESTARTNOHAND into EINTR; a handled signal can also convert ERESTARTNOHAND at x86 return. NULL or zero timeout bypasses writeback (fs/select.c:295-364,1092-1114; arch/x86/kernel/signal.c:264-270)."
+providers = ["Generic VFS poll masks and wait-table registration", "Native x86-64 time and signal-return ABI"]
+status = "complete"
+sites = [
+    { at = "fs/select.c:1101", checks = ["timeout_copy"] },
+    { at = "fs/select.c:276", checks = ["timeout_value"] },
+    { at = "kernel/signal.c:3289", checks = ["sigset_size"] },
+    { at = "kernel/signal.c:3291", checks = ["sigset_copy"] },
+    { at = "fs/select.c:989", checks = ["nfds_limit"] },
+    { at = "fs/select.c:998", checks = ["pollfd_copy", "later_pollfd_copy"] },
+    { at = "fs/select.c:1009", checks = ["later_pollfd_alloc"] },
+    { at = "fs/select.c:170", checks = ["waiter_alloc"] },
+    { at = "fs/select.c:939", checks = ["interrupted"] },
+    { at = "fs/select.c:1018", checks = ["revents_copyout"] },
+    { at = "fs/select.c:1026", checks = ["revents_copyout"] },
+]
+
+[[audit]]
+contract = "linux-select"
+boundary = "Native timeval select through fdset import, generic mask providers, wait, and copyout. In a native LP64 build the fdset bitmap size based on signed int nfds cannot reach the SIZE_MAX guard; kvmalloc can still fail. Remaining-time copyout does not publish EFAULT; if restart is declined, ERESTARTNOHAND becomes EINTR (fs/select.c:295-364; arch/x86/kernel/signal.c:264-270)."
+providers = ["Generic VFS fdset and poll masks", "Native x86-64 time and signal-return ABI"]
+status = "complete"
+sites = [
+    { at = "fs/select.c:709", checks = ["timeval_copy"] },
+    { at = "fs/select.c:720", checks = ["negative_timeval"] },
+    { at = "fs/select.c:276", checks = ["normalized_timeout"] },
+    { at = "fs/select.c:633", checks = ["negative_nfds"] },
+    { at = "fs/select.c:659", checks = ["fdset_alloc"] },
+    { at = "fs/select.c:391", checks = ["inp_copy", "outp_copy", "exp_copy"] },
+    { at = "fs/select.c:435", checks = ["bad_fd"] },
+    { at = "fs/select.c:445", checks = ["bad_fd"] },
+    { at = "fs/select.c:170", checks = ["waiter_alloc"] },
+    { at = "fs/select.c:682", checks = ["interrupted"] },
+    { at = "fs/select.c:691", checks = ["fdset_copyout"] },
+]
+
+[[audit]]
+contract = "linux-pselect6"
+boundary = "Native argument pack and 64-bit time, then native mask admission, fdset import, generic mask providers and copyout. Compat and time32 inputs are not selected. Remaining-time writeback does not introduce EFAULT and only converts ERESTARTNOHAND to EINTR when restart is not possible; otherwise native signal-return rules apply. The LP64 fdset size guard is unreachable for signed int nfds."
+providers = ["Generic VFS fdset and poll masks", "Native x86-64 time and signal-return ABI"]
+status = "complete"
+sites = [
+    { at = "fs/select.c:797", checks = ["sig_argpack"] },
+    { at = "fs/select.c:751", checks = ["timeout_copy"] },
+    { at = "fs/select.c:276", checks = ["timeout_value"] },
+    { at = "kernel/signal.c:3289", checks = ["sigset_size"] },
+    { at = "kernel/signal.c:3291", checks = ["sigset_copy"] },
+    { at = "fs/select.c:633", checks = ["negative_nfds"] },
+    { at = "fs/select.c:659", checks = ["fdset_alloc"] },
+    { at = "fs/select.c:391", checks = ["inp_copy", "outp_copy", "exp_copy"] },
+    { at = "fs/select.c:435", checks = ["bad_fd"] },
+    { at = "fs/select.c:445", checks = ["bad_fd"] },
+    { at = "fs/select.c:170", checks = ["waiter_alloc"] },
+    { at = "fs/select.c:682", checks = ["interrupted"] },
+    { at = "fs/select.c:691", checks = ["fdset_copyout"] },
+]
+
+[[audit]]
+contract = "linux-epoll_ctl"
+boundary = "Native CONFIG_EPOLL=y ctl body (optional PM_SLEEP wakeup registration explicitly conditional). Syscall fixes nonblock=false so epoll_mutex_lock cannot give EAGAIN. Provider poll returns a mask; ADD propagates generic queue registration failure, while MOD ignores wakeup-source allocation failure and returns success. DEL does not copy an event. Config-disabled weak NI fallback excluded."
+providers = ["Eventpoll interest and topology", "Generic VFS poll masks and registration", "Conditional PM_SLEEP wakeup-source registration"]
+status = "complete"
+sites = [
+    { at = "fs/eventpoll.c:2755", checks = ["event_copy"] },
+    { at = "fs/eventpoll.c:2731", checks = ["bad_epfd"] },
+    { at = "fs/eventpoll.c:2736", checks = ["bad_target"] },
+    { at = "fs/eventpoll.c:2650", checks = ["unpollable_target"] },
+    { at = "fs/eventpoll.c:2661", checks = ["self_or_non_epoll"] },
+    { at = "fs/eventpoll.c:2670", checks = ["exclusive_mod"] },
+    { at = "fs/eventpoll.c:2673", checks = ["exclusive_add"] },
+    { at = "fs/eventpoll.c:2608", checks = ["loop_check"] },
+    { at = "fs/eventpoll.c:2688", checks = ["unknown_op", "modify_exclusive_entry"] },
+    { at = "fs/eventpoll.c:2695", checks = ["duplicate_add"] },
+    { at = "fs/eventpoll.c:2706", checks = ["missing_interest"] },
+    { at = "fs/eventpoll.c:2716", checks = ["missing_interest"] },
+    { at = "fs/eventpoll.c:1829", checks = ["watch_quota"] },
+    { at = "fs/eventpoll.c:1835", checks = ["watch_alloc"] },
+    { at = "fs/eventpoll.c:1792", checks = ["watch_head_alloc"] },
+    { at = "fs/eventpoll.c:1922", checks = ["reverse_path_limit"] },
+    { at = "fs/eventpoll.c:1747", checks = ["wakeup_source_alloc"] },
+    { at = "fs/eventpoll.c:1755", checks = ["wakeup_source_alloc"] },
+    { at = "fs/eventpoll.c:1621", checks = ["wait_queue_alloc"] },
+]
+
+[[audit]]
+contract = "linux-epoll_wait"
+boundary = "Native CONFIG_EPOLL=y wait. Timeout converts from milliseconds without an admission errno. Poll callbacks only return masks. A later record fault returns the successful prefix; no event and expired wait returns zero. Ordinary signal interruption is direct EINTR, not a restart code. The pending SIGKILL short-circuit (fs/eventpoll.c:2141-2142) terminates before resuming userspace and is not a userspace-observable errno site."
+providers = ["Eventpoll wait and native event copyout", "Generic VFS readiness masks"]
+status = "complete"
+sites = [
+    { at = "fs/eventpoll.c:2814", checks = ["bad_epfd"] },
+    { at = "fs/eventpoll.c:2765", checks = ["maxevents"] },
+    { at = "fs/eventpoll.c:2769", checks = ["events_range"] },
+    { at = "fs/eventpoll.c:2776", checks = ["not_eventpoll"] },
+    { at = "fs/eventpoll.c:2108", checks = ["ready_event_copyout"] },
+    { at = "fs/eventpoll.c:2303", checks = ["wait_interrupted"] },
+]
+
+[[audit]]
+contract = "linux-epoll_pwait"
+boundary = "Native CONFIG_EPOLL=y wait after sigmask admission. Poll callbacks return masks; saved-mask restoration does not add errors, and direct EINTR defers restoration into native signal processing. Later record faults preserve the successful prefix. The internal pending SIGKILL short-circuit is not a userspace-visible errno."
+providers = ["Native signal mask", "Eventpoll wait and native event copyout", "Generic VFS readiness masks"]
+status = "complete"
+sites = [
+    { at = "kernel/signal.c:3289", checks = ["sigset_size"] },
+    { at = "kernel/signal.c:3291", checks = ["sigset_copy"] },
+    { at = "fs/eventpoll.c:2814", checks = ["bad_epfd"] },
+    { at = "fs/eventpoll.c:2765", checks = ["maxevents"] },
+    { at = "fs/eventpoll.c:2769", checks = ["events_range"] },
+    { at = "fs/eventpoll.c:2776", checks = ["not_eventpoll"] },
+    { at = "fs/eventpoll.c:2108", checks = ["ready_event_copyout"] },
+    { at = "fs/eventpoll.c:2303", checks = ["wait_interrupted"] },
+]
+
+[[audit]]
+contract = "linux-epoll_pwait2"
+boundary = "Native CONFIG_EPOLL=y wait with native timespec admitted before sigmask. No timeout writeback. Saved-mask restoration adds no errno; direct EINTR defers it to native signal processing. Later record faults preserve the successful prefix. The internal pending SIGKILL short-circuit is not a userspace-visible errno."
+providers = ["Native timespec and signal mask", "Eventpoll wait and native event copyout", "Generic VFS readiness masks"]
+status = "complete"
+sites = [
+    { at = "fs/eventpoll.c:2883", checks = ["timeout_copy"] },
+    { at = "fs/select.c:276", checks = ["timeout_value"] },
+    { at = "kernel/signal.c:3289", checks = ["sigset_size"] },
+    { at = "kernel/signal.c:3291", checks = ["sigset_copy"] },
+    { at = "fs/eventpoll.c:2814", checks = ["bad_epfd"] },
+    { at = "fs/eventpoll.c:2765", checks = ["maxevents"] },
+    { at = "fs/eventpoll.c:2769", checks = ["events_range"] },
+    { at = "fs/eventpoll.c:2776", checks = ["not_eventpoll"] },
+    { at = "fs/eventpoll.c:2108", checks = ["ready_event_copyout"] },
+    { at = "fs/eventpoll.c:2303", checks = ["wait_interrupted"] },
+]
+
+[[audit]]
+contract = "linux-flock"
+boundary = "Native CONFIG_FILE_LOCKING=y entry and generic local flock on the admitted branch. The native request sets FL_FLOCK, never FL_EXISTS, so unlocking a nonexistent lock does not report ENOENT. Private-lock cleanup and deleting the wait entry do not replace the result. ERESTARTSYS waits become EINTR only for delivered handlers without SA_RESTART."
+providers = ["Generic VFS inode flock", "Native x86-64 signal-return ABI"]
+status = "bounded"
+omitted = ["Configured lock-policy hooks and filesystem f_op->flock implementations can report other errors.", "CONFIG_FILE_LOCKING=n weak NI fallback is outside this profile."]
+sites = [
+    { at = "fs/locks.c:480", checks = ["command"] },
+    { at = "fs/locks.c:2304", checks = ["descriptor"] },
+    { at = "fs/locks.c:2307", checks = ["access_mode"] },
+    { at = "fs/locks.c:1145", checks = ["lock_context"] },
+    { at = "fs/locks.c:1152", checks = ["lock_allocation"] },
+    { at = "fs/locks.c:1180", checks = ["nonblocking_conflict"] },
+    { at = "kernel/sched/wait.c:310", checks = ["wait_interrupted"] },
+]
+
+[[audit]]
+contract = "linux-fcntl"
+boundary = "Native raw-fd and O_PATH command admission, generic dispatch fallback, fd duplication/query, ordinary setfl admission, native lock-argument copy, and inode write-hint import/export. F_GETOWN may return a negative process-group value without an errno origin in this block."
+providers = ["Generic VFS fdtable and command dispatch", "Native flock structure import/export", "Generic inode flag and hint admission"]
+status = "bounded"
+omitted = ["Not a complete F_* command inventory: owner/signals, POSIX and OFD lock implementations, leases, delegation, directory notification, pipes, seals and file-provider callbacks are outside this trace.", "Configured file-policy hook outcomes are outside this trace."]
+sites = [
+    { at = "fs/fcntl.c:593", checks = ["missing_fd"] },
+    { at = "fs/fcntl.c:597", checks = ["path_command"] },
+    { at = "fs/fcntl.c:451", checks = ["unsupported_command"] },
+    { at = "fs/file.c:1501", checks = ["dup_lower_bound"] },
+    { at = "fs/file.c:591", checks = ["dup_no_slot"] },
+    { at = "fs/file.c:310", checks = ["dup_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["dup_growth_capacity"] },
+    { at = "fs/file.c:212", checks = ["dup_array_size"] },
+    { at = "fs/file.c:216", checks = ["dup_no_memory"] },
+    { at = "fs/file.c:220", checks = ["dup_no_memory"] },
+    { at = "fs/file.c:227", checks = ["dup_no_memory"] },
+    { at = "fs/fcntl.c:401", checks = ["dup_query_target"] },
+    { at = "fs/fcntl.c:49", checks = ["setfl_append"] },
+    { at = "fs/fcntl.c:54", checks = ["setfl_noatime"] },
+    { at = "fs/fcntl.c:65", checks = ["setfl_direct"] },
+    { at = "fs/fcntl.c:485", checks = ["lock_copyin"] },
+    { at = "fs/fcntl.c:499", checks = ["lock_copyin"] },
+    { at = "fs/fcntl.c:488", checks = ["lock_copyout"] },
+    { at = "fs/fcntl.c:365", checks = ["rw_hint_copyout"] },
+    { at = "fs/fcntl.c:376", checks = ["rw_hint_owner"] },
+    { at = "fs/fcntl.c:379", checks = ["rw_hint_copy"] },
+    { at = "fs/fcntl.c:381", checks = ["rw_hint_value"] },
+]

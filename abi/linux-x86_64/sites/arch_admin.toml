@@ -1,0 +1,102 @@
+# Native Linux v7.2.3, bounded ordinary argument/report sites only.
+# No callback families or whole-command denominators are claimed.
+
+[[audit]]
+contract = "linux-prctl"
+boundary = "Native generic switch after its dispatch hook declines. Trace selected ordinary task-local name, timing, signal and output commands and the generic unknown-option fallback. GET_TIMING returns a fixed value; bounded AUXV copy returns the full available size, and a zero-length copy adds no errno. CHECKPOINT_RESTORE chooses the GET_TID_ADDRESS path."
+providers = ["Generic task-local prctl dispatch and native usercopy"]
+status = "bounded"
+omitted = ["The dispatch hook's own outcomes, remaining generic command families, and per-option architecture or provider helpers are outside this trace."]
+sites = [
+    { at = "kernel/sys.c:2549", checks = ["pdeath_signal"] },
+    { at = "kernel/sys.c:2565", checks = ["pdeath_output"] },
+    { at = "kernel/sys.c:2601", checks = ["timing"] },
+    { at = "kernel/sys.c:2607", checks = ["name_input"] },
+    { at = "kernel/sys.c:2614", checks = ["name_output"] },
+    { at = "kernel/sys.c:2338", checks = ["tid_address_output"] },
+    { at = "kernel/sys.c:2343", checks = ["tid_address_disabled"] },
+    { at = "kernel/sys.c:2703", checks = ["subreaper_output"] },
+    { at = "kernel/sys.c:2832", checks = ["auxv_reserved"] },
+    { at = "kernel/sys.c:2485", checks = ["auxv_output"] },
+    { at = "kernel/sys.c:2912", checks = ["unknown_option"] },
+]
+
+[[audit]]
+contract = "linux-arch_prctl"
+boundary = "Native x86-64 dispatch to the current task's generic FS/GS argument and output checks plus the configured default. The IA32 fallback in process.c is not a native x86-64 result site."
+providers = ["Native x86-64 FS/GS scalar admission and usercopy"]
+status = "bounded"
+omitted = ["CPUID, XCOMP/FPU, VDSO, address-masking, shadow-stack and other hardware/architecture helper outcomes are outside this trace."]
+sites = [
+    { at = "arch/x86/kernel/process_64.c:873", checks = ["gs_address"] },
+    { at = "arch/x86/kernel/process_64.c:905", checks = ["fs_address"] },
+    { at = "arch/x86/kernel/process_64.c:931", checks = ["fs_output"] },
+    { at = "arch/x86/kernel/process_64.c:937", checks = ["gs_output"] },
+    { at = "arch/x86/kernel/process_64.c:977", checks = ["option"] },
+]
+
+[[audit]]
+contract = "linux-modify_ldt"
+boundary = "Native CONFIG_MODIFY_LDT_SYSCALL=y command dispatch, read and default-read outputs, and write-descriptor size/copy admission. The enabled entry zero-extends its logical i32 result in RAX; it does not return an ordinary sign-extended syscall errno. An absent LDT for ordinary read returns zero without copying."
+providers = ["Native modify_ldt command dispatch and usercopy"]
+status = "bounded"
+omitted = ["Write-descriptor semantics, allocation, locking and architecture mapping helpers after input copy were not traced.", "The CONFIG_MODIFY_LDT_SYSCALL=n weak NI fallback is a different result path, outside this profile."]
+sites = [
+    { at = "arch/x86/kernel/ldt.c:670", checks = ["function"] },
+    { at = "arch/x86/kernel/ldt.c:523", checks = ["read_output"] },
+    { at = "arch/x86/kernel/ldt.c:530", checks = ["read_output"] },
+    { at = "arch/x86/kernel/ldt.c:552", checks = ["default_output"] },
+    { at = "arch/x86/kernel/ldt.c:588", checks = ["write_size"] },
+    { at = "arch/x86/kernel/ldt.c:591", checks = ["write_input"] },
+]
+
+[[audit]]
+contract = "linux-kcmp"
+boundary = "Native CONFIG_KCMP=y top-level task-existence and comparison selector reporting, including configured scalar unavailable-command stubs. ESRCH from the generic lookup precedes selector dispatch."
+providers = ["Generic native kcmp reporting and comparison selector"]
+status = "bounded"
+omitted = ["Task authorization, lock paths, actual cross-task comparison and fd/epoll providers are not traced.", "CONFIG_KCMP=n weak NI is outside this profile."]
+sites = [
+    { at = "kernel/kcmp.c:225", checks = ["tasks"] },
+    { at = "kernel/kcmp.c:203", checks = ["sysvipc_disabled"] },
+    { at = "kernel/kcmp.c:131", checks = ["epoll_disabled"] },
+    { at = "kernel/kcmp.c:210", checks = ["selector"] },
+]
+
+[[audit]]
+contract = "linux-ptrace"
+boundary = "Native entry result inventory only. TRACEME bypasses the common task lookup; otherwise an absent target produces ESRCH before later dispatch. The final common return propagates a saved result."
+providers = ["Native ptrace entry and saved-result reporting"]
+status = "bounded"
+omitted = ["TRACEME, attach/control, architecture request handling, descendant access and authorization were not traced."]
+sites = [
+    { at = "kernel/ptrace.c:1426", checks = ["target"] },
+]
+
+[[audit]]
+contract = "linux-perf_event_open"
+boundary = "Native CONFIG_PERF_EVENTS=y generic entry flags and attribute prefix, then selected scalar constraints, ordinary fd reservation and group file-kind check. For unsupported attr size/nonzero tail, writing the supported size is advisory; a write fault does not replace E2BIG. Ordinary fd reservation precedes group-file admission."
+providers = ["Native perf attribute prefix and generic usercopy", "VFS descriptor reservation and group-file kind"]
+status = "bounded"
+omitted = ["Further attr-specific admission, policy/LSM, tasks/cgroups after scalar admission, group lifetimes, event creation, PMU callbacks and output mappings are not traced.", "CONFIG_PERF_EVENTS=n weak NI is outside this profile."]
+sites = [
+    { at = "kernel/events/core.c:13910", checks = ["flags"] },
+    { at = "kernel/events/core.c:13599", checks = ["attr_size_copy"] },
+    { at = "kernel/events/core.c:13606", checks = ["attr_size"] },
+    { at = "include/linux/uaccess.h:409", checks = ["attr_tail_fault", "attr_tail_nonzero"] },
+    { at = "include/linux/uaccess.h:413", checks = ["attr_prefix"] },
+    { at = "kernel/events/core.c:13619", checks = ["reserved"] },
+    { at = "kernel/events/core.c:13622", checks = ["sample_type"] },
+    { at = "kernel/events/core.c:13625", checks = ["read_format"] },
+    { at = "kernel/events/core.c:13934", checks = ["sample_rate"] },
+    { at = "kernel/events/core.c:13937", checks = ["sample_rate"] },
+    { at = "kernel/events/core.c:13961", checks = ["cgroup_target"] },
+    { at = "fs/file.c:591", checks = ["event_fd_limit"] },
+    { at = "fs/file.c:310", checks = ["event_fd_growth_limit"] },
+    { at = "fs/file.c:196", checks = ["event_fd_capacity"] },
+    { at = "fs/file.c:212", checks = ["event_fd_capacity"] },
+    { at = "fs/file.c:216", checks = ["event_fd_allocation"] },
+    { at = "fs/file.c:220", checks = ["event_fd_allocation"] },
+    { at = "fs/file.c:227", checks = ["event_fd_allocation"] },
+    { at = "kernel/events/core.c:13978", checks = ["group_file"] },
+]

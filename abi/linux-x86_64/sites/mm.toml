@@ -39,3 +39,341 @@ sites = [
     { at = "mm/mmap.c:480", checks = ["file_growth"] },
     { at = "mm/mmap.c:484", checks = ["file_mapping_type"] },
 ]
+
+[[audit]]
+contract = "linux-munmap"
+boundary = "Untagging and killable mmap lock, range and empty-length validation, then local VMA split limit and sealing policy; a validated range with no VMAs succeeds."
+providers = ["x86 range, MMU tree and sealing policy"]
+status = "bounded"
+omitted = ["VMA split and prepare callbacks, maple-tree allocation and userfaultfd unwind"]
+sites = [
+    { at = "mm/vma.c:3286", checks = ["mmap_lock"] },
+    { at = "mm/vma.c:1638", checks = ["unaligned_start", "user_range"] },
+    { at = "mm/vma.c:1642", checks = ["empty_rounded_range"] },
+    { at = "mm/vma.c:1417", checks = ["interior_split_limit"] },
+    { at = "mm/vma.c:1423", checks = ["start_split_sealed"] },
+    { at = "mm/vma.c:1443", checks = ["walk_sealed"] },
+]
+
+[[audit]]
+contract = "linux-mremap"
+boundary = "Native source untagging and page rounding, parameter validation including the FIXED or DONTUNMAP target route, lock, headroom, then non-batched source geometry. Fixed equal-size moves instead take the multi-VMA helper."
+providers = ["native MMU remap flags, lock and source VMA"]
+status = "bounded"
+omitted = ["Fixed equal-size batched move and downstream expansion, relocation, charging, VMAs and backing address/callback providers", "Additional checks in the non-batched growth path after source geometry"]
+sites = [
+    { at = "mm/mremap.c:1834", checks = ["unsupported_flags"] },
+    { at = "mm/mremap.c:1838", checks = ["unaligned_source"] },
+    { at = "mm/mremap.c:1846", checks = ["zero_new_length"] },
+    { at = "mm/mremap.c:1850", checks = ["new_length_limit"] },
+    { at = "mm/mremap.c:1858", checks = ["destination_limit"] },
+    { at = "mm/mremap.c:1862", checks = ["destination_alignment"] },
+    { at = "mm/mremap.c:1866", checks = ["missing_maymove"] },
+    { at = "mm/mremap.c:1870", checks = ["dontunmap_resize"] },
+    { at = "mm/mremap.c:1874", checks = ["overlapping_destination"] },
+    { at = "mm/mremap.c:1982", checks = ["mmap_lock"] },
+    { at = "mm/mremap.c:1987", checks = ["early_fragment_limit"] },
+    { at = "mm/mremap.c:1733", checks = ["single_source_missing"] },
+    { at = "mm/mremap.c:1737", checks = ["single_source_sealed"] },
+    { at = "mm/mremap.c:1741", checks = ["single_hugetlb_alignment"] },
+    { at = "mm/mremap.c:1767", checks = ["duplicate_private"] },
+    { at = "mm/mremap.c:1772", checks = ["dontunmap_vma_type"] },
+    { at = "mm/mremap.c:1795", checks = ["single_source_end"] },
+]
+
+[[audit]]
+contract = "linux-mlock"
+boundary = "Mlock permission, rounded range, mmap lock, resource charge, local VMA walk and native population errno translation. Population follows successful flag application, not the converse."
+providers = ["mmap lock and VMA range", "memlock accounting", "page population errno translation"]
+status = "bounded"
+omitted = ["Propagated VMA split/merge provider errors and other page-population errors"]
+sites = [
+    { at = "mm/mlock.c:627", checks = ["memlock_permission"] },
+    { at = "mm/mlock.c:637", checks = ["mmap_lock"] },
+    { at = "mm/mlock.c:652", checks = ["memlock_limit"] },
+    { at = "mm/mlock.c:531", checks = ["rounded_end_wrap"] },
+    { at = "mm/mlock.c:536", checks = ["initial_vma_missing"] },
+    { at = "mm/mlock.c:549", checks = ["interior_hole"] },
+    { at = "mm/mlock.c:565", checks = ["trailing_hole"] },
+    { at = "mm/mlock.c:612", checks = ["populate_fault"] },
+    { at = "mm/mlock.c:614", checks = ["populate_allocation"] },
+]
+
+[[audit]]
+contract = "linux-mlock2"
+boundary = "Native flags precede common lock admission. ONFAULT marks the VMA but the population helper does not prefault a VMA carrying VM_LOCKONFAULT. Ordinary mlock population errno conversions remain reachable with flags zero."
+providers = ["mmap lock and VMA range", "memlock accounting", "page population errno translation"]
+status = "bounded"
+omitted = ["Propagated VMA split/merge provider errors and other page-population errors"]
+sites = [
+    { at = "mm/mlock.c:675", checks = ["unsupported_flags"] },
+    { at = "mm/mlock.c:627", checks = ["memlock_permission"] },
+    { at = "mm/mlock.c:637", checks = ["mmap_lock"] },
+    { at = "mm/mlock.c:652", checks = ["memlock_limit"] },
+    { at = "mm/mlock.c:531", checks = ["rounded_end_wrap"] },
+    { at = "mm/mlock.c:536", checks = ["initial_vma_missing"] },
+    { at = "mm/mlock.c:549", checks = ["interior_hole"] },
+    { at = "mm/mlock.c:565", checks = ["trailing_hole"] },
+    { at = "mm/mlock.c:612", checks = ["populate_fault"] },
+    { at = "mm/mlock.c:614", checks = ["populate_allocation"] },
+]
+
+[[audit]]
+contract = "linux-munlock"
+boundary = "Rounded native range and killable lock, then VMA walk and separate hole predicates. Native munlock returns flag-application status directly and does not call the population helper."
+providers = ["mmap lock and native VMA range"]
+status = "bounded"
+omitted = ["VMA split or merge and propagated callbacks"]
+sites = [
+    { at = "mm/mlock.c:693", checks = ["mmap_lock"] },
+    { at = "mm/mlock.c:531", checks = ["rounded_end_wrap"] },
+    { at = "mm/mlock.c:536", checks = ["initial_vma_missing"] },
+    { at = "mm/mlock.c:549", checks = ["interior_hole"] },
+    { at = "mm/mlock.c:565", checks = ["trailing_hole"] },
+]
+
+[[audit]]
+contract = "linux-mlockall"
+boundary = "Flag admission, permission, killable lock, then the MCL_CURRENT charge. Per-VMA fixup failures are discarded and population is void; FUTURE without CURRENT bypasses the current-page limit."
+providers = ["memlock capability and resource accounting", "mmap lock and VMA flags"]
+status = "complete"
+sites = [
+    { at = "mm/mlock.c:758", checks = ["empty_flags", "unsupported_flags", "onfault_alone"] },
+    { at = "mm/mlock.c:761", checks = ["memlock_permission"] },
+    { at = "mm/mlock.c:767", checks = ["mmap_lock"] },
+    { at = "mm/mlock.c:769", checks = ["current_memlock_limit"] },
+]
+
+[[audit]]
+contract = "linux-munlockall"
+boundary = "Killable mmap lock precedes apply_mlockall_flags(0), which updates default and per-VMA flags but discards individual fixup failures and returns zero."
+providers = ["mmap lock and VMA walk"]
+status = "complete"
+sites = [
+    { at = "mm/mlock.c:785", checks = ["mmap_lock"] },
+]
+
+[[audit]]
+contract = "linux-mprotect"
+boundary = "Native ordinary wrapper passes pkey=-1, so the allocated-key gate is unreachable. Track geometry, first VMA policy, local fixup/seal/accounting and hole branches. x86 generic arch_validate_flags returns true."
+providers = ["x86 protection validation", "VMA permission and accounting", "MMU iterator"]
+status = "bounded"
+omitted = ["Raw security_file_mprotect, vm_ops->mprotect and special PFN page-walk callbacks", "VMA split/merge failures and repeated per-VMA permission ordering"]
+sites = [
+    { at = "mm/mprotect.c:852", checks = ["conflicting_growth"] },
+    { at = "mm/mprotect.c:855", checks = ["unaligned_start"] },
+    { at = "mm/mprotect.c:861", checks = ["range_wrap"] },
+    { at = "include/linux/mman.h:108", checks = ["unsupported_protection"] },
+    { at = "mm/mprotect.c:868", checks = ["mmap_lock"] },
+    { at = "mm/mprotect.c:882", checks = ["first_vma_missing"] },
+    { at = "mm/mprotect.c:886", checks = ["first_vma_missing"] },
+    { at = "mm/mprotect.c:893", checks = ["first_vma_missing"] },
+    { at = "mm/mprotect.c:890", checks = ["growth_vma"] },
+    { at = "mm/mprotect.c:898", checks = ["growth_vma"] },
+    { at = "mm/mprotect.c:938", checks = ["first_vma_permissions"] },
+    { at = "mm/mprotect.c:943", checks = ["first_vma_mdwe"] },
+    { at = "mm/mprotect.c:738", checks = ["fixup_sealed"] },
+    { at = "mm/mprotect.c:775", checks = ["writable_vm_limit"] },
+    { at = "mm/mprotect.c:781", checks = ["writable_accounting"] },
+    { at = "mm/mprotect.c:916", checks = ["interior_hole"] },
+    { at = "mm/mprotect.c:978", checks = ["trailing_hole"] },
+]
+
+[[audit]]
+contract = "linux-pkey_mprotect"
+boundary = "Native configured pkey entry; after geometry and lock, pkey=-1 bypasses the allocation gate, other keys must be allocated. Remaining VMA and native x86 rules are the shared mprotect implementation."
+providers = ["x86 protection and key allocation state", "VMA permission and accounting", "MMU iterator"]
+status = "bounded"
+omitted = ["Raw security_file_mprotect, vm_ops->mprotect and special PFN page-walk callbacks", "VMA split/merge failures, repeated per-VMA policies, and configured-off entry"]
+sites = [
+    { at = "mm/mprotect.c:852", checks = ["conflicting_growth"] },
+    { at = "mm/mprotect.c:855", checks = ["unaligned_start"] },
+    { at = "mm/mprotect.c:861", checks = ["range_wrap"] },
+    { at = "include/linux/mman.h:108", checks = ["unsupported_protection"] },
+    { at = "mm/mprotect.c:868", checks = ["mmap_lock"] },
+    { at = "mm/mprotect.c:876", checks = ["unallocated_pkey"] },
+    { at = "mm/mprotect.c:882", checks = ["first_vma_missing"] },
+    { at = "mm/mprotect.c:886", checks = ["first_vma_missing"] },
+    { at = "mm/mprotect.c:893", checks = ["first_vma_missing"] },
+    { at = "mm/mprotect.c:890", checks = ["growth_vma"] },
+    { at = "mm/mprotect.c:898", checks = ["growth_vma"] },
+    { at = "mm/mprotect.c:938", checks = ["first_vma_permissions"] },
+    { at = "mm/mprotect.c:943", checks = ["first_vma_mdwe"] },
+    { at = "mm/mprotect.c:738", checks = ["fixup_sealed"] },
+    { at = "mm/mprotect.c:775", checks = ["writable_vm_limit"] },
+    { at = "mm/mprotect.c:781", checks = ["writable_accounting"] },
+    { at = "mm/mprotect.c:916", checks = ["interior_hole"] },
+    { at = "mm/mprotect.c:978", checks = ["trailing_hole"] },
+]
+
+[[audit]]
+contract = "linux-pkey_alloc"
+boundary = "Configured-on native entry with uninterruptible mmap lock. x86 allocates only in its hardware key mask. Without OSPKE, the initial allocated key 0 usually makes allocation return ENOSPC, but an available key 0 can reach the PKRU EINVAL check. The subsequent out-of-range WARN cannot be reached with an allocator-produced key."
+providers = ["x86 mm pkey bitmap and PKRU access initialization"]
+status = "complete"
+sites = [
+    { at = "mm/mprotect.c:1006", checks = ["nonzero_flags"] },
+    { at = "mm/mprotect.c:1009", checks = ["initial_access"] },
+    { at = "mm/mprotect.c:1014", checks = ["key_exhaustion"] },
+    { at = "arch/x86/kernel/fpu/xstate.c:1093", checks = ["pkru_unsupported"] },
+]
+
+[[audit]]
+contract = "linux-msync"
+boundary = "Native flag and alignment admission, rounded extent, uninterruptible mmap read lock, and generic VMA walk. A remembered hole reports ENOMEM only if no immediate later error overrides it; MS_ASYNC alone short-circuits on a hole."
+providers = ["MMU VMA walk and generic fsync dispatch"]
+status = "bounded"
+omitted = ["VFS fsync dispatch and backing file_operations.fsync results; per-VMA visit order beyond the modeled first and remembered conditions"]
+sites = [
+    { at = "mm/msync.c:43", checks = ["unsupported_flags"] },
+    { at = "mm/msync.c:45", checks = ["unaligned_start"] },
+    { at = "mm/msync.c:47", checks = ["conflicting_sync"] },
+    { at = "mm/msync.c:52", checks = ["end_wrap"] },
+    { at = "mm/msync.c:71", checks = ["initial_hole_terminal"] },
+    { at = "mm/msync.c:75", checks = ["initial_hole_terminal"] },
+    { at = "mm/msync.c:78", checks = ["initial_hole_terminal"] },
+    { at = "mm/msync.c:84", checks = ["locked_invalidate"] },
+    { at = "mm/msync.c:79", checks = ["remembered_hole"] },
+]
+
+[[audit]]
+contract = "linux-mincore"
+boundary = "Native alignment and both user-span checks, page-sized temporary allocation and repeated mapped chunks. The residency policy substitutes successful output, not errno. The walk has a current MM, nonempty single-VMA span, and no install-PTE callback; its huge, PTE and hole callbacks return zero (PTE retries are internal)."
+providers = ["x86 uaccess", "MMU residency page walk and synthetic result", "temporary page"]
+status = "complete"
+sites = [
+    { at = "mm/mincore.c:302", checks = ["unaligned_start"] },
+    { at = "mm/mincore.c:306", checks = ["user_range"] },
+    { at = "mm/mincore.c:313", checks = ["output_range"] },
+    { at = "mm/mincore.c:317", checks = ["temporary_page"] },
+    { at = "mm/mincore.c:254", checks = ["vma_missing"] },
+    { at = "mm/mincore.c:332", checks = ["output_copy"] },
+]
+
+[[audit]]
+contract = "linux-madvise"
+boundary = "Native advice selection and raw start/range validation before address untagging, lock-mode dispatch, and local VMA holes. A generic walker can continue after a hole and let a later direct per-VMA error replace it."
+providers = ["native MMU mode dispatch and generic VMA walk"]
+status = "bounded"
+omitted = ["Per-advice VMA and backing providers, including populate/collapse and special error-injection paths"]
+sites = [
+    { at = "mm/madvise.c:1995", checks = ["unsupported_behavior"] },
+    { at = "mm/madvise.c:1848", checks = ["unaligned_start"] },
+    { at = "mm/madvise.c:1853", checks = ["rounded_length_wrap"] },
+    { at = "mm/madvise.c:1856", checks = ["end_wrap"] },
+    { at = "mm/madvise.c:1777", checks = ["write_lock"] },
+    { at = "mm/madvise.c:1690", checks = ["no_next_vma"] },
+    { at = "mm/madvise.c:1700", checks = ["remembered_hole"] },
+]
+
+[[audit]]
+contract = "linux-fadvise64"
+boundary = "Native FDs and signed conversion of the native unsigned length on entry to the helper. The complete named generic provider handles FIFO, geometry and both advice switches. Advice-triggered best-effort cache work does not propagate errno."
+providers = ["native fdget and generic_fadvise"]
+status = "bounded"
+omitted = ["Custom file_operations.fadvise providers and release configured-off ADVISE_SYSCALLS"]
+sites = [
+    { at = "mm/fadvise.c:195", checks = ["missing_fd"] },
+    { at = "mm/fadvise.c:43", checks = ["generic_pipe"] },
+    { at = "mm/fadvise.c:47", checks = ["generic_geometry"] },
+    { at = "mm/fadvise.c:62", checks = ["dax_advice"] },
+    { at = "mm/fadvise.c:173", checks = ["generic_advice"] },
+]
+
+[[audit]]
+contract = "linux-readahead"
+boundary = "Native descriptor, read-mode, mapping and inode admission followed by fixed WILLNEED advice. In the generic provider file type has excluded FIFO and WILLNEED cannot select the unknown-advice cases. The helper passes native count to signed loff_t."
+providers = ["native fdget and VFS inode/mapping admission", "generic_fadvise WILLNEED"]
+status = "bounded"
+omitted = ["Custom file_operations.fadvise providers"]
+sites = [
+    { at = "mm/readahead.c:731", checks = ["missing_fd"] },
+    { at = "mm/readahead.c:735", checks = ["read_mode"] },
+    { at = "mm/readahead.c:743", checks = ["mapping"] },
+    { at = "mm/readahead.c:745", checks = ["mapping"] },
+    { at = "mm/readahead.c:749", checks = ["inode_type"] },
+    { at = "mm/readahead.c:751", checks = ["inode_type"] },
+    { at = "mm/fadvise.c:47", checks = ["generic_offset"] },
+]
+
+[[audit]]
+contract = "linux-mbind"
+boundary = "Configured NUMA native mode conversion/selection and descending nodemask copy, then operation flags, privilege, geometry, and basic policy construction. Zero rounded size returns before constructing a policy."
+providers = ["NUMA mode and native bitmap parsing", "NUMA policy object creation"]
+status = "bounded"
+omitted = ["Policy nodemask normalization against cpusets, VMA/migration/hook providers, and alternate high-NODES_SHIFT heap scratch branch"]
+sites = [
+    { at = "mm/mempolicy.c:1727", checks = ["policy_mode"] },
+    { at = "mm/mempolicy.c:1729", checks = ["conflicting_node_modes"] },
+    { at = "mm/mempolicy.c:1734", checks = ["numa_balancing_mode"] },
+    { at = "mm/mempolicy.c:1666", checks = ["mask_maxnode"] },
+    { at = "mm/mempolicy.c:1678", checks = ["mask_high_word_fault"] },
+    { at = "mm/mempolicy.c:1687", checks = ["mask_unsupported_nodes"] },
+    { at = "mm/mempolicy.c:1649", checks = ["mask_low_bitmap_fault"] },
+    { at = "mm/mempolicy.c:1501", checks = ["unsupported_flags"] },
+    { at = "mm/mempolicy.c:1503", checks = ["move_all_permission"] },
+    { at = "mm/mempolicy.c:1506", checks = ["unaligned_start"] },
+    { at = "mm/mempolicy.c:1515", checks = ["end_wrap"] },
+    { at = "mm/mempolicy.c:448", checks = ["new_policy_mask"] },
+    { at = "mm/mempolicy.c:462", checks = ["new_policy_mask"] },
+    { at = "mm/mempolicy.c:470", checks = ["new_policy_mask"] },
+    { at = "mm/mempolicy.c:472", checks = ["new_policy_mask"] },
+    { at = "mm/mempolicy.c:476", checks = ["new_policy_allocation"] },
+]
+
+[[audit]]
+contract = "linux-set_mempolicy"
+boundary = "Configured-on NUMA path validates mode and nodemask, constructs a policy, restricts/remaps its mask and installs it. NODES_SHIFT=6 uses stack scratch; the model also records the alternate high-NODES_SHIFT failure, not counted in this configured site list."
+providers = ["NUMA native mode/mask parsing", "policy allocation and cpuset/memory mask"]
+status = "complete"
+sites = [
+    { at = "mm/mempolicy.c:1727", checks = ["policy_mode"] },
+    { at = "mm/mempolicy.c:1729", checks = ["conflicting_node_modes"] },
+    { at = "mm/mempolicy.c:1734", checks = ["numa_balancing_mode"] },
+    { at = "mm/mempolicy.c:1666", checks = ["mask_maxnode"] },
+    { at = "mm/mempolicy.c:1678", checks = ["mask_high_word_fault"] },
+    { at = "mm/mempolicy.c:1687", checks = ["mask_unsupported_nodes"] },
+    { at = "mm/mempolicy.c:1649", checks = ["mask_low_bitmap_fault"] },
+    { at = "mm/mempolicy.c:448", checks = ["new_policy_mask"] },
+    { at = "mm/mempolicy.c:462", checks = ["new_policy_mask"] },
+    { at = "mm/mempolicy.c:470", checks = ["new_policy_mask"] },
+    { at = "mm/mempolicy.c:472", checks = ["new_policy_mask"] },
+    { at = "mm/mempolicy.c:476", checks = ["new_policy_allocation"] },
+    { at = "mm/mempolicy.c:381", checks = ["policy_empty_after_cpuset"] },
+    { at = "mm/mempolicy.c:389", checks = ["policy_empty_after_cpuset"] },
+]
+
+[[audit]]
+contract = "linux-get_mempolicy"
+boundary = "Configured NUMA native mask capacity before query flags, address/VMA/task policy selectors, then policy output before native bitmap extent, extension clear and prefix copy."
+providers = ["native NUMA query", "VMA/task policy selection", "x86 bitmap usercopy"]
+status = "bounded"
+omitted = ["ADDR+NODE lookup_node GUP/provider errors and alternate non-NUMA entry"]
+sites = [
+    { at = "mm/mempolicy.c:1965", checks = ["output_maxnode"] },
+    { at = "mm/mempolicy.c:1157", checks = ["unsupported_flags"] },
+    { at = "mm/mempolicy.c:1161", checks = ["allowed_mask_combination"] },
+    { at = "mm/mempolicy.c:1180", checks = ["address_lookup"] },
+    { at = "mm/mempolicy.c:1184", checks = ["address_without_flag"] },
+    { at = "mm/mempolicy.c:1215", checks = ["node_without_interleave"] },
+    { at = "mm/mempolicy.c:1975", checks = ["policy_copyout"] },
+    { at = "mm/mempolicy.c:1706", checks = ["mask_extent"] },
+    { at = "mm/mempolicy.c:1708", checks = ["mask_tail_copyout"] },
+    { at = "mm/mempolicy.c:1717", checks = ["mask_prefix_copyout"] },
+]
+
+[[audit]]
+contract = "linux-set_mempolicy_home_node"
+boundary = "Configured NUMA native alignment, flags, online node and range; then uninterruptible VMA walk through explicit policy mode and clone. Skipped unset policies preserve the default ENOENT when none are visited."
+providers = ["NUMA node topology and per-VMA policy"]
+status = "bounded"
+omitted = ["mbind_range split/merge and delegated set_policy failures; alternate non-NUMA entry"]
+sites = [
+    { at = "mm/mempolicy.c:1772", checks = ["unaligned_start"] },
+    { at = "mm/mempolicy.c:1777", checks = ["nonzero_flags"] },
+    { at = "mm/mempolicy.c:1784", checks = ["invalid_home_node"] },
+    { at = "mm/mempolicy.c:1790", checks = ["end_wrap"] },
+    { at = "mm/mempolicy.c:1807", checks = ["policy_unsupported"] },
+    { at = "mm/mempolicy.c:2829", checks = ["policy_duplication"] },
+    { at = "mm/mempolicy.c:1767", checks = ["no_explicit_policy"] },
+]

@@ -58,3 +58,12 @@ and a separate entry-only count of direct literal returns. See
 [entry-site semantics](entry-sites.md): even a fully scanned wrapper with no
 literal return sites may propagate many provider errors. Citation overlaps
 are *candidates*, not additions to `covered_sites`.
+
+For example, native syscall 471 is bound here to the default reference
+configuration (`CONFIG_RSEQ_SLICE_EXTENSION=n`), **not** to an assertion that
+Linux never implements it. In an enabled configuration its native entry
+(`kernel/rseq.c:812-817`) consumes the calling thread's yield indicator and
+returns zero or one; the body has no ordinary errno site. That profile's
+successful observations are not negative-errno test cases.
+
+See [target adapters](targets.md) for the release pins and guest capture interface.

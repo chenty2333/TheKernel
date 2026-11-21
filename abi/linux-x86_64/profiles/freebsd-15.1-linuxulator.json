@@ -1,0 +1,13 @@
+{
+  "profile": "freebsd-15_1-linuxulator",
+  "unsupported": {
+    "signalfd": {
+      "reason": "Native amd64 Linuxulator release/15.1.0 wires signalfd to DUMMY, which returns ENOSYS without consuming arguments.",
+      "source": "https://github.com/freebsd/freebsd-src/blob/release/15.1.0/sys/x86/linux/linux_dummy_x86.c#L50"
+    },
+    "signalfd4": {
+      "reason": "The release/15.1.0 Linux emulation table uses the ENOSYS DUMMY for signalfd4.",
+      "source": "https://github.com/freebsd/freebsd-src/blob/release/15.1.0/sys/compat/linux/linux_dummy.c#L86"
+    }
+  }
+}

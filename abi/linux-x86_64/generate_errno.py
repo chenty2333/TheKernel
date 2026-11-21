@@ -19,6 +19,7 @@ from linux_errno_numbers import LINUX_ERRNO
 from linux_errno_spec import ERRNO_SPEC, load_contracts
 
 FIXTURE_HEADER = Path(__file__).with_name("errno_fixture.h")
+CONTROLS_SOURCE = Path(__file__).with_name("errno_controls.c")
 IDENT = re.compile(r"[a-z][a-z0-9_]*")
 LOCATION = re.compile(r"([a-zA-Z0-9_/-]+\.[ch]):([1-9][0-9]*)(?:-([1-9][0-9]*))?")
 
@@ -553,21 +554,57 @@ def generate(contracts, *, standalone=False):
     return "\n".join(out)
 
 
+def registry_for(contracts):
+    """Public registry for the exact generated cases, including native NI reasons."""
+    expectations = expected_errnos(contracts)
+    cases = []
+    for name, inputs in probe_cases(contracts):
+        for combo in inputs:
+            label = f"{name}:{probe_marker(combo)}"
+            record = {"label": label, "expected_errno": expectations[label]}
+            first = combo[0]
+            if first["errno"] == "ENOSYS":
+                record["reference_enosys"] = f'{first["when"]} (Linux 7.2.3 {first["source"]})'
+            cases.append(record)
+    return {"cases": cases}
+
+
+def generate_controls():
+    """Emit a separate program for four fixed nominal construction checks."""
+    return "\n".join((
+        "/* Nominal fixture controls, not errno observations. */",
+        "#define ERRNO_CONTROLS",
+        FIXTURE_HEADER.read_text(encoding="utf-8").rstrip(),
+        "",
+        CONTROLS_SOURCE.read_text(encoding="utf-8").rstrip(),
+        "",
+    ))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--spec", type=Path, default=ERRNO_SPEC)
+    parser.add_argument("--spec", type=Path)
     parser.add_argument("--output", type=Path, required=True, help="self-contained x86-64 Linux C source")
-    parser.add_argument("--registry", type=Path, required=True, help="expected numeric observations (JSON)")
+    parser.add_argument("--registry", type=Path, help="expected numeric observations (JSON; required without --controls)")
+    parser.add_argument("--controls", action="store_true", help="emit nominal construction controls instead of errno observations")
     args = parser.parse_args()
-    if len({args.output.resolve(), args.registry.resolve(), args.spec.resolve()}) != 3:
-        parser.error("--output, --registry, and --spec must name different files")
     try:
-        contracts = load_contracts(args.spec)
+        if args.controls:
+            if args.registry is not None or args.spec is not None:
+                parser.error("--controls does not accept --registry or --spec")
+            if args.output.resolve() in {path.resolve() for path in (FIXTURE_HEADER, CONTROLS_SOURCE, ERRNO_SPEC)}:
+                parser.error("--output must not overwrite a generator input")
+            args.output.write_text(generate_controls(), encoding="utf-8")
+            return
+        if args.registry is None:
+            parser.error("--registry is required without --controls")
+        spec = args.spec or ERRNO_SPEC
+        if len({args.output.resolve(), args.registry.resolve(), spec.resolve()}) != 3:
+            parser.error("--output, --registry, and --spec must name different files")
+
+        contracts = load_contracts(spec)
         source = generate(contracts, standalone=True)
-        registry = {"cases": [
-            {"label": label, "expected_errno": expected}
-            for label, expected in expected_errnos(contracts).items()
-        ]}
+        registry = registry_for(contracts)
         if not registry["cases"]:
             raise ValueError("no executable cases in the errno spec")
         args.output.write_text(source, encoding="utf-8")

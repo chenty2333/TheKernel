@@ -80,6 +80,19 @@ class ComparatorTests(unittest.TestCase):
         self.assertEqual((result, report), (2, ""))
         self.assertIn("profile", errors)
 
+    def test_release_profile_needs_the_exact_target_and_cannot_rewrite_the_registry(self):
+        cases = {"open:FOO": compare.Case(14)}
+        with TemporaryDirectory() as root:
+            p = Path(root) / "profile"
+            p.write_text(json.dumps({"profile": "example", "unsupported": {
+                "open": {"reason": "entry absent in this release", "source": "test-source"}}}))
+            with self.assertRaisesRegex(ValueError, "matching"):
+                compare.attach_release_profile(cases, p, "different-release")
+            applied = compare.attach_release_profile(cases, p, "example")
+        self.assertEqual(applied["open:FOO"].expected_errno, 14)
+        self.assertIn("example", applied["open:FOO"].unsupported)
+        self.assertFalse(cases["open:FOO"].unsupported)
+
     def test_declared_unsupported_profile_cannot_mask_other_errnos(self):
         registry = {"cases": [dict(CASES["cases"][0], unsupported={"disabled": "CONFIG_EXAMPLE=n"}),
                               CASES["cases"][1]]}

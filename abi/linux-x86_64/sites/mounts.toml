@@ -1,0 +1,496 @@
+# Native x86-64 Linux v7.2.3 mount, namespace and quota entry census.
+# Generic source sites only; bounded records are not provider-complete.
+
+[[audit]]
+contract = "linux-mount"
+boundary = "Legacy native mount imports the optional filesystem type, optional device string and nonnull options page before walking the followed target path. Generic flag normalization and the mount authority check follow target lookup. This stops before the selected operation (bind, remount, propagation change, move or new mount)."
+providers = ["Common bounded string and mount options import","Generic followed target and mount entry admission"]
+status = "bounded"
+omitted = ["Remaining pathwalk/revalidation and LSM hooks","Selected mount operation, source path, namespace topology and filesystem provider internals"]
+sites = [
+    { at = "mm/util.c:275", checks = ["type_probe","device_probe"] },
+    { at = "mm/util.c:278", checks = ["type_large","device_large"] },
+    { at = "mm/util.c:223", checks = ["type_alloc","device_alloc"] },
+    { at = "mm/util.c:227", checks = ["type_copy","device_copy"] },
+    { at = "fs/namespace.c:4041", checks = ["options_alloc"] },
+    { at = "fs/namespace.c:4061", checks = ["options_fault"] },
+    { at = "fs/namei.c:189", checks = ["target_alloc"] },
+    { at = "fs/namei.c:198", checks = ["target_copy"] },
+    { at = "fs/namei.c:205", checks = ["target_empty"] },
+    { at = "fs/namei.c:166", checks = ["target_long_alloc"] },
+    { at = "fs/namei.c:173", checks = ["target_long_copy"] },
+    { at = "fs/namei.c:175", checks = ["target_too_long"] },
+    { at = "fs/namei.c:2116", checks = ["target_absent"] },
+    { at = "fs/namei.c:2145", checks = ["target_absent"] },
+    { at = "fs/namespace.c:4101", checks = ["nouser"] },
+    { at = "fs/namespace.c:4107", checks = ["authority"] },
+]
+
+[[audit]]
+contract = "linux-umount2"
+boundary = "The native x86-64 umount table entry is named umount2; its implementation rejects unsupported flag bits before mountpoint lookup, then performs the generic mount/root/force checks. The expiry conditions and locked non-lazy busy verdict are later stages."
+providers = ["Native umount flag, pathname and mountpoint admission","Selected generic mount state, expiry and busy checks"]
+status = "bounded"
+omitted = ["Filesystem lookup, security hooks, forced umount_begin and root remount providers","Mount-tree busy/expiry helper internals and topology mutation"]
+sites = [
+    { at = "fs/namespace.c:2063", checks = ["flags"] },
+    { at = "fs/namei.c:189", checks = ["target_alloc"] },
+    { at = "fs/namei.c:198", checks = ["target_copy"] },
+    { at = "fs/namei.c:205", checks = ["target_empty"] },
+    { at = "fs/namei.c:166", checks = ["target_long_alloc"] },
+    { at = "fs/namei.c:173", checks = ["target_long_copy"] },
+    { at = "fs/namei.c:175", checks = ["target_too_long"] },
+    { at = "fs/namei.c:2116", checks = ["target_absent"] },
+    { at = "fs/namei.c:2145", checks = ["target_absent"] },
+    { at = "fs/namespace.c:2027", checks = ["authority"] },
+    { at = "fs/namespace.c:2029", checks = ["target_root"] },
+    { at = "fs/namespace.c:2031", checks = ["namespace"] },
+    { at = "fs/namespace.c:2033", checks = ["namespace"] },
+    { at = "fs/namespace.c:2035", checks = ["force_authority"] },
+    { at = "fs/namespace.c:1888", checks = ["expire_flags"] },
+    { at = "fs/namespace.c:1897", checks = ["expire_busy"] },
+    { at = "fs/namespace.c:1902", checks = ["expire_mark"] },
+    { at = "fs/namespace.c:1934", checks = [] },
+    { at = "fs/namespace.c:1943", checks = [] },
+    { at = "fs/namespace.c:1946", checks = [] },
+    { at = "fs/namespace.c:1949", checks = [] },
+    { at = "fs/namespace.c:1960", checks = ["busy"] },
+]
+
+[[audit]]
+contract = "linux-pivot_root"
+boundary = "Native pivot_root resolves new_root then put_old as directories before the shared helper's mount authorization, mount locking and explicit topology checks."
+providers = ["Native path import and directory lookup admission","Generic pivot_root topology predicates"]
+status = "bounded"
+omitted = ["Dynamic pathname lookup/revalidation providers, mount locking failures and path security hook internals"]
+sites = [
+    { at = "fs/namei.c:189", checks = ["new_root_alloc","put_old_alloc"] },
+    { at = "fs/namei.c:198", checks = ["new_root_copy","put_old_copy"] },
+    { at = "fs/namei.c:205", checks = ["new_root_empty","put_old_empty"] },
+    { at = "fs/namei.c:166", checks = ["new_root_long_alloc","put_old_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["new_root_long_copy","put_old_long_copy"] },
+    { at = "fs/namei.c:175", checks = ["new_root_too_long","put_old_too_long"] },
+    { at = "fs/namei.c:2116", checks = ["new_root_absent","put_old_absent"] },
+    { at = "fs/namei.c:2145", checks = ["new_root_absent","put_old_absent"] },
+    { at = "fs/namei.c:2824", checks = ["new_root_not_dir","put_old_not_dir"] },
+    { at = "fs/namespace.c:4678", checks = ["authority"] },
+    { at = "fs/namespace.c:4698", checks = ["shared"] },
+    { at = "fs/namespace.c:4700", checks = ["namespace"] },
+    { at = "fs/namespace.c:4702", checks = ["namespace"] },
+    { at = "fs/namespace.c:4704", checks = ["unlinked"] },
+    { at = "fs/namespace.c:4706", checks = ["loop"] },
+    { at = "fs/namespace.c:4708", checks = ["root_type"] },
+    { at = "fs/namespace.c:4710", checks = ["root_type"] },
+    { at = "fs/namespace.c:4712", checks = ["root_type"] },
+    { at = "fs/namespace.c:4714", checks = ["root_type"] },
+    { at = "fs/namespace.c:4717", checks = ["reachability"] },
+    { at = "fs/namespace.c:4720", checks = ["reachability"] },
+]
+
+[[audit]]
+contract = "linux-open_tree"
+boundary = "Native FD_ADD reserves a descriptor before evaluating vfs_open_tree. The latter checks flags, namespace/clone form and authority before importing the name, then selects plain O_PATH, detached clone, or new namespace."
+providers = ["Generic fd reservation limit and vfs_open_tree entry","Selected name import and pathname-start sites"]
+status = "bounded"
+omitted = ["Other fd allocation and open file allocation internals","Pathwalk/revalidation, detached mount cloning, and namespace/open providers"]
+sites = [
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/namespace.c:3205", checks = ["flags"] },
+    { at = "fs/namespace.c:3209", checks = ["recursive_form"] },
+    { at = "fs/namespace.c:3212", checks = ["incompatible"] },
+    { at = "fs/namespace.c:3226", checks = ["namespace_authority"] },
+    { at = "fs/namespace.c:3229", checks = ["clone_authority"] },
+    { at = "fs/namei.c:189", checks = ["tree_alloc"] },
+    { at = "fs/namei.c:198", checks = ["tree_copy"] },
+    { at = "fs/namei.c:205", checks = ["tree_empty"] },
+    { at = "fs/namei.c:166", checks = ["tree_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["tree_long_copy"] },
+    { at = "fs/namei.c:175", checks = ["tree_too_long"] },
+    { at = "fs/namei.c:2748", checks = ["tree_bad_fd"] },
+    { at = "fs/namei.c:2759", checks = ["tree_not_dir"] },
+    { at = "fs/namei.c:2116", checks = ["tree_absent"] },
+    { at = "fs/namei.c:2145", checks = ["tree_absent"] },
+]
+
+[[audit]]
+contract = "linux-move_mount"
+boundary = "Native move_mount checks authority and the flag word before importing names. Destination is resolved before source, with separate raw-fd empty-name routes and ordinary pathname lookup on each side."
+providers = ["Native move_mount scalar, operand and raw-fd admission","Selected generic namei import, path-start and missing-component checks"]
+status = "bounded"
+omitted = ["Filesystem pathwalk/revalidation and automount providers","vfs_move_mount topology, propagation and authorization internals"]
+sites = [
+    { at = "fs/namespace.c:4589", checks = ["authority"] },
+    { at = "fs/namespace.c:4592", checks = ["flags"] },
+    { at = "fs/namespace.c:4596", checks = ["incompatible"] },
+    { at = "fs/namei.c:246", checks = ["target_first_byte","source_first_byte"] },
+    { at = "fs/namei.c:189", checks = ["target_alloc","source_alloc"] },
+    { at = "fs/namei.c:198", checks = ["target_copy","source_copy"] },
+    { at = "fs/namei.c:205", checks = ["target_empty","source_empty"] },
+    { at = "fs/namei.c:166", checks = ["target_long_alloc","source_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["target_long_copy","source_long_copy"] },
+    { at = "fs/namei.c:175", checks = ["target_too_long","source_too_long"] },
+    { at = "fs/namei.c:2748", checks = ["target_bad_fd","source_bad_fd"] },
+    { at = "fs/namei.c:2759", checks = ["target_not_dir","source_not_dir"] },
+    { at = "fs/namespace.c:4609", checks = ["target_empty_fd"] },
+    { at = "fs/namespace.c:4632", checks = ["source_empty_fd"] },
+    { at = "fs/namei.c:2116", checks = ["target_absent","source_absent"] },
+    { at = "fs/namei.c:2145", checks = ["target_absent","source_absent"] },
+]
+
+[[audit]]
+contract = "linux-fsopen"
+boundary = "Native fsopen checks mount authority and flags before loading the bounded filesystem type string. Generic type lookup, context allocation and logging precede publishing an anonymous context fd."
+providers = ["Native flag and mount-authority admission","Common bounded string copy, context allocation and selected fd installation"]
+status = "bounded"
+omitted = ["Filesystem registration/module loading and init_fs_context providers","Remaining fd expansion, anonymous-file allocation, and security hooks"]
+sites = [
+    { at = "fs/fsopen.c:128", checks = ["authority"] },
+    { at = "fs/fsopen.c:131", checks = ["flags"] },
+    { at = "mm/util.c:275", checks = ["filesystem_probe"] },
+    { at = "mm/util.c:278", checks = ["filesystem_large"] },
+    { at = "mm/util.c:223", checks = ["filesystem_alloc"] },
+    { at = "mm/util.c:227", checks = ["filesystem_copy"] },
+    { at = "fs/fsopen.c:140", checks = ["filesystem_absent"] },
+    { at = "fs/fs_context.c:269", checks = [] },
+    { at = "fs/fsopen.c:107", checks = ["context_log"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+]
+
+[[audit]]
+contract = "linux-fsconfig"
+boundary = "Native fsconfig rejects negative context fds, then command-specific argument shape before ordinary fd lookup/type admission. A command's admitted key and value are imported before the context lock; phase/authority verdicts follow lock admission. SET_PATH imports the filename but the provider decides pathname resolution."
+providers = ["Native command, fd and argument import","Generic context phase/authority gates and interruptible mutex"]
+status = "bounded"
+omitted = ["Filesystem parameter/context callbacks including finish_clean_context, create and reconfigure","Security hooks and cmd-specific provider errors"]
+sites = [
+    { at = "fs/fsopen.c:366", checks = ["negative_fd"] },
+    { at = "fs/fsopen.c:371", checks = ["shape"] },
+    { at = "fs/fsopen.c:375", checks = ["shape"] },
+    { at = "fs/fsopen.c:379", checks = ["shape"] },
+    { at = "fs/fsopen.c:384", checks = ["shape"] },
+    { at = "fs/fsopen.c:388", checks = ["shape"] },
+    { at = "fs/fsopen.c:394", checks = ["shape"] },
+    { at = "fs/fsopen.c:397", checks = ["command"] },
+    { at = "fs/fsopen.c:402", checks = ["fd"] },
+    { at = "fs/fsopen.c:404", checks = ["type"] },
+    { at = "mm/util.c:275", checks = ["key_probe","string_probe"] },
+    { at = "mm/util.c:278", checks = ["key_large","string_large"] },
+    { at = "mm/util.c:223", checks = ["key_alloc","string_alloc"] },
+    { at = "mm/util.c:227", checks = ["key_copy","string_copy"] },
+    { at = "mm/util.c:305", checks = ["blob_alloc"] },
+    { at = "mm/util.c:309", checks = ["blob_copy"] },
+    { at = "fs/namei.c:188", checks = ["path_alloc"] },
+    { at = "fs/namei.c:198", checks = ["path_copy"] },
+    { at = "fs/namei.c:204", checks = ["path_empty"] },
+    { at = "fs/namei.c:165", checks = ["path_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["path_long_copy"] },
+    { at = "fs/namei.c:174", checks = ["path_too_long"] },
+    { at = "fs/fsopen.c:453", checks = ["aux_fd"] },
+    { at = "kernel/locking/mutex.c:714", checks = ["interrupted"] },
+    { at = "fs/fsopen.c:223", checks = [] },
+    { at = "fs/fsopen.c:226", checks = [] },
+    { at = "fs/fsopen.c:257", checks = [] },
+    { at = "fs/fsopen.c:264", checks = [] },
+    { at = "fs/fsopen.c:301", checks = ["phase"] },
+]
+
+[[audit]]
+contract = "linux-fsmount"
+boundary = "Native fsmount checks its flag word, the route-specific mount authority and attribute/atime bits before context fd admission. Lock, root, superblock admission, and phase precede mount creation. A new namespace fd and a detached O_PATH mount fd are distinct result routes."
+providers = ["Native fsmount scalar and context checks","Context mutex and selected descriptor admission"]
+status = "bounded"
+omitted = ["Namespace construction and filesystem/LSM internals; mount allocation and publication beyond the cited fd-limit case"]
+sites = [
+    { at = "fs/namespace.c:4447", checks = ["flags"] },
+    { at = "fs/namespace.c:4451", checks = ["namespace_authority"] },
+    { at = "fs/namespace.c:4454", checks = ["mount_authority"] },
+    { at = "fs/namespace.c:4457", checks = ["attr_mask"] },
+    { at = "fs/namespace.c:4471", checks = ["atime"] },
+    { at = "fs/namespace.c:4476", checks = ["fd"] },
+    { at = "fs/namespace.c:4479", checks = ["type"] },
+    { at = "kernel/locking/mutex.c:714", checks = ["lock"] },
+    { at = "fs/namespace.c:4490", checks = ["missing_root"] },
+    { at = "fs/namespace.c:4494", checks = ["visibility"] },
+    { at = "fs/namespace.c:4500", checks = ["phase"] },
+    { at = "fs/namespace.c:4511", checks = [] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+]
+
+[[audit]]
+contract = "linux-fspick"
+boundary = "Native fspick checks mount authority and the flag word, then resolves the supplied path with the selected follow, automount and empty-path options. Only a mount root may become a reconfiguration context."
+providers = ["Native flag and mount-authority admission","Selected pathname, context/log allocation and fd-limit sites"]
+status = "bounded"
+omitted = ["Remaining pathwalk and automount/revalidation providers","Filesystem init_fs_context callback and remaining anonymous-fd creation internals"]
+sites = [
+    { at = "fs/fsopen.c:171", checks = ["authority"] },
+    { at = "fs/fsopen.c:177", checks = ["flags"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["name_copy"] },
+    { at = "fs/namei.c:204", checks = ["name_empty"] },
+    { at = "fs/namei.c:165", checks = ["name_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["name_long_copy"] },
+    { at = "fs/namei.c:174", checks = ["name_too_long"] },
+    { at = "fs/namei.c:2748", checks = ["name_bad_fd"] },
+    { at = "fs/namei.c:2759", checks = ["name_not_dir"] },
+    { at = "fs/namei.c:2116", checks = ["target_absent"] },
+    { at = "fs/namei.c:2145", checks = ["target_absent"] },
+    { at = "fs/fsopen.c:191", checks = ["target_root"] },
+    { at = "fs/fs_context.c:269", checks = [] },
+    { at = "fs/fsopen.c:107", checks = ["context_log"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+]
+
+[[audit]]
+contract = "linux-statmount"
+boundary = "Native statmount validates flags and imports the request before selecting a raw mount fd or mount namespace. The result object allocation and output range check precede the concrete mount lookup and rendering. Selected string copyout precedes the fixed header."
+providers = ["Native versioned request parsing and branch-specific descriptor checks","Selected namespace admission, generic result preparation and copyout"]
+status = "bounded"
+omitted = ["Namespace traversal/root selection internals, filesystem/security rendering hooks, and dynamic output rendering/size-retry internals"]
+sites = [
+    { at = "fs/namespace.c:5974", checks = ["flags"] },
+    { at = "fs/namespace.c:5901", checks = ["size_fault"] },
+    { at = "fs/namespace.c:5903", checks = ["size_large"] },
+    { at = "fs/namespace.c:5905", checks = ["size_small"] },
+    { at = "include/linux/uaccess.h:409", checks = ["request_tail_fault","request_tail_nonzero"] },
+    { at = "include/linux/uaccess.h:413", checks = ["request_prefix_fault"] },
+    { at = "fs/namespace.c:5913", checks = ["id_shape"] },
+    { at = "fs/namespace.c:5916", checks = ["id_shape"] },
+    { at = "fs/namespace.c:5919", checks = ["id_shape"] },
+    { at = "fs/namespace.c:5983", checks = ["target_fd"] },
+    { at = "fs/namespace.c:5936", checks = ["namespace_id"] },
+    { at = "fs/namespace.c:5942", checks = ["namespace_fd"] },
+    { at = "fs/namespace.c:5945", checks = ["namespace_type"] },
+    { at = "fs/namespace.c:5949", checks = ["namespace_type"] },
+    { at = "fs/namespace.c:5992", checks = ["namespace_authority"] },
+    { at = "fs/namespace.c:5997", checks = ["result_alloc"] },
+    { at = "fs/namespace.c:5870", checks = ["result_extent"] },
+    { at = "fs/namespace.c:5879", checks = ["string_shape"] },
+    { at = "fs/namespace.c:5883", checks = ["string_alloc"] },
+    { at = "fs/namespace.c:5747", checks = ["target"] },
+    { at = "fs/namespace.c:5751", checks = ["target"] },
+    { at = "fs/namespace.c:5768", checks = ["target_authority"] },
+    { at = "fs/namespace.c:5652", checks = ["string_copy"] },
+    { at = "fs/namespace.c:5657", checks = ["header_copy"] },
+]
+
+[[audit]]
+contract = "linux-listmount"
+boundary = "Native listmount checks flags, element count and output address extent before importing its versioned request, which is always in ID mode. Cursor validation and result allocation precede namespace selection. A positive result is copied out after mount enumeration."
+providers = ["Versioned ID-mode request and fixed flag/count preflight","Selected generic namespace admission, array allocation and copyout"]
+status = "bounded"
+omitted = ["Namespace traversal/root selection internals, per-provider visibility and security hooks"]
+sites = [
+    { at = "fs/namespace.c:6132", checks = ["flags"] },
+    { at = "fs/namespace.c:6140", checks = ["maxcount"] },
+    { at = "fs/namespace.c:6143", checks = ["result_extent"] },
+    { at = "fs/namespace.c:5901", checks = ["size_fault"] },
+    { at = "fs/namespace.c:5903", checks = ["size_large"] },
+    { at = "fs/namespace.c:5905", checks = ["size_small"] },
+    { at = "include/linux/uaccess.h:409", checks = ["request_tail_fault","request_tail_nonzero"] },
+    { at = "include/linux/uaccess.h:413", checks = ["request_prefix_fault"] },
+    { at = "fs/namespace.c:5916", checks = ["id_shape"] },
+    { at = "fs/namespace.c:5919", checks = ["id_shape"] },
+    { at = "fs/namespace.c:6104", checks = ["cursor"] },
+    { at = "fs/namespace.c:6112", checks = ["result_alloc"] },
+    { at = "fs/namespace.c:5936", checks = ["namespace_id"] },
+    { at = "fs/namespace.c:5942", checks = ["namespace_fd"] },
+    { at = "fs/namespace.c:5945", checks = ["namespace_type"] },
+    { at = "fs/namespace.c:5949", checks = ["namespace_type"] },
+    { at = "fs/namespace.c:6155", checks = ["namespace_authority"] },
+    { at = "fs/namespace.c:6048", checks = ["parent"] },
+    { at = "fs/namespace.c:6058", checks = ["parent_authority"] },
+    { at = "fs/namespace.c:6167", checks = ["result_copy"] },
+]
+
+[[audit]]
+contract = "linux-mount_setattr"
+boundary = "Native mount_setattr checks lookup flags, structure size and authorization, and copies the extension tail before the compatible prefix. A no-op returns before pathname import; a nonempty request validates attributes before resolving the mounted root."
+providers = ["Native structure and scalar admission including generic usercopy helper","Selected pathname and generic mounted-root gates"]
+status = "bounded"
+omitted = ["Remaining pathwalk/revalidation callbacks and providers","Idmap object allocation, namespace/mount topology traversal, generic mutation prepare/commit, propagation and filesystem provider internals"]
+sites = [
+    { at = "fs/namespace.c:5158", checks = ["flags"] },
+    { at = "fs/namespace.c:5121", checks = ["attr_big"] },
+    { at = "fs/namespace.c:5123", checks = ["attr_small"] },
+    { at = "fs/namespace.c:5126", checks = ["attr_authority"] },
+    { at = "include/linux/uaccess.h:409", checks = ["attr_tail_fault","attr_tail_nonzero"] },
+    { at = "include/linux/uaccess.h:413", checks = ["attr_prefix_fault"] },
+    { at = "fs/namespace.c:5052", checks = ["propagation"] },
+    { at = "fs/namespace.c:5054", checks = ["propagation"] },
+    { at = "fs/namespace.c:5058", checks = ["attr_mask"] },
+    { at = "fs/namespace.c:5074", checks = ["atime"] },
+    { at = "fs/namespace.c:5091", checks = ["atime"] },
+    { at = "fs/namespace.c:5095", checks = ["atime"] },
+    { at = "fs/namespace.c:5002", checks = ["idmap_clear"] },
+    { at = "fs/namespace.c:5015", checks = ["userns_range"] },
+    { at = "fs/namespace.c:5019", checks = ["userns_fd"] },
+    { at = "fs/namespace.c:5022", checks = ["userns_type"] },
+    { at = "fs/namespace.c:5026", checks = ["userns_type"] },
+    { at = "fs/namespace.c:5038", checks = ["userns_authority"] },
+    { at = "fs/namespace.c:5042", checks = ["userns_authority"] },
+    { at = "fs/namei.c:189", checks = ["target_alloc"] },
+    { at = "fs/namei.c:198", checks = ["target_copy"] },
+    { at = "fs/namei.c:205", checks = ["target_empty"] },
+    { at = "fs/namei.c:166", checks = ["target_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["target_long_copy"] },
+    { at = "fs/namei.c:175", checks = ["target_too_long"] },
+    { at = "fs/namei.c:2748", checks = ["target_bad_fd"] },
+    { at = "fs/namei.c:2759", checks = ["target_not_dir"] },
+    { at = "fs/namei.c:2116", checks = ["target_absent"] },
+    { at = "fs/namei.c:2145", checks = ["target_absent"] },
+    { at = "fs/namespace.c:4934", checks = ["target_root"] },
+    { at = "fs/namespace.c:4963", checks = ["namespace"] },
+]
+
+[[audit]]
+contract = "linux-open_tree_attr"
+boundary = "Native open_tree_attr rejects a NULL attribute pointer paired with nonzero size before fd reservation. FD_PREPARE then reserves the fd before vfs_open_tree; optional attribute admission runs only after obtaining the file, before publication."
+providers = ["Generic fd preparation and vfs_open_tree admission","Common mount attribute parser and generic mounted-root gate"]
+status = "bounded"
+omitted = ["Other fd allocation and open file allocation internals","Pathwalk/revalidation, detached mount cloning, and namespace/open providers","Idmap object allocation, namespace/mount topology traversal, generic mutation prepare/commit, propagation and filesystem provider internals"]
+sites = [
+    { at = "fs/namespace.c:5191", checks = ["null_attr"] },
+    { at = "fs/file.c:591", checks = ["fd_limit"] },
+    { at = "fs/namespace.c:3205", checks = ["flags"] },
+    { at = "fs/namespace.c:3209", checks = ["recursive_form"] },
+    { at = "fs/namespace.c:3212", checks = ["incompatible"] },
+    { at = "fs/namespace.c:3226", checks = ["namespace_authority"] },
+    { at = "fs/namespace.c:3229", checks = ["clone_authority"] },
+    { at = "fs/namei.c:189", checks = ["tree_alloc"] },
+    { at = "fs/namei.c:198", checks = ["tree_copy"] },
+    { at = "fs/namei.c:205", checks = ["tree_empty"] },
+    { at = "fs/namei.c:166", checks = ["tree_long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["tree_long_copy"] },
+    { at = "fs/namei.c:175", checks = ["tree_too_long"] },
+    { at = "fs/namei.c:2748", checks = ["tree_bad_fd"] },
+    { at = "fs/namei.c:2759", checks = ["tree_not_dir"] },
+    { at = "fs/namei.c:2116", checks = ["tree_absent"] },
+    { at = "fs/namei.c:2145", checks = ["tree_absent"] },
+    { at = "fs/namespace.c:5121", checks = ["attr_big"] },
+    { at = "fs/namespace.c:5123", checks = ["attr_small"] },
+    { at = "fs/namespace.c:5126", checks = ["attr_authority"] },
+    { at = "include/linux/uaccess.h:409", checks = ["attr_tail_fault","attr_tail_nonzero"] },
+    { at = "include/linux/uaccess.h:413", checks = ["attr_prefix_fault"] },
+    { at = "fs/namespace.c:5052", checks = ["propagation"] },
+    { at = "fs/namespace.c:5054", checks = ["propagation"] },
+    { at = "fs/namespace.c:5058", checks = ["attr_mask"] },
+    { at = "fs/namespace.c:5074", checks = ["atime"] },
+    { at = "fs/namespace.c:5091", checks = ["atime"] },
+    { at = "fs/namespace.c:5095", checks = ["atime"] },
+    { at = "fs/namespace.c:5002", checks = ["idmap_clear"] },
+    { at = "fs/namespace.c:5015", checks = ["userns_range"] },
+    { at = "fs/namespace.c:5019", checks = ["userns_fd"] },
+    { at = "fs/namespace.c:5022", checks = ["userns_type"] },
+    { at = "fs/namespace.c:5026", checks = ["userns_type"] },
+    { at = "fs/namespace.c:5038", checks = ["userns_authority"] },
+    { at = "fs/namespace.c:5042", checks = ["userns_authority"] },
+    { at = "fs/namespace.c:4934", checks = ["target_root"] },
+]
+
+[[audit]]
+contract = "linux-listns"
+boundary = "Native listns checks flags, count and output address range before importing the versioned request. Owner-filtered and unfiltered selector trees return explicit errors only for the enumerated selector/cursor/copyout cases; visibility helpers filter candidates instead of propagating an errno."
+providers = ["Native versioned request and generic usercopy","Owner-filtered and unfiltered namespace enumeration"]
+status = "complete"
+sites = [
+    { at = "kernel/nstree.c:772", checks = ["flags"] },
+    { at = "kernel/nstree.c:775", checks = ["count"] },
+    { at = "kernel/nstree.c:778", checks = ["output_range"] },
+    { at = "kernel/nstree.c:434", checks = ["size_input"] },
+    { at = "kernel/nstree.c:436", checks = ["size_large"] },
+    { at = "kernel/nstree.c:438", checks = ["size_small"] },
+    { at = "include/linux/uaccess.h:409", checks = ["tail_input","tail_nonzero"] },
+    { at = "include/linux/uaccess.h:413", checks = ["input"] },
+    { at = "kernel/nstree.c:444", checks = ["spare"] },
+    { at = "kernel/nstree.c:446", checks = ["namespace_type"] },
+    { at = "kernel/nstree.c:566", checks = ["owner"] },
+    { at = "kernel/nstree.c:576", checks = ["owner_cursor"] },
+    { at = "kernel/nstree.c:607", checks = ["owner_output"] },
+    { at = "kernel/nstree.c:713", checks = ["type_tree"] },
+    { at = "kernel/nstree.c:719", checks = ["cursor"] },
+    { at = "kernel/nstree.c:749", checks = ["output"] },
+]
+
+[[audit]]
+contract = "linux-unshare"
+boundary = "Native unshare first normalizes implied flags, then checks the admitted flag word and existing thread/signal/address-space sharing. Generic fs_struct copying precedes fd, user and other namespace setup; credential accounting occurs last before publication."
+providers = ["Native flags and current-task admission","Generic filesystem-state copy and credential accounting predicates"]
+status = "bounded"
+omitted = ["File-table copy allocation internals and user/other namespace setup, quota and authorization providers"]
+sites = [
+    { at = "kernel/fork.c:3147", checks = ["flags"] },
+    { at = "kernel/fork.c:3156", checks = ["thread_group"] },
+    { at = "kernel/fork.c:3160", checks = ["shared_sighand"] },
+    { at = "kernel/fork.c:3164", checks = ["shared_vm"] },
+    { at = "kernel/fork.c:3186", checks = ["fs_allocation"] },
+    { at = "kernel/cred.c:525", checks = ["ucounts_allocation"] },
+]
+
+[[audit]]
+contract = "linux-setns"
+boundary = "Native setns admits an ordinary fd before dispatch to namespace-fd or pidfd form. A namespace fd accepts zero or its exact type as the selector; a pidfd requires a nonempty supported mask. Generic preparation precedes pidfd target snapshots and type-specific installation."
+providers = ["Native descriptor and selector admission, including configuration-conditional flag checks","Selected generic preparation and pidfd snapshot verdicts"]
+status = "bounded"
+omitted = ["Namespace provider allocation and per-type installation callbacks","Process access-policy and credential/namespace allocator internals"]
+sites = [
+    { at = "kernel/nsproxy.c:577", checks = ["descriptor"] },
+    { at = "kernel/nsproxy.c:582", checks = ["namespace_type"] },
+    { at = "kernel/nsproxy.c:304", checks = ["pidfd_flags"] },
+    { at = "kernel/nsproxy.c:308", checks = ["pidfd_flags"] },
+    { at = "kernel/nsproxy.c:312", checks = ["pidfd_flags"] },
+    { at = "kernel/nsproxy.c:316", checks = ["pidfd_flags"] },
+    { at = "kernel/nsproxy.c:320", checks = ["pidfd_flags"] },
+    { at = "kernel/nsproxy.c:324", checks = ["pidfd_flags"] },
+    { at = "kernel/nsproxy.c:328", checks = ["pidfd_flags"] },
+    { at = "kernel/nsproxy.c:332", checks = ["pidfd_flags"] },
+    { at = "kernel/nsproxy.c:587", checks = ["file_type"] },
+    { at = "kernel/nsproxy.c:366", checks = ["credentials_allocation"] },
+    { at = "kernel/nsproxy.c:374", checks = ["fs_allocation"] },
+    { at = "kernel/nsproxy.c:412", checks = ["pidfd_target"] },
+    { at = "kernel/nsproxy.c:417", checks = ["pidfd_access"] },
+    { at = "kernel/nsproxy.c:427", checks = ["pidfd_namespaces"] },
+    { at = "kernel/nsproxy.c:435", checks = ["pidfd_namespaces"] },
+]
+
+[[audit]]
+contract = "linux-quotactl"
+boundary = "With quota support enabled, native quotactl checks encoded type before the NULL-device form. Non-NULL special uses block-device and superblock resolution; a quota-on path error can be saved before opening the superblock and only consumed on its command path. The shared dispatcher checks provider presence, supported type and generic permission before command dispatch."
+providers = ["Native encoded selector and existing superblock admission","Generic quota dispatcher predicates"]
+status = "bounded"
+omitted = ["CONFIG_BLOCK-dependent device lookup and held superblock/frozen-state internals","Global Q_SYNC iteration, per-command quota path lookup","Quota command provider operations and command-specific payload conversions/copyin/copyout","LSM decisions and provider-specific quota policy"]
+sites = [
+    { at = "fs/quota/quota.c:929", checks = ["type"] },
+    { at = "fs/quota/quota.c:939", checks = ["missing_device"] },
+    { at = "fs/namei.c:189", checks = [] },
+    { at = "fs/namei.c:198", checks = [] },
+    { at = "fs/namei.c:205", checks = [] },
+    { at = "fs/namei.c:166", checks = [] },
+    { at = "fs/namei.c:173", checks = [] },
+    { at = "fs/namei.c:175", checks = [] },
+    { at = "fs/quota/quota.c:891", checks = ["no_superblock"] },
+    { at = "fs/quota/quota.c:778", checks = ["quota_operations"] },
+    { at = "fs/quota/quota.c:780", checks = ["quota_type_support"] },
+    { at = "fs/quota/quota.c:48", checks = ["privilege"] },
+    { at = "fs/quota/quota.c:805", checks = [] },
+    { at = "fs/quota/quota.c:825", checks = [] },
+    { at = "fs/quota/quota.c:829", checks = ["unknown_command"] },
+]
+
+[[audit]]
+contract = "linux-quotactl_fd"
+boundary = "With quota support enabled, native quotactl_fd uses raw descriptor lookup (O_PATH may be admitted), then validates encoded type. Commands classified as writers obtain mount write access before generic quota-provider and permission checks."
+providers = ["Native raw-fd and encoded selector","Common mount writer and quota dispatcher predicates"]
+status = "bounded"
+omitted = ["Quota command provider operations and command-specific payload conversions/copyin/copyout","LSM decisions and provider-specific quota policy"]
+sites = [
+    { at = "fs/quota/quota.c:983", checks = ["descriptor"] },
+    { at = "fs/quota/quota.c:986", checks = ["type"] },
+    { at = "fs/namespace.c:473", checks = [] },
+    { at = "fs/quota/quota.c:778", checks = ["quota_operations"] },
+    { at = "fs/quota/quota.c:780", checks = ["quota_type_support"] },
+    { at = "fs/quota/quota.c:48", checks = ["privilege"] },
+    { at = "fs/quota/quota.c:805", checks = [] },
+    { at = "fs/quota/quota.c:825", checks = [] },
+    { at = "fs/quota/quota.c:829", checks = ["unknown_command"] },
+]

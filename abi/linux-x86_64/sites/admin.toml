@@ -1,0 +1,160 @@
+# Native x86-64 Linux v7.2.3 bounded generic administrative entry census.
+# The disabled module entries follow the pinned oracle exactly; enabled loader models are not audited here.
+
+[[audit]]
+contract = "linux-fchmod"
+boundary = "Native fchmod through ordinary fd, mount-write admission, generic killable inode lock and notify_change namespace/immutable guards. This path uses ordinary mount admission even if the file is open for writing."
+providers = ["ordinary fd and mount-write acquisition", "generic inode lock and attribute admission"]
+status = "bounded"
+omitted = ["security_path and security_inode hooks, delegation and FS setattr/ownership checks; ACL and filesystem-specific mode changes"]
+sites = [
+    { at = "fs/open.c:661", checks = ["fd"] },
+    { at = "fs/namespace.c:471", checks = ["mount_write"] },
+    { at = "kernel/locking/rwsem.c:1196", checks = ["lock"] },
+    { at = "fs/attr.c:378", checks = ["immutable_or_append"] },
+    { at = "fs/attr.c:534", checks = ["retained_uid"] },
+    { at = "fs/attr.c:537", checks = ["retained_gid"] },
+]
+
+[[audit]]
+contract = "linux-fchown"
+boundary = "Native fchown through ordinary fd, mount-write admission, generic killable inode lock and notify_change namespace/immutable guards. File-held writer and regular mount admission differ; ownership IDs use -1 as no-change sentinel."
+providers = ["ordinary fd and mount-write acquisition", "generic inode lock and attribute admission"]
+status = "bounded"
+omitted = ["security_path and security_inode hooks, delegation and FS setattr/ownership checks; ACL and filesystem-specific mode changes"]
+sites = [
+    { at = "fs/open.c:850", checks = ["fd"] },
+    { at = "fs/namespace.c:471", checks = ["mount_write"] },
+    { at = "fs/namespace.c:518", checks = ["readonly_existing_writer"] },
+    { at = "fs/open.c:760", checks = ["uid"] },
+    { at = "fs/open.c:762", checks = ["gid"] },
+    { at = "kernel/locking/rwsem.c:1196", checks = ["lock"] },
+    { at = "fs/attr.c:378", checks = ["immutable_or_append"] },
+    { at = "fs/attr.c:521", checks = ["uid_mapping"] },
+    { at = "fs/attr.c:525", checks = ["gid_mapping"] },
+    { at = "fs/attr.c:534", checks = ["retained_uid"] },
+    { at = "fs/attr.c:537", checks = ["retained_gid"] },
+]
+
+[[audit]]
+contract = "linux-swapon"
+boundary = "Native swapon in the swap-enabled oracle: permission and filename import, plus swap slot allocation and admitted-file shape through presence of the header reader; no header format or backend analysis."
+providers = ["configured swap entry", "generic filename import", "swap bookkeeping admission"]
+status = "bounded"
+omitted = ["namei, VFS file-open and security/filesystem provider outcomes beyond filename import", "Swap storage/header/extents, backend allocation and I/O"]
+sites = [
+    { at = "mm/swapfile.c:3610", checks = ["flags"] },
+    { at = "mm/swapfile.c:3613", checks = ["privilege"] },
+    { at = "mm/swapfile.c:3342", checks = ["swap_info_allocation"] },
+    { at = "mm/swapfile.c:3345", checks = ["swap_info_allocation"] },
+    { at = "mm/swapfile.c:3356", checks = ["swap_slots"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["name_fault"] },
+    { at = "fs/namei.c:204", checks = ["name_empty"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["name_long"] },
+    { at = "mm/swapfile.c:3403", checks = ["zoned_device"] },
+    { at = "mm/swapfile.c:3645", checks = ["unlinked"] },
+    { at = "mm/swapfile.c:3649", checks = ["active_swap"] },
+    { at = "mm/swapfile.c:3653", checks = ["encrypted"] },
+    { at = "mm/swapfile.c:3665", checks = ["large_folios"] },
+    { at = "mm/swapfile.c:3673", checks = ["header_reader"] },
+]
+
+[[audit]]
+contract = "linux-swapoff"
+boundary = "Native swapoff in the swap-enabled oracle: permission and filename import, plus active writable mapping, hibernation exclusion and boolean VM accounting admission before draining."
+providers = ["configured swap entry", "generic filename import", "swap bookkeeping admission"]
+status = "bounded"
+omitted = ["namei, VFS file-open and security/filesystem provider outcomes beyond filename import", "Swap drain, reclaim and teardown; policy internals behind the boolean memory gate"]
+sites = [
+    { at = "mm/swapfile.c:3073", checks = ["privilege"] },
+    { at = "fs/namei.c:188", checks = ["name_alloc"] },
+    { at = "fs/namei.c:198", checks = ["name_fault"] },
+    { at = "fs/namei.c:204", checks = ["name_empty"] },
+    { at = "fs/namei.c:165", checks = ["long_alloc"] },
+    { at = "fs/namei.c:169", checks = ["long_copy"] },
+    { at = "fs/namei.c:174", checks = ["name_long"] },
+    { at = "mm/swapfile.c:3093", checks = ["active_mapping"] },
+    { at = "mm/swapfile.c:3100", checks = ["hibernation"] },
+    { at = "mm/swapfile.c:3106", checks = ["memory_budget"] },
+]
+
+[[audit]]
+contract = "linux-reboot"
+boundary = "Native reboot through capability, magic and active PID-namespace selection, then command fallback and restart-argument copy. For configured kexec command only lock and loaded-state admission are included."
+providers = ["sys_reboot and PID-namespace selector", "native bounded argument copy", "generic kexec lock and loaded-state selector"]
+status = "bounded"
+omitted = ["Actual kernel restart, halt and poweroff/hibernate/device operations, security/capability internals and kexec transition/live-update providers"]
+sites = [
+    { at = "kernel/reboot.c:736", checks = ["capability"] },
+    { at = "kernel/reboot.c:740", checks = ["magic"] },
+    { at = "kernel/reboot.c:741", checks = ["magic"] },
+    { at = "kernel/reboot.c:789", checks = ["restart2_input"] },
+    { at = "kernel/reboot.c:810", checks = ["command"] },
+    { at = "kernel/pid_namespace.c:334", checks = ["child_namespace_command"] },
+    { at = "kernel/kexec_core.c:1142", checks = ["kexec_busy"] },
+    { at = "kernel/kexec_core.c:1144", checks = ["kexec_no_image"] },
+]
+
+[[audit]]
+contract = "linux-init_module"
+boundary = "Pinned native x86-64 CONFIG_MODULES=n only. Weak slot fallback at kernel/sys_ni.c:91 uses the native stub (arch/x86/include/asm/syscall_wrapper.h:99-103). The module-enabled model rows are alternative-config conditions outside this denominator."
+providers = ["native conditional syscall fallback for a module-disabled configuration"]
+status = "complete"
+sites = [
+    { at = "kernel/sys_ni.c:22", checks = ["configuration_disabled"] },
+]
+
+[[audit]]
+contract = "linux-finit_module"
+boundary = "Pinned native x86-64 CONFIG_MODULES=n only. Weak slot fallback at kernel/sys_ni.c:243 uses the native stub (arch/x86/include/asm/syscall_wrapper.h:99-103). The module-enabled model rows are alternative-config conditions outside this denominator."
+providers = ["native conditional syscall fallback for a module-disabled configuration"]
+status = "complete"
+sites = [
+    { at = "kernel/sys_ni.c:22", checks = ["configuration_disabled"] },
+]
+
+[[audit]]
+contract = "linux-delete_module"
+boundary = "Pinned native x86-64 CONFIG_MODULES=n only. Weak slot fallback at kernel/sys_ni.c:92 uses the native stub (arch/x86/include/asm/syscall_wrapper.h:99-103). The module-enabled model rows are alternative-config conditions outside this denominator."
+providers = ["native conditional syscall fallback for a module-disabled configuration"]
+status = "complete"
+sites = [
+    { at = "kernel/sys_ni.c:22", checks = ["configuration_disabled"] },
+]
+
+[[audit]]
+contract = "linux-kexec_load"
+boundary = "Native kexec_load in the enabled oracle through capability/disable/limit gate, flag and count validation, architecture check, bounded descriptor-array import, and generic load serialization. Stops before interpreting descriptors or image data."
+providers = ["native entry and bounded descriptor-array marshalling", "generic load permission and serialization"]
+status = "bounded"
+omitted = ["Security/measurement/lockdown and policy providers", "Backend preparation and file processing, loader, image format, allocator/provider decisions beyond the listed generic checks, installation/transition"]
+sites = [
+    { at = "kernel/kexec_core.c:1116", checks = ["permission"] },
+    { at = "kernel/kexec_core.c:1123", checks = ["permission"] },
+    { at = "kernel/kexec.c:230", checks = ["flags"] },
+    { at = "kernel/kexec.c:236", checks = ["segment_count"] },
+    { at = "kernel/kexec.c:253", checks = ["architecture"] },
+    { at = "mm/util.c:222", checks = ["segment_allocation"] },
+    { at = "mm/util.c:225", checks = ["segment_input"] },
+    { at = "kernel/kexec.c:103", checks = ["busy"] },
+]
+
+[[audit]]
+contract = "linux-kexec_file_load"
+boundary = "Native kexec_file_load in the enabled oracle: capability/disable/limit and flags, then serialization, non-unload object allocation and bounded argument-string import/termination on the selected preparation path. No inspection of image data."
+providers = ["native entry and bounded user argument marshalling", "generic load permission and serialization"]
+status = "bounded"
+omitted = ["Security/measurement/lockdown and policy providers", "Backend preparation and file processing, loader, image format, allocator/provider decisions beyond the listed generic checks, installation/transition"]
+sites = [
+    { at = "kernel/kexec_core.c:1116", checks = ["permission"] },
+    { at = "kernel/kexec_core.c:1123", checks = ["permission"] },
+    { at = "kernel/kexec_file.c:378", checks = ["flags"] },
+    { at = "kernel/kexec_file.c:383", checks = ["busy"] },
+    { at = "kernel/kexec_file.c:314", checks = ["image_allocation"] },
+    { at = "mm/util.c:222", checks = ["cmdline_allocation"] },
+    { at = "mm/util.c:225", checks = ["cmdline_input"] },
+    { at = "kernel/kexec_file.c:271", checks = ["cmdline_termination"] },
+]

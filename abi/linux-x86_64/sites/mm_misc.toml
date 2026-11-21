@@ -1,0 +1,176 @@
+# Native Linux 7.2.3 x86-64 miscellaneous MM and accounting admission.
+# Source review only; tools, configured-out entries and provider gaps are stated per call.
+
+[[audit]]
+contract = "linux-remap_file_pages"
+boundary = "Native byte geometry is truncated but pgoff is already a full unsigned-long page index, so the sum overflow check is reachable. Read/write lock admission brackets raw security check; the write-locked walk revalidates file, flags and contiguous coverage."
+providers = ["native VMA lookup and revalidation", "mmap helper dispatch"]
+status = "bounded"
+omitted = ["Raw security_mmap_file and do_mmap provider results"]
+sites = [
+    { at = "mm/mmap.c:1101", checks = ["nonzero_prot"] },
+    { at = "mm/mmap.c:1106", checks = ["empty_or_wrapped_range"] },
+    { at = "mm/mmap.c:1110", checks = ["pgoff_wrap"] },
+    { at = "mm/mmap.c:1113", checks = ["read_lock"] },
+    { at = "mm/mmap.c:1124", checks = ["initial_mapping"] },
+    { at = "mm/mmap.c:1154", checks = ["write_lock"] },
+    { at = "mm/mmap.c:1160", checks = ["revalidated_mapping"] },
+    { at = "mm/mmap.c:1164", checks = ["revalidated_mapping"] },
+    { at = "mm/mmap.c:1166", checks = ["revalidated_mapping"] },
+    { at = "mm/mmap.c:1175", checks = ["contiguous_coverage"] },
+    { at = "mm/mmap.c:1178", checks = ["contiguous_coverage"] },
+    { at = "mm/mmap.c:1181", checks = ["contiguous_coverage"] },
+    { at = "mm/mmap.c:1190", checks = ["contiguous_coverage"] },
+]
+
+[[audit]]
+contract = "linux-mseal"
+boundary = "Native flags, address and length checks, killable write lock, and complete contiguous-range preflight. Zero rounded length from zero input succeeds before locking; sealing an already sealed VMA is a no-op."
+providers = ["native MMU range preflight", "VMA seal application"]
+status = "bounded"
+omitted = ["vma_modify_flags split/merge/resource and callbacks after admission"]
+sites = [
+    { at = "mm/mseal.c:152", checks = ["nonzero_flags"] },
+    { at = "mm/mseal.c:156", checks = ["unaligned_start"] },
+    { at = "mm/mseal.c:161", checks = ["rounded_length_wrap"] },
+    { at = "mm/mseal.c:165", checks = ["end_wrap"] },
+    { at = "mm/mseal.c:171", checks = ["mmap_lock"] },
+    { at = "mm/mseal.c:174", checks = ["unmapped_range"] },
+]
+
+[[audit]]
+contract = "linux-process_mrelease"
+boundary = "Native MMU flag and pidfd admission, retained-mm lookup, eligibility or already-completed state, killable lock and reaping. Eligibility and reaping helpers return boolean; no provider errno escapes them. This is a source description, not a race or teardown runtime claim."
+providers = ["pidfd/pidfs resolution", "mm retention and OOM reaper result"]
+status = "complete"
+sites = [
+    { at = "mm/oom_kill.c:1206", checks = ["nonzero_flags"] },
+    { at = "kernel/pid.c:600", checks = ["closed_pidfd"] },
+    { at = "fs/pidfs.c:709", checks = ["non_pidfd"] },
+    { at = "kernel/pid.c:649", checks = ["missing_task"] },
+    { at = "mm/oom_kill.c:1218", checks = ["missing_mm_owner"] },
+    { at = "mm/oom_kill.c:1230", checks = ["not_releasable"] },
+    { at = "mm/oom_kill.c:1238", checks = ["mmap_lock"] },
+    { at = "mm/oom_kill.c:1246", checks = ["reap_retry"] },
+]
+
+[[audit]]
+contract = "linux-process_madvise"
+boundary = "Native low-32-bit count for the iovec import before pidfd and mm lookup; then local/remote advice selector, capability admission, vector lock and local range errors before counted progress. A consumed prefix wins over a later negative status."
+providers = ["native iovec import", "pidfd and mm_access result mapping", "generic vector advice admission"]
+status = "bounded"
+omitted = ["Actual per-advice VMA/provider errors, inner restart/retry behavior and complete vector progress paths"]
+sites = [
+    { at = "mm/madvise.c:2097", checks = ["nonzero_flags"] },
+    { at = "lib/iov_iter.c:1319", checks = ["local_count"] },
+    { at = "lib/iov_iter.c:1323", checks = ["local_allocation"] },
+    { at = "lib/iov_iter.c:1278", checks = ["local_descriptor_fault"] },
+    { at = "lib/iov_iter.c:1284", checks = ["local_descriptor_fault"] },
+    { at = "lib/iov_iter.c:1285", checks = ["local_descriptor_fault"] },
+    { at = "lib/iov_iter.c:1289", checks = ["local_negative_length"] },
+    { at = "lib/iov_iter.c:1450", checks = ["local_single_payload_range"] },
+    { at = "lib/iov_iter.c:1396", checks = ["local_multi_payload_range"] },
+    { at = "kernel/pid.c:600", checks = ["closed_pidfd"] },
+    { at = "fs/pidfs.c:709", checks = ["non_pidfd"] },
+    { at = "kernel/pid.c:649", checks = ["missing_task"] },
+    { at = "kernel/fork.c:1412", checks = ["exec_lock"] },
+    { at = "kernel/fork.c:1416", checks = ["missing_mm"] },
+    { at = "kernel/fork.c:1419", checks = ["mm_access_denied"] },
+    { at = "mm/madvise.c:2119", checks = ["unsupported_behavior"] },
+    { at = "mm/madvise.c:2128", checks = ["remote_behavior"] },
+    { at = "mm/madvise.c:2138", checks = ["remote_capability"] },
+    { at = "mm/madvise.c:1777", checks = ["vector_write_lock"] },
+    { at = "mm/madvise.c:1848", checks = ["vector_range"] },
+    { at = "mm/madvise.c:1853", checks = ["vector_range"] },
+    { at = "mm/madvise.c:1856", checks = ["vector_range"] },
+]
+
+[[audit]]
+contract = "linux-map_shadow_stack"
+boundary = "Configured native x86 entry, effective hardware capability before arguments, then supported flags, minimum token-space argument, address hint floor and rounded length. This is only admission; no stack state was inspected or installed."
+providers = ["native x86 CET feature and argument admission"]
+status = "bounded"
+omitted = ["Configured-off entry, shadow-stack mapping allocation, VMA provider returns and token-store completion"]
+sites = [
+    { at = "arch/x86/kernel/shstk.c:548", checks = ["hardware_unavailable"] },
+    { at = "arch/x86/kernel/shstk.c:551", checks = ["unsupported_flags"] },
+    { at = "arch/x86/kernel/shstk.c:555", checks = ["token_space"] },
+    { at = "arch/x86/kernel/shstk.c:558", checks = ["low_hint"] },
+    { at = "arch/x86/kernel/shstk.c:567", checks = ["rounded_size_overflow"] },
+]
+
+[[audit]]
+contract = "linux-migrate_pages"
+boundary = "Configured NODES_SHIFT=6 uses stack scratch. The same mask parser imports old then new before native task admission, target and caller cpuset constraints, raw move-memory hook and mm availability."
+providers = ["native NUMA bitmap import", "task and cpuset admission"]
+status = "bounded"
+omitted = ["Raw security_task_movememory, migration providers and positive failed-page counts; configured-off and heap-scratch variants are not counted"]
+sites = [
+    { at = "mm/mempolicy.c:1666", checks = ["old_mask_maxnode", "new_mask_maxnode"] },
+    { at = "mm/mempolicy.c:1678", checks = ["old_mask_high_word_fault", "new_mask_high_word_fault"] },
+    { at = "mm/mempolicy.c:1687", checks = ["old_mask_unsupported_nodes", "new_mask_unsupported_nodes"] },
+    { at = "mm/mempolicy.c:1649", checks = ["old_mask_low_bitmap_fault", "new_mask_low_bitmap_fault"] },
+    { at = "mm/mempolicy.c:1891", checks = ["missing_task"] },
+    { at = "mm/mempolicy.c:1904", checks = ["ptrace_permission"] },
+    { at = "mm/mempolicy.c:1912", checks = ["target_cpuset_permission"] },
+    { at = "mm/mempolicy.c:1918", checks = ["caller_cpuset_empty"] },
+    { at = "mm/mempolicy.c:1928", checks = ["missing_mm"] },
+]
+
+[[audit]]
+contract = "linux-move_pages"
+boundary = "Configured NUMA/migration native flags and task/MM admission; then first migration slot data/node validation or any query chunk input and output copy. Per-page statuses are distinct from the syscall return."
+providers = ["native task/mm and migration argument selection", "x86 vector and status copy"]
+status = "bounded"
+omitted = ["Raw security_task_movememory, migration provider and later-slot failures, full per-page status representation, and configured-off entry"]
+sites = [
+    { at = "mm/migrate.c:2604", checks = ["unsupported_flags"] },
+    { at = "mm/migrate.c:2607", checks = ["move_all_permission"] },
+    { at = "mm/migrate.c:2560", checks = ["missing_task"] },
+    { at = "mm/migrate.c:2563", checks = ["exec_lock"] },
+    { at = "mm/migrate.c:2571", checks = ["ptrace_permission"] },
+    { at = "mm/migrate.c:2585", checks = ["missing_mm"] },
+    { at = "mm/migrate.c:2376", checks = ["first_page_pointer"] },
+    { at = "mm/migrate.c:2379", checks = ["first_node_pointer"] },
+    { at = "mm/migrate.c:2383", checks = ["first_node_invalid"] },
+    { at = "mm/migrate.c:2385", checks = ["first_node_invalid"] },
+    { at = "mm/migrate.c:2389", checks = ["first_node_cpuset"] },
+    { at = "mm/migrate.c:2528", checks = ["query_input"] },
+    { at = "mm/migrate.c:2535", checks = ["query_output"] },
+]
+
+[[audit]]
+contract = "linux-acct"
+boundary = "Configured BSD process accounting. Capability admission precedes either file enable or null disable. On enable, file type, filesystem flags, write method and accounting allocation follow the second open. Deferred shutdown flush status is not reported."
+providers = ["capability result normalization", "VFS file metadata", "BSD accounting object"]
+status = "bounded"
+omitted = ["Filename import, first open, internal mount clone and second open provider errors; configured-off syscall"]
+sites = [
+    { at = "kernel/acct.c:298", checks = ["capability"] },
+    { at = "kernel/acct.c:245", checks = ["nonregular"] },
+    { at = "kernel/acct.c:249", checks = ["internal_fs"] },
+    { at = "kernel/acct.c:253", checks = ["restricted_fs"] },
+    { at = "kernel/acct.c:256", checks = ["no_write_method"] },
+    { at = "kernel/acct.c:260", checks = ["allocation"] },
+]
+
+[[audit]]
+contract = "linux-syslog"
+boundary = "Configured PRINTK native reader path: capability admission before action, then read/snapshot argument and copy errors or console level/action validation. A sequential read can report a prefix, while a snapshot reports EFAULT after any failing record copy. Only sequential read waits interruptibly."
+providers = ["printk ring actions and record copy", "x86 restart and usercopy"]
+status = "bounded"
+omitted = ["Raw security_syslog provider results, configured-off printk, and the separate proc-kmsg source"]
+sites = [
+    { at = "kernel/printk/printk.c:629", checks = ["permission"] },
+    { at = "kernel/printk/printk.c:1758", checks = ["read_arguments"] },
+    { at = "kernel/printk/printk.c:1762", checks = ["read_range"] },
+    { at = "kernel/printk/printk.c:1587", checks = ["read_allocation"] },
+    { at = "arch/x86/kernel/signal.c:274", checks = ["read_interrupt"] },
+    { at = "kernel/printk/printk.c:1667", checks = ["read_copy"] },
+    { at = "kernel/printk/printk.c:1772", checks = ["snapshot_arguments"] },
+    { at = "kernel/printk/printk.c:1776", checks = ["snapshot_range"] },
+    { at = "kernel/printk/printk.c:1692", checks = ["snapshot_allocation"] },
+    { at = "kernel/printk/printk.c:1715", checks = ["snapshot_copy"] },
+    { at = "kernel/printk/printk.c:1799", checks = ["console_level"] },
+    { at = "kernel/printk/printk.c:1846", checks = ["unknown_action"] },
+]
