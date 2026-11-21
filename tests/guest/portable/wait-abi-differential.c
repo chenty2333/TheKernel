@@ -388,10 +388,10 @@ static void identity_start_thread(pthread_t *thread)
     while (atomic_load_explicit(&identity_stage, memory_order_acquire) != 1) sched_yield();
 }
 
-static void identity_stop_thread(pthread_t thread)
+static int identity_stop_thread(pthread_t thread)
 {
     atomic_store_explicit(&identity_stage, 2, memory_order_release);
-    pthread_join(thread, NULL);
+    return pthread_join(thread, NULL);
 }
 
 /*
@@ -2270,30 +2270,52 @@ int main(void)
     {
         volatile long *report = map_shared();
         pid_t self = (pid_t)getpid_op();
-        pthread_t thread;
-        pid_t child;
+        pid_t child, waited = -1;
+        int status = 0;
+        int reaped, distinct_thread;
         long first;
 
         check("gettid-main-equals-pid", gettid_op() == (long)self && gettid_op() > 0);
         first = gettid_op();
-        identity_start_thread(&thread);
-        check("gettid-thread-unique", identity_thread_tid != 0
-              && identity_thread_tid != (pid_t)first);
-        check("gettid-thread-addressable", tkill_op((int)identity_thread_tid, 0) == 0
-              && tgkill_op((int)self, (int)identity_thread_tid, 0) == 0);
-        identity_stop_thread(thread);
-        check("gettid-thread-gone-esrch", tkill_op((int)identity_thread_tid, 0) == -1 && errno == ESRCH);
 
+        /*
+         * pthread_join observes the clear_child_tid wakeup, which Linux
+         * performs before unhashing the worker's TID. Reaping its group
+         * leader is stronger: Linux cannot reap the leader while a worker
+         * remains linked, and unhashes each worker before unlinking it.
+         */
         child = fork();
         if (child == 0) {
+            pthread_t thread;
+
             report[1] = gettid_op();
             report[2] = getpid_op();
+            identity_start_thread(&thread);
+            report[3] = identity_thread_tid;
+            report[4] = tkill_op((int)identity_thread_tid, 0) == 0
+                && tgkill_op((int)report[2], (int)identity_thread_tid, 0) == 0;
+            if (identity_stop_thread(thread) != 0)
+                _exit(1);
             report[0] = 1;
             _exit(0);
         }
         check("gettid-child-fork", child > 0);
-        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) { }
-        check("gettid-child-single-threaded", report[1] == (long)child && report[2] == (long)child);
+        if (child > 0) {
+            do {
+                waited = waitpid(child, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+        }
+        reaped = child > 0 && waited == child && WIFEXITED(status)
+            && WEXITSTATUS(status) == 0 && report[0] == 1;
+        distinct_thread = reaped && report[3] > 0 && report[3] != first
+            && report[3] != (long)child;
+        check("gettid-thread-unique", distinct_thread);
+        check("gettid-thread-addressable", reaped && report[4] == 1);
+        errno = 0;
+        check("gettid-thread-gone-esrch", distinct_thread
+              && tkill_op((int)report[3], 0) == -1 && errno == ESRCH);
+        check("gettid-child-single-threaded", reaped && report[1] == (long)child
+              && report[2] == (long)child);
     }
     done();
 
