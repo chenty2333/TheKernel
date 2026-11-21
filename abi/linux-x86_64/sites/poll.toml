@@ -4,7 +4,7 @@
 
 [[audit]]
 contract = "linux-poll"
-boundary = "Native poll, including generic poll callbacks and native interruption conversion. Callbacks return readiness masks, not errno; missing fds set POLLNVAL. The milliseconds argument is normalized before the wait and does not yield a timeout-argument error. Revents copyout can override the saved wait result. On signal interruption poll installs a restart block; x86 completes EINTR on handler delivery or calls restart_syscall on the no-handler path (fs/select.c:1042-1057,1072-1089; include/linux/thread_info.h:83-89; arch/x86/kernel/signal.c:264-279,343-357)."
+boundary = "Native x86_64 poll: nfds admission and chunk import/allocation precede scanning. Negative fds are ignored; absent/O_PATH descriptors produce POLLNVAL, and VFS callbacks return readiness masks, never syscall errno (fs/select.c:860-880; include/linux/poll.h:78-82). Readiness wins over saved waiter ENOMEM and a signal; with no readiness a pending signal replaces the waiter error. Output-range validation and ordered revents stores can override any saved result with EFAULT, leaving an earlier output prefix visible (fs/select.c:936-942,974-1039). Nonnegative int milliseconds normalize without a timeout-argument errno; negative means unbounded. ERESTARTNOHAND becomes ERESTART_RESTARTBLOCK only after successful revents output; handler delivery gives EINTR regardless of SA_RESTART, whereas no-handler processing runs restart_syscall with the saved absolute deadline (fs/select.c:1042-1090; include/linux/thread_info.h:83-89; arch/x86/kernel/signal.c:263-270,343-357)."
 providers = ["Generic VFS poll masks and wait-table registration", "Native x86-64 signal-return ABI"]
 status = "complete"
 sites = [
@@ -19,7 +19,7 @@ sites = [
 
 [[audit]]
 contract = "linux-ppoll"
-boundary = "Native ppoll with 64-bit time and native mask. Generic providers return poll masks only. Pending signal yields ERESTARTNOHAND after successful revents copyout, not a restart block. Failed remaining-time copyout and STICKY_TIMEOUTS preserve nonrestart results and turn only ERESTARTNOHAND into EINTR; a handled signal can also convert ERESTARTNOHAND at x86 return. NULL or zero timeout bypasses writeback (fs/select.c:295-364,1092-1114; arch/x86/kernel/signal.c:264-270)."
+boundary = "Native x86_64 ppoll: optional native timeout copy/validation precedes optional mask size/copy, then the same poll chunk import, readiness-mask scan and revents output as poll (fs/select.c:974-1039,1092-1114; kernel/signal.c:3282-3297). A NULL mask bypasses size validation. Revents EFAULT overrides the saved wait result; later remaining-time writeback never introduces EFAULT and preserves every nonrestart result, including an earlier error. poll_select_finish first handles mask restoration, skips timeout output for NULL/zero timeout, and applies STICKY_TIMEOUTS before the zero-time check. A supplied sticky timeout or failed nonzero writeback changes only ERESTARTNOHAND to EINTR (fs/select.c:295-364). Otherwise handler delivery converts that code regardless of SA_RESTART; no-handler processing reexecutes ppoll, not restart_syscall (arch/x86/kernel/signal.c:263-270,343-357). Generic callbacks return masks, not errno; missing fds produce POLLNVAL."
 providers = ["Generic VFS poll masks and wait-table registration", "Native x86-64 time and signal-return ABI"]
 status = "complete"
 sites = [
@@ -38,7 +38,7 @@ sites = [
 
 [[audit]]
 contract = "linux-select"
-boundary = "Native timeval select through fdset import, generic mask providers, wait, and copyout. In a native LP64 build the fdset bitmap size based on signed int nfds cannot reach the SIZE_MAX guard; kvmalloc can still fail. Remaining-time copyout does not publish EFAULT; if restart is declined, ERESTARTNOHAND becomes EINTR (fs/select.c:295-364; arch/x86/kernel/signal.c:264-270)."
+boundary = "Native x86_64 timeval select: copy and reject original negative timeval components before normalization; large nonnegative microseconds are normalized, not independently rejected (fs/select.c:700-730). Signed nfds is checked then clamped to the fd-table snapshot; six-bitmap kvmalloc may fail but the LP64 SIZE_MAX guard cannot. Input bitmaps are imported inp/outp/exp in short-circuit order. An initially closed selected descriptor yields EBADF; a later missing/O_PATH fd yields POLLNVAL readiness bits, not a new errno (fs/select.c:417-480,621-672). Readiness or timeout/pending signal bypasses the waiter error; negative wait results and selected ERESTARTNOHAND skip all bitmap output. Otherwise output order is inp/outp/exp and earlier writes survive a later EFAULT (fs/select.c:575-579,677-691). Remaining-time writeback never adds EFAULT or replaces another error: only ERESTARTNOHAND becomes EINTR for a supplied sticky timeout or failed nonzero writeback. Handler delivery also converts it regardless of SA_RESTART; no-handler processing restarts the original syscall (fs/select.c:295-364; arch/x86/kernel/signal.c:263-270,343-357)."
 providers = ["Generic VFS fdset and poll masks", "Native x86-64 time and signal-return ABI"]
 status = "complete"
 sites = [
@@ -57,7 +57,7 @@ sites = [
 
 [[audit]]
 contract = "linux-pselect6"
-boundary = "Native argument pack and 64-bit time, then native mask admission, fdset import, generic mask providers and copyout. Compat and time32 inputs are not selected. Remaining-time writeback does not introduce EFAULT and only converts ERESTARTNOHAND to EINTR when restart is not possible; otherwise native signal-return rules apply. The LP64 fdset size guard is unreachable for signed int nfds."
+boundary = "Native x86_64 pselect6, not compat/time32: the optional signal pack range and pointer/size words are read before the optional timespec; timespec validity precedes optional signal-mask size/copy, with NULL mask skipping size checks (fs/select.c:739-810; kernel/signal.c:3282-3297). Then the shared select core checks/clamps nfds, allocates/imports bitmaps and scans mask providers. The LP64 SIZE_MAX allocation guard is unreachable. Initial closed-fd admission is EBADF; subsequent provider masks, including POLLNVAL, are not errno. Saved wait errors or chosen ERESTARTNOHAND skip bitmap outputs; otherwise inp/outp/exp copyout short-circuits with visible earlier writes (fs/select.c:417-480,621-697). poll_select_finish handles mask restoration before timeout output; NULL or zero timeout has no writeback, with STICKY_TIMEOUTS checked before zero. Remaining-time output faults never become EFAULT: only ERESTARTNOHAND becomes EINTR on suppressed/failed writeback. Otherwise handler delivery converts it regardless of SA_RESTART, while no-handler processing reexecutes pselect6 (fs/select.c:295-364; arch/x86/kernel/signal.c:263-270,343-357)."
 providers = ["Generic VFS fdset and poll masks", "Native x86-64 time and signal-return ABI"]
 status = "complete"
 sites = [
@@ -105,7 +105,7 @@ sites = [
 
 [[audit]]
 contract = "linux-epoll_wait"
-boundary = "Native CONFIG_EPOLL=y wait. Timeout converts from milliseconds without an admission errno. Poll callbacks only return masks. A later record fault returns the successful prefix; no event and expired wait returns zero. Ordinary signal interruption is direct EINTR, not a restart code. The pending SIGKILL short-circuit (fs/eventpoll.c:2141-2142) terminates before resuming userspace and is not a userspace-observable errno site."
+boundary = "Native x86_64 CONFIG_EPOLL=y: fdget admission (including O_PATH rejection) precedes maxevents, userspace address-range and eventpoll-type checks (fs/eventpoll.c:2760-2778,2805-2837). Integer milliseconds normalize without an argument errno; negative waits indefinitely. access_ok is not a mapped-page check: actual event stores happen only for ready records. The events field is stored before data; a fault can partly write the current record. During event delivery, only a first-record fault returns EFAULT; after any complete record the positive prefix count wins and the faulted item remains queued (include/linux/eventpoll.h:93-104; fs/eventpoll.c:2095-2110,2153-2165). Readiness delivery, then selected timeout-zero return, precede the ordinary signal check; that EINTR is direct and never restarted by SA_RESTART (fs/eventpoll.c:2288-2303). Poll callbacks return masks, not errno, and stack wait registration adds no allocation error. The earlier fatal-signal short-circuit is SIGKILL-only and cannot return an errno to the killed caller (fs/eventpoll.c:2141-2142; include/linux/sched/signal.h:399-406)."
 providers = ["Eventpoll wait and native event copyout", "Generic VFS readiness masks"]
 status = "complete"
 sites = [
@@ -119,7 +119,7 @@ sites = [
 
 [[audit]]
 contract = "linux-epoll_pwait"
-boundary = "Native CONFIG_EPOLL=y wait after sigmask admission. Poll callbacks return masks; saved-mask restoration does not add errors, and direct EINTR defers restoration into native signal processing. Later record faults preserve the successful prefix. The internal pending SIGKILL short-circuit is not a userspace-visible errno."
+boundary = "Native x86_64 CONFIG_EPOLL=y epoll_pwait: integer timeout normalization cannot return errno; optional signal-mask size and copy admission precede descriptor lookup and all epoll parameter checks. NULL mask ignores sigsetsize (fs/eventpoll.c:2843-2873; kernel/signal.c:3282-3297). The shared wait reports EBADF before maxevents EINVAL, user-range EFAULT and wrong-file EINVAL; mapped-page faults occur only while delivering ready records (fs/eventpoll.c:2760-2827). Events/data stores may partially write the current record; first-record failure is EFAULT, but any complete earlier record makes the positive prefix count win. Ordinary readiness/timeout handling precedes direct EINTR, unaffected by SA_RESTART; there is no timeout writeback. Saved-mask restoration is deferred only for EINTR and adds no error (include/linux/eventpoll.h:93-104; fs/eventpoll.c:2095-2165,2288-2303,2857-2861; include/linux/sched/signal.h:541-555). Provider callbacks return masks, not errno. SIGKILL-only early termination is not a returning-caller errno site (fs/eventpoll.c:2141-2142; include/linux/sched/signal.h:399-406)."
 providers = ["Native signal mask", "Eventpoll wait and native event copyout", "Generic VFS readiness masks"]
 status = "complete"
 sites = [
@@ -135,7 +135,7 @@ sites = [
 
 [[audit]]
 contract = "linux-epoll_pwait2"
-boundary = "Native CONFIG_EPOLL=y wait with native timespec admitted before sigmask. No timeout writeback. Saved-mask restoration adds no errno; direct EINTR defers it to native signal processing. Later record faults preserve the successful prefix. The internal pending SIGKILL short-circuit is not a userspace-visible errno."
+boundary = "Native x86_64 CONFIG_EPOLL=y epoll_pwait2: optional native timespec copy/validity precede signal-mask admission, then fd lookup, maxevents, user-range and epoll-file-type checks (fs/eventpoll.c:2760-2827,2843-2861,2875-2891; fs/select.c:271-285; kernel/signal.c:3282-3297). NULL timeout is unbounded; large valid time saturates deadline construction rather than adding an overflow errno. Unlike ppoll/pselect6, there is no remaining-time writeback, so no timeout-output fault/conversion branch. Ready-event stores can partly write a record; first-record failure returns EFAULT, while a completed earlier record makes its positive count win (include/linux/eventpoll.h:93-104; fs/eventpoll.c:2095-2165). Ordinary readiness and selected timeout-zero return precede direct pending-signal EINTR; it is not restartable by SA_RESTART. Saved-mask restoration is deferred for EINTR and cannot add errno (fs/eventpoll.c:2288-2303,2857-2861; include/linux/sched/signal.h:541-555). Providers return masks, not errno. The SIGKILL-only early termination cannot return to the killed caller (fs/eventpoll.c:2141-2142; include/linux/sched/signal.h:399-406)."
 providers = ["Native timespec and signal mask", "Eventpoll wait and native event copyout", "Generic VFS readiness masks"]
 status = "complete"
 sites = [

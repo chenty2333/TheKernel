@@ -630,28 +630,28 @@ checks = [
 id = "linux-select"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/select.c:733-737"
 checks = [
     { id = "timeval_copy", errno = "EFAULT", arg = "tvp", when = "non-NULL native timeval cannot be copied", source = "fs/select.c:707-709", fixture = "unreadable_select_timeout" },
     { id = "negative_timeval", errno = "EINVAL", arg = "tvp", when = "either original signed timeval component is negative before normalization", source = "fs/select.c:719-720", fixture = "invalid_select_timeout" },
     { id = "normalized_timeout", errno = "EINVAL", arg = "tvp", when = "converted seconds and nanoseconds fail the timespec validity check", source = "fs/select.c:271-276", report_at = "fs/select.c:723-726" },
     { id = "negative_nfds", errno = "EINVAL", arg = "n", when = "signed nfds is negative", source = "fs/select.c:632-634", fixture = "negative_select_nfds" },
-    { id = "fdset_alloc", errno = "ENOMEM", arg = "n", when = "clamped extent needs heap storage for the six fd bitmaps, and size or allocation fails", source = "fs/select.c:649-661" },
+    { id = "fdset_alloc", errno = "ENOMEM", arg = "n", when = "clamped extent needs heap storage for six fd bitmaps and kvmalloc fails; the SIZE_MAX/6 guard is unreachable for native x86_64 signed-int nfds", source = "fs/select.c:649-661" },
     { id = "inp_copy", errno = "EFAULT", arg = "inp", when = "non-NULL input bitmap of the clamped width is unreadable", source = "fs/select.c:387-391", report_at = "fs/select.c:669-672", fixture = "unreadable_select_fdset" },
     { id = "outp_copy", errno = "EFAULT", arg = "outp", when = "non-NULL input bitmap of the clamped width is unreadable", source = "fs/select.c:387-391", report_at = "fs/select.c:669-672" },
     { id = "exp_copy", errno = "EFAULT", arg = "exp", when = "non-NULL input bitmap of the clamped width is unreadable", source = "fs/select.c:387-391", report_at = "fs/select.c:669-672" },
     { id = "bad_fd", errno = "EBADF", arg = "fdsets", when = "an imported bitmap names a descriptor not open at the initial scan within the clamped extent", source = "fs/select.c:430-445" },
     { id = "waiter_alloc", errno = "ENOMEM", arg = "fdsets", when = "readiness waiter allocation fails, and the select scan found neither readiness, a timeout nor a pending signal", source = "fs/select.c:158-171", report_at = "fs/select.c:575-579" },
-    { id = "fdset_copyout", errno = "EFAULT", arg = "fdsets", when = "the wait reports a nonnegative result with no selected signal restart, but one non-NULL output bitmap cannot be written", source = "fs/select.c:688-691" },
-    { id = "interrupted", errno = "EINTR", arg = "signal", when = "no readiness and a pending signal caused ERESTARTNOHAND; sticky timeout or failed nonzero-timeout writeback converts it immediately, otherwise a delivered handler converts it at native return (no handler can restart)", source = "fs/select.c:681-685", report_at = "fs/select.c:361-364" },
+    { id = "fdset_copyout", errno = "EFAULT", arg = "fdsets", when = "the wait result is nonnegative with no selected signal restart, but short-circuit copyout of inp, then outp, then exp fails; earlier bitmap outputs remain visible", source = "fs/select.c:688-691" },
+    { id = "interrupted", errno = "EINTR", arg = "signal", when = "no readiness and a pending signal caused ERESTARTNOHAND, skipping bitmap copyout; supplied sticky timeout or failed nonzero-timeout writeback converts it to EINTR, otherwise handler delivery converts it regardless of SA_RESTART and no-handler processing restarts the syscall", source = "fs/select.c:681-685", report_at = "fs/select.c:361-364" },
 ]
 
 [[contract]]
 id = "linux-pselect6"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/select.c:800-810"
 checks = [
     { id = "sig_argpack", errno = "EFAULT", arg = "sig", when = "non-NULL native signal argument pack cannot be read (pointer or size word)", source = "fs/select.c:785-797", report_at = "fs/select.c:806-807" },
@@ -660,14 +660,14 @@ checks = [
     { id = "sigset_size", errno = "EINVAL", arg = "sigsetsize", when = "the signal mask pointer is non-NULL and the native size is not sizeof(sigset_t)", source = "kernel/signal.c:3286-3289", report_at = "fs/select.c:766-768" },
     { id = "sigset_copy", errno = "EFAULT", arg = "sigmask", when = "the non-NULL mask has the admitted native size but cannot be copied", source = "kernel/signal.c:3290-3291", report_at = "fs/select.c:766-768" },
     { id = "negative_nfds", errno = "EINVAL", arg = "n", when = "signed nfds is negative", source = "fs/select.c:632-634" },
-    { id = "fdset_alloc", errno = "ENOMEM", arg = "n", when = "clamped extent needs heap storage for the six fd bitmaps, and size or allocation fails", source = "fs/select.c:649-661" },
+    { id = "fdset_alloc", errno = "ENOMEM", arg = "n", when = "clamped extent needs heap storage for six fd bitmaps and kvmalloc fails; the SIZE_MAX/6 guard is unreachable for native x86_64 signed-int nfds", source = "fs/select.c:649-661" },
     { id = "inp_copy", errno = "EFAULT", arg = "inp", when = "non-NULL input bitmap of the clamped width is unreadable", source = "fs/select.c:387-391", report_at = "fs/select.c:669-672" },
     { id = "outp_copy", errno = "EFAULT", arg = "outp", when = "non-NULL input bitmap of the clamped width is unreadable", source = "fs/select.c:387-391", report_at = "fs/select.c:669-672" },
     { id = "exp_copy", errno = "EFAULT", arg = "exp", when = "non-NULL input bitmap of the clamped width is unreadable", source = "fs/select.c:387-391", report_at = "fs/select.c:669-672" },
     { id = "bad_fd", errno = "EBADF", arg = "fdsets", when = "an imported bitmap names a descriptor not open at the initial scan within the clamped extent", source = "fs/select.c:430-445" },
     { id = "waiter_alloc", errno = "ENOMEM", arg = "fdsets", when = "readiness waiter allocation fails, and the select scan found neither readiness, a timeout nor a pending signal", source = "fs/select.c:158-171", report_at = "fs/select.c:575-579" },
-    { id = "fdset_copyout", errno = "EFAULT", arg = "fdsets", when = "the wait reports a nonnegative result with no selected signal restart, but one non-NULL output bitmap cannot be written", source = "fs/select.c:688-691" },
-    { id = "interrupted", errno = "EINTR", arg = "signal", when = "no readiness and a pending signal caused ERESTARTNOHAND; sticky timeout or failed nonzero-timeout writeback converts it immediately, otherwise a delivered handler converts it at native return (no handler can restart)", source = "fs/select.c:681-685", report_at = "fs/select.c:361-364" },
+    { id = "fdset_copyout", errno = "EFAULT", arg = "fdsets", when = "the wait result is nonnegative with no selected signal restart, but short-circuit copyout of inp, then outp, then exp fails; earlier bitmap outputs remain visible", source = "fs/select.c:688-691" },
+    { id = "interrupted", errno = "EINTR", arg = "signal", when = "no readiness and a pending signal caused ERESTARTNOHAND, skipping bitmap copyout; supplied sticky timeout or failed nonzero-timeout writeback converts it to EINTR, otherwise handler delivery converts it regardless of SA_RESTART and no-handler processing restarts the syscall", source = "fs/select.c:681-685", report_at = "fs/select.c:361-364" },
 ]
 
 [[contract]]
@@ -2543,22 +2543,22 @@ checks = [
 id = "linux-timer_create"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "kernel/time/posix-timers.c:574-586"
 checks = [
     { id = "event_input", errno = "EFAULT", arg = "timer_event_spec", when = "nonnull sigevent cannot be copied", source = "kernel/time/posix-timers.c:578-582" },
     { id = "clock", errno = "EINVAL", arg = "which_clock", when = "clockid_to_kclock finds no clock implementation", source = "kernel/time/posix-timers.c:474-475" },
-    { id = "timer_support", errno = "EOPNOTSUPP", arg = "which_clock", when = "clock implementation has no timer_create callback", source = "kernel/time/posix-timers.c:476-477" },
+    { id = "timer_support", errno = "EOPNOTSUPP", arg = "which_clock", when = "selected clock has no timer_create callback, including FD-encoded clocks before any descriptor lookup and raw/coarse snapshot clocks", source = "kernel/time/posix-timers.c:476-477" },
     { id = "restore_input", errno = "EFAULT", arg = "created_timer_id", when = "restore-ID mode is enabled and requested ID cannot be copied in", source = "kernel/time/posix-timers.c:480-482" },
     { id = "restore_id", errno = "EINVAL", arg = "created_timer_id", when = "restore-ID mode requested ID is outside 0..INT_MAX", source = "kernel/time/posix-timers.c:484-485" },
-    { id = "allocation", errno = "EAGAIN", arg = "resources", when = "timer allocation or signal-queue admission fails", source = "kernel/time/posix-timers.c:488-490" },
-    { id = "restore_busy", errno = "EBUSY", arg = "created_timer_id", when = "requested restore ID is already reserved", source = "kernel/time/posix-timers.c:161-163", report_at = "kernel/time/posix-timers.c:498-501" },
-    { id = "ids_exhausted", errno = "EAGAIN", arg = "resources", when = "normal ID allocation cannot find an available ID", source = "kernel/time/posix-timers.c:175-184", report_at = "kernel/time/posix-timers.c:498-501" },
-    { id = "event", errno = "EINVAL", arg = "timer_event_spec", when = "provided notification mode, signal number or SIGEV_THREAD_ID target fails good_sigevent", source = "kernel/time/posix-timers.c:508-514" },
+    { id = "allocation", errno = "EAGAIN", arg = "resources", when = "timer cache is unavailable, object allocation fails, or preallocated signal-queue accounting fails (including RLIMIT_SIGPENDING); alloc_posix_timer returns NULL for every cause", source = "kernel/time/posix-timers.c:488-490" },
+    { id = "restore_busy", errno = "EBUSY", arg = "created_timer_id", when = "requested restore ID is already reserved by this signal group, including an in-progress timer not yet visible to lookup", source = "kernel/time/posix-timers.c:161-163", report_at = "kernel/time/posix-timers.c:498-501" },
+    { id = "ids_exhausted", errno = "EAGAIN", arg = "resources", when = "normal allocation exhausts all ID attempts; an individual collision retries internally", source = "kernel/time/posix-timers.c:175-184", report_at = "kernel/time/posix-timers.c:498-501" },
+    { id = "event", errno = "EINVAL", arg = "timer_event_spec", when = "provided notification mode is unsupported, a mode delivering a signal has a signal outside 1..SIGRTMAX, or SIGEV_SIGNAL|SIGEV_THREAD_ID names no live thread in the calling thread group; SIGEV_NONE does not check the signal", source = "kernel/time/posix-timers.c:508-514" },
     { id = "id_output", errno = "EFAULT", arg = "created_timer_id", when = "allocated ID cannot be copied out; provider validation has not run yet", source = "kernel/time/posix-timers.c:533-535" },
-    { id = "cpu_target", errno = "EINVAL", arg = "which_clock", when = "CPU timer provider rejects clock kind, absent target or inaccessible thread target after ID copyout", source = "kernel/time/posix-cpu-timers.c:391-395", report_at = "kernel/time/posix-timers.c:544-546" },
+    { id = "cpu_target", errno = "EINVAL", arg = "which_clock", when = "caller-encoded CPU clock has an invalid clock kind, no target of the requested PID type, or a thread outside the calling group; this provider check follows ID copyout", source = "kernel/time/posix-cpu-timers.c:391-395", report_at = "kernel/time/posix-timers.c:544-546" },
     { id = "alarm_device", errno = "EOPNOTSUPP", arg = "which_clock", when = "alarm timer provider has no RTC device after ID copyout", source = "kernel/time/alarmtimer.c:655-656", report_at = "kernel/time/posix-timers.c:544-546" },
-    { id = "alarm_capability", errno = "EPERM", arg = "credentials", when = "alarm timer provider lacks CAP_WAKE_ALARM after finding RTC device", source = "kernel/time/alarmtimer.c:658-659", report_at = "kernel/time/posix-timers.c:544-546" },
+    { id = "alarm_capability", errno = "EPERM", arg = "credentials", when = "after finding an RTC device, the alarm timer provider's CAP_WAKE_ALARM check against the initial user namespace fails", source = "kernel/time/alarmtimer.c:658-659", report_at = "kernel/time/posix-timers.c:544-546" },
 ]
 
 [[contract]]
@@ -2596,7 +2596,7 @@ id = "linux-timer_getoverrun"
 scope = "all_reported"
 source = "kernel/time/posix-timers.c:800-804"
 checks = [
-    { id = "timer", errno = "EINVAL", arg = "timer_id", when = "ID does not identify a live timer owned by the calling signal group", source = "kernel/time/posix-timers.c:76-77", report_at = "kernel/time/posix-timers.c:802", fixture = "missing_timer" },
+    { id = "timer", errno = "EINVAL", arg = "timer_id", when = "ID is negative or does not identify a published timer of the calling signal group at locked revalidation; creation not yet published or deletion during lookup fails the same guard", source = "kernel/time/posix-timers.c:76-77", report_at = "kernel/time/posix-timers.c:802", fixture = "missing_timer" },
 ]
 
 [[contract]]
@@ -2662,17 +2662,15 @@ checks = [
 id = "linux-clock_getres"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "kernel/time/posix-timers.c:1262-1278"
 checks = [
     { id = "clock", errno = "EINVAL", arg = "which_clock", when = "clockid_to_kclock finds no clock implementation", source = "kernel/time/posix-timers.c:1269-1270", fixture = "invalid_clock" },
-    { id = "cpu_target", errno = "EINVAL", arg = "which_clock", when = "CPU clock provider fails pid_for_clock permission/target validation", source = "kernel/time/posix-cpu-timers.c:97-105" },
+    { id = "cpu_target", errno = "EINVAL", arg = "which_clock", when = "caller-encoded CPU clock has an invalid clock kind, no target of the requested PID type, or a thread outside the calling group; built-in CPU clocks use the caller", source = "kernel/time/posix-cpu-timers.c:97-105" },
     { id = "alarm_device", errno = "EINVAL", arg = "which_clock", when = "alarm clock selected but no RTC device exists", source = "kernel/time/alarmtimer.c:602-603" },
-    { id = "dynamic_descriptor", errno = "EINVAL", arg = "which_clock", when = "dynamic clock encodes absent FD or FD without posix clock operations/private data", source = "kernel/time/posix-clock.c:197-206" },
+    { id = "dynamic_descriptor", errno = "EINVAL", arg = "which_clock", when = "dynamic clock encodes an absent or O_PATH descriptor, or its file is not an opened POSIX clock with private context", source = "kernel/time/posix-clock.c:197-206" },
     { id = "dynamic_removed", errno = "ENODEV", arg = "which_clock", when = "dynamic clock descriptor refers to an unregistered device", source = "kernel/time/posix-clock.c:208-215" },
-    { id = "dynamic_unsupported", errno = "EOPNOTSUPP", arg = "which_clock", when = "dynamic clock driver lacks requested callback", source = "kernel/time/posix-clock.c:276-279" },
-    { id = "output", errno = "EFAULT", arg = "tp", when = "with CONFIG_POSIX_TIMERS, clock provider succeeded but result copy fails; NULL tp skips copy", source = "kernel/time/posix-timers.c:1274-1275", fixture = "unwritable_resolution" },
-    { id = "stub_output", errno = "EFAULT", arg = "tp", when = "without CONFIG_POSIX_TIMERS, the minimal REALTIME/MONOTONIC/BOOTTIME implementation attempts copyout even for NULL tp", source = "kernel/time/posix-stubs.c:82-88" },
+    { id = "output", errno = "EFAULT", arg = "tp", when = "clock provider succeeded and the nonnull output cannot receive the resolution; NULL tp skips copy but not clock validation", source = "kernel/time/posix-timers.c:1274-1275", fixture = "unwritable_resolution" },
 ]
 
 [[contract]]
@@ -3151,15 +3149,15 @@ checks = [
 id = "linux-poll"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/select.c:1060-1090"
 checks = [
     { id = "nfds_limit", errno = "EINVAL", arg = "nfds", when = "unsigned pollfd count exceeds soft RLIMIT_NOFILE", source = "fs/select.c:988-989" },
     { id = "pollfd_copy", errno = "EFAULT", arg = "ufds", when = "copying the first stack-backed nonempty pollfd chunk fails", source = "fs/select.c:991-1000", fixture = "unreadable_pollfds" },
     { id = "later_pollfd_alloc", errno = "ENOMEM", arg = "nfds", when = "after a successfully copied chunk, allocating the next off-stack chunk fails", source = "fs/select.c:1002-1011", unordered = "later_chunks" },
     { id = "later_pollfd_copy", errno = "EFAULT", arg = "ufds", when = "after a later chunk was allocated, copying its pollfd entries fails", source = "fs/select.c:998-1000", unordered = "later_chunks" },
-    { id = "revents_copyout", errno = "EFAULT", arg = "ufds", when = "after polling, validating the output range or writing a revents field fails, before the saved poll result is reported", source = "fs/select.c:1018-1030" },
-    { id = "waiter_alloc", errno = "ENOMEM", arg = "ufds", when = "readiness waiter allocation fails, the scan found no ready entry or overriding signal, and revents copyout succeeds", source = "fs/select.c:158-171", report_at = "fs/select.c:1030-1039" },
+    { id = "revents_copyout", errno = "EFAULT", arg = "ufds", when = "after polling, output-range validation or a revents store fails; earlier revents may remain visible and EFAULT overrides a positive count, saved ENOMEM or internal restart result", source = "fs/select.c:1018-1030" },
+    { id = "waiter_alloc", errno = "ENOMEM", arg = "ufds", when = "readiness waiter allocation fails, the scan found neither a ready entry nor an overriding pending signal, and revents copyout succeeds", source = "fs/select.c:158-171", report_at = "fs/select.c:1030-1039" },
     { id = "interrupted", errno = "EINTR", arg = "signal", when = "no readiness and a pending signal override the saved wait error; after successful revents copyout poll installs a restart block, which a delivered handler converts to EINTR at native return even with SA_RESTART", source = "fs/select.c:936-940", report_at = "arch/x86/kernel/signal.c:267-270" },
 ]
 
@@ -3167,7 +3165,7 @@ checks = [
 id = "linux-ppoll"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/select.c:1092-1114"
 checks = [
     { id = "timeout_copy", errno = "EFAULT", arg = "tsp", when = "non-NULL native timespec cannot be copied", source = "fs/select.c:1099-1101", fixture = "unreadable_poll_timeout" },
@@ -3178,9 +3176,9 @@ checks = [
     { id = "pollfd_copy", errno = "EFAULT", arg = "ufds", when = "copying the first stack-backed nonempty pollfd chunk fails", source = "fs/select.c:991-1000", fixture = "unreadable_pollfds" },
     { id = "later_pollfd_alloc", errno = "ENOMEM", arg = "nfds", when = "after a successfully copied chunk, allocating the next off-stack chunk fails", source = "fs/select.c:1002-1011", unordered = "later_chunks" },
     { id = "later_pollfd_copy", errno = "EFAULT", arg = "ufds", when = "after a later chunk was allocated, copying its pollfd entries fails", source = "fs/select.c:998-1000", unordered = "later_chunks" },
-    { id = "revents_copyout", errno = "EFAULT", arg = "ufds", when = "after polling, validating the output range or writing a revents field fails, before the saved poll result is reported", source = "fs/select.c:1018-1030" },
-    { id = "waiter_alloc", errno = "ENOMEM", arg = "ufds", when = "readiness waiter allocation fails, the scan found no ready entry or overriding signal, and revents copyout succeeds", source = "fs/select.c:158-171", report_at = "fs/select.c:1030-1039" },
-    { id = "interrupted", errno = "EINTR", arg = "signal", when = "no readiness and a pending signal override the saved wait error, and revents copyout succeeds; sticky timeout or failed nonzero-timeout writeback converts ERESTARTNOHAND immediately, otherwise a delivered handler converts it at native return", source = "fs/select.c:936-940", report_at = "fs/select.c:361-364" },
+    { id = "revents_copyout", errno = "EFAULT", arg = "ufds", when = "after polling, output-range validation or a revents store fails; earlier revents may remain visible and EFAULT overrides a positive count, saved ENOMEM or internal restart result", source = "fs/select.c:1018-1030" },
+    { id = "waiter_alloc", errno = "ENOMEM", arg = "ufds", when = "readiness waiter allocation fails, the scan found neither a ready entry nor an overriding pending signal, and revents copyout succeeds", source = "fs/select.c:158-171", report_at = "fs/select.c:1030-1039" },
+    { id = "interrupted", errno = "EINTR", arg = "signal", when = "no readiness and a pending signal override the saved wait error, and revents output succeeds; supplied sticky timeout or failed nonzero-timeout writeback converts ERESTARTNOHAND to EINTR, otherwise handler delivery converts it regardless of SA_RESTART while no-handler processing restarts the syscall", source = "fs/select.c:936-940", report_at = "fs/select.c:361-364" },
 ]
 
 [[contract]]
@@ -3302,22 +3300,22 @@ checks = [
 id = "linux-epoll_wait"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/eventpoll.c:2830-2837"
 checks = [
     { id = "bad_epfd", errno = "EBADF", arg = "epfd", when = "descriptor is absent or is O_PATH and rejected by fdget", source = "fs/eventpoll.c:2811-2814" },
     { id = "maxevents", errno = "EINVAL", arg = "maxevents", when = "signed maxevents is nonpositive or exceeds INT_MAX divided by sizeof native epoll_event", source = "fs/eventpoll.c:2763-2765", report_at = "fs/eventpoll.c:2816-2818" },
     { id = "events_range", errno = "EFAULT", arg = "events", when = "extent for maxevents packed records is outside the user range; this is not a mapped-page check", source = "fs/eventpoll.c:2767-2769", report_at = "fs/eventpoll.c:2816-2818" },
     { id = "not_eventpoll", errno = "EINVAL", arg = "epfd", when = "admitted file is not an eventpoll file", source = "fs/eventpoll.c:2771-2776", report_at = "fs/eventpoll.c:2816-2818" },
-    { id = "ready_event_copyout", errno = "EFAULT", arg = "events", when = "after successful range and fd admission, a ready event faults on copyout before any event record has been delivered", source = "fs/eventpoll.c:2099-2108", report_at = "fs/eventpoll.c:2159-2165" },
-    { id = "wait_interrupted", errno = "EINTR", arg = "signal", when = "the wait has neither delivered an event nor expired and notices a pending signal; the syscall returns EINTR directly, not a restart code", source = "fs/eventpoll.c:2288-2303" },
+    { id = "ready_event_copyout", errno = "EFAULT", arg = "events", when = "after range and fd admission, a ready-event record faults before any complete record has been delivered; the faulting record may be partly written, while a fault after a complete record returns the earlier positive count instead", source = "fs/eventpoll.c:2099-2108", report_at = "fs/eventpoll.c:2159-2165" },
+    { id = "wait_interrupted", errno = "EINTR", arg = "signal", when = "the loop delivered no event, has not selected its timeout-zero return, and reaches a pending-signal check; it returns EINTR directly, not a restart code", source = "fs/eventpoll.c:2288-2303" },
 ]
 
 [[contract]]
 id = "linux-epoll_pwait"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/eventpoll.c:2864-2873"
 checks = [
     { id = "sigset_size", errno = "EINVAL", arg = "sigsetsize", when = "the signal mask pointer is non-NULL and the native size is not sizeof(sigset_t)", source = "kernel/signal.c:3286-3289", report_at = "fs/eventpoll.c:2853-2855" },
@@ -3326,15 +3324,15 @@ checks = [
     { id = "maxevents", errno = "EINVAL", arg = "maxevents", when = "signed maxevents is nonpositive or exceeds INT_MAX divided by sizeof native epoll_event", source = "fs/eventpoll.c:2763-2765", report_at = "fs/eventpoll.c:2816-2818" },
     { id = "events_range", errno = "EFAULT", arg = "events", when = "extent for maxevents packed records is outside the user range; this is not a mapped-page check", source = "fs/eventpoll.c:2767-2769", report_at = "fs/eventpoll.c:2816-2818" },
     { id = "not_eventpoll", errno = "EINVAL", arg = "epfd", when = "admitted file is not an eventpoll file", source = "fs/eventpoll.c:2771-2776", report_at = "fs/eventpoll.c:2816-2818" },
-    { id = "ready_event_copyout", errno = "EFAULT", arg = "events", when = "after successful range and fd admission, a ready event faults on copyout before any event record has been delivered", source = "fs/eventpoll.c:2099-2108", report_at = "fs/eventpoll.c:2159-2165" },
-    { id = "wait_interrupted", errno = "EINTR", arg = "signal", when = "the wait has neither delivered an event nor expired and notices a pending signal; the syscall returns EINTR directly and defers saved mask restoration", source = "fs/eventpoll.c:2288-2303", report_at = "fs/eventpoll.c:2857-2861" },
+    { id = "ready_event_copyout", errno = "EFAULT", arg = "events", when = "after range and fd admission, a ready-event record faults before any complete record has been delivered; the faulting record may be partly written, while a fault after a complete record returns the earlier positive count instead", source = "fs/eventpoll.c:2099-2108", report_at = "fs/eventpoll.c:2159-2165" },
+    { id = "wait_interrupted", errno = "EINTR", arg = "signal", when = "the loop delivered no event, has not selected its timeout-zero return, and reaches a pending-signal check; it returns EINTR directly and defers saved mask restoration", source = "fs/eventpoll.c:2288-2303", report_at = "fs/eventpoll.c:2857-2861" },
 ]
 
 [[contract]]
 id = "linux-epoll_pwait2"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/eventpoll.c:2875-2891"
 checks = [
     { id = "timeout_copy", errno = "EFAULT", arg = "timeout", when = "non-NULL native timespec cannot be copied", source = "fs/eventpoll.c:2881-2883" },
@@ -3345,8 +3343,8 @@ checks = [
     { id = "maxevents", errno = "EINVAL", arg = "maxevents", when = "signed maxevents is nonpositive or exceeds INT_MAX divided by sizeof native epoll_event", source = "fs/eventpoll.c:2763-2765", report_at = "fs/eventpoll.c:2816-2818" },
     { id = "events_range", errno = "EFAULT", arg = "events", when = "extent for maxevents packed records is outside the user range; this is not a mapped-page check", source = "fs/eventpoll.c:2767-2769", report_at = "fs/eventpoll.c:2816-2818" },
     { id = "not_eventpoll", errno = "EINVAL", arg = "epfd", when = "admitted file is not an eventpoll file", source = "fs/eventpoll.c:2771-2776", report_at = "fs/eventpoll.c:2816-2818" },
-    { id = "ready_event_copyout", errno = "EFAULT", arg = "events", when = "after successful range and fd admission, a ready event faults on copyout before any event record has been delivered", source = "fs/eventpoll.c:2099-2108", report_at = "fs/eventpoll.c:2159-2165" },
-    { id = "wait_interrupted", errno = "EINTR", arg = "signal", when = "the wait has neither delivered an event nor expired and notices a pending signal; the syscall returns EINTR directly and defers saved mask restoration", source = "fs/eventpoll.c:2288-2303", report_at = "fs/eventpoll.c:2857-2861" },
+    { id = "ready_event_copyout", errno = "EFAULT", arg = "events", when = "after range and fd admission, a ready-event record faults before any complete record has been delivered; the faulting record may be partly written, while a fault after a complete record returns the earlier positive count instead", source = "fs/eventpoll.c:2099-2108", report_at = "fs/eventpoll.c:2159-2165" },
+    { id = "wait_interrupted", errno = "EINTR", arg = "signal", when = "the loop delivered no event, has not selected its timeout-zero return, and reaches a pending-signal check; it returns EINTR directly and defers saved mask restoration", source = "fs/eventpoll.c:2288-2303", report_at = "fs/eventpoll.c:2857-2861" },
 ]
 
 [[contract]]
@@ -5214,7 +5212,7 @@ checks = [
     { id = "fd", errno = "EBADF", arg = "fd", when = "descriptor lookup failed", source = "mm/filemap.c:4762-4763" },
     { id = "range_input", errno = "EFAULT", arg = "cstat_range", when = "could not copy range from userspace", source = "mm/filemap.c:4765-4767" },
     { id = "hugetlbfs", errno = "EOPNOTSUPP", arg = "fd", when = "file is backed by hugetlbfs", source = "mm/filemap.c:4769-4771" },
-    { id = "permission", errno = "EPERM", arg = "fd", when = "can_do_cachestat refused the file", source = "mm/filemap.c:4773-4774" },
+    { id = "permission", errno = "EPERM", arg = "fd", when = "the descriptor is not open for writing, file_owner_or_capable is false, and file_permission(MAY_WRITE) returns nonzero; that provider error is not itself returned", source = "mm/filemap.c:4709-4715", report_at = "mm/filemap.c:4773-4774" },
     { id = "flags", errno = "EINVAL", arg = "flags", when = "flags is not zero", source = "mm/filemap.c:4776-4777" },
     { id = "copy", errno = "EFAULT", arg = "cstat", when = "could not write complete statistics", source = "mm/filemap.c:4786-4787" },
 ]
@@ -5421,9 +5419,9 @@ id = "linux-timerfd_gettime"
 scope = "all_reported"
 source = "fs/timerfd.c:585-592"
 checks = [
-    { id = "descriptor", errno = "EBADF", arg = "ufd", when = "file descriptor does not exist", source = "fs/timerfd.c:550-551", fixture = "missing_timer_fd" },
-    { id = "file_type", errno = "EINVAL", arg = "ufd", when = "descriptor does not refer to timerfd operations", source = "fs/timerfd.c:552-553", fixture = "non_timer_fd" },
-    { id = "output_interval", errno = "EFAULT", arg = "otmr", when = "descriptor and type are valid but interval snapshot cannot be copied", source = "kernel/time/time.c:1008-1010", report_at = "fs/timerfd.c:591", fixture = "unwritable_timer" },
+    { id = "descriptor", errno = "EBADF", arg = "ufd", when = "fdget finds no file, including a missing or O_PATH descriptor", source = "fs/timerfd.c:550-551", fixture = "missing_timer_fd" },
+    { id = "file_type", errno = "EINVAL", arg = "ufd", when = "fdget succeeded but the file has different operations from timerfd", source = "fs/timerfd.c:552-553", fixture = "non_timer_fd" },
+    { id = "output_interval", errno = "EFAULT", arg = "otmr", when = "descriptor and type are valid but the interval snapshot cannot be copied; NULL is not a no-copy request", source = "kernel/time/time.c:1008-1010", report_at = "fs/timerfd.c:591", fixture = "unwritable_timer" },
     { id = "output_value", errno = "EFAULT", arg = "otmr", when = "interval was copied but remaining expiration snapshot cannot be copied", source = "kernel/time/time.c:1012-1014", report_at = "fs/timerfd.c:591" },
 ]
 

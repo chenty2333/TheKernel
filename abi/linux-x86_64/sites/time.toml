@@ -71,8 +71,8 @@ sites = []
 
 [[audit]]
 contract = "linux-timerfd_gettime"
-boundary = "Native descriptor/type checks, alarmtimer and hrtimer snapshot/rearm and ordered itimerspec copyout; neither backend reports restart/rearm failures."
-providers = ["fs/file.c:fdget", "fs/timerfd.c:do_timerfd_gettime", "kernel/time/alarmtimer.c:alarm backend", "kernel/time/hrtimer.c:hrtimer backend", "kernel/time/time.c:put_itimerspec64"]
+boundary = "Native TIMERFD descriptor/type checks, alarmtimer and hrtimer snapshot/rearm, and ordered itimerspec copyout. The restart value is a tick count, and a timer already expired at rearm is accounted for internally; neither backend reports an errno. This path does not consume timerfd_canceled (ECANCELED belongs to other operations). Both output fields use the same physical put_timespec64 failure site in order."
+providers = ["include/linux/file.h:CLASS(fd) via fdget", "fs/file.c:fdget and FMODE_PATH filtering", "fs/timerfd.c:do_timerfd_gettime and timerfd_get_remaining", "fs/timerfd.c:alarm and hrtimer restart accounting", "kernel/time/alarmtimer.c:alarm backend", "kernel/time/hrtimer.c:hrtimer backend", "kernel/time/time.c:put_itimerspec64 and put_timespec64"]
 status = "complete"
 sites = [
     { at = "fs/timerfd.c:551", checks = ["descriptor"] },
@@ -132,8 +132,8 @@ sites = [
 
 [[audit]]
 contract = "linux-timer_getoverrun"
-boundary = "Native lookup/ownership guard and cached overrun saturation; no provider dispatch or copyout."
-providers = ["kernel/time/posix-timers.c:lock_timer", "kernel/time/posix-timers.c:timer_overrun_to_int"]
+boundary = "Native POSIX timer lookup and cached overrun read. RCU lookup, ID range and locked ownership revalidation can fail only through the one EINVAL guard. Success reads the cached last overrun with upper saturation to INT_MAX; there is no timer callback, retry, or user copy in this syscall."
+providers = ["kernel/time/posix-timers.c:scoped_timer_get_or_fail", "kernel/time/posix-timers.c:lock_timer and posix_timer_by_id", "kernel/time/posix-timers.c:timer_overrun_to_int"]
 status = "complete"
 sites = [
     { at = "kernel/time/posix-timers.c:77", checks = ["timer"] },
@@ -174,8 +174,8 @@ sites = [
 
 [[audit]]
 contract = "linux-timer_create"
-boundary = "Native event import, clock selection, restore-ID mode, allocation/queue admission, validation, publication, and all supported providers. Dynamic and resolution-only clocks have no timer_create callback; POSIX auxiliary clocks are disabled in the pinned oracle."
-providers = ["kernel/time/posix-timers.c:do_timer_create", "kernel/time/posix-timers.c:posix_timer_add", "kernel/signal.c:posixtimer_init_sigqueue", "kernel/time/posix-timers.c:common_timer_create", "kernel/time/posix-cpu-timers.c:posix_cpu_timer_create", "kernel/time/alarmtimer.c:alarm_timer_create"]
+boundary = "Native POSIX timer creation in the pinned oracle, with CHECKPOINT_RESTORE enabled and POSIX auxiliary clocks disabled. FD-encoded and raw/coarse clocks fail at the missing create callback. The hrtimer provider returns zero, built-in CPU clocks normalize to the caller, and only caller-encoded CPU clocks can fail target validation. Alarm creation checks RTC presence before the boolean CAP_WAKE_ALARM decision. Normal ID collisions retry and only exhaustion escapes; cleanup/publication do not add error returns."
+providers = ["kernel/time/posix-timers.c:do_timer_create", "kernel/time/posix-timers.c:clockid_to_kclock", "kernel/time/posix-timers.c:alloc_posix_timer", "kernel/time/posix-timers.c:posix_timer_add", "kernel/time/posix-timers.c:good_sigevent", "kernel/signal.c:posixtimer_init_sigqueue and SIGPENDING accounting", "kernel/time/posix-timers.c:common_timer_create", "kernel/time/posix-cpu-timers.c:CPU-clock create callbacks and pid_for_clock", "kernel/time/alarmtimer.c:alarm_timer_create"]
 status = "complete"
 sites = [
     { at = "kernel/time/posix-timers.c:582", checks = ["event_input"] },
@@ -254,8 +254,8 @@ sites = [
 
 [[audit]]
 contract = "linux-clock_getres"
-boundary = "Native clock dispatch, basic/CPU/alarm clocks, FD validation, shared PTP getres, and optional copyout. PTP getres always succeeds and there is no missing dynamic getres callback in this oracle."
-providers = ["kernel/time/posix-timers.c:clockid_to_kclock", "kernel/time/posix-timers.c:coarse and hrtimer resolution", "kernel/time/posix-cpu-timers.c:posix_cpu_clock_getres", "kernel/time/alarmtimer.c:alarm_clock_getres", "kernel/time/posix-clock.c:pc_clock_getres", "drivers/ptp/ptp_clock.c:ptp_clock_getres", "kernel/time/time.c:put_timespec64"]
+boundary = "Native clock dispatch and optional copyout with POSIX_TIMERS=y, POSIX_AUX_CLOCKS=n and MODULES=n in the pinned oracle. The basic resolution callbacks return zero; CPU and alarm providers have the modeled admission checks. FD lookup rejects O_PATH; acquisition of the device read lock cannot return EINTR. PTP is the only dynamic clock class, and its shared getres callback always returns zero without asking the hardware provider. The unconfigured POSIX stub and missing dynamic callback are not part of this profile."
+providers = ["kernel/time/posix-timers.c:clockid_to_kclock", "kernel/time/posix-timers.c:coarse and hrtimer resolution", "kernel/time/posix-cpu-timers.c:posix_cpu_clock_getres and pid_for_clock", "kernel/time/alarmtimer.c:alarm_clock_getres", "fs/file.c:fget", "kernel/time/posix-clock.c:get_clock_desc and pc_clock_getres", "drivers/ptp/ptp_clock.c:ptp_clock_ops and ptp_clock_getres", "kernel/time/time.c:put_timespec64"]
 status = "complete"
 sites = [
     { at = "kernel/time/posix-timers.c:1270", checks = ["clock"] },
