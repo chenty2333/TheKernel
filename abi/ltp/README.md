@@ -92,3 +92,11 @@ The fixture-only accounting tests can be run with
 [adapter]: https://github.com/linux-test-project/kirk/blob/v4.2.0/libkirk/ltp.py
 [c-timer]: https://github.com/linux-test-project/ltp/blob/20260529/lib/tst_test.c
 [shell-timer]: https://github.com/linux-test-project/ltp/blob/20260529/testcases/lib/tst_timeout_kill.c
+
+The ordinary case comparator accepts a caller-provided manifest. To make a
+**whole syscall suite inventory** claim, supply `--syscalls-inventory` with
+the untouched `runtest/syscalls` from the guest's verified release. This
+checks all 1,506 names and their commands/arguments; it does not run them.
+Missing either the baseline version declaration or a clean comparison is
+not a pass. A mixture of passed and skipped subcases under a successful
+Kirk exit is reported as PARTIAL, not silently counted as a full PASS.

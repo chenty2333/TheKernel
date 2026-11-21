@@ -39,7 +39,7 @@ def report(*rows):
     counters = ("passed", "failed", "broken", "skipped", "warnings")
     return {
         "results": list(rows),
-        "environment": {"arch": "x86_64"},
+        "environment": {"arch": "x86_64", "kernel": "7.2.3"},
         "stats": {"runtime": 0.1 * len(rows), **{
             key: sum(row["test"][key] for row in rows) for key in counters
         }},
@@ -86,6 +86,21 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(data["comparison"]["target_outcomes"]["BROK"], 1)
         self.assertEqual(data["cases"][0]["target"]["kirk_status"], "brok")
         self.assertEqual(data["cases"][0]["target"]["counters"]["passed"], 4)
+
+    def test_kirk_fail_fallback_does_not_turn_warn_or_conf_into_failed_assertion(self):
+        left = report(result("a", "fail", 36, failed=0, skipped=1, warnings=1))
+        data = compare(manifest("a"), left, report(result("a")))
+        self.assertEqual(data["linux_exclusions"], [{"name": "a", "outcome": "WARN"}])
+        self.assertEqual(data["cases"][0]["linux"]["kirk_status"], "fail")
+
+    def test_partial_execution_is_not_clean_linux_pass(self):
+        plan = manifest("a")
+        left = report(result("a", passed=2, skipped=1))
+        data = compare(plan, left, report(result("a")))
+        self.assertEqual(data["linux_exclusions"], [{"name": "a", "outcome": "PARTIAL"}])
+        left["environment"]["kernel"] = "7.2.30"
+        with self.assertRaisesRegex(ValueError, "pinned 7.2.3"):
+            compare(plan, left, report(result("a")))
 
     def test_missing_linux_case_blocks_denominator_but_is_not_conf(self):
         data = compare(manifest("a", "b"), report(result("a")), report(result("a")))

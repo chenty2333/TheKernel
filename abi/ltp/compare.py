@@ -12,7 +12,7 @@ LTP_RELEASE = "20260529"
 KIRK_VERSION = "v4.2.0"
 COUNTERS = ("passed", "failed", "broken", "skipped", "warnings")
 INCOMPLETE = ("MISSING", "UNEXECUTED")
-OUTCOMES = ("PASS", "FAIL", "BROK", "CONF", "WARN", "TIMEOUT", *INCOMPLETE)
+OUTCOMES = ("PASS", "FAIL", "BROK", "CONF", "WARN", "TIMEOUT", "PARTIAL", *INCOMPLETE)
 KIRK_STATUS = {-1: "brok", 0: "pass", 2: "brok", 4: "warn", 32: "conf"}
 LTP_TIMEOUT_LINES = {
     "Test timeouted, sending SIGKILL!",
@@ -63,6 +63,21 @@ def read_manifest(manifest):
     return inventory
 
 
+def check_syscalls_inventory(inventory, text):
+    """Compare, never execute, complete records from the pinned guest's runtest/syscalls."""
+    # Kirk v4.2.0 _get_cmd_args preserves surrounding quotes (not shlex.split).
+    token = re.compile(r"""(?:"[^"]*"|'[^']*'|\S+)""")
+    upstream = {}
+    for num, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        fields = token.findall(line.strip())
+        require(len(fields) >= 2 and fields[0] not in upstream, f"invalid/duplicate runtest line {num}")
+        upstream[fields[0]] = (fields[1], fields[2:])
+    require(len(upstream) == 1506, "expected all 1506 named invocations in LTP 20260529 runtest/syscalls")
+    require(upstream == inventory, "manifest differs from the supplied release runtest/syscalls inventory")
+
+
 def classify(status, retval, counters, duration, log, annotated_timeout):
     if annotated_timeout:
         return "TIMEOUT", "kirk_scheduler_log"
@@ -73,14 +88,21 @@ def classify(status, retval, counters, duration, log, annotated_timeout):
         "passed": 0, "failed": 0, "broken": 0, "skipped": 1, "warnings": 0,
     }:
         return "UNEXECUTED", "kirk_suite_timeout_placeholder"
-    if retval < 0 or status == "brok" or counters["broken"]:
+    # The LTP result is a bitset. Kirk exports unrecognized combinations as
+    # "fail", including WARN|CONF without any failed assertion. Preserve its
+    # raw status separately; don't launder unknown nonzero exits as warnings.
+    if retval < 0 or counters["broken"] or retval & 2:
         return "BROK", None
-    if status == "fail" or counters["failed"]:
+    if counters["failed"] or retval & ~(1 | 2 | 4 | 32) or retval & 1:
         return "FAIL", None
-    if status == "warn" or counters["warnings"]:
+    if counters["warnings"] or retval & 4:
         return "WARN", None
-    if status == "conf":
-        return "CONF", None
+    if retval & 32:
+        return ("PARTIAL", "passed_and_skipped_subcases") if counters["passed"] else ("CONF", None)
+    if counters["passed"] and counters["skipped"]:
+        return "PARTIAL", "passed_and_skipped_subcases"
+    if counters["skipped"]:
+        return "CONF", "no_pass_and_skipped_subcases"
     if counters["passed"]:
         return "PASS", None
     return "BROK", "no_pass_reported"
@@ -92,6 +114,10 @@ def read_kirk(report, inventory, timeout_names, lane):
     require(isinstance(rows, list), f"{lane}: results must be an array")
     require(isinstance(environment, dict) and environment.get("arch") == "x86_64",
             f"{lane}: expected x86_64 in environment.arch")
+    if lane == "linux":
+        release = environment.get("kernel")
+        require(isinstance(release, str) and re.fullmatch(r"7\.2\.3(?:[-+][^\s/]*)?", release),
+                "linux: require the pinned 7.2.3 reference kernel in Kirk environment.kernel")
     require(isinstance(stats, dict), f"{lane}: stats must be an object")
     check_duration(stats.get("runtime"), f"{lane} stats.runtime")
     timeouts = set(timeout_names)
@@ -226,6 +252,8 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("linux", type=Path, help="untouched Linux Kirk JSON export")
     parser.add_argument("target", type=Path, help="untouched TheKernel Kirk JSON export")
+    parser.add_argument("--syscalls-inventory", type=Path,
+                        help="untouched runtest/syscalls from the guest's verified LTP 20260529 release")
     parser.add_argument("--linux-timeout", action="append", default=[], metavar="NAME",
                         help="corroborated Kirk scheduler timeout; repeat for each Linux case")
     parser.add_argument("--target-timeout", action="append", default=[], metavar="NAME",
@@ -233,12 +261,17 @@ def main():
     args = parser.parse_args()
     try:
         require(not args.linux.samefile(args.target), "Linux and target must be separate exports")
+        manifest = load_json(args.manifest)
+        if args.syscalls_inventory is not None:
+            require(manifest.get("suite") == "syscalls", "expected suite syscalls")
+            check_syscalls_inventory(read_manifest(manifest), args.syscalls_inventory.read_text(encoding="utf-8"))
         report = compare(
-            load_json(args.manifest), load_json(args.linux), load_json(args.target),
+            manifest, load_json(args.linux), load_json(args.target),
             linux_timeouts=args.linux_timeout, target_timeouts=args.target_timeout,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    report["inventory_scope"] = "release syscalls inventory" if args.syscalls_inventory else "provided manifest only"
     report["inputs"] = {key: str(getattr(args, key)) for key in ("manifest", "linux", "target")}
     print(json.dumps(report, indent=2))
     return exit_status(report)
