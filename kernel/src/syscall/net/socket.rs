@@ -982,6 +982,18 @@ pub fn sys_bind(
     Ok(0)
 }
 
+fn admit_connect_backend(
+    backend: AxResult<SocketBackendKind>,
+    import_address: impl FnOnce() -> AxResult,
+) -> AxResult<SocketBackendKind> {
+    if backend == Err(AxError::NotASocket) {
+        // Linux imports the generic sockaddr after fd admission, but before
+        // sock_from_file (net/socket.c:2118-2154). No provider decode is needed.
+        import_address()?;
+    }
+    backend
+}
+
 pub fn sys_connect(
     capability: UserMemoryCapability,
     fd: i32,
@@ -989,13 +1001,14 @@ pub fn sys_connect(
     addrlen: u32,
 ) -> AxResult<isize> {
     let snapshot = SocketSyscallSnapshot::capture();
-    // Pin the open file description once. Address decoding intentionally
-    // remains before the ENOTSOCK downcast for the ordinary connect path, but
-    // a sibling sharing the fd table can no longer redirect the operation by
-    // closing and reusing the numeric descriptor between those two steps.
+    // Keep a single open file description throughout address import and
+    // provider dispatch. O_PATH and missing descriptors still fail first.
     let pinned = PinnedSocketDescription::pin_fd(fd)?;
+    let backend = admit_connect_backend(pinned.backend(), || {
+        snapshot_address(&capability, addr, addrlen).map(|_| ())
+    })?;
 
-    if pinned.backend() == Ok(SocketBackendKind::Netlink) {
+    if backend == SocketBackendKind::Netlink {
         let family = super::addr::read_family(&capability, addr, addrlen)? as u32;
         let address = if family == AF_UNSPEC {
             None
@@ -1026,7 +1039,7 @@ pub fn sys_connect(
         return Ok(0);
     }
 
-    if pinned.backend() == Ok(SocketBackendKind::Packet) {
+    if backend == SocketBackendKind::Packet {
         // Linux's generic connect layer copies the complete bounded address,
         // runs the security hook, and only then reaches sock_no_connect.
         // It does not impose sockaddr_ll bind/send validation here.
@@ -1043,10 +1056,7 @@ pub fn sys_connect(
         return Err(LinuxError::EOPNOTSUPP.into());
     }
 
-    if matches!(
-        pinned.backend()?,
-        SocketBackendKind::AfAlg | SocketBackendKind::Xdp
-    ) {
+    if matches!(backend, SocketBackendKind::AfAlg | SocketBackendKind::Xdp) {
         // `alg_proto_ops.connect` (`crypto/af_alg.c:480`) and
         // `xsk_proto_ops.connect` (`net/xdp/xsk.c:2140`) are both
         // `sock_no_connect`, which is `return -EOPNOTSUPP;`
@@ -1692,6 +1702,24 @@ mod tests {
     use crate::task::security::{
         SocketPairSecurityTestProbe, socket_pair_security_test_credential,
     };
+
+    #[test]
+    fn connect_imports_address_before_not_a_socket() {
+        assert_eq!(
+            admit_connect_backend(Err(AxError::NotASocket), || Err(AxError::InvalidInput)),
+            Err(AxError::InvalidInput)
+        );
+        assert_eq!(
+            admit_connect_backend(Err(AxError::NotASocket), || Ok(())),
+            Err(AxError::NotASocket)
+        );
+        assert_eq!(
+            admit_connect_backend(Err(AxError::BadFileDescriptor), || panic!(
+                "bad fd must not import"
+            )),
+            Err(AxError::BadFileDescriptor)
+        );
+    }
 
     #[test]
     fn socket_creation_flags_keep_read_write_and_nonblocking_on_the_ofd() {

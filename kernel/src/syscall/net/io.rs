@@ -15,11 +15,12 @@ use axnet::{
     unix::UnixSocketAddr,
 };
 use linux_raw_sys::{
-    general::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN, timespec},
+    general::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN, UIO_MAXIOV, timespec},
     net::{
-        AF_NETLINK, MSG_CMSG_CLOEXEC, MSG_CONFIRM, MSG_CTRUNC, MSG_DONTROUTE, MSG_DONTWAIT,
-        MSG_EOR, MSG_ERRQUEUE, MSG_MORE, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
-        SCM_CREDENTIALS, SOL_SOCKET, cmsghdr, mmsghdr, msghdr, sockaddr, socklen_t, ucred,
+        __kernel_sockaddr_storage, AF_NETLINK, MSG_CMSG_CLOEXEC, MSG_CONFIRM, MSG_CTRUNC,
+        MSG_DONTROUTE, MSG_DONTWAIT, MSG_EOR, MSG_ERRQUEUE, MSG_MORE, MSG_NOSIGNAL, MSG_OOB,
+        MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SCM_CREDENTIALS, SOL_SOCKET, cmsghdr, mmsghdr, msghdr,
+        sockaddr, socklen_t, ucred,
     },
 };
 use memory_addr::PAGE_SIZE_4K;
@@ -1532,6 +1533,26 @@ fn import_send_after_socket_hook<I, O>(
     send(imported)
 }
 
+fn admit_sendmsg_iov(
+    msg: &msghdr,
+    import_name: impl FnOnce(UserConstPtr<sockaddr>, socklen_t) -> AxResult,
+) -> AxResult {
+    if msg.msg_iovlen <= UIO_MAXIOV as usize {
+        return Ok(());
+    }
+    // __copy_msghdr imports the generic name, when present, before the
+    // UIO_MAXIOV check (net/socket.c:2577-2600). Only import it here on the
+    // oversized path; admitted messages still use the normal single import.
+    if msg.msg_namelen < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    if !msg.msg_name.is_null() && msg.msg_namelen != 0 {
+        let len = (msg.msg_namelen as usize).min(size_of::<__kernel_sockaddr_storage>());
+        import_name(UserConstPtr::from(msg.msg_name as usize), len as socklen_t)?;
+    }
+    Err(LinuxError::EMSGSIZE.into())
+}
+
 fn sendmsg_with_socket(
     capability: &UserMemoryCapability,
     socket: &PinnedSocketDescription,
@@ -1541,6 +1562,9 @@ fn sendmsg_with_socket(
     flags: u32,
 ) -> AxResult<isize> {
     let msg = read_user_copy(capability, msg)?;
+    admit_sendmsg_iov(&msg, |name, len| {
+        snapshot_address(capability, name, len).map(|_| ())
+    })?;
     if socket.backend()? == SocketBackendKind::AfAlg {
         let af_alg = socket.af_alg()?;
         debug!("sys_sendmsg <= fd: {fd}, flags: {flags}, af_alg");
@@ -2699,6 +2723,39 @@ pub fn sys_recvmmsg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sendmsg_admits_the_name_before_rejecting_too_many_iovecs() {
+        let mut family = linux_raw_sys::net::AF_UNIX as u16;
+        let mut msg = msghdr {
+            msg_name: (&raw mut family).cast(),
+            msg_namelen: size_of::<u16>() as i32,
+            msg_iov: core::ptr::null_mut(),
+            msg_iovlen: UIO_MAXIOV as usize + 1,
+            msg_control: core::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+        };
+        assert_eq!(
+            admit_sendmsg_iov(&msg, |_, len| {
+                assert_eq!(len as usize, size_of::<u16>());
+                Err(AxError::BadAddress)
+            }),
+            Err(AxError::BadAddress)
+        );
+        msg.msg_iovlen = UIO_MAXIOV as usize;
+        assert_eq!(
+            admit_sendmsg_iov(&msg, |_, _| panic!("normal path imports the name later")),
+            Ok(())
+        );
+        msg.msg_name = core::ptr::null_mut();
+        msg.msg_iovlen = UIO_MAXIOV as usize + 1;
+        assert_eq!(
+            admit_sendmsg_iov(&msg, |_, _| panic!("no destination to import"))
+                .map_err(LinuxError::from),
+            Err(LinuxError::EMSGSIZE)
+        );
+    }
 
     #[test]
     fn socket_user_buffer_caps_extent_before_range_admission() {
