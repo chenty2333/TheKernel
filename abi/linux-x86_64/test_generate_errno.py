@@ -33,6 +33,41 @@ class ControlSourceTests(unittest.TestCase):
 
 
 class FollowupCohortTests(unittest.TestCase):
+    def test_memfd_zero_flags_cohort_reuses_length_errno_without_changing_default(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import generate_errno as generator
+
+        contracts = generator.load_contracts()
+        default_source = generator.generate(contracts, standalone=True)
+        default_registry = generator.registry_for(contracts)["cases"]
+        label = "memfd_create:LONG_MEMFD_NAME_WITH_ZERO_FLAGS"
+        name = '"' + "x" * 250 + '"'
+        self.assertIn(f"syscall(SYS_memfd_create, {name}, 8)", default_source)
+        self.assertNotIn(label, default_source)
+        self.assertEqual(len(default_registry), 435)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "memfd.c"
+            registry = Path(directory) / "memfd.json"
+            argv = ["generate_errno.py", "--output", str(source), "--registry", str(registry)]
+            with patch.object(sys, "argv", [*argv, "--cohort", "memfd-name-flags-zero"]):
+                generator.main()
+            text = source.read_text()
+            self.assertEqual(json.loads(registry.read_text())["cases"],
+                             [{"label": label, "expected_errno": 22}])
+            self.assertIn(f"syscall(SYS_memfd_create, {name}, 0)", text)
+            self.assertIn("prepare_fds(0)", text)
+            self.assertIn("close_unexpected_fd(rc)", text)
+            self.assertEqual(text.count("syscall(SYS_memfd_create,"), 1)
+            self.assertNotIn("prepare_fds(1)", text)
+            before = (source.read_bytes(), registry.read_bytes())
+            with patch.object(sys, "argv", [*argv, "--cohort", "memfd-name-flags-zero",
+                                            "--contract", "linux-memfd_create"]), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    generator.main()
+            self.assertEqual((source.read_bytes(), registry.read_bytes()), before)
+
     def test_selected_fixture_library_instantiates_only_needed_state(self):
         import generate_errno as generator
         selected = generator.select_contracts(

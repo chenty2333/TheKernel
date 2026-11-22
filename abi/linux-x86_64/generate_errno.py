@@ -9,7 +9,7 @@ general specifications for the syscall.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import re
 from itertools import combinations
@@ -22,6 +22,7 @@ FIXTURE_HEADER = Path(__file__).with_name("errno_fixture.h")
 CONTROLS_SOURCE = Path(__file__).with_name("errno_controls.c")
 IDENT = re.compile(r"[a-z][a-z0-9_]*")
 LOCATION = re.compile(r"([a-zA-Z0-9_/-]+\.[ch]):([1-9][0-9]*)(?:-([1-9][0-9]*))?")
+MEMFD_NAME_FLAGS_ZERO = "memfd-name-flags-zero"
 
 # These values are trusted, fixed C expressions, never TOML-supplied code.
 # A fixture supplies input only; expected errno comes from the model.
@@ -413,6 +414,27 @@ def probe_marker(combo):
     return "_AND_".join(row["fixture"].upper() for row in combo)
 
 
+def observation_groups(contracts, cohort):
+    """Attach the baseline call and marker to each generated scenario."""
+    if cohort is None:
+        for name, cases in probe_cases(contracts):
+            yield name, CALLS[name], [(probe_marker(combo), combo) for combo in cases]
+        return
+    if cohort != MEMFD_NAME_FLAGS_ZERO:
+        raise ValueError(f"unknown standalone cohort {cohort!r}")
+    name, cases = next(probe_cases(select_contracts(contracts, ["linux-memfd_create"])))
+    call = CALLS[name]
+    for combo in cases:
+        if (len(combo) == 1 and combo[0]["id"] == "name_length"
+                and combo[0]["fixture"] == "long_memfd_name"):
+            # Avoid the optional flag in the historical memfd fixtures; the
+            # same readable name must reach the same Linux length predicate.
+            call = replace(call, args={**call.args, "flags": "0"})
+            yield name, call, [(probe_marker(combo) + "_WITH_ZERO_FLAGS", combo)]
+            return
+    raise ValueError(f"{cohort}: missing memfd name-length fixture")
+
+
 def expected_errnos(contracts):
     """Model expectation for every executable observation, in program order."""
     return {
@@ -568,8 +590,8 @@ def fixture_preamble(body=None):
     return "\n".join((*defines, header.rstrip()))
 
 
-def generate(contracts, *, standalone=False, selective=False):
-    if selective and not standalone:
+def generate(contracts, *, standalone=False, selective=False, cohort=None):
+    if (selective or cohort is not None) and not standalone:
         raise ValueError("selective fixture rendering requires standalone output")
     out = ['/* Generated from abi/linux-x86_64/errno.toml by generate_errno.py. */']
     if standalone:
@@ -579,13 +601,11 @@ def generate(contracts, *, standalone=False, selective=False):
     out.extend(['', 'int main(void) {'])
     if not standalone:
         out.append('    int failed = 0, case_failed;')
-    for name, cases in probe_cases(contracts):
+    for name, call, cases in observation_groups(contracts, cohort):
         case = f"priority-{name}.raw-differential"
-        call = CALLS[name]
         if not standalone:
             out.extend(['    case_failed = 0;', f'    puts("THEKERNEL_ABI_CASE {case}");'])
-        for combo in cases:
-            marker = probe_marker(combo)
+        for marker, combo in cases:
             label = f"{name}:{marker}"
             failure = f'setup_failure("{label}")' if standalone else "1"
             args, full = arguments(call, combo)
@@ -649,19 +669,17 @@ def generate(contracts, *, standalone=False, selective=False):
                     '    puts("THEKERNEL_ERRNO_PRIORITY_OK");', '    return 0;'])
     out.extend(['}', ''])
     if standalone:
-        out[2] = fixture_preamble("\n".join(out[3:]) if selective else None)
+        out[2] = fixture_preamble("\n".join(out[3:]) if selective or cohort is not None else None)
     return "\n".join(out)
 
 
-def registry_for(contracts):
+def registry_for(contracts, *, cohort=None):
     """Public registry for the exact generated cases, including native NI reasons."""
-    expectations = expected_errnos(contracts)
     cases = []
-    for name, inputs in probe_cases(contracts):
-        for combo in inputs:
-            label = f"{name}:{probe_marker(combo)}"
-            record = {"label": label, "expected_errno": expectations[label]}
+    for name, _, inputs in observation_groups(contracts, cohort):
+        for marker, combo in inputs:
             first = combo[0]
+            record = {"label": f"{name}:{marker}", "expected_errno": LINUX_ERRNO[first["errno"]]}
             if first["errno"] == "ENOSYS":
                 record["reference_enosys"] = f'{first["when"]} (Linux 7.2.3 {first["source"]})'
             cases.append(record)
@@ -686,13 +704,16 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="self-contained x86-64 Linux C source")
     parser.add_argument("--registry", type=Path, help="expected numeric observations (JSON; required without --controls)")
     parser.add_argument("--controls", action="store_true", help="emit nominal construction controls instead of errno observations")
-    parser.add_argument("--contract", action="append", metavar="LINUX-ID",
-                        help="select an exact canonical contract ID; repeat for several, in spec order")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--contract", action="append", metavar="LINUX-ID",
+                           help="select an exact canonical contract ID; repeat for several, in spec order")
+    selection.add_argument("--cohort", choices=(MEMFD_NAME_FLAGS_ZERO,),
+                           help="emit one separate supplemental cohort, not part of the default corpus")
     args = parser.parse_args()
     try:
         if args.controls:
-            if args.registry is not None or args.spec is not None or args.contract is not None:
-                parser.error("--controls does not accept --registry or --spec or --contract")
+            if any(option is not None for option in (args.registry, args.spec, args.contract, args.cohort)):
+                parser.error("--controls does not accept --registry, --spec, --contract or --cohort")
             if args.output.resolve() in {path.resolve() for path in (FIXTURE_HEADER, CONTROLS_SOURCE, ERRNO_SPEC)}:
                 parser.error("--output must not overwrite a generator input")
             args.output.write_text(generate_controls(), encoding="utf-8")
@@ -704,8 +725,8 @@ def main():
             parser.error("--output, --registry, and --spec must name different files")
 
         contracts = select_contracts(load_contracts(spec), args.contract)
-        source = generate(contracts, standalone=True, selective=args.contract is not None)
-        registry = registry_for(contracts)
+        source = generate(contracts, standalone=True, selective=args.contract is not None, cohort=args.cohort)
+        registry = registry_for(contracts, cohort=args.cohort)
         if not registry["cases"]:
             raise ValueError("no executable cases in the errno spec")
         args.output.write_text(source, encoding="utf-8")
