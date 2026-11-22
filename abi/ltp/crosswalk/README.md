@@ -113,6 +113,13 @@ can carry over. The added conditions list related A–J raw contexts only;
 their predicates and verdicts are separate from the frozen 57. Neither
 input readout is modified.
 
+For r02, `r02.py R02 R01_CROSSWALK A_J_READOUT ACCEPTED_PARTIAL NEW_DIRECTORY`
+joins the independently accepted partial report and its guard-accepted
+capture-only originals. Setup-unavailable inputs have no numeric verdict
+and are indexed separately. The r02-only rows do not inherit an exact
+match from a similar LTP name or setup-time TCONF; source-only candidates
+retain their original context without being counted as detected.
+
 [inventory]: https://github.com/linux-test-project/ltp/blob/20260529/runtest/syscalls
 [gvisor-seek]: https://github.com/gvisor/gvisor/blob/release-20261116.0/pkg/sentry/syscalls/linux/sys_read_write.go#L541-L555
 [gvisor-memfd]: https://github.com/gvisor/gvisor/blob/release-20261116.0/pkg/sentry/syscalls/linux/sys_file.go#L1787-L1810
