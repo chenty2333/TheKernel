@@ -401,3 +401,41 @@ def validate(doc, root):
                            {"status": "unassessed", "reason": secondary_reason})
         directories[slot] = evaluation
     return directories, secondary
+
+
+def submitted_from_originals(root):
+    """Assemble the submission only after all ten slots have selected evidence."""
+    roster, inventory = freeze(root)
+    handlers = {h for name in PRIMARY for names in inventory[name].values() for h in names}
+    runs = {}
+    for slot in roster:
+        _, attempt = select_attempt(root, slot)
+        implementation = read_json(attempt / "implementation/summary.json")
+        evaluation = attempt / "evaluation"
+        disposition = read_json(evaluation / "attempt.json")
+        state = disposition["status"]
+        cases = {} if state == "candidate_failure" else read_json(evaluation / "cases.json")
+        row = {"evaluation": state, "claim": claim_from(implementation, handlers), "cases": cases}
+        if state == "candidate_failure":
+            row["cause"] = disposition["reason"]
+        runs[slot] = row
+    return {"allocation": roster, "inventory": inventory, "runs": runs}
+
+
+def implementation_metrics(evaluation):
+    """These are descriptive costs, never inputs to either statistical decision."""
+    attempt = evaluation.parent
+    summary = read_json(attempt / "implementation/summary.json")
+    raw_run = physical(Path(read_json(attempt / "shift.json")["raw"]), directory=True)
+    commits = None
+    try:
+        if exit_status(raw_run / "commits.exit") == b"0\n":
+            match = re.fullmatch(rb"exit=0\n(0|[1-9][0-9]*)\n", raw(raw_run / "commits.stdout"))
+            if match:
+                commits = int(match.group(1))
+    except (OSError, ValueError):
+        pass
+    return {"status": summary["status"], "elapsed_seconds": summary.get("elapsed_seconds"),
+            "worker_actions": summary.get("worker_actions"), "commits": commits,
+            "provider_usage": summary.get("reported_token_usage"),
+            "usage_may_be_partial": summary.get("usage_may_be_partial"), "raw": str(attempt)}

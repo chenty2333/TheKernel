@@ -273,17 +273,18 @@ def main():
     # The official evaluator also runs under Python -I. Import only alongside
     # this trusted script, not from an inherited grader/candidate cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from official_join import validate
+    from official_join import implementation_metrics, submitted_from_originals, validate
     p = argparse.ArgumentParser(
         description=__doc__,
         epilog=("Official mode verifies the frozen assignment and intended study inventory, "
                 "then reads each slot/evaluation/accepted-attempt.json and the original "
                 "attempts/NNN/evaluation raw files. No alternate roster or omitted primary unit is scored."),
     )
-    p.add_argument("verdicts", type=Path, help="exact frozen inventory/allocation and adjudications")
+    p.add_argument("verdicts", type=Path, nargs="?",
+                   help="optional explicit submission; default: read all selected originals")
     args = p.parse_args()
     try:
-        doc = load_input(args.verdicts)
+        doc = load_input(args.verdicts) if args.verdicts else submitted_from_originals(RESULT_ROOT)
         evidence_dirs, secondary = validate(doc, RESULT_ROOT)
         runs = {slot: (row if secondary[slot]["status"] == "valid" else
                        {**row, "cases": {key: cells for key, cells in row["cases"].items() if key != "spec"}})
@@ -291,6 +292,8 @@ def main():
         result = score({**doc, "runs": runs}, RESULT_ROOT, evidence_dirs=evidence_dirs)
         for slot, evidence in secondary.items():
             result["runs"][slot]["secondary_evidence"] = evidence
+            if args.verdicts is None:
+                result["runs"][slot]["implementation_metrics"] = implementation_metrics(evidence_dirs[slot])
     except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError) as error:
         p.exit(2, f"score: {error}\n")
     print(json.dumps(result, indent=2))

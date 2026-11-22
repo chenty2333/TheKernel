@@ -94,3 +94,9 @@ cleanup margin. No host-side queue is used. A single time guard covers model
 implementation, independent build and private judging; each accepted slot must
 carry the corresponding whole-run receipt with start/end on the same JST
 date and the same daytime slice. A partial run is never resumed next day.
+
+Once every slot is selected, running the primary scorer without a positional
+argument reconstructs the submission directly from frozen per-handler self-
+reports and evaluator artifacts. Output also reports each implementation's
+actual elapsed time, provider counters, and guarded post-implementation
+commit count (missing data is null). These fields do not affect the verdict.
