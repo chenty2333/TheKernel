@@ -1,0 +1,7 @@
+case_name	source	profile	guest_ids	credential_effect_and_disposition	reason
+chown01	syscalls/chown/chown01.c	nobody-ownership-v1	nobody=65534:65534	No credential change; owner/group parameters are current EUID and EGID.	Reassert existing ownership on one private file; do not change it to another user's IDs.
+fchown01	syscalls/fchown/fchown01.c	nobody-ownership-v1	nobody=65534:65534	No credential change; owner/group parameters are current EUID and EGID.	Reassert existing ownership through one private open descriptor.
+setgid01	syscalls/setgid/setgid01.c	nobody-ownership-v1	nobody=65534:65534	Set current real GID (65534); there is no identity change when all GIDs start equal.	Ordinary successful no-op identity setter.
+setregid01	syscalls/setregid/setregid01.c	nobody-ownership-v1	nobody=65534:65534	Arguments only reference current real/effective GID or -1; there is no identity change when all GIDs start equal.	Ordinary no-op for the existing real and effective group IDs.
+setreuid01	syscalls/setreuid/setreuid01.c	nobody-ownership-v1	nobody=65534:65534	Arguments only reference current real/effective UID or -1; there is no identity change when all UIDs start equal.	Ordinary no-op for the existing real and effective user IDs.
+setuid01	syscalls/setuid/setuid01.c	nobody-ownership-v1	nobody=65534:65534	Set current real UID (65534); there is no identity change when all UIDs start equal.	Ordinary successful no-op identity setter.
