@@ -276,7 +276,7 @@ def main():
     from official_join import validate
     p = argparse.ArgumentParser(
         description=__doc__,
-        epilog=("Official mode verifies the frozen assignment and calibrated inventory, "
+        epilog=("Official mode verifies the frozen assignment and intended study inventory, "
                 "then reads each slot/evaluation/accepted-attempt.json and the original "
                 "attempts/NNN/evaluation raw files. No alternate roster or omitted primary unit is scored."),
     )

@@ -14,7 +14,7 @@ from runpy import run_path
 import stat
 
 from score import ID, PRIMARY, VERDICTS, label_list, load_input, require
-from study_settings import BUDGETS, MODEL_SETTINGS, TOOL_SPEC, load_study, same_json
+from study_settings import BUDGETS, MODEL_SETTINGS, TOOL_SPEC, load_study, protected_file, same_json
 
 
 ATTEMPT = re.compile(r"00[1-9]|0[1-9][0-9]|[1-9][0-9][0-9]")
@@ -60,11 +60,20 @@ def freeze(root):
                     and all(ID.fullmatch(unit) and label_list(owners) and owners
                             for unit, owners in primary[k].items())
                     for k, n in {"ltp": 11, "apps": 7}.items()), "invalid frozen primary inventory")
+    intended = read_json(protected_file(root / "_assignment/score-inventory.json"))
+    require(isinstance(intended, dict) and intended.keys() == {*PRIMARY, "spec"}
+            and all(intended[name] == primary[name] for name in PRIMARY)
+            and label_list(intended["spec"]) and len(intended["spec"]) == 8,
+            "invalid frozen study case inventory")
+    return allocation, intended
+
+
+def read_spec_oracle(root, spec):
     holdout = root / "_private-spec-holdout"
     linux = holdout / "linux-7.2.3"
     calibrated = read_json(linux / "calibrated.json")
-    spec = calibrated.get("spec_inventory")
-    require(label_list(spec) and len(spec) == 8 and calibrated.get("linux_matched") == len(spec)
+    require(calibrated.get("spec_inventory") == spec and type(calibrated.get("linux_matched")) is int
+            and calibrated["linux_matched"] == len(spec)
             and exit_status(linux / "broker.exit") == b"0\n", "secondary holdout not calibrated")
     carry = physical(linux, directory=True)
     captures = list(carry.glob("linux-*"))
@@ -74,10 +83,12 @@ def freeze(root):
             "secondary Linux raw capture incomplete")
     cases = read_json(holdout / "cases.json")
     observations = spec_records(capture, spec)
-    require(set(cases) == set(spec)
-            and all(observations[k] == ("observed", cases[k][1]) for k in spec),
+    require(isinstance(cases, dict) and set(cases) == set(spec)
+            and all(isinstance(cases[k], list) and len(cases[k]) == 2
+                    and all(isinstance(field, str) and field for field in cases[k])
+                    and observations[k] == ("observed", cases[k][1]) for k in spec),
             "secondary calibration does not match raw Linux observations")
-    return allocation, {**primary, "spec": spec}, observations
+    return observations
 
 
 def spec_records(directory, expected):
@@ -286,12 +297,18 @@ def validate(doc, root):
     """Return the selected physical raw directories, or fail before any statistics."""
     physical(root, directory=True)
     task = load_study(root)
-    roster, inventory, spec_oracle = freeze(root)
+    roster, inventory = freeze(root)
     require(isinstance(doc, dict) and set(doc) == {"allocation", "inventory", "runs"}
             and doc["allocation"] == roster, "submitted roster is not the exact frozen allocation")
-    require(doc["inventory"] == inventory, "submitted inventory is not the frozen calibrated inventory")
+    require(doc["inventory"] == inventory, "submitted inventory is not the frozen study inventory")
     require(isinstance(doc["runs"], dict) and doc["runs"].keys() == roster.keys(),
             "missing or unfrozen run")
+    secondary_reason = None
+    try:
+        spec_oracle = read_spec_oracle(root, inventory["spec"])
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError) as error:
+        spec_oracle = None
+        secondary_reason = f"secondary Linux calibration unavailable or invalid: {error}"
     handlers = {name for s in PRIMARY for names in inventory[s].values() for name in names}
     directories = {}
     secondary = {}
@@ -333,6 +350,8 @@ def validate(doc, root):
             guard_ltp(evaluation / "ltp", cases["ltp"], pair, inventory["ltp"],
                       root / "_evaluators/ltp_score.py")
             guard_apps(evaluation / "apps", cases["apps"], pair)
-        secondary[slot] = secondary_status(cases, evaluation / "spec", pair, spec_oracle)
+        secondary[slot] = (secondary_status(cases, evaluation / "spec", pair, spec_oracle)
+                           if spec_oracle is not None else
+                           {"status": "unassessed", "reason": secondary_reason})
         directories[slot] = evaluation
     return directories, secondary

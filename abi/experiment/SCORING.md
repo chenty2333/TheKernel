@@ -2,9 +2,10 @@
 
 `python3 -I -B abi/experiment/score.py VERDICTS.json` uses the fixed durable
 experiment root, not a caller-provided roster root. The submitted record must
-exactly match `_assignment/slots.json`, `_independent-primary/inventory.json`,
-and the independently calibrated secondary inventory. Statistics are only
-computed after validating all ten slot attempts and all frozen primary items.
+exactly match `_assignment/slots.json` and the pre-enrollment
+`_assignment/score-inventory.json`; the latter's 18 primary units must match
+`_independent-primary/inventory.json`. Statistics are only computed after
+validating all ten slot attempts and all frozen primary items.
 
 For each slot, `evaluation/accepted-attempt.json` is the protected selector
 `{"run_id":"<slot>","attempt":"NNN"}`. The selected attempt is the latest
@@ -41,12 +42,15 @@ symlinked or missing carrier is accepted.
 The LTP case parser re-reads all nominal raw invocations from the selected
 attempt using protected, write-closed `_evaluators/ltp_score.py`, not a cache
 helper. App case files must match the original guest frames byte-for-byte.
-Optional secondary verdicts must use the entire calibrated secondary
-inventory and agree with the independently captured observations to be
-reported as valid. Missing secondary results are labeled `unassessed`;
-malformed or unsupported-by-evidence results are labeled `invalid` with a
-reason. Their raw records stay in place, and neither outcome changes the
-primary score, p-value, or false-completion gate. A missing
+The eight intended secondary IDs come from the frozen score inventory, not
+from calibration output. If their Linux calibration is missing or invalid,
+every attempt's secondary results are `unassessed`, even if target results
+were submitted. With a valid Linux baseline, optional secondary verdicts
+must cover all eight IDs and agree with independently captured observations
+to be reported as valid. Missing target results are `unassessed`; malformed
+or unverified target results are `invalid` with a reason. Their raw records
+stay in place. Neither a missing/bad Linux calibration nor a missing/bad
+target result changes the primary score, p-value, or false-completion gate. A missing
 primary unit cannot lower the denominator. A recorded unresolved primary
 unit cannot produce a p-value. The synthetic `score()` Python API is not the
 official file-based scoring path.

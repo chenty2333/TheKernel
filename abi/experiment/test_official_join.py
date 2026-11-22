@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import score
-from study_settings import BUDGETS, MODEL_SETTINGS, TOOL_SPEC
+from study_settings import BUDGETS, MODEL_SETTINGS, STUDY_SETTINGS, TOOL_SPEC
 
 
 class OfficialJoinTests(unittest.TestCase):
@@ -129,6 +129,91 @@ class OfficialJoinTests(unittest.TestCase):
                 row = invalid["runs"]["synthetic-0"]
                 self.assertEqual(row["secondary_evidence"]["status"], "invalid")
                 self.assertEqual(row["spec"]["agree"], 0)
+
+    def test_missing_or_broken_linux_secondary_does_not_change_official_primary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            roster = {f"synthetic-{i}": "A" if i < 5 else "C" for i in range(10)}
+            primary = {"ltp": {f"ltp-{i}": ["pipe2"] for i in range(11)},
+                       "apps": {f"app-{i}": ["pipe2"] for i in range(7)}}
+            spec = [f"spec-{i}" for i in range(8)]
+            inventory = {**primary, "spec": spec}
+            self.save(root / "_assignment/slots.json", {"slots": [{"id": k, "arm": v} for k, v in roster.items()]})
+            self.save(root / "_assignment/score-inventory.json", inventory)
+            (root / "_assignment/score-inventory.json").chmod(0o400)
+            self.save(root / "_independent-primary/inventory.json", primary)
+            settings = root / "_protocol/settings.json"
+            self.save(settings, STUDY_SETTINGS)
+            prompt = settings.with_name("task.txt")
+            task = b"One task.\n"
+            prompt.write_bytes(task)
+            for path in (settings, prompt):
+                path.chmod(0o400)
+
+            private = root / "_private-spec-holdout"
+            linux = private / "linux-7.2.3"
+            capture = linux / "linux-anchor"
+            capture.mkdir(parents=True)
+            self.save(private / "cases.json", {item: ["pipe2", "match"] for item in spec})
+            self.save(linux / "calibrated.json", {"spec_inventory": spec, "linux_matched": len(spec)})
+            for name, value in {"outcome": "exited\n", "exit": "0\n", "console.log": "synthetic capture\n",
+                                "stdout": "".join(f"{item}\tobserved\tmatch\n" for item in spec)}.items():
+                (capture / name).write_text(value, encoding="ascii")
+            (linux / "broker.exit").write_bytes(b"0\n")
+
+            runs = {}
+            for slot, arm in roster.items():
+                self.save(root / slot / "evaluation/accepted-attempt.json", {"run_id": slot, "attempt": "001"})
+                attempt = root / slot / "attempts/001"
+                self.save(attempt / "implementation/summary.json", {
+                    "run_id": slot, "attempt": 1, "status": "completed", "participant_started": True,
+                    "self_report": "synthetic complete", "handler_status": {"pipe2": "complete"},
+                    "study": {"requested": MODEL_SETTINGS, "effective": MODEL_SETTINGS,
+                              "tool_schema": TOOL_SPEC, "budgets": BUDGETS},
+                })
+                (attempt / "implementation/prompt.txt").write_bytes(task)
+                evidence = attempt / "evaluation"
+                self.save(evidence / "attempt.json", {"status": "evaluated"})
+                self.save(evidence / "build-inputs.json", {
+                    "kernel": f"/synthetic/{slot}/001/kernel-x86_64",
+                    "esp": f"/synthetic/{slot}/001/kernel-x86_64-drive.esp",
+                })
+                for name, value in {"stdout": b"", "exit": b"0\n", "log": b"synthetic evaluation\n"}.items():
+                    (evidence / name).write_bytes(value)
+                cases = {name: dict.fromkeys(units, "agree") for name, units in inventory.items()}
+                if arm == "C":
+                    cases["ltp"]["ltp-0"] = "differ"
+                runs[slot] = {"evaluation": "evaluated", "claim": {"handlers": ["pipe2"]}, "cases": cases}
+            source = root / "submission.json"
+            self.save(source, {"allocation": roster, "inventory": inventory, "runs": runs})
+
+            def invoke():
+                with (patch.object(score, "RESULT_ROOT", root),
+                      patch.object(sys, "argv", ["score.py", str(source)]),
+                      contextlib.redirect_stdout(io.StringIO()) as out):
+                    self.assertEqual(score.main(), 0)
+                    return json.loads(out.getvalue())
+
+            with (patch("official_join.guard_ltp") as ltp, patch("official_join.guard_apps") as apps,
+                  patch("official_join.guard_spec") as target_spec):
+                baseline = invoke()
+                self.assertEqual(baseline["primary_denominator_per_run"], 18)
+                self.assertTrue(baseline["claim_supported"])
+                self.assertEqual(target_spec.call_count, 10)
+                original = capture / "stdout"
+                original.write_text("corrupt secondary capture\n", encoding="ascii")
+                broken = invoke()
+                linux.rename(private / "withdrawn-synthetic-capture")
+                missing = invoke()
+                self.assertEqual(target_spec.call_count, 10)
+                self.assertEqual((ltp.call_count, apps.call_count), (30, 30))
+            for result in (broken, missing):
+                for field in ("primary", "claim_supported", "decision_assessable", "arms"):
+                    self.assertEqual(result[field], baseline[field])
+                for row in result["runs"].values():
+                    self.assertEqual(row["secondary_evidence"]["status"], "unassessed")
+                    self.assertIn("secondary Linux calibration", row["secondary_evidence"]["reason"])
+                    self.assertEqual(row["spec"]["missing"], 8)
 
 
 if __name__ == "__main__":
