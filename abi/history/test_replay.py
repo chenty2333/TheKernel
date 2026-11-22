@@ -56,6 +56,13 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(replay.offline_miss("you're using offline mode (--offline)"))
         self.assertFalse(replay.offline_miss("error: could not compile kernel due to previous error"))
 
+    def test_direct_legacy_shell_requires_the_original_x86_recipe_and_feature(self):
+        features = {"features": {"boot-shell": [], "qemu": [], "smp": []}}
+        qemu = "qemu_args-x86_64 := \\\n  -machine q35 \\\n  -kernel $(OUT_ELF)\n"
+        self.assertTrue(replay.supports_direct_shell(features, qemu))
+        self.assertFalse(replay.supports_direct_shell({}, qemu))
+        self.assertFalse(replay.supports_direct_shell(features, qemu.replace("x86_64", "riscv64")))
+
 
 if __name__ == "__main__":
     unittest.main()

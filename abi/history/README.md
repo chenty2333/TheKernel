@@ -17,7 +17,8 @@ controls are the accepted binaries in the round4 cache. The ext image is
 reflinked per attempt, and the frozen programs are added only to that private
 copy. The guest records separate stdout, stderr and exit status for both
 programs. The host validates that the ESP contains the selected build's ELF,
-uses Q35/UEFI KVM at 1 GiB and four CPUs, and requires orderly guest shutdown.
+uses Q35 KVM at 1 GiB and four CPUs, and requires orderly guest shutdown.
+BIOS/direct and UEFI boots are separate transport strata.
 
 ## Running the selected history
 
@@ -42,15 +43,23 @@ does not resume or overwrite the earlier attempt.
 
 Each revision uses its native build entry point: explicit drive-rootfs
 product CLI where present, the August 24 CLI's implicit separate drive, or
-the original Q35 shell Make target. The version's locked dependencies are
-resolved offline from the installed local Cargo source cache; compiled targets
-are never shared. Dated Rust channels are not changed. The two older floating
-`nightly` declarations use `nightly-2026-08-23`, the first dated nightly pinned
-by the next selected revision, not a trial-and-error compiler choice.
-The comparable Q35/UEFI shell recipe first appears in `a97b4058` (Aug. 16).
-An earlier historical Makefile without that x86-64 profile has no comparable
-run here; this is not evidence about what it could run on a different platform.
-No historical source is patched to make it build or pass.
+the original Q35 shell Make target. The Q35/UEFI shell path first appears
+in `a97b4058` (Aug. 16). Selected pre-UEFI snapshots with both the historical
+x86-64 Q35 `-kernel` path and the `boot-shell` feature use their original
+ELF-only Make recipe and BIOS/direct transport. For the first of these the
+private image aliases the frozen BusyBox at the historical init path.
+Do not run an older embedded competition plan in place of a shell.
+The lack of a suitable shell/profile does not establish general historical
+build impossibility. No historical source is patched to make it pass.
+
+The version's locked dependencies are resolved offline from the installed
+local Cargo source cache; compiled targets are never shared. Dated Rust
+channels are not changed. A missing dated toolchain can be installed, using
+the real timing guard, under `round4/history-replay/toolchains/<channel>/rustup`
+with the minimal x86-64 target and native build components. A private
+toolchain is used only with its adjacent `.accepted` receipt. The two older
+floating `nightly` declarations use `nightly-2026-08-23`, the first dated
+nightly pinned by the next selected revision, not a trial-and-error choice.
 
 Detached worktrees reside under `~/Worktrees/TheKernel/abi-history/`, and
 disposable per-attempt products, Cargo targets, receipts and disks under the

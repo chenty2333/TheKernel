@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tomllib
@@ -185,14 +186,18 @@ def next_attempt(revision):
 def print_report():
     counts = ("observations", "scored_match", "target_difference", "documented_unsupported")
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-    writer.writerow((*FIELDS, "attempt", "status", *counts))
+    writer.writerow((*FIELDS, "attempt", "boot_transport", "status", *counts))
     for row in sunday_weeks():
         revision = row[2]
         attempt = next_attempt(revision) - 1
         if not attempt:
-            writer.writerow((*row, "", "unattempted", *("" for _ in counts)))
+            writer.writerow((*row, "", "", "unattempted", *("" for _ in counts)))
             continue
         _, _, output = paths(revision, attempt)
+        transport = (output / "boot-transport").read_text().strip() if (output / "boot-transport").is_file() else ""
+        if not transport and (output / "build.accepted").is_file():
+            # Initial attempts used the original, UEFI-only adapter.
+            transport = "q35-uefi"
         verdict = (output / "status").read_text().strip() if (output / "status").is_file() else "no-terminal-status"
         if verdict == "build-failed" and offline_miss((output / "build.stderr").read_text(errors="replace")):
             verdict = "offline-dependency-unavailable"
@@ -204,7 +209,16 @@ def print_report():
             scored = dict(re.findall(r"([a-z_]+)=([0-9]+)", summary))
             if scored.get("observations") != "435":
                 raise ValueError(f"comparison did not score the 435-case cohort: {revision}")
-        writer.writerow((*row, attempt, verdict, *(scored.get(key, "") for key in counts)))
+        writer.writerow((*row, attempt, transport, verdict, *(scored.get(key, "") for key in counts)))
+
+
+def supports_direct_shell(manifest, qemu_make):
+    if not {"boot-shell", "qemu", "smp"} <= set(manifest.get("features", {})):
+        return False
+    return any(
+        re.match(r"^qemu_args-x86_64\s*:=", line) and "-kernel $(OUT_ELF)" in line
+        for line in qemu_make.replace("\\\n", " ").splitlines()
+    )
 
 
 def build(revision, attempt):
@@ -217,8 +231,16 @@ def build(revision, attempt):
     cli = tree / "tools/thekernel.py"
     make = tree / "Makefile"
     make_shell = make.is_file() and re.search(r"^kernel-x86_64-shell:", make.read_text(), re.MULTILINE)
-    if not (cli.is_file() or make_shell):
-        print("No audited 1 GiB Q35 shell/drive build entrypoint", file=sys.stderr)
+    # The July lower-level Make runner supported handing an x86 ELF to
+    # QEMU -kernel although the public Make wrapper only exposed rv/la.
+    # Require the source's boot-shell feature; the older evaluator init
+    # otherwise executes workloads unrelated to this fixed cohort.
+    manifest = tomllib.loads((tree / "Cargo.toml").read_text())
+    qemu = tree / "make/qemu.mk"
+    qemu_make = qemu.read_text() if qemu.is_file() else ""
+    legacy_shell = supports_direct_shell(manifest, qemu_make)
+    if not (cli.is_file() or make_shell or legacy_shell):
+        print("No audited x86 shell boot path that avoids legacy evaluator workload", file=sys.stderr)
         return 34
     declared = tomllib.loads((tree / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
     tc = FLOATING_NIGHTLY if declared == "nightly" else declared
@@ -230,12 +252,16 @@ def build(revision, attempt):
         "AX_BACKTRACE": "n", "TMPDIR": str(cache / "tmp"), "PYTHONDONTWRITEBYTECODE": "1",
         "LC_ALL": "C.UTF-8",
     }
+    private_toolchain = CACHE / "toolchains" / tc
+    if (private_toolchain / ".accepted").is_file():
+        env["RUSTUP_HOME"] = str(private_toolchain / "rustup")
     (cache / "tmp").mkdir()
     (output / "toolchain").write_text(tc + "\n")
     (output / "declared-toolchain").write_text(declared + "\n")
     tc_status = subprocess.run(["rustup", "run", tc, "rustc", "--version"], env=env, cwd=tree).returncode
     if tc_status:
         return 33
+    transport = "q35-uefi"
     if cli.is_file():
         help_text = subprocess.check_output([sys.executable, "-B", cli, "build", "--help"],
                                             cwd=tree, env=env, text=True)
@@ -263,15 +289,30 @@ def build(revision, attempt):
         candidates = [(esp.with_name("kernel-x86_64"), esp)
                       for esp in (cache / "product").rglob(esp_name)
                       if esp.with_name("kernel-x86_64").is_file()]
-    else:
+    elif make_shell:
         # The native Make recipe's Q35 configuration is 1 GiB, four CPUs.
         argv = ["make", "kernel-x86_64-shell"]
         print("BUILD_ARGS", *argv, flush=True)
         checked(*argv, cwd=tree, env=env, timeout=1800)
         candidates = [(cache / "product/shell/kernel-x86_64", cache / "product/uefi/shell-x86_64.esp")]
-    if len(candidates) != 1 or not all(p.is_file() for p in candidates[0]):
-        raise ValueError("historical build did not yield one known private ELF+drive ESP pair")
-    (cache / "artifacts.json").write_text(json.dumps([str(p) for p in candidates[0]]) + "\n")
+    else:
+        transport = "q35-bios-direct"
+        product = cache / "product"
+        kernel_dir = product / "kernels"
+        kernel_dir.mkdir(parents=True)
+        argv = ["make", "-C", tree / "make", f"A={tree}", "ARCH=x86_64",
+                f"STATE_DIR={product}", f"TARGET_DIR={cache / 'target'}",
+                f"OUT_DIR={kernel_dir}", f"OUT_CONFIG={product / 'axconfig.toml'}",
+                "MEM=1G", "SMP=4", "BLK=y", "BUS=pci", "NO_AXSTD=y",
+                "AX_LIB=axfeat", "APP_FEATURES=qemu boot-shell smp"]
+        for goal in ("defconfig", "build-elf-fast"):
+            print("BUILD_ARGS", *argv, goal, flush=True)
+            checked(*argv, goal, cwd=tree, env=env, timeout=1800)
+        candidates = [(kernel, None) for kernel in kernel_dir.glob("*.elf")]
+    if len(candidates) != 1 or not all(p is None or p.is_file() for p in candidates[0]):
+        raise ValueError("historical build did not yield one known private artifact set")
+    (cache / "artifacts.json").write_text(json.dumps([str(p) if p else None for p in candidates[0]]) + "\n")
+    (output / "boot-transport").write_text(transport + "\n")
     return 0
 
 
@@ -338,11 +379,27 @@ def boot(revision, attempt):
     _, cache, output = paths(revision, attempt)
     if not (cache / "build.accepted").is_file():
         raise ValueError("build not admitted by guard")
-    kernel, esp = map(Path, json.loads((cache / "artifacts.json").read_text()))
-    validate_thekernel_esp_kernel(kernel, esp)
+    artifact, esp_path = json.loads((cache / "artifacts.json").read_text())
+    kernel, esp = Path(artifact), Path(esp_path) if esp_path else None
+    if esp is None:
+        with kernel.open("rb") as stream:
+            header = stream.read(20)
+        if (len(header) != 20 or header[:7] != b"\x7fELF\x02\x01\x01"
+                or struct.unpack_from("<HH", header, 16) != (2, 62)):
+            raise ValueError("historical direct boot did not produce a native x86-64 executable ELF")
+    else:
+        validate_thekernel_esp_kernel(kernel, esp)
     disk = cache / "guest-rootfs.img"
     checked("cp", "--reflink=always", ROOTFS, disk)
     disk.chmod(0o600)
+    marker = SHELL_MARKER
+    if esp is None and revision.startswith("dbbaea9ff0ee"):
+        # This one embedded boot-shell init names the same existing
+        # BusyBox at an older rootfs path and prints a different prompt.
+        # Do not add an evaluator support disk or execute its test plan.
+        debugfs(disk, "mkdir /musl")
+        debugfs(disk, "symlink /musl/busybox /bin/busybox")
+        marker = "Entering TheKernel boot shell. Exit the shell to power off."
     script = cache / "guest.sh"
     script.write_text(guest_script())
     install(disk, WHOLE / "probe", "/round4-fixture")
@@ -353,11 +410,12 @@ def boot(revision, attempt):
     console = output / "console.log"
     result = run(RunConfig(
         arch="x86_64", kernel=kernel, esp=esp, rootfs=disk, rootfs_transport="drive",
+        direct_kernel=esp is None,
         rootfs_mode="rw", workdir=output, log_path=console, input_path=command,
         limits=RunLimits(total_timeout_secs=300), memory="1G", cpus=4,
         accel="kvm", graphics_profile="headless",
-        interaction=Interaction(interactive=True, input_after_marker=SHELL_MARKER,
-                                input_line_after_marker=SHELL_MARKER),
+        interaction=Interaction(interactive=True, input_after_marker=marker,
+                                input_line_after_marker=marker),
     ))
     if not result.guest_clean_shutdown or result.error_message or result.runner_termination_reason:
         raise ValueError(f"guest did not cleanly shut down: {result.error_message or result.runner_termination_reason}")
