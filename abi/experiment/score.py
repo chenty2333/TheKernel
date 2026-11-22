@@ -274,6 +274,7 @@ def main():
     # this trusted script, not from an inherited grader/candidate cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from official_join import validate
+    from independent_endpoint import compare
     p = argparse.ArgumentParser(
         description=__doc__,
         epilog=("Official mode verifies the frozen assignment and intended study inventory, "
@@ -289,6 +290,9 @@ def main():
                        {**row, "cases": {key: cells for key, cells in row["cases"].items() if key != "spec"}})
                 for slot, row in doc["runs"].items()}
         result = score({**doc, "runs": runs}, RESULT_ROOT, evidence_dirs=evidence_dirs)
+        result["independent_inputs"] = compare(
+            RESULT_ROOT.parent / "continuation/independent", doc["allocation"],
+            doc["runs"], evidence_dirs)
         for slot, evidence in secondary.items():
             result["runs"][slot]["secondary_evidence"] = evidence
     except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError) as error:

@@ -54,3 +54,29 @@ target result changes the primary score, p-value, or false-completion gate. A mi
 primary unit cannot lower the denominator. A recorded unresolved primary
 unit cannot produce a p-value. The synthetic `score()` Python API is not the
 official file-based scoring path.
+
+## Second independent endpoint (amended before the first subject)
+
+The original 18-item endpoint and its false-completion gate are unchanged. The
+second endpoint is based on 128 hidden ordinary ABI inputs, 16 per public
+signature. The bank, seed, generated specimen and reference captures are for the
+custodian only. Selection uses no errno contract, TheKernel implementation,
+target outcome, or feedback. Freeze the bank before testing either control;
+do not tune it, substitute cases, or drop failures using the observed results.
+
+The unit of inference is **one independent reconstruction**, not a syscall
+or an input. Its second score is the number of the 128 normalized return
+values/errnos that match the real Linux 7.2.3 capture. Descriptor-allocating
+success is normalized; byte counts and errnos are not. Any other observations
+are descriptive. Each score needs an accepted and complete collection from
+the actual selected attempt, with the same bank/specimen as Linux. Missing
+inputs, a failed fixture, a missing guest, or an unbootable candidate are not
+128 observed mismatches. An unassessed slot leaves this endpoint without a
+p-value. It does not change the original endpoint's handling of attributable
+build failures.
+
+Use the exact, tie-aware, one-sided 5-versus-5 rank sum on these ten scores
+and report its own p-value and nominal p<0.05 test. Do not pool the two
+endpoints, use whichever p is smaller, or change the primary decision based on
+the second. The eight spec-derived holdouts never enter either comparison.
+Run the known-good and deleted-handler controls before enrolling any slot.
