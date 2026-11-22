@@ -1,0 +1,38 @@
+case_name	source	reason
+chdir04	syscalls/chdir/chdir04.c	temporary cwd; ordinary overlong or missing path and invalid input address checks
+chmod01	syscalls/chmod/chmod01.c	verify mode bits on one owned temporary file and one owned temporary directory; no execution
+chmod08	syscalls/chmod/chmod08.c	change a temporary symlink target's mode and verify the target readout
+creat01	syscalls/creat/creat01.c	create and reopen one private file; verify truncation and write-only descriptor behavior
+creat03	syscalls/creat/creat03.c	create a private file and verify sticky mode bit is not set
+faccessat01	syscalls/faccessat/faccessat01.c	read-access queries for private relative absolute and cwd-relative paths
+faccessat02	syscalls/faccessat/faccessat02.c	read-access queries reject a regular-file dirfd and a missing dirfd
+faccessat201	syscalls/faccessat2/faccessat201.c	read-access queries on private paths with effective-ID and nofollow flags
+fchdir02	syscalls/fchdir/fchdir02.c	negative descriptor is rejected without changing cwd
+fchmod01	syscalls/fchmod/fchmod01.c	set a fixed series of mode bits on an owned temporary file and confirm with fstat; no execution
+fchmodat01	syscalls/fchmodat/fchmodat01.c	verify owner mode on a private file through relative absolute and cwd-relative forms
+fchmodat02	syscalls/fchmodat/fchmodat02.c	ordinary bad dirfd, path and flags checks against private setup
+fchmodat2_02	syscalls/fchmodat2/fchmodat2_02.c	native bad dirfd, nonexistent file and invalid flags on a private directory
+fstat02	syscalls/fstat/fstat02.c	read owner, group, size, mode and link count of a private file with one hard link
+fstatat01	syscalls/fstatat/fstatat01.c	private path and dirfd metadata queries plus wrong dirfd and flags
+fgetxattr03	syscalls/fgetxattr/fgetxattr03.c	zero-length query reports size of one user attribute on an owned temporary file
+futimesat01	syscalls/futimesat/futimesat01.c	update timestamps only on temporary files; includes ordinary wrong-dirfd checks
+link02	syscalls/link/link02.c	create one hard link to a private file and verify both link counts
+linkat01	syscalls/linkat/linkat01.c	private hard links with relative and absolute paths and dirfd checks; one read-only procfs cross-mount rejection
+lstat01	syscalls/lstat/lstat01.c	read type, owner and length of one private symlink without following it
+lstat02	syscalls/lstat/lstat02.c	private path errors including denied search permission, bounded symlink loop and bad input
+mkdirat01	syscalls/mkdirat/mkdirat01.c	create temporary subdirectories through dirfd, absolute and cwd-relative forms and reject non-directory or missing dirfd
+removexattr01	syscalls/removexattr/removexattr01.c	create and remove one user attribute on an owned temporary file and verify removal
+removexattr02	syscalls/removexattr/removexattr02.c	remove a missing user attribute and reject empty or unreadable paths
+renameat201	syscalls/renameat2/renameat201.c	exchange or no-replace moves between two private directories; ordinary missing destination and incompatible flags
+rmdir01	syscalls/rmdir/rmdir01.c	remove one empty temporary directory and check that the name disappeared
+statvfs02	syscalls/statvfs/statvfs02.c	statvfs wrapper rejects ordinary bad or missing paths in the private tree
+statx02	syscalls/statx/statx02.c	empty path through an owned fd and nofollow symlink inode checks
+statx03	syscalls/statx/statx03.c	reject ordinary invalid directory descriptor, path, flag and mask arguments
+symlink02	syscalls/symlink/symlink02.c	create and unlink one temporary symlink with a nonexistent referent
+symlink04	syscalls/symlink/symlink04.c	create private links to existing and missing names and verify link type
+symlinkat01	syscalls/symlinkat/symlinkat01.c	create and read links between private directories with relative or absolute names and dirfd rejections
+umask01	syscalls/umask/umask01.c	bounded checks of all permission masks on one ephemeral file at a time
+unlink05	syscalls/unlink/unlink05.c	remove a temporary regular file or FIFO and check disappearance
+unlink07	syscalls/unlink/unlink07.c	reject ordinary missing path, non-directory component, invalid user address and path length
+unlinkat01	syscalls/unlinkat/unlinkat01.c	remove private files and an empty directory with path and dirfd variants plus ordinary error checks
+utime07	syscalls/utime/utime07.c	set timestamps through a private symlink and reject dangling and self-referencing targets
