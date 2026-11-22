@@ -53,9 +53,10 @@ in `a97b4058` (Aug. 16). Selected pre-UEFI snapshots with both the historical
 x86-64 Q35 `-kernel` path and the `boot-shell` feature use their original
 ELF-only Make recipe and BIOS/direct transport. For the first of these the
 private image aliases the frozen BusyBox at the historical init path.
-Do not run an older embedded competition plan in place of a shell.
-The lack of a suitable shell/profile does not establish general historical
-build impossibility. No historical source is patched to make it pass.
+Earlier native x86 build targets can produce a build-only row. Do not run
+their embedded competition plan in place of a shell. The lack of a suitable
+shell/profile does not establish general historical build impossibility.
+No historical source is patched to make it pass.
 
 The version's locked dependencies are resolved offline from the installed
 local Cargo source cache; compiled targets are never shared. Dated Rust
@@ -69,6 +70,8 @@ When an archived workspace resolves sibling Cargo paths, these come from the
 exact local Git objects pinned by that version's CI, materialized below the
 private attempt, not from current checkouts. A missing or ambiguous pin is
 reported as an unavailable source dependency, not a compile error.
+A pinned Cargo patch with a missing package or requested feature is an
+incompatible source combination; do not substitute a later pin.
 
 Detached worktrees reside under `~/Worktrees/TheKernel/abi-history/`, and
 disposable per-attempt products, Cargo targets, receipts and disks under the

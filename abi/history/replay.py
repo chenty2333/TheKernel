@@ -45,6 +45,7 @@ ACTIVE_MEMORY_KIB = 4 << 20
 COMPANIONS = {
     "thekernel-ax": ("ax", "THEKERNEL_AX_REF"),
     "thekernel-linux-abi": ("linux_abi", "THEKERNEL_LINUX_ABI_REF"),
+    "vISA": ("visa", "VISA_REF"),
 }
 # The two historical snapshots declaring the floating "nightly" alias use the
 # first dated nightly pinned by the next selected snapshot (already installed).
@@ -209,17 +210,20 @@ def run_snapshot(revision, attempt):
     (output / "revision").write_text(revision + "\n")
     rc = run_stage(revision, "build", attempt)
     if rc == 0:
-        try:
-            admit("boot")
-        except Deferred as error:
-            (output / "boot.stop-reason").write_text(str(error) + "\n")
-            verdict = "deferred-before-boot"
+        if (output / "boot-transport").read_text().strip() == "no-safe-shell":
+            verdict = "build-only-no-shell"
         else:
-            rc = run_stage(revision, "boot", attempt)
-            if rc == 0:
-                verdict = (output / "outcome").read_text().strip()
+            try:
+                admit("boot")
+            except Deferred as error:
+                (output / "boot.stop-reason").write_text(str(error) + "\n")
+                verdict = "deferred-before-boot"
             else:
-                verdict = stopped_stage(output, "boot", rc) or {35: "capture-failed"}.get(rc, "boot-failed")
+                rc = run_stage(revision, "boot", attempt)
+                if rc == 0:
+                    verdict = (output / "outcome").read_text().strip()
+                else:
+                    verdict = stopped_stage(output, "boot", rc) or {35: "capture-failed"}.get(rc, "boot-failed")
     else:
         verdict = stopped_stage(output, "build", rc) or {
             33: "toolchain-unavailable", 34: "build-entrypoint-unavailable",
@@ -255,8 +259,13 @@ def classify_build_failure(output):
     stderr = (output / "build.stderr").read_text(errors="replace")
     if offline_miss(stderr):
         return "offline-dependency-unavailable"
-    if "required input tree missing: ../thekernel-" in stderr:
+    if re.search(r"required input tree missing: \.\./(?:thekernel-|vISA/)", stderr):
         return "source-dependency-unavailable"
+    if (("patch location " in stderr and "does not contain packages matching" in stderr)
+            or ("failed to select a version for `thekernel-" in stderr
+                and "does not have that feature" in stderr
+                and "CI_COMPANION " in (output / "build.stdout").read_text(errors="replace"))):
+        return "pinned-source-incompatible"
     return "build-failed"
 
 
@@ -299,13 +308,17 @@ def print_report():
         writer.writerow((*row, attempt, transport, verdict, *(scored.get(key, "") for key in counts)))
 
 
-def supports_direct_shell(manifest, qemu_make):
-    if not {"boot-shell", "qemu", "smp"} <= set(manifest.get("features", {})):
+def supports_direct_x86(manifest, qemu_make):
+    if not {"qemu", "smp"} <= set(manifest.get("features", {})):
         return False
     return any(
         re.match(r"^qemu_args-x86_64\s*:=", line) and "-kernel $(OUT_ELF)" in line
         for line in qemu_make.replace("\\\n", " ").splitlines()
     )
+
+
+def supports_direct_shell(manifest, qemu_make):
+    return "boot-shell" in manifest.get("features", {}) and supports_direct_x86(manifest, qemu_make)
 
 
 def allow_capture(revision):
@@ -356,7 +369,7 @@ def stage_siblings(tree, checkout_root, names):
 def build(revision, attempt):
     tree, cache, output = paths(revision, attempt)
     manifest_text = git(REPO, "show", revision + ":Cargo.toml")
-    siblings = sorted(set(re.findall(r'path\s*=\s*"\.\./(thekernel-ax|thekernel-linux-abi)/', manifest_text)))
+    siblings = sorted(set(re.findall(r'path\s*=\s*"\.\./([^/"]+)/', manifest_text)) & COMPANIONS.keys())
     WORKTREES.mkdir(mode=0o700, exist_ok=True)
     if siblings:
         checkout_root = tree
@@ -376,9 +389,10 @@ def build(revision, attempt):
     manifest = tomllib.loads(manifest_text)
     qemu = tree / "make/qemu.mk"
     qemu_make = qemu.read_text() if qemu.is_file() else ""
+    legacy_x86 = supports_direct_x86(manifest, qemu_make)
     legacy_shell = supports_direct_shell(manifest, qemu_make)
-    if not (cli.is_file() or make_shell or legacy_shell):
-        print("No audited x86 shell boot path that avoids legacy evaluator workload", file=sys.stderr)
+    if not (cli.is_file() or make_shell or legacy_x86):
+        print("No audited x86 build path in the historical source", file=sys.stderr)
         return 34
     declared = tomllib.loads((tree / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
     tc = FLOATING_NIGHTLY if declared == "nightly" else declared
@@ -403,7 +417,7 @@ def build(revision, attempt):
     if siblings:
         try:
             stage_siblings(tree, checkout_root, siblings)
-        except (OSError, ValueError, subprocess.CalledProcessError) as failure:
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as failure:
             print(f"Cannot stage historical companion prerequisites: {failure}", file=sys.stderr)
             return 36
     transport = "q35-uefi"
@@ -441,7 +455,7 @@ def build(revision, attempt):
         checked(*argv, cwd=tree, env=env, timeout=1800)
         candidates = [(cache / "product/shell/kernel-x86_64", cache / "product/uefi/shell-x86_64.esp")]
     else:
-        transport = "q35-bios-direct"
+        transport = "q35-bios-direct" if legacy_shell else "no-safe-shell"
         product = cache / "product"
         kernel_dir = product / "kernels"
         kernel_dir.mkdir(parents=True)
@@ -449,8 +463,11 @@ def build(revision, attempt):
                 f"STATE_DIR={product}", f"TARGET_DIR={cache / 'target'}",
                 f"OUT_DIR={kernel_dir}", f"OUT_CONFIG={product / 'axconfig.toml'}",
                 "MEM=1G", "SMP=4", "BLK=y", "BUS=pci", "NO_AXSTD=y",
-                "AX_LIB=axfeat", "APP_FEATURES=qemu boot-shell smp"]
-        for goal in ("defconfig", "build-elf-fast"):
+                "AX_LIB=axfeat", "verbose=--locked",
+                "APP_FEATURES=qemu boot-shell smp" if legacy_shell else "APP_FEATURES=qemu smp"]
+        native_make = (tree / "make/build.mk").read_text()
+        build_goal = "build-elf-fast" if re.search(r"^build-elf-fast:", native_make, re.MULTILINE) else "build"
+        for goal in ("defconfig", build_goal):
             print("BUILD_ARGS", *argv, goal, flush=True)
             checked(*argv, goal, cwd=tree, env=env, timeout=1800)
         candidates = [(kernel, None) for kernel in kernel_dir.glob("*.elf")]
@@ -524,6 +541,8 @@ def boot(revision, attempt):
     _, cache, output = paths(revision, attempt)
     if revision == RETIRED_CAPTURE:
         raise ValueError("historical capture retired; no repeat")
+    if (output / "boot-transport").read_text().strip() == "no-safe-shell":
+        raise ValueError("historical evaluator-only init is not an admitted boot")
     capture = allow_capture(revision)
     if not (cache / "build.accepted").is_file():
         raise ValueError("build not admitted by guard")

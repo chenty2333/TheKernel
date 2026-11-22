@@ -61,6 +61,9 @@ class HistoryTests(unittest.TestCase):
         features = {"features": {"boot-shell": [], "qemu": [], "smp": []}}
         qemu = "qemu_args-x86_64 := \\\n  -machine q35 \\\n  -kernel $(OUT_ELF)\n"
         self.assertTrue(replay.supports_direct_shell(features, qemu))
+        old_features = {"features": {"qemu": [], "smp": []}}
+        self.assertTrue(replay.supports_direct_x86(old_features, qemu))
+        self.assertFalse(replay.supports_direct_shell(old_features, qemu))
         self.assertFalse(replay.supports_direct_shell({}, qemu))
         self.assertFalse(replay.supports_direct_shell(features, qemu.replace("x86_64", "riscv64")))
 
@@ -95,6 +98,16 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(replay.sibling_refs([name], "", f"repository: chenty2333/{name}\n  ref: {pin}\n"), {name: pin})
         with self.assertRaisesRegex(ValueError, "unambiguous"):
             replay.sibling_refs([name], "", ci + f"  THEKERNEL_AX_REF: {'2' * 40}\n")
+
+    def test_companion_feature_conflict_is_a_pinned_source_result(self):
+        with TemporaryDirectory() as temp:
+            output = Path(temp)
+            (output / "build.stdout").write_text("CI_COMPANION thekernel-ax pin\n")
+            (output / "build.stderr").write_text(
+                "error: failed to select a version for `thekernel-axtask`.\n"
+                "thekernel-axtask does not have that feature.\n"
+            )
+            self.assertEqual(replay.classify_build_failure(output), "pinned-source-incompatible")
 
     def test_early_guest_receives_only_the_normal_boot(self):
         def row(week, revision):
