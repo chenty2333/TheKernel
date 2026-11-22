@@ -117,6 +117,7 @@ class RootfsFingerprintTests(unittest.TestCase):
 
             empty = payload / "empty"
             empty.mkdir()
+            empty.chmod(0o755)  # Exercise an actual mode change even under umask 077.
             with_directory = product_state.guest_tools_fingerprint(directory, "debug")
             self.assertNotEqual(with_directory, before)
             empty.chmod(0o700)
