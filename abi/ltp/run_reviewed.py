@@ -170,7 +170,7 @@ rc=0
 /bin/busybox timeout -s TERM -k 5 45 /usr/local/bin/runsc --platform=systrap --network=none --ignore-cgroups=true --root=/run/runsc run "ltp-$id" </dev/null >"$raw/$id.stdout" 2>"$raw/$id.stderr" || rc=$?
 IFS=' ' read -r end _ </proc/uptime
 elapsed=$(awk -v start="$start" -v end="$end" 'BEGIN {{printf "%.2f", end-start}}')
-printf '%s\t%s\t0\n' "$id" "$elapsed" >>"$raw/case-timing.tsv"
+printf '%s\t%s\tunknown\n' "$id" "$elapsed" >>"$raw/case-timing.tsv"
 printf '%s\n' "$rc" >"$raw/$id.exit"
 printf 'LTP_REVIEWED_CASE_DONE %s %s\n' "$id" "$rc"
 /usr/local/bin/runsc --root=/run/runsc delete -force "ltp-$id" >>"$raw/cleanup.stdout" 2>>"$raw/cleanup.stderr" || true
@@ -209,7 +209,8 @@ def outcome(raw, name, rc, duration, signalled):
     m = SUMMARY.search(content)
     counts = (dict(zip(COUNTERS, (int(field) for field in m.groups()))) if m
               else legacy_counts(raw, name, content))
-    deadline = (signalled or any(s in content.splitlines() for s in TIMEOUT_LINES)
+    deadline = (signalled is True or signalled is None and duration >= 45
+                or any(s in content.splitlines() for s in TIMEOUT_LINES)
                 or duration >= 44 and rc in (124, 137, 143) and not m)
     if deadline:
         return 'TIMEOUT', counts, 'deadline or LTP timer'
@@ -250,10 +251,11 @@ def observations(output, cases, trace, filename='observations.tsv'):
             duration = float(row['duration_seconds'])
             if ((raw / f'{name}.exit').read_text() != f'{rc}\n'
                     or not 0 <= rc <= 255 or not math.isfinite(duration) or duration < 0
-                    or row['deadline_signal'] not in ('0', '1')
+                    or row['deadline_signal'] not in ('0', '1', 'unknown')
                     or not (raw / f'{name}.stdout').is_file()):
                 raise ValueError(f'{name}: capture status or duration inconsistent')
-            result, counts, reason = outcome(raw, name, rc, duration, row['deadline_signal'] == '1')
+            signalled = {'0': False, '1': True, 'unknown': None}[row['deadline_signal']]
+            result, counts, reason = outcome(raw, name, rc, duration, signalled)
             table.writerow((name, result, rc, row['duration_seconds'],
                             f'raw/{name}.stdout', f'raw/{name}.stderr',
                             *(counts.get(k, '') for k in COUNTERS), reason))
@@ -303,7 +305,10 @@ def main():
                         '/bin/busybox poweroff -f\nexit\n')
     (a.output / 'inputs.json').write_text(json.dumps(
         {'target': a.target, 'kernel': str(kernel), 'esp': str(esp), 'elfs': str(a.build / 'bin'),
-         'plan': str(a.frozen / 'manifest.json'), 'memory': '2G', 'cpus': 2}, indent=2) + '\n')
+         'plan': str(a.frozen / 'manifest.json'), 'memory': '2G', 'cpus': 2,
+         'privilege': {'profile': 'nobody-v1', 'uid': 65534, 'gid': 65534,
+                       'supplementary_gids': [65534],
+                       'oci_no_new_privileges': a.target == 'gvisor'}}, indent=2) + '\n')
     result = run(RunConfig(arch='x86_64', kernel=kernel, esp=esp, rootfs=image, extra_block=disk,
                            extra_block_mode='rw', rootfs_mode='rw', workdir=a.work,
                            log_path=a.output / 'console.log', input_path=commands,

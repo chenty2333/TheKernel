@@ -42,6 +42,8 @@ class Screen(unittest.TestCase):
             status, counts, _ = outcome(root, 'fd', 0, 45, True)
             self.assertEqual(status, 'TIMEOUT')
             self.assertEqual(counts['passed'], 1)
+            self.assertEqual(outcome(root, 'fd', 0, 44.9, None)[0], 'PASS')
+            self.assertEqual(outcome(root, 'fd', 0, 45, None)[0], 'TIMEOUT')
 
     def test_legacy_requires_numbered_positive_output_bound_to_exact_case(self):
         with tempfile.TemporaryDirectory() as folder:

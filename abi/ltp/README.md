@@ -169,7 +169,10 @@ carrier and unprivileged UID/GID 65534. The gVisor lane uses
 `release-20261116.0` systrap with a fresh OCI container per case, also
 UID/GID 65534 and no network; this is a different execution environment.
 Every case has a 45-second TERM/5-second KILL limit and the guest run also
-has an overall deadline. No FreeBSD LTP lane is authorized.
+has an overall deadline. The native carrier records whether it sent a
+deadline signal. In gVisor, the outer BusyBox supervisor exposes no such
+receipt; the readout applies the 45-second elapsed launch budget rather
+than asserting that it saw a signal. No FreeBSD LTP lane is authorized.
 
 Preserve the actual guard stdout, stderr and exit outside the cache, even
 when a lane fails. For a guard-accepted run copy its existing `.accepted`
