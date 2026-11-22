@@ -56,7 +56,7 @@ python3 -m abi.experiment.independent.bank "$OUT/bank.json"
 stage="$THEKERNEL_STATE_DIR/round4/independent"
 mkdir -p "$stage"
 THEKERNEL_LOCAL_LANE=independent-build \
-  python3 tools/dev/host_timing_guard.py --wait --accept "$stage/build.accepted" \
+  python3 tools/dev/host_timing_guard.py --budget-seconds 300 --accept "$stage/build.accepted" \
   python3 -m abi.experiment.independent.compile_specimen "$OUT/bank.json" "$stage/build"
 ```
 

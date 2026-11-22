@@ -30,7 +30,7 @@ driver or table. The fixed obligations are:
 From the worktree root, use the already accepted frozen 435 C/registry, original
 control C, and the corresponding original spec, not a current regenerated
 inventory. For real executions wrap each build, test, VM, and readout in its own
-`tools/dev/host_timing_guard.py --wait --accept NEW_RECEIPT ...` command, with
+`tools/dev/host_timing_guard.py --budget-seconds 900 --accept NEW_RECEIPT ...` command, with
 `THEKERNEL_STATE_DIR` and an independent `THEKERNEL_LOCAL_LANE`.
 
 ```sh

@@ -29,7 +29,7 @@ source_base=/home/ava/Worktrees/TheKernel/errno-experiment-base
 install -d -m 700 "$inputs"
 env THEKERNEL_STATE_DIR=/home/ava/.cache/thekernel-targets/refactor-engineering \
     THEKERNEL_LOCAL_LANE=participant-runtime \
-    python3 -I -B tools/dev/host_timing_guard.py --wait \
+    python3 -I -B tools/dev/host_timing_guard.py --budget-seconds 600 \
       python3 -I -B abi/experiment/provision_runtime.py \
       --lock "$source_base/Cargo.lock" --output "$inputs/runtime.pending" &&
 test ! -e "$inputs/runtime" &&

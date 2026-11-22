@@ -1,9 +1,9 @@
 # Blinded comparison: do a calibrated spec and tests help handler implementation?
 
-**Status: pre-enrollment only.** The frozen Linux ABI batch passed 423/423
+**Status: the continuation has enrolled its first blinded slots.** The frozen Linux ABI batch passed 423/423
 observations; no checked predicate changed in the selected handlers. The
 private holdouts have separate Linux baselines and are never model inputs.
-No scored subject turn has started. This directory is evaluator-only.
+Current enrollment evidence lives in the custodian’s selected study directories. Dry controls are never study runs. This directory is evaluator-only.
 
 The intervention is what the model receives at the start of the same task:
 reimplement bounded x86_64 TheKernel syscall handlers against existing
@@ -140,7 +140,11 @@ with the *existing* mechanism, not evidence that the mechanism was rewritten.
    stop before launching subjects rather than silently restoring an alias.
    A failed isolation or calibration gate blocks all trials.
 
-### Candidate transport and runner admission
+### Earlier transport research (not a launch recipe)
+
+The actual continuation uses only the independently admitted, existing-login
+host-side native relay and the single-shift driver described in SCORING.md.
+The older offline trials below did not enroll anyone.
 
 The installed native Codex CLI (0.170.0) has a real, **experimental**
 tool-only route. Its generated app-server protocol supports

@@ -5,6 +5,7 @@ not adjudicate failed builds/boots or select a study attempt.
 """
 
 import argparse
+import fcntl
 from collections import Counter
 from dataclasses import dataclass
 import json
@@ -149,7 +150,13 @@ class Evaluation:
             raise ValueError("LTP attempt scratch already exists")
         guarded = (*PY, GUARD, "--budget-seconds", "900", "--accept", scratch / ".accepted", *PY,
                    private / "run-product-ltp.py", scratch, "--kernel", self.pair["kernel"], "--esp", self.pair["esp"])
-        rc = self.call("ltp-guest", guarded, prefix=guard_out, lane=f"ltp-{self.token}")
+        # The admitted stock carrier requires the literal ltp-eval lock.
+        # Never park an invocation waiting for OS/12; this mutex only
+        # serializes the two active daytime evaluations inside their outer
+        # whole-slot watchdogs. No outcome is used to select the order.
+        with (self.cache / ".study-ltp-carrier.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            rc = self.call("ltp-guest", guarded, prefix=guard_out, lane="ltp-eval")
         dest = self.output / "ltp"
         status = None
         try:

@@ -27,7 +27,10 @@ from tools.qemu_runner.runner import RunConfig, run
 
 GUEST = "/opt/round4-app-judge"
 INIT = "/etc/thekernel/shell-init.sh"
-LANE = "app-ground-boot"
+def guard_lane(args):
+    # A physical output parent belongs to a single evaluator; two formal
+    # attempts never share mutable guests or this mutex.
+    return f"app-{args.output.parent.stat().st_ino}"
 JOB_SECONDS = "330"
 RESULTS = Path.home() / "Documents/TheKernel/abi-results/round4"
 
@@ -67,7 +70,7 @@ def stage_disk(root, args):
 
 def run_guest(args, work):
     if (os.environ.get("ROUND4_GUARD_PID") != str(os.getppid())
-            or os.environ.get("THEKERNEL_LOCAL_LANE") != LANE):
+            or os.environ.get("THEKERNEL_LOCAL_LANE") != guard_lane(args)):
         raise RuntimeError("App VM runner must be a direct child of its timing guard")
     refuse_if_busy()
     binding = None
@@ -173,7 +176,7 @@ def main():
         scratch = Path(tmp)
         with (scratch / "stdout").open("xb") as out, (scratch / "stderr").open("xb") as err:
             rc = subprocess.run(command, stdout=out, stderr=err,
-                                env={**os.environ, "THEKERNEL_LOCAL_LANE": LANE}).returncode
+                                env={**os.environ, "THEKERNEL_LOCAL_LANE": guard_lane(args)}).returncode
         args.output.mkdir(exist_ok=True)
         for label in ("stdout", "stderr"):
             with (scratch / label).open("rb") as source, (args.output / f"guard.{label}").open("xb") as out:

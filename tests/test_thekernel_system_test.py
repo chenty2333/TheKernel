@@ -776,8 +776,11 @@ class SystemTestGateTests(unittest.TestCase):
                 patch.object(product_build, "run_checked") as commands:
             self.assertEqual(product_suites.host_test_cmd(), 0)
         invocations = [call.args[0] for call in commands.call_args_list]
-        for root in ("abi/linux-x86_64", "abi/ltp", "abi/experiment", "abi/diagnostic"):
+        for root in ("abi/linux-x86_64", "abi/ltp", "abi/experiment", "abi/diagnostic",
+                 "abi/experiment/inference",
+                 "abi/diagnostic/prerequisites", "abi/freebsd-continuation", "abi/history"):
             self.assertIn([sys.executable, "-m", "unittest", "discover", "-s", root], invocations)
+        self.assertIn([sys.executable, "-m", "unittest", "abi.experiment.independent.test_recordio"], invocations)
         for package in ("mechanism-example", "linux-example"):
             self.assertIn(["cargo", "test", "--locked", "-p", package, "--target", "x86_64-unknown-linux-gnu"], invocations)
         self.assertFalse(any("platform-example" in command for command in invocations))
