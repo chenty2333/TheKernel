@@ -1,0 +1,30 @@
+case_name	source	reason
+exit01	syscalls/exit/exit01.c	one child exits with status 1 and its parent checks the returned PID and wait status
+exit02	syscalls/exit/exit02.c	one child exits with an owned temporary descriptor open; parent reaps it then reads and removes the file
+fork01	syscalls/fork/fork01.c	one child records its PID in a private file then exits; parent verifies PID and status after wait
+fork04	syscalls/fork/fork04.c	one child changes its private environment; checkpoints order observation in the parent without a scheduling race
+fork08	syscalls/fork/fork08.c	two reaped children close or read their inherited descriptor for a one-byte private file; parent checks EOF
+fork10	syscalls/fork/fork10.c	sequential children seek and read one private inherited open file description; waits order offset checks
+fstat03	syscalls/fstat/fstat03.c	ordinary invalid descriptor and null output on an owned file; LTP also accepts an isolated libc child fault, not proof of EFAULT
+fstatfs02	syscalls/fstatfs/fstatfs02.c	invalid descriptor and inaccessible output for an owned file; LTP also accepts an isolated libc child fault, not proof of EFAULT
+pselect02	syscalls/pselect/pselect02.c	closed private file descriptor, negative descriptor count and invalid timeout; no signal helper
+pselect03	syscalls/pselect/pselect03.c	zero-timeout success with an owned file descriptor set; does not assert readiness
+rt_sigprocmask01	syscalls/rt_sigprocmask/rt_sigprocmask01.c	block and unblock one self-directed signal with a sig_atomic_t handler; check the pending set between calls
+rt_sigprocmask02	syscalls/rt_sigprocmask/rt_sigprocmask02.c	two fixed raw mask argument checks for wrong set size and inaccessible old-mask output; no signal sender
+select03	syscalls/select/select03.c	fixed argument failures using private descriptors and an inaccessible buffer; libc timeout faults are distinguished from raw syscall errno
+sigsuspend01	syscalls/sigsuspend/sigsuspend01.c	block SIGALRM before arming one local alarm, then verify sigsuspend handles it and restores the mask
+sigsuspend02	syscalls/sigsuspend/sigsuspend02.c	ordinary inaccessible mask validation on a private mapping; no signal sender
+statfs02	syscalls/statfs/statfs02.c	path and output validation using an owned temporary file and local symlink loop; LTP also accepts an isolated libc child fault
+wait01	syscalls/wait/wait01.c	wait with no children and check ECHILD
+wait02	syscalls/wait/wait02.c	reap one child that exits with status 1 and check its PID and status
+wait402	syscalls/wait4/wait402.c	read the guest pid_max and check ECHILD for a PID above it; no process or sysctl changes
+waitid01	syscalls/waitid/waitid01.c	reap one child exiting normally and check PID, status and SIGCHLD information
+waitid02	syscalls/waitid/waitid02.c	WNOHANG without an event selector reports EINVAL, with no children
+waitid03	syscalls/waitid/waitid03.c	WNOHANG with an exit selector reports ECHILD when there are no children
+waitid04	syscalls/waitid/waitid04.c	check WNOHANG reports no event while one child is held by a checkpoint, then release it
+waitid05	syscalls/waitid/waitid05.c	check child-only group selection and reap one child in the inherited process group
+waitid06	syscalls/waitid/waitid06.c	check non-child PID selection and reap the one owned child by its exact PID
+waitid07	syscalls/waitid/waitid07.c	observe one owned child's stop without reaping, resume it and release its checkpoint
+waitid08	syscalls/waitid/waitid08.c	observe one owned child's stop and resume events before releasing its checkpoint
+waitid09	syscalls/waitid/waitid09.c	verify PID 1 is not a waitable child while one own child exits and is reaped by LTP
+waitid11	syscalls/waitid/waitid11.c	terminate and reap one owned child and check the reported termination signal; no core dump
