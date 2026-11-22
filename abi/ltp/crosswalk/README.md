@@ -86,6 +86,33 @@ LTP. `model-only` refers to a check without a matching generated row for
 these conditions; `mixed-fixture-and-model` denotes a group containing both
 types. libc probes alone do not establish native syscall attribution.
 
+## A–J raw readout v2
+
+`a_j.py FINAL PREVIOUS ORIGINAL_ADJUDICATION NEW_DIRECTORY` reads the
+accepted four-target matrix (`ltp-final-readout-94b0ee95`) and accepted
+assertion review (`ltp/four-targets-day17-pinned`), not a guest. Run it
+under the daytime host timing guard with a bounded budget. It emits
+`invocations.tsv`, physical Linux/gVisor result-line coordinates in
+`assertions.tsv`, the 57-row adjudicated crosswalk, and the eligible
+gVisor non-PASS lines. Exact probe detection requires the paired original
+assertions; a related invocation is not sufficient. Timing pairs share
+the recorded request/iteration key, not necessarily the same observed
+conditions. `ltp-only-assertions.tsv` omits only the proven overlapping
+assertion rows, while `classification.json` distinguishes invocation
+counts, assertion counts, overlapping classes and unpaired evidence.
+Raw lanes and earlier readouts are unchanged.
+
+For the accepted r01 extended capture, use
+`r01.py R01 A_J_READOUT ORIGINAL_435_GENERATED_C NEW_DIRECTORY` under the
+same bounded daytime guard. It checks both Linux calibrations, the gVisor
+original/profiling records and their actual exits. A comparator exit 1
+with verified target differences is an observed result, not an
+infrastructure failure. The retained 57 must have unchanged generated
+fixture blocks and observed values before the existing assertion matches
+can carry over. The added conditions list related A–J raw contexts only;
+their predicates and verdicts are separate from the frozen 57. Neither
+input readout is modified.
+
 [inventory]: https://github.com/linux-test-project/ltp/blob/20260529/runtest/syscalls
 [gvisor-seek]: https://github.com/gvisor/gvisor/blob/release-20261116.0/pkg/sentry/syscalls/linux/sys_read_write.go#L541-L555
 [gvisor-memfd]: https://github.com/gvisor/gvisor/blob/release-20261116.0/pkg/sentry/syscalls/linux/sys_file.go#L1787-L1810
