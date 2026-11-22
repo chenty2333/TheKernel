@@ -97,21 +97,24 @@ class ComparatorTests(unittest.TestCase):
         release = "gvisor-release-20261116_0"
         path = Path(__file__).with_name("profiles") / "gvisor-release-20261116.0.json"
         rr, other = "sched_rr_get_interval:MISSING_PID", "sched_getparam:MISSING_PID"
-        cases = {label: compare.Case(3) for label in (rr, other)}
+        cache = "cachestat:MISSING_FD"
+        cases = {rr: compare.Case(3), other: compare.Case(3), cache: compare.Case(9)}
         applied = compare.attach_release_profile(cases, path, release)
         self.assertTrue(applied[rr].absence(release, 1))  # Constant EPERM, not ENOSYS.
         for name, code, profile in ((rr, 38, release), (rr, 0, release), (rr, 1, None), (other, 1, release)):
             self.assertIsNone(applied[name].absence(profile, code))
+        self.assertTrue(applied[cache].absence(release, 38))
+        self.assertIsNone(applied[cache].absence(release, 1))
         self.assertEqual(applied[rr].expected_errno, 3)
-        oracle = {label: compare.Observation(-1, 3) for label in cases}
-        actual = {label: compare.Observation(-1, 1) for label in cases}
+        oracle = {label: compare.Observation(-1, c.expected_errno) for label, c in cases.items()}
+        actual = {label: compare.Observation(-1, 38 if label == cache else 1) for label in cases}
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(compare.report(applied, oracle, actual, release), 1)
         self.assertIn("target_difference=1", out.getvalue())
-        self.assertIn("documented_unsupported=1", out.getvalue())
+        self.assertIn("documented_unsupported=2", out.getvalue())
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(compare.report(applied, oracle, actual, None), 1)
-        self.assertIn("target_difference=2", out.getvalue())
+        self.assertIn("target_difference=3", out.getvalue())
 
     def test_release_profile_rejects_success_ranges_and_multiple_stub_returns(self):
         cases = {"open:UNREADABLE_NAME": compare.Case(14)}

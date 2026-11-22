@@ -98,7 +98,7 @@ For a verified Linux/amd64 **gVisor release-20261116.0** capture, run once
 without a profile for raw numeric differences and again with
 `--target-profile gvisor-release-20261116_0 --profile-file profiles/gvisor-release-20261116.0.json`.
 This release's table implements `sched_rr_get_interval` with an unconditional
-EPERM stub. A release declaration may name one exact `constant_errno` for
+EPERM stub and lacks a registered `cachestat` implementation (ENOSYS). For the original 423-case study without `cachestat`, use its archived profile at revision `a10132ae`; the profile reader rejects declarations that do not apply to the input corpus. A release declaration may name one exact `constant_errno` for
 such a documented absent call (default: ENOSYS). Only a **calibrated numeric
 mismatch** with that exact return on the named syscall and target changes
 category. Success, another errno, a permission branch in a real

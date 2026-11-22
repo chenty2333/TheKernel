@@ -5,6 +5,11 @@
       "constant_errno": 1,
       "reason": "The Linux amd64 release table installs ErrorWithEvent(EPERM), an unimplemented syscall handler that does not inspect the arguments. A returned priority of zero from other partially implemented calls is not this absence.",
       "source": "https://github.com/gvisor/gvisor/blob/release-20261116.0/pkg/sentry/syscalls/linux/linux64.go#L181-L183"
+    },
+    "cachestat": {
+      "constant_errno": 38,
+      "reason": "Native x86-64 call 451 has no registered handler in this release. AMD64.Missing returns ENOSYS for an unregistered number; this is not a flags-specific branch in a cachestat implementation.",
+      "source": "https://github.com/gvisor/gvisor/blob/release-20261116.0/pkg/sentry/syscalls/linux/linux64.go#L374-L400"
     }
   }
 }
