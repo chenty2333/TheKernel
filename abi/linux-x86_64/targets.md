@@ -1,5 +1,13 @@
 # Running the same fixed corpus on another implementation
 
+**FreeBSD exception:** do not transport the generic, unfiltered ELF to
+Linuxulator. The [target-specific exclusion](../freebsd-continuation/exclusions.json)
+covers the entire inotify family, setup and controls, and indirect calls in
+LTP or any other program. If its whole executed footprint cannot be shown to
+avoid that family, do not launch it. Offline reading of pre-existing records
+is separate from running anything in this guest.
+
+
 The run interface is an ELF, not a TheKernel disk image or a boot protocol.
 Build the standalone static x86-64 Linux probe and controls once; transport
 those exact binaries to each target. Do not rebuild with native FreeBSD

@@ -57,3 +57,5 @@ return a nonzero verdict. Do not sum this cohort with the 423-input one.
 The [priority-bounds draft](sched-priority-bound-stubs.md) includes a separate
 stock-command consequence: `busybox chrt -m` exits normally on both kernels
 but prints different FIFO and RR bounds.
+
+Additional LTP-only observation, outside the 57 errno differences: [unsupported queue notification](mq-notify-known-gap.md).
