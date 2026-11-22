@@ -12,7 +12,7 @@ CARRIER = '/ltp-carrier/busybox'
 PREFLIGHT = '/ltp-carrier/preflight.sh'
 
 
-def main(profile):
+def setup(profile):
     if profile not in ('root', 'nobody'):
         raise ValueError('expected the frozen root or nobody profile')
     os.umask(0o077)
@@ -34,12 +34,28 @@ def main(profile):
         os.setgroups([0])
         TEMP.chmod(0o755)
     os.chdir(TEMP)
+    return manifest
+
+
+def main(profile, *, preflight_only=False):
+    manifest = setup(profile)
     write = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     busybox('uname', '-a', streams=((1, RAW / 'kernel-uname', write),))
+    if preflight_only:
+        rc, _ = launch((CARRIER, 'test', '-w', '/dev/shm'), nobody=(profile == 'nobody'))
+        if rc:
+            raise ValueError('private /dev/shm is not writable by the selected profile')
+        rc, deadline = launch((CARRIER, 'sh', PREFLIGHT, profile, '-'),
+                              nobody=(profile == 'nobody'), timed=True, streams=(
+                              (0, '/dev/null', os.O_RDONLY),
+                              (1, RAW / 'preflight.stdout', write),
+                              (2, RAW / 'preflight.stderr', write)))
+        if rc or deadline:
+            raise ValueError('ownership prerequisite process did not complete')
     with (RAW / 'case-timing.tsv').open('x', buffering=1) as timing:
         timing.write('case_name\tduration_seconds\tdeadline_signal\n')
         print('LTP_REVIEWED_CASES_BEGIN', flush=True)
-        for row in manifest['cases']:
+        for row in (() if preflight_only else manifest['cases']):
             name = row['name']
             if name != row['command'] or row['arguments']:
                 raise ValueError('no argument or alias substitutions are allowed')

@@ -3,6 +3,7 @@ from pathlib import Path
 import unittest
 
 import run
+from asterinas import preflight_proof
 
 
 class OwnershipTests(unittest.TestCase):
@@ -20,6 +21,19 @@ class OwnershipTests(unittest.TestCase):
             err.write_bytes(err.read_bytes() * 2)
             with self.assertRaises(ValueError):
                 run.require_profile(p, cases, 'root')
+
+    def test_asterinas_requires_exact_profile_preflight_and_account_setup(self):
+        with tempfile.TemporaryDirectory() as name:
+            p = Path(name)
+            (p / 'raw').mkdir()
+            proof = p / 'raw/preflight.stderr'
+            proof.write_bytes(b'OWNERSHIP_CREDENTIALS_OK 0\n')
+            console = p / 'console.log'
+            console.write_bytes(b'LTP_REVIEWED_ASTERINAS_OWNERSHIP_ACCOUNTS_OK\r\n')
+            self.assertTrue(preflight_proof(p, 'root'))
+            self.assertFalse(preflight_proof(p, 'nobody'))
+            console.write_bytes(console.read_bytes() * 2)
+            self.assertFalse(preflight_proof(p, 'root'))
 
     def test_profiles_keep_arguments_and_sandbox_separate(self):
         root = run.ownership_oci(run.common.oci, 'root', 'chown02', [])

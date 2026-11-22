@@ -36,3 +36,23 @@ There is a separate baseline and comparison for each profile. Raw per-case
 stdout, stderr, exit and timing remain next to the guard and console logs.
 Only Linux-passing rows enter a paired comparison. Old aborted or invalid
 captures are kept separate; no case from another batch fills a missing row.
+
+## Asterinas
+
+With the separately admitted Asterinas v0.19.0 image and the verified
+three-target baseline, use `asterinas.py PROFILE preflight --batch NEW_BATCH`
+under the host timing guard (1020-second whole-job budget). The calibration
+copies the exact account tables only to normal writable files in a private
+guest overlay; it never remounts or alters account policy. It confirms
+writable ordinary scratch and the same credential preflight without staging
+any LTP ELF. If that phase and its guard accept, publish the observed
+`guard.exit` and actual receipt beside its raw data, then invoke
+`asterinas.py PROFILE cases --batch NEW_BATCH` under a fresh guard. Stop on
+guest kernel fault and do not convert missing setup into a case result.
+
+The accepted boot/capture transport uses a private fresh overlay every time,
+network off, and mounts the verified input volume VFS read-only. The same
+accepted static group reader and unchanged case ELFs are checked on either
+side of the boot. The two phases are separate at
+`ownership/NEW_BATCH/PROFILE/{preflight,cases}/`. Compare completed case
+captures against the matching Linux profile, never against the other profile.

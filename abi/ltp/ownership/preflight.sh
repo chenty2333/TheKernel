@@ -9,7 +9,7 @@ case "$1" in
     *) exit 126 ;;
 esac
 fixture=$2
-case "$fixture" in /mnt/ltp-input/bin/*) ;; *) exit 126 ;; esac
+case "$fixture" in -|/mnt/ltp-input/bin/*) ;; *) exit 126 ;; esac
 
 uid= gid=
 while read -r key a b c d; do
@@ -28,5 +28,6 @@ fi
 umask 077
 cd /mnt/ltp-private/run-tmp
 printf 'OWNERSHIP_CREDENTIALS_OK %s\n' "$id" >&2
+[ "$fixture" != - ] || exit 0
 exec /ltp-carrier/busybox env -i 'PATH=/usr/bin:/bin' 'HOME=/var/empty' 'LC_ALL=C' \
     'TMPDIR=/mnt/ltp-private/run-tmp' 'LTPROOT=/mnt/ltp-input' 'LTP_COLORIZE_OUTPUT=n' "$fixture"
