@@ -1,0 +1,10 @@
+case_name	source	reason
+exit_group01	syscalls/exit_group/exit_group01.c	reap one private process and verify its per-CPU test threads terminate with the process
+waitpid03	syscalls/waitpid/waitpid03.c	reap a named child among 25 short-lived owned children and verify the repeated wait fails
+waitpid04	syscalls/waitpid/waitpid04.c	fixed invalid wait options and non-child PID checks
+sigaction02	syscalls/sigaction/sigaction02.c	reject invalid signal numbers and handlers for SIGKILL or SIGSTOP in the test process
+signal02	syscalls/signal/signal02.c	ordinary illegal signal numbers to the local signal-handler API
+sigprocmask01	syscalls/sigprocmask/sigprocmask01.c	block one signal sent to the test process and verify its pending set and mask transition
+rt_sigsuspend01	syscalls/rt_sigsuspend/rt_sigsuspend01.c	wait for one local alarm and verify the previous mask is preserved
+socketpair01	syscalls/socketpair/socketpair01.c	reject ordinary invalid domain, type, protocol or address buffers and create one local Unix socketpair
+socketpair02	syscalls/socketpair/socketpair02.c	verify NONBLOCK and CLOEXEC on locally paired file descriptors
