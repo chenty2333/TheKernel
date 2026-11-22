@@ -37,3 +37,11 @@ supervisor; a negative control is still a failure, but cannot suppress the
 remaining observations. The generated prerequisites.tsv records per-input
 control dependencies **before** calibration. It does not retroactively
 qualify the first revision's results.
+
+A successful scalar calibration is necessary but not sufficient for single-
+error isolation. The separate Linux-only witnesses restore the measured
+argument on the same kind of object. A size check must use a readable event
+counter, a read-mode check must not accidentally depend on pipe emptiness,
+and a positioned sendfile input must not hide an independent non-seekable
+input to regular-output limitation. These positive counterfactuals do not add
+syscalls, condition IDs, or priority observations to the study denominator.

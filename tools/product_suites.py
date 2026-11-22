@@ -87,7 +87,7 @@ def host_test_cmd() -> int:
     product_build.run_checked([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."], env=python_env)
     # These tools must also be testable when distributed without the product.
     # Separate discovery roots keep their standalone module namespaces isolated.
-    for root in ("abi/linux-x86_64", "abi/ltp", "abi/experiment", "abi/diagnostic",
+    for root in ("abi/linux-x86_64", "abi/extended-v2", "abi/ltp", "abi/ltp/crosswalk", "abi/experiment", "abi/diagnostic",
                  "abi/experiment/inference",
                  "abi/diagnostic/prerequisites", "abi/freebsd-continuation", "abi/history"):
         product_build.run_checked([sys.executable, "-m", "unittest", "discover", "-s", root], env=python_env)
