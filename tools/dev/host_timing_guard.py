@@ -4,6 +4,7 @@ Before the shared timing directory is provisioned, use the original conservative
 QEMU/experiment discovery. Never create, rewrite, delete or lock the OS marker.
 """
 import ctypes
+from datetime import datetime, timedelta, timezone
 import fcntl
 import os
 import pwd
@@ -66,6 +67,24 @@ def conflict(found, own=frozenset()):
 POLL_INTERVAL = 0.1
 
 
+JST = timezone(timedelta(hours=9))
+# Reserve the last two minutes for killing/reaping any late descendants.
+HAND_BACK_SECONDS = 120
+
+
+def available_seconds(now=None):
+    """Seconds in this daytime slice; never borrow time from tomorrow."""
+    now = (now or datetime.now(JST)).astimezone(JST)
+    if not 10 <= now.hour < 22:
+        return 0
+    close = now.replace(hour=22, minute=0, second=0, microsecond=0)
+    return max(0, int((close - now).total_seconds()) - HAND_BACK_SECONDS)
+
+
+def shift_reason(seconds=1, now=None):
+    return None if available_seconds(now) >= seconds else "insufficient time in 10:00-22:00 JST slice"
+
+
 def live_pid(pid):
     try:
         os.kill(pid, 0)
@@ -108,6 +127,8 @@ def timing_owner(directory):
 
 
 def admission(directory=None, *, found=None, owned_root=None):
+    if reason := shift_reason():
+        return reason
     directory = directory if directory is not None else TIMING_DIRECTORY
     provisioned, reason = timing_owner(directory)
     if provisioned:
@@ -209,9 +230,16 @@ def main(state_dir=None):
     state_dir = state_dir.resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
     argv = sys.argv[1:]
-    wait = argv[:1] == ['--wait']
-    if wait:
-        argv = argv[1:]
+    if argv[:1] == ['--wait']:
+        print("deferred: host-side waiting has been disabled; invoke only after handoff", file=sys.stderr)
+        return 75
+    if len(argv) >= 2 and argv[0] == '--budget-seconds':
+        budget_text, argv = argv[1], argv[2:]
+    else:
+        budget_text = os.environ.get('THEKERNEL_JOB_SECONDS', '')
+    if not re.fullmatch(r'[1-9][0-9]{0,4}', budget_text) or int(budget_text) > 12 * 3600:
+        raise SystemExit("set --budget-seconds or THEKERNEL_JOB_SECONDS to the realistic whole-job bound")
+    budget = int(budget_text)
     receipt = None
     if len(argv) >= 3 and argv[0] == '--accept':
         receipt = Path(argv[1]).resolve()
@@ -219,7 +247,7 @@ def main(state_dir=None):
         if not receipt.is_relative_to(state_dir) or receipt.exists():
             raise SystemExit('acceptance path must be new and private to round4')
     if not argv:
-        raise SystemExit('usage: guard.py --status | [--wait] [--accept NEW_PATH] COMMAND ...')
+        raise SystemExit('usage: guard.py --status | --budget-seconds N [--accept NEW_PATH] COMMAND ...')
     # Independent trials/targets use distinct private outputs. Equal lane
     # names still protect one set of mutable inputs against concurrent writers;
     # this mutex is unrelated to OS/12 admission.
@@ -232,12 +260,10 @@ def main(state_dir=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit('deferred: another guarded round4 command is active')
-        if wait:
-            # Only wait for work that never started. Once running, any timing
-            # overlap invalidates this entire invocation; never resume/retry it.
-            while admission() is not None:
-                time.sleep(POLL_INTERVAL)
-        refuse_if_busy()
+        if why := (shift_reason(budget) or admission()):
+            print(f'deferred: {why}; no child started', file=sys.stderr, flush=True)
+            return 75
+        expires = time.monotonic() + budget
         for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, interrupted)
         # Adopt orphaned private descendants so a failed runner cannot leave a
@@ -250,7 +276,8 @@ def main(state_dir=None):
         try:
             while child.poll() is None:
                 started = time.monotonic()
-                why = admission(owned_root=os.getpid())
+                why = admission(owned_root=os.getpid()) or (
+                    "declared work budget expired" if started >= expires else None)
                 if why or _INTERRUPTED:
                     print(f'discard run: {why or "guard interrupted"}', file=sys.stderr, flush=True)
                     stop_private(child, processes(), graceful=why is None)
@@ -267,7 +294,8 @@ def main(state_dir=None):
                 print('discard run: command left private descendants', file=sys.stderr, flush=True)
                 stop_private(child, remaining)
                 return 75
-            why = admission(found=remaining, owned_root=os.getpid())
+            why = admission(found=remaining, owned_root=os.getpid()) or (
+                "declared work budget expired" if time.monotonic() >= expires else None)
             if why or _INTERRUPTED:
                 print(f'discard run: {why or "guard interrupted"} detected at completion', file=sys.stderr, flush=True)
                 return 75

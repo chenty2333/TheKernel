@@ -1,3 +1,4 @@
+from datetime import datetime
 import os
 import subprocess
 import sys
@@ -10,6 +11,18 @@ from tools.dev import host_timing_guard as guard
 
 
 class HostTimingTests(TestCase):
+    def setUp(self):
+        # Legacy marker/descendant tests exercise their own clock-independent
+        # condition. Clock policy is checked separately at both boundaries.
+        clock = mock.patch.object(guard, 'available_seconds', return_value=3600)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_no_start_when_budget_will_not_fit(self):
+        self.clock.return_value = 35
+        self.assertIsNone(guard.shift_reason(35))
+        self.assertIsNotNone(guard.shift_reason(36))
+
     def test_only_timing_owner_controls_provisioned_host(self):
         with TemporaryDirectory() as tmp, mock.patch.object(guard, 'conflict', side_effect=AssertionError):
             d = Path(tmp)
@@ -120,7 +133,7 @@ finally:
                 [sys.executable, '-c',
                  'import sys;from pathlib import Path;from tools.dev import host_timing_guard as g;'
                  'g.TIMING_DIRECTORY=Path(sys.argv.pop(1));sys.exit(g.main())',
-                 str(timing), '--accept', str(receipt), sys.executable, '-c', program, str(ready), str(terminated)],
+                 str(timing), '--budget-seconds', '30', '--accept', str(receipt), sys.executable, '-c', program, str(ready), str(terminated)],
                 env={**os.environ, 'HOME': str(root), 'THEKERNEL_STATE_DIR': str(root / 'scratch')},
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
@@ -143,3 +156,21 @@ finally:
                 if proc.poll() is None:
                     proc.terminate()
                     proc.communicate(timeout=5)
+
+
+class DaytimeWindowTests(TestCase):
+    def test_clock_boundaries_and_teardown_margin(self):
+        def at(hour, minute=0, second=0):
+            return datetime(2026, 11, 22, hour, minute, second, tzinfo=guard.JST)
+        self.assertEqual(guard.available_seconds(at(9, 59, 59)), 0)
+        self.assertEqual(guard.available_seconds(at(10)), 12*3600 - guard.HAND_BACK_SECONDS)
+        self.assertIsNone(guard.shift_reason(60, at(21, 57)))
+        self.assertIsNotNone(guard.shift_reason(61, at(21, 57)))
+        for t in (at(21, 58), at(22), at(0)):
+            self.assertEqual(guard.available_seconds(t), 0)
+
+    def test_wait_option_never_parks_a_host_process(self):
+        with TemporaryDirectory() as tmp, mock.patch.object(sys, "argv", ["guard", "--wait", "not-a-command"]), \
+             mock.patch.object(guard.time, "sleep", side_effect=AssertionError), \
+             mock.patch.object(guard.subprocess, "Popen", side_effect=AssertionError):
+            self.assertEqual(guard.main(Path(tmp)), 75)
