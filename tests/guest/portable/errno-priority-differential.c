@@ -2475,6 +2475,58 @@ int main(void) {
     } else
         puts("THEKERNEL_ABI_RESULT priority-syncfs.raw-differential pass");
     case_failed = 0;
+    puts("THEKERNEL_ABI_CASE priority-getcwd.raw-differential");
+    {
+        int saved_cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        char cwd_directory[] = "/tmp/errno-getcwd.XXXXXX";
+        char cwd_path[PATH_MAX];
+        int made_cwd = 0;
+        if ((saved_cwd < 0 || !(made_cwd = mkdtemp(cwd_directory) != NULL) || !realpath(cwd_directory, cwd_path) || chdir(cwd_path)) && (made_cwd ? rmdir(cwd_directory) : 0, saved_cwd >= 0 ? close(saved_cwd) : 0, 1)) return 1;
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("getcwd:SHORT_CWD_BUFFER", syscall(SYS_getcwd, scratch, 1UL), ERANGE, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-getcwd.raw-differential SHORT_CWD_BUFFER pass");
+        if (restore_fds()) return 1;
+        if (fchdir(saved_cwd) || close(saved_cwd) || rmdir(cwd_directory)) return 1;
+    }
+    {
+        int saved_cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        char cwd_directory[] = "/tmp/errno-getcwd.XXXXXX";
+        char cwd_path[PATH_MAX];
+        int made_cwd = 0;
+        if ((saved_cwd < 0 || !(made_cwd = mkdtemp(cwd_directory) != NULL) || !realpath(cwd_directory, cwd_path) || chdir(cwd_path)) && (made_cwd ? rmdir(cwd_directory) : 0, saved_cwd >= 0 ? close(saved_cwd) : 0, 1)) return 1;
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("getcwd:UNWRITABLE_CWD", syscall(SYS_getcwd, (void *)1, sizeof(scratch)), EFAULT, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-getcwd.raw-differential UNWRITABLE_CWD pass");
+        if (restore_fds()) return 1;
+        if (fchdir(saved_cwd) || close(saved_cwd) || rmdir(cwd_directory)) return 1;
+    }
+    {
+        int saved_cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        char cwd_directory[] = "/tmp/errno-getcwd.XXXXXX";
+        char cwd_path[PATH_MAX];
+        int made_cwd = 0;
+        if ((saved_cwd < 0 || !(made_cwd = mkdtemp(cwd_directory) != NULL) || !realpath(cwd_directory, cwd_path) || chdir(cwd_path)) && (made_cwd ? rmdir(cwd_directory) : 0, saved_cwd >= 0 ? close(saved_cwd) : 0, 1)) return 1;
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("getcwd:SHORT_CWD_BUFFER_AND_UNWRITABLE_CWD", syscall(SYS_getcwd, (void *)1, 1UL), ERANGE, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-getcwd.raw-differential SHORT_CWD_BUFFER_AND_UNWRITABLE_CWD pass");
+        if (restore_fds()) return 1;
+        if (fchdir(saved_cwd) || close(saved_cwd) || rmdir(cwd_directory)) return 1;
+    }
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-getcwd.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-getcwd.raw-differential pass");
+    case_failed = 0;
     puts("THEKERNEL_ABI_CASE priority-readv.raw-differential");
     if (prepare_fds(0)) return 1;
     errno = 0;
@@ -3123,6 +3175,118 @@ int main(void) {
         failed = 1;
     } else
         puts("THEKERNEL_ABI_RESULT priority-pidfd_open.raw-differential pass");
+    case_failed = 0;
+    puts("THEKERNEL_ABI_CASE priority-cachestat.raw-differential");
+    {
+        const unsigned long cache_range[2] = {0, 1};
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("cachestat:MISSING_FD", syscall(451, -1, cache_range, scratch, 0), EBADF, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-cachestat.raw-differential MISSING_FD pass");
+        if (restore_fds()) return 1;
+    }
+    {
+        FILE *regular_file = tmpfile();
+        int regular_fd = regular_file ? fileno(regular_file) : -1;
+        if (regular_fd < 0) return 1;
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("cachestat:UNREADABLE_CACHE_RANGE", syscall(451, regular_fd, (void *)1, scratch, 0), EFAULT, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-cachestat.raw-differential UNREADABLE_CACHE_RANGE pass");
+        if (restore_fds()) return 1;
+        if (fclose(regular_file)) return 1;
+    }
+    {
+        FILE *regular_file = tmpfile();
+        int regular_fd = regular_file ? fileno(regular_file) : -1;
+        if (regular_fd < 0) return 1;
+        const unsigned long cache_range[2] = {0, 1};
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("cachestat:NONZERO_CACHE_FLAGS", syscall(451, regular_fd, cache_range, scratch, 1U), EINVAL, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-cachestat.raw-differential NONZERO_CACHE_FLAGS pass");
+        if (restore_fds()) return 1;
+        if (fclose(regular_file)) return 1;
+    }
+    {
+        FILE *regular_file = tmpfile();
+        int regular_fd = regular_file ? fileno(regular_file) : -1;
+        if (regular_fd < 0) return 1;
+        const unsigned long cache_range[2] = {0, 1};
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("cachestat:UNWRITABLE_CACHESTAT", syscall(451, regular_fd, cache_range, (void *)1, 0), EFAULT, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-cachestat.raw-differential UNWRITABLE_CACHESTAT pass");
+        if (restore_fds()) return 1;
+        if (fclose(regular_file)) return 1;
+    }
+    if (prepare_fds(0)) return 1;
+    errno = 0;
+    if (check_result("cachestat:MISSING_FD_AND_UNREADABLE_CACHE_RANGE", syscall(451, -1, (void *)1, scratch, 0), EBADF, 0))
+        case_failed = 1;
+    else
+        puts("THEKERNEL_ABI_ASSERT priority-cachestat.raw-differential MISSING_FD_AND_UNREADABLE_CACHE_RANGE pass");
+    if (restore_fds()) return 1;
+    {
+        const unsigned long cache_range[2] = {0, 1};
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("cachestat:MISSING_FD_AND_NONZERO_CACHE_FLAGS", syscall(451, -1, cache_range, scratch, 1U), EBADF, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-cachestat.raw-differential MISSING_FD_AND_NONZERO_CACHE_FLAGS pass");
+        if (restore_fds()) return 1;
+    }
+    {
+        const unsigned long cache_range[2] = {0, 1};
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("cachestat:MISSING_FD_AND_UNWRITABLE_CACHESTAT", syscall(451, -1, cache_range, (void *)1, 0), EBADF, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-cachestat.raw-differential MISSING_FD_AND_UNWRITABLE_CACHESTAT pass");
+        if (restore_fds()) return 1;
+    }
+    {
+        FILE *regular_file = tmpfile();
+        int regular_fd = regular_file ? fileno(regular_file) : -1;
+        if (regular_fd < 0) return 1;
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("cachestat:UNREADABLE_CACHE_RANGE_AND_NONZERO_CACHE_FLAGS", syscall(451, regular_fd, (void *)1, scratch, 1U), EFAULT, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-cachestat.raw-differential UNREADABLE_CACHE_RANGE_AND_NONZERO_CACHE_FLAGS pass");
+        if (restore_fds()) return 1;
+        if (fclose(regular_file)) return 1;
+    }
+    {
+        FILE *regular_file = tmpfile();
+        int regular_fd = regular_file ? fileno(regular_file) : -1;
+        if (regular_fd < 0) return 1;
+        const unsigned long cache_range[2] = {0, 1};
+        if (prepare_fds(0)) return 1;
+        errno = 0;
+        if (check_result("cachestat:NONZERO_CACHE_FLAGS_AND_UNWRITABLE_CACHESTAT", syscall(451, regular_fd, cache_range, (void *)1, 1U), EINVAL, 0))
+            case_failed = 1;
+        else
+            puts("THEKERNEL_ABI_ASSERT priority-cachestat.raw-differential NONZERO_CACHE_FLAGS_AND_UNWRITABLE_CACHESTAT pass");
+        if (restore_fds()) return 1;
+        if (fclose(regular_file)) return 1;
+    }
+    if (case_failed) {
+        puts("THEKERNEL_ABI_RESULT priority-cachestat.raw-differential fail");
+        failed = 1;
+    } else
+        puts("THEKERNEL_ABI_RESULT priority-cachestat.raw-differential pass");
     case_failed = 0;
     puts("THEKERNEL_ABI_CASE priority-inotify_init1.raw-differential");
     if (prepare_fds(0)) return 1;

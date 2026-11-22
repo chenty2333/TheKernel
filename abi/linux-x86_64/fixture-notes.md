@@ -77,3 +77,42 @@ terminal `ERRNO_CONTROLS_COMPLETE` record. Require all four records, the
 terminal record, and exit status 0 before crediting a complete control run.
 These are not errno observations and do not enter the registry, calibration,
 or acceptance counts.
+
+## Cachestat/getcwd follow-up cohort
+
+These are additions to the same generator, not a second probe implementation.
+They need a separate Linux-first calibration; generating them does not extend
+any already frozen experiment or historical acceptance result.
+
+- **`cachestat` (9 observations):** a missing descriptor, unreadable range,
+  nonzero flags, and unwritable result, plus distinguishable two-condition
+  combinations. The valid descriptor is the existing private `tmpfile()`
+  resource opened for read/write. Run on ordinary, non-hugetlb temporary
+  storage; the writable file passes `can_do_cachestat` without credentials or
+  permission manipulation. The case-local native range is two 64-bit words,
+  offset 0 and length 1, and the result uses the existing writable scratch
+  buffer. This selects a bounded empty-file query, not page-cache pressure.
+  Linux checks fd, range import, file admission, flags and result copy in that
+  order (`mm/filemap.c:4709-4715,4752-4789`). No hugetlb, denied-authority,
+  counter-value or allocation-failure coverage is claimed. Equal-errno
+  range/result faults do not form a priority observation. Native syscall
+  number 451 is pinned from `arch/x86/entry/syscalls/syscall_64.tbl:378`, so
+  these new cases do not depend on a newer host libc syscall macro.
+- **`getcwd` (3 observations):** a one-byte buffer, an unwritable destination
+  with full scratch capacity, and their combination. Every case saves the
+  original directory descriptor, creates a fresh private directory, resolves
+  its bounded absolute path with `realpath`, and enters it. Setup does not
+  call `getcwd` as its own control. The linked, reachable private directory
+  avoids inherited deleted/unreachable/overlong cwd conditions. Linux checks
+  pathname length, supplied size, then destination access
+  (`fs/d_path.c:413-449`), so ERANGE must precede EFAULT in the combination.
+  Teardown restores the saved directory and removes only the fixture-owned
+  empty directory. Concurrent external directory removal/rename is outside
+  this ordinary fixture. Scratch-allocation, unlinked-cwd and long-path
+  failure conditions are deliberately not bound.
+
+The combined follow-up has 12 observations. The full default corpus has 435;
+removing the `cachestat:` and `getcwd:` labels recovers the original 423
+expressions, order and expected values. All added declarations live inside
+these cases/resources, so the common header and nominal control program do
+not change, and generating an older spec remains reproducible.

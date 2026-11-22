@@ -399,6 +399,7 @@ CONTRACTS.update({"ptrace-threads": ("raw-differential", "pass", "TASK_EXACT_STO
 
 CONTRACTS.update({
     "priority-access": ("raw-differential", "pass", "INVALID_MODE UNREADABLE_NAME EMPTY_NAME INVALID_MODE_AND_UNREADABLE_NAME INVALID_MODE_AND_EMPTY_NAME"),
+    "priority-cachestat": ("raw-differential", "pass", "MISSING_FD UNREADABLE_CACHE_RANGE NONZERO_CACHE_FLAGS UNWRITABLE_CACHESTAT MISSING_FD_AND_UNREADABLE_CACHE_RANGE MISSING_FD_AND_NONZERO_CACHE_FLAGS MISSING_FD_AND_UNWRITABLE_CACHESTAT UNREADABLE_CACHE_RANGE_AND_NONZERO_CACHE_FLAGS NONZERO_CACHE_FLAGS_AND_UNWRITABLE_CACHESTAT"),
     "priority-clock_getres": ("raw-differential", "pass", "INVALID_CLOCK UNWRITABLE_RESOLUTION INVALID_CLOCK_AND_UNWRITABLE_RESOLUTION"),
     "priority-clock_gettime": ("raw-differential", "pass", "INVALID_CLOCK UNWRITABLE_RESOLUTION INVALID_CLOCK_AND_UNWRITABLE_RESOLUTION"),
     "priority-clock_nanosleep": ("raw-differential", "pass", "INVALID_CLOCK UNSLEEPABLE_CLOCK UNREADABLE_SLEEP INVALID_SLEEP INVALID_CLOCK_AND_UNREADABLE_SLEEP UNSLEEPABLE_CLOCK_AND_UNREADABLE_SLEEP UNSLEEPABLE_CLOCK_AND_INVALID_SLEEP"),
@@ -420,6 +421,7 @@ CONTRACTS.update({
     "priority-fsync": ("raw-differential", "pass", "MISSING_FD NON_FSYNC_FD"),
     "priority-ftruncate": ("raw-differential", "pass", "NEGATIVE_LENGTH MISSING_FD NOT_REGULAR_FD NEGATIVE_LENGTH_AND_MISSING_FD"),
     "priority-getcpu": ("raw-differential", "pass", "UNWRITABLE_CPU"),
+    "priority-getcwd": ("raw-differential", "pass", "SHORT_CWD_BUFFER UNWRITABLE_CWD SHORT_CWD_BUFFER_AND_UNWRITABLE_CWD"),
     "priority-getdents": ("raw-differential", "pass", "MISSING_FD NOT_DIR_FD SHORT_DIRENT_BUFFER UNWRITABLE_DIRENT MISSING_FD_AND_SHORT_DIRENT_BUFFER MISSING_FD_AND_UNWRITABLE_DIRENT NOT_DIR_FD_AND_SHORT_DIRENT_BUFFER NOT_DIR_FD_AND_UNWRITABLE_DIRENT SHORT_DIRENT_BUFFER_AND_UNWRITABLE_DIRENT"),
     "priority-getdents64": ("raw-differential", "pass", "MISSING_FD NOT_DIR_FD SHORT_DIRENT_BUFFER UNWRITABLE_DIRENT MISSING_FD_AND_SHORT_DIRENT_BUFFER MISSING_FD_AND_UNWRITABLE_DIRENT NOT_DIR_FD_AND_SHORT_DIRENT_BUFFER NOT_DIR_FD_AND_UNWRITABLE_DIRENT SHORT_DIRENT_BUFFER_AND_UNWRITABLE_DIRENT"),
     "priority-getgroups": ("raw-differential", "pass", "NEGATIVE_GROUP_COUNT"),
@@ -490,14 +492,14 @@ CONTRACTS.update({
 
 PROGRAM_CASES = {
     "errno-priority": (
-        "priority-access", "priority-clock_getres", "priority-clock_gettime",
+        "priority-access", "priority-cachestat", "priority-clock_getres", "priority-clock_gettime",
         "priority-clock_nanosleep", "priority-close", "priority-creat",
         "priority-dup", "priority-dup3", "priority-epoll_create",
         "priority-epoll_create1", "priority-eventfd", "priority-eventfd2",
         "priority-faccessat", "priority-faccessat2", "priority-fchdir",
         "priority-fcntl", "priority-fdatasync", "priority-fstat",
         "priority-fstatfs", "priority-fsync", "priority-ftruncate",
-        "priority-getcpu", "priority-getdents", "priority-getdents64",
+        "priority-getcpu", "priority-getcwd", "priority-getdents", "priority-getdents64",
         "priority-getgroups", "priority-getitimer", "priority-getpgid",
         "priority-getpriority", "priority-getrandom", "priority-getresgid",
         "priority-getresuid", "priority-getrlimit", "priority-getrusage",

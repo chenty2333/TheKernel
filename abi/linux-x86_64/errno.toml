@@ -4509,8 +4509,8 @@ checks = [
     { id = "scratch", errno = "ENOMEM", arg = "resources", when = "allocating the scratch page fails", source = "fs/d_path.c:417-420" },
     { id = "unlinked", errno = "ENOENT", arg = "cwd", when = "current directory dentry is unlinked", source = "fs/d_path.c:425-427" },
     { id = "path_length", errno = "ENAMETOOLONG", arg = "cwd", when = "rendered pathname including its NUL and any unreachable prefix exceeds scratch capacity", source = "fs/d_path.c:430-439" },
-    { id = "buffer_size", errno = "ERANGE", arg = "size", when = "result length including NUL exceeds supplied buffer size", source = "fs/d_path.c:440-441" },
-    { id = "copyout", errno = "EFAULT", arg = "buf", when = "copyout fails after the size verdict", source = "fs/d_path.c:442-443" },
+    { id = "buffer_size", errno = "ERANGE", arg = "size", when = "result length including NUL exceeds supplied buffer size", source = "fs/d_path.c:440-441", fixture = "short_cwd_buffer" },
+    { id = "copyout", errno = "EFAULT", arg = "buf", when = "copyout fails after the size verdict", source = "fs/d_path.c:442-443", fixture = "unwritable_cwd" },
 ]
 
 [[contract]]
@@ -5209,12 +5209,12 @@ id = "linux-cachestat"
 scope = "all_reported"
 source = "mm/filemap.c:4752-4789"
 checks = [
-    { id = "fd", errno = "EBADF", arg = "fd", when = "descriptor lookup failed", source = "mm/filemap.c:4762-4763" },
-    { id = "range_input", errno = "EFAULT", arg = "cstat_range", when = "could not copy range from userspace", source = "mm/filemap.c:4765-4767" },
+    { id = "fd", errno = "EBADF", arg = "fd", when = "descriptor lookup failed", source = "mm/filemap.c:4762-4763", fixture = "missing_fd" },
+    { id = "range_input", errno = "EFAULT", arg = "cstat_range", when = "could not copy range from userspace", source = "mm/filemap.c:4765-4767", fixture = "unreadable_cache_range" },
     { id = "hugetlbfs", errno = "EOPNOTSUPP", arg = "fd", when = "file is backed by hugetlbfs", source = "mm/filemap.c:4769-4771" },
     { id = "permission", errno = "EPERM", arg = "fd", when = "the descriptor is not open for writing, file_owner_or_capable is false, and file_permission(MAY_WRITE) returns nonzero; that provider error is not itself returned", source = "mm/filemap.c:4709-4715", report_at = "mm/filemap.c:4773-4774" },
-    { id = "flags", errno = "EINVAL", arg = "flags", when = "flags is not zero", source = "mm/filemap.c:4776-4777" },
-    { id = "copy", errno = "EFAULT", arg = "cstat", when = "could not write complete statistics", source = "mm/filemap.c:4786-4787" },
+    { id = "flags", errno = "EINVAL", arg = "flags", when = "flags is not zero", source = "mm/filemap.c:4776-4777", fixture = "nonzero_cache_flags" },
+    { id = "copy", errno = "EFAULT", arg = "cstat", when = "could not write complete statistics", source = "mm/filemap.c:4786-4787", fixture = "unwritable_cachestat" },
 ]
 
 [[contract]]

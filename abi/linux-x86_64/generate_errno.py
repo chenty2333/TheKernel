@@ -166,6 +166,11 @@ FIXTURES = {
     "invalid_socket_type": Fixture("type", "15"),  # inside SOCK_TYPE_MASK but >= SOCK_MAX
     "unwritable_socket_pair": Fixture("usockvec", FAULT),
     "nonpositive_pid": Fixture("pid", "0"),
+    "unreadable_cache_range": Fixture("cstat_range", FAULT),
+    "nonzero_cache_flags": Fixture("flags", "1U"),
+    "unwritable_cachestat": Fixture("cstat", FAULT),
+    "short_cwd_buffer": Fixture("size", "1UL"),
+    "unwritable_cwd": Fixture("buf", FAULT),
 }
 
 
@@ -176,6 +181,7 @@ class Call:
     full_table: bool = False
     resources: tuple[str, ...] = ()
     fixture_values: dict[str, str] = field(default_factory=dict)
+    native_number: int | None = None
 
 
 DEFAULT_PATH = '"/dev/null"'
@@ -274,6 +280,12 @@ CALLS = {
     "socketpair": Call(dict(family="AF_UNIX", type="SOCK_STREAM", protocol="0",
                             usockvec="result_pair"), full_table=True),
     "pidfd_open": Call(dict(pid="getpid()", flags="0"), True, True),
+    # Pinned native x86-64 ABI, independent of the host libc's syscall headers:
+    # Linux 7.2.3 arch/x86/entry/syscalls/syscall_64.tbl:378.
+    "cachestat": Call(dict(fd="regular_fd", cstat_range="cache_range",
+                           cstat="scratch", flags="0"), native_number=451),
+    "getcwd": Call(dict(buf="scratch", size="sizeof(scratch)"),
+                   resources=("private_cwd",)),
 }
 
 
@@ -378,6 +390,25 @@ def probe_cases(contracts):
             yield contract["id"].removeprefix("linux-"), cases
 
 
+def select_contracts(contracts, names):
+    """Select exact canonical IDs without reordering the source corpus."""
+    if names is None:
+        return contracts
+    if not names:
+        raise ValueError("empty contract selection")
+    if len(names) != len(set(names)):
+        raise ValueError("duplicate contract selection")
+    known = {contract["id"] for contract in contracts}
+    unknown = set(names) - known
+    if unknown:
+        raise ValueError("unknown contract selection: " + ", ".join(sorted(unknown)))
+    selected = [contract for contract in contracts if contract["id"] in names]
+    for contract in selected:
+        if not list(scenarios(contract["errno_model"]["checks"])):
+            raise ValueError(f"selected contract has no executable fixtures: {contract['id']}")
+    return selected
+
+
 def probe_marker(combo):
     return "_AND_".join(row["fixture"].upper() for row in combo)
 
@@ -396,6 +427,22 @@ def expected_errnos(contracts):
 # In particular the bounded full-table setup must not prevent other setups.
 SEEK_PIPE = (("int seek_pipe[2];",), "pipe(seek_pipe)", "close_pair(seek_pipe)")
 RESOURCES = {
+    "cache_range": (
+        ("const unsigned long cache_range[2] = {0, 1};",), "", "",
+    ),
+    "private_cwd": (
+        ('int saved_cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);',
+         'char cwd_directory[] = "/tmp/errno-getcwd.XXXXXX";',
+         "char cwd_path[PATH_MAX];",
+         "int made_cwd = 0;"),
+        # Resolve an absolute, bounded path without invoking getcwd as a
+        # setup control. On any failed admission, release only our resources.
+        "(saved_cwd < 0 || !(made_cwd = mkdtemp(cwd_directory) != NULL) || "
+        "!realpath(cwd_directory, cwd_path) || chdir(cwd_path)) && "
+        "(made_cwd ? rmdir(cwd_directory) : 0, "
+        "saved_cwd >= 0 ? close(saved_cwd) : 0, 1)",
+        "fchdir(saved_cwd) || close(saved_cwd) || rmdir(cwd_directory)",
+    ),
     "control_fd": (
         ('int control_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);',),
         "control_fd < 0", "close(control_fd)",
@@ -518,7 +565,8 @@ def generate(contracts, *, standalone=False):
                     checked(condition)
             checked(f"prepare_fds({int(full)})")
             emit("errno = 0;")
-            syscall = f"syscall(SYS_{name}, {expr})"
+            number = call.native_number if call.native_number is not None else f"SYS_{name}"
+            syscall = f"syscall({number}, {expr})"
             result = syscall
             if standalone or "result_pair" in args.values():
                 emit(f"const long rc = {syscall};")
@@ -536,7 +584,8 @@ def generate(contracts, *, standalone=False):
                 emit(f'    puts("THEKERNEL_ABI_ASSERT {case} {marker} pass");')
             checked("restore_fds()")
             for _, _, cleanup in reversed(resources):
-                checked(cleanup)
+                if cleanup:
+                    checked(cleanup)
             if block:
                 out.append("    }")
         if not standalone:
@@ -587,11 +636,13 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="self-contained x86-64 Linux C source")
     parser.add_argument("--registry", type=Path, help="expected numeric observations (JSON; required without --controls)")
     parser.add_argument("--controls", action="store_true", help="emit nominal construction controls instead of errno observations")
+    parser.add_argument("--contract", action="append", metavar="LINUX-ID",
+                        help="select an exact canonical contract ID; repeat for several, in spec order")
     args = parser.parse_args()
     try:
         if args.controls:
-            if args.registry is not None or args.spec is not None:
-                parser.error("--controls does not accept --registry or --spec")
+            if args.registry is not None or args.spec is not None or args.contract is not None:
+                parser.error("--controls does not accept --registry or --spec or --contract")
             if args.output.resolve() in {path.resolve() for path in (FIXTURE_HEADER, CONTROLS_SOURCE, ERRNO_SPEC)}:
                 parser.error("--output must not overwrite a generator input")
             args.output.write_text(generate_controls(), encoding="utf-8")
@@ -602,7 +653,7 @@ def main():
         if len({args.output.resolve(), args.registry.resolve(), spec.resolve()}) != 3:
             parser.error("--output, --registry, and --spec must name different files")
 
-        contracts = load_contracts(spec)
+        contracts = select_contracts(load_contracts(spec), args.contract)
         source = generate(contracts, standalone=True)
         registry = registry_for(contracts)
         if not registry["cases"]:

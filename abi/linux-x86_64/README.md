@@ -67,3 +67,25 @@ returns zero or one; the body has no ordinary errno site. That profile's
 successful observations are not negative-errno test cases.
 
 See [target adapters](targets.md) for the release pins and guest capture interface.
+
+### Select a separate calibration cohort
+
+The standalone generator accepts repeatable, exact canonical contract IDs:
+
+```sh
+python3 generate_errno.py \
+  --contract linux-cachestat --contract linux-getcwd \
+  --output /private/work/followup.c --registry /private/work/followup.json
+```
+
+The selected contracts stay in spec order, regardless of option order.
+Unknown IDs, duplicate selections, and selected contracts without executable
+fixtures fail before either output is written. There is no wildcard or name
+alias. Omitting `--contract` still generates the entire corpus; `--controls`
+does not accept a selector. Selection uses the same fixture construction,
+observation stream and registry generation as the default program.
+
+The cachestat/getcwd follow-up adds 12 bounded observations, yielding 435 in
+the full corpus. It is a new cohort requiring its own Linux calibration;
+this does not update the archived 423-input experiment or its verdicts.
+See [fixture notes](fixture-notes.md) for source conditions and prerequisites.
