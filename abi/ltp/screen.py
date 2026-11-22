@@ -45,9 +45,10 @@ def gather(source, reviewed):
         cve[name].append(num)
         cve[Path(command).name].append(num)
     paths = defaultdict(list)
-    for path in sorted((source / 'syscalls').rglob('*')):
-        if path.is_file() and not path.is_symlink() and path.suffix in ('.c', '.sh'):
-            paths[path.name if path.suffix == '.sh' else path.stem].append(path)
+    for directory in (source / 'syscalls', source / 'ipc/pipeio'):
+        for path in sorted(directory.rglob('*')):
+            if path.is_file() and not path.is_symlink() and path.suffix in ('.c', '.sh'):
+                paths[path.name if path.suffix == '.sh' else path.stem].append(path)
     if not set(reviewed) <= {name for _, name, _, _ in calls}:
         raise ValueError('review contains names absent from upstream')
     records = []

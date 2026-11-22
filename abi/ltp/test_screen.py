@@ -32,6 +32,22 @@ class Screen(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'conflicts'):
                 gather(root, allow)
 
+    def test_pipe_aliases_keep_the_same_stock_binary_and_exact_distinct_arguments(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'runtest').mkdir()
+            (root / 'runtest/syscalls').write_text(
+                'pipeio_1 pipeio -T pipeio_1 -b\npipeio_2 pipeio -T pipeio_2\n')
+            (root / 'runtest/cve').write_text('# none\n')
+            source = root / 'ipc/pipeio/pipeio.c'
+            source.parent.mkdir(parents=True)
+            source.write_text('/* bounded descriptor transfer */\n')
+            affirmative = {'source': 'ipc/pipeio/pipeio.c', 'reason': 'ordinary private pipe'}
+            rows = gather(root, dict.fromkeys(('pipeio_1', 'pipeio_2'), affirmative))
+            self.assertEqual([row['review_state'] for row in rows], ['allowed'] * 2)
+            self.assertEqual([row['command'] for row in rows], ['pipeio'] * 2)
+            self.assertNotEqual(rows[0]['args_json'], rows[1]['args_json'])
+
     def test_real_deadline_is_not_pass_after_partial_assertions(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

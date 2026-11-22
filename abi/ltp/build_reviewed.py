@@ -65,13 +65,15 @@ def plan(frozen, review):
         declared = reviews[row['name']]
         source = Path(declared['source'])
         fields = (row['name'], cmd, *row['arguments'], *source.parts)
-        if (len(source.parts) != 3 or source.parts[0] != 'syscalls'
+        if (len(source.parts) != 3
+                or (source.parts[0] != 'syscalls'
+                    and source.parts != ('ipc', 'pipeio', 'pipeio.c'))
                 or not all(PLAIN.fullmatch(field) for field in fields)
                 or not all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', field)
                            for field in (row['name'], cmd, source.parts[1]))
                 or source.name != cmd + '.c'):
             raise ValueError('only explicit reviewed leaf C test targets are supported')
-        row['leaf'] = source.parts[1]
+        row['leaf'] = '/'.join(source.parts[:2])
     return expected
 
 
@@ -131,7 +133,7 @@ mkdir /work/continuation-elfs
     for row in cases:
         by_leaf.setdefault(row['leaf'], {})[row['command']] = True
     for leaf, commands in sorted(by_leaf.items()):
-        sub = 'testcases/kernel/syscalls/' + leaf
+        sub = 'testcases/kernel/' + leaf
         body += f'make -j2 -C {sub} ' + ' '.join(sorted(commands)) + '\n'
         for command in sorted(commands):
             elf = f'{sub}/{command}'
@@ -162,14 +164,15 @@ echo LTP_BUILD_COMPLETE
         raise RuntimeError('no accepted guest build; existing output is diagnostic')
     binaries = args.work / 'bin'
     binaries.mkdir()
-    for cmd in sorted({r['command'] for r in cases}):
+    commands = sorted({r['command'] for r in cases})
+    for cmd in commands:
         binary = binaries / cmd
         fs(scratch, f'dump /continuation-build/bin/{cmd} {binary}')
         phdr = local('readelf', '-lW', binary, capture_output=True, text=True).stdout
         dynamic = local('readelf', '-dW', binary, capture_output=True, text=True).stdout
         if 'INTERP' in phdr or '(NEEDED)' in dynamic or 'LOAD' not in phdr:
             raise RuntimeError(f'{binary.name}: expected static ELF')
-    print(f'{len(cases)} reviewed invocations compiled as static ELFs in {args.work / "bin"}')
+    print(f'{len(cases)} reviewed invocations use {len(commands)} static ELFs in {binaries}')
 
 
 if __name__ == '__main__':

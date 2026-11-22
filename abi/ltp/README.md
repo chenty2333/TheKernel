@@ -128,7 +128,10 @@ This is separate from the unfiltered Kirk inventory check and from the
 in the existing native Linux guest build disk; extract only `VERSION`,
 `runtest` and the syscall source tree for inspection. `screen.py` accepts
 this source intake layout with `syscalls/` rooted at
-`testcases/kernel/syscalls/`.
+`testcases/kernel/syscalls/`, plus the reviewed direct IPC leaf
+`ipc/pipeio/pipeio.c` rooted at `testcases/kernel/`. Its eight upstream
+names remain separate invocations with their actual finite options and
+one common ELF. They also use a private SysV semaphore for coordination.
 
 `screen.py` enumerates all 1,506 exact case names, commands and arguments.
 It excludes matches to upstream `runtest/cve` by case **or command** and

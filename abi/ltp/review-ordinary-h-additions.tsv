@@ -1,0 +1,35 @@
+case_name	source	reason
+pipeio_1	ipc/pipeio/pipeio.c	bounded five-writer private FIFO with 100 blocking 4090-byte patterned writes per writer
+pipeio_2	ipc/pipeio/pipeio.c	same bounded private FIFO as pipeio_1 using nonblocking mode
+pipeio_3	ipc/pipeio/pipeio.c	bounded five-writer private anonymous pipe with 100 blocking 4090-byte writes per writer
+pipeio_4	ipc/pipeio/pipeio.c	same bounded private anonymous pipe as pipeio_3 using nonblocking mode
+pipeio_5	ipc/pipeio/pipeio.c	bounded five-writer private FIFO with 10 blocking 5000-byte writes per writer
+pipeio_6	ipc/pipeio/pipeio.c	bounded five-writer private anonymous pipe with 10 blocking 5000-byte writes per writer
+pipeio_7	ipc/pipeio/pipeio.c	same bounded 5000-byte private FIFO as pipeio_5 using nonblocking mode
+pipeio_8	ipc/pipeio/pipeio.c	same bounded 5000-byte anonymous pipe as pipeio_6 using nonblocking mode
+llseek01	syscalls/llseek/llseek01.c	seek an owned temporary file beyond the caller-local file size limit
+llseek02	syscalls/llseek/llseek02.c	reject invalid offset and mode on owned-file descriptors
+llseek03	syscalls/llseek/llseek03.c	exercise three ordinary seek origins and compare owned-file bytes
+write04	syscalls/write/write04.c	verify EAGAIN after filling one private nonblocking FIFO
+write05	syscalls/write/write05.c	fixed ordinary bad pointer and descriptor checks using a private file and pipe
+write06	syscalls/write/write06.c	test append offset and length on one private 3 KiB file
+preadv01	syscalls/preadv/preadv01.c	positioned vector reads and offset preservation on a temporary regular file
+preadv02	syscalls/preadv/preadv02.c	fixed bad vector counts descriptor and offset inputs using private scratch
+pwritev01	syscalls/pwritev/pwritev01.c	positioned vector writes and offset preservation on a temporary regular file
+pwritev02	syscalls/pwritev/pwritev02.c	fixed bad vector counts descriptor and offset inputs using private scratch
+sendfile02	syscalls/sendfile/sendfile02.c	transfer bytes between test-local regular files from fixed start offsets
+sendfile03	syscalls/sendfile/sendfile03.c	test fixed bad descriptors for a private sendfile transfer
+sendfile04	syscalls/sendfile/sendfile04.c	test fixed inaccessible offset pointers using isolated files and memory
+sendfile05	syscalls/sendfile/sendfile05.c	reject a negative offset using two owned files
+sendfile06	syscalls/sendfile/sendfile06.c	verify input file offset after an ordinary private transfer
+splice01	syscalls/splice/splice01.c	ordinary bounded splice with a private pipe and file
+splice02	syscalls/splice/splice02.c	transfer and compare fixed file contents through a private pipe and one child
+splice03	syscalls/splice/splice03.c	fixed invalid descriptor offset and flag inputs on local endpoints
+splice04	syscalls/splice/splice04.c	copy and compare bytes between two private pipes
+splice05	syscalls/splice/splice05.c	copy bounded bytes through a private pipe and an unnamed local socketpair
+tee01	syscalls/tee/tee01.c	copy and compare test-local pipe bytes with tee
+tee02	syscalls/tee/tee02.c	fixed invalid descriptor and flag cases on test-local pipes
+vmsplice01	syscalls/vmsplice/vmsplice01.c	transfer and verify a bounded 128 KiB user buffer through a pipe
+vmsplice02	syscalls/vmsplice/vmsplice02.c	ordinary bad descriptor and vector count inputs on a private pipe
+vmsplice03	syscalls/vmsplice/vmsplice03.c	read 64 KiB pipe bytes into the test process's own user buffer
+close_range02	syscalls/close_range/close_range02.c	check owned descriptor closure, invalid ranges and CLOEXEC using private descendants
