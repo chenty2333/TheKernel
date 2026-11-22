@@ -10,7 +10,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'linux-x86_64'))
 import generate_errno as oracle
 
-COUNT = 423
 CONTROL_LABELS = ('rt_sigtimedwait', 'fd_table', 'pwrite64', 'fchdir')
 MAIN = '\nint main(void) {\n'
 TAIL = '    return puts("ERRNO_COMPLETE") == EOF || fflush(stdout) == EOF;\n}\n'
@@ -18,8 +17,8 @@ OBS_LINE = re.compile(r'        if \(printf\("ERRNO_OBS %s rc=%ld errno=%d\\n", 
 CTL_LINE = re.compile(r'        \{"([a-z0-9_]+)", (control_[a-z0-9_]+)\},')
 
 
-def canonical():
-    contracts = oracle.load_contracts()
+def canonical(spec=oracle.ERRNO_SPEC):
+    contracts = oracle.load_contracts(spec)
     return oracle.generate(contracts, standalone=True), oracle.generate_controls(), oracle.registry_for(contracts)
 
 
@@ -44,8 +43,8 @@ def fixture_blocks(source, registry):
         start = stop + 1
     expected = [c['label'] for c in registry['cases']]
     observed = [label for label, _ in result]
-    if len(expected) != COUNT or len(set(expected)) != COUNT or observed != expected:
-        raise ValueError('canonical observations differ from the frozen ordered 423 registry')
+    if not expected or len(set(expected)) != len(expected) or observed != expected:
+        raise ValueError('canonical observations differ from the frozen ordered registry')
     return result
 
 
@@ -82,16 +81,25 @@ def generate_controls(source):
     return program(prefix, functions)
 
 
+def require_count(cases, expected):
+    if expected < 1 or len(cases) != expected:
+        raise ValueError(f'expected exactly {expected} frozen cases, got {len(cases)}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--frozen-inputs', type=Path, required=True, help='accepted round4 expanded-inputs directory')
+    parser.add_argument('--spec', type=Path, default=oracle.ERRNO_SPEC,
+                        help='independently frozen spec corresponding to this corpus')
+    parser.add_argument('--expected-cases', type=int, required=True, help='original declared cohort size')
     parser.add_argument('--output', type=Path, required=True, help='new private source directory under /home')
     args = parser.parse_args()
     try:
         frozen = args.frozen_inputs
         if not (frozen / '.accepted').is_file():
             raise ValueError('missing accepted frozen-input receipt')
-        source, controls, registry = canonical()
+        source, controls, registry = canonical(args.spec)
+        require_count(registry['cases'], args.expected_cases)
         if ((frozen / 'errno-standalone.c').read_bytes() != source.encode()
                 or (frozen / 'errno-controls.c').read_bytes() != controls.encode()
                 or json.loads((frozen / 'registry.json').read_bytes()) != registry):

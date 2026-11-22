@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from derive import CONTROL_LABELS, COUNT
+from derive import CONTROL_LABELS, require_count
 from compare import MAX_ERRNO, OBS, SETUP, attach_release_profile, read_registry
 
 STATUS = re.compile(r'DIAG_CASE ([0-9]{4}) ([a-z0-9_:A-Z]+) '
@@ -165,6 +165,7 @@ def report(cases, linux, target, linux_controls, target_controls, profile=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--expected-cases', type=int, required=True, help='independent size of frozen cohort')
     parser.add_argument('--registry', required=True, type=Path)
     parser.add_argument('--linux', required=True, type=Path, help='Linux guest directory containing cases/ and controls/')
     parser.add_argument('--target', required=True, type=Path, help='target guest directory containing cases/ and controls/')
@@ -176,8 +177,9 @@ def main():
     args = parser.parse_args()
     try:
         cases = read_registry(args.registry)
-        if len(cases) != COUNT or not PARTIAL.keys() <= cases.keys():
-            raise CaptureError(f'expected the frozen {COUNT}-case registry')
+        require_count(cases, args.expected_cases)
+        if not PARTIAL.keys() <= cases.keys():
+            raise CaptureError('missing previously registered partial-control bindings')
         if bool(args.target_profile) != bool(args.profile_file):
             raise CaptureError('use --target-profile with --profile-file or neither')
         if args.profile_file:
@@ -188,7 +190,7 @@ def main():
         target_controls = read_capture(args.target / 'controls', args.target_controls_exit, CONTROL_LABELS, control=True)
         result = report(cases, linux, target, linux_controls, target_controls, args.target_profile)
     except (OSError, ValueError) as error:
-        parser.exit(2, f'diagnostic capture (expected {COUNT} fixed cases): {error}\n')
+        parser.exit(2, f'diagnostic capture (expected {args.expected_cases} fixed cases): {error}\n')
     print(json.dumps(result, indent=2))
     if not result['complete_diagnostic_comparison']:
         return 2

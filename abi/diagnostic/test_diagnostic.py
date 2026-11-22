@@ -12,7 +12,11 @@ class GeneratorTests(unittest.TestCase):
         source, controls, registry = canonical()
         blocks = fixture_blocks(source, registry)
         actual = generate_fixtures(source, registry)
-        self.assertEqual(len(blocks), 423)
+        self.assertEqual(len(blocks), 435)
+        # Keep the original cohort and the separately calibrated additions
+        # distinct; adding new cases must never silently replace old ones.
+        self.assertEqual(sum(label.partition(':')[0] not in {'cachestat', 'getcwd'}
+                             for label, _ in blocks), 423)
         cursor = 0
         for index, ((label, block), case) in enumerate(zip(blocks, registry['cases'])):
             self.assertEqual(label, case['label'])
@@ -26,6 +30,13 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn(controls.split('\nint main(void) {\n')[0], derived_controls)
         for label in ('rt_sigtimedwait', 'fd_table', 'pwrite64', 'fchdir'):
             self.assertIn(f'{{"{label}", diagnostic_', derived_controls)
+
+    def test_declared_cohort_size_is_independent_of_the_loaded_registry(self):
+        from derive import require_count
+        require_count([1, 2], 2)
+        for cases, n in (([], 0), ([1], 2), ([1, 2], 1)):
+            with self.subTest(n=n), self.assertRaises(ValueError):
+                require_count(cases, n)
 
     def test_rejects_registry_order_or_unknown_body_shape(self):
         source, _, registry = canonical()
