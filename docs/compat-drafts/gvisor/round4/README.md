@@ -59,3 +59,5 @@ stock-command consequence: `busybox chrt -m` exits normally on both kernels
 but prints different FIFO and RR bounds.
 
 Additional LTP-only observation, outside the 57 errno differences: [unsupported queue notification](mq-notify-known-gap.md).
+
+Additional LTP-only feature gap: [vmsplice on the screened release](vmsplice-release-gap.md).
