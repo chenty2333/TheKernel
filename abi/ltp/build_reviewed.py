@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from screen import PLAIN, RELEASE
+from screen import PLAIN, RELEASE, newer64_base
 
 REPO = Path(__file__).resolve().parents[2]
 SYSV_IPC_LEAVES = frozenset({'msgctl', 'msgget', 'msgrcv', 'msgsnd', 'semctl', 'semop', 'shmctl'})
@@ -67,6 +67,7 @@ def plan(frozen, review):
         source = Path(declared['source'])
         parts = source.parts
         fields = (row['name'], cmd, *row['arguments'], *parts)
+        stem = newer64_base(row['name'], cmd, row['arguments'], source) if cmd.endswith('_64') else cmd
         direct = len(parts) == 3 and (parts[0] == 'syscalls' or parts == ('ipc', 'pipeio', 'pipeio.c'))
         # LTP 20260529 nests the SysV leaves under syscalls/ipc. These
         # reviewed invocations are direct, no-argument, numbered family tests.
@@ -76,10 +77,30 @@ def plan(frozen, review):
                 or not all(PLAIN.fullmatch(field) for field in fields)
                 or not all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', field)
                            for field in (row['name'], cmd, parts[-2]))
-                or source.name != cmd + '.c'):
+                or stem is None or source.name != stem + '.c'):
             raise ValueError('only explicit reviewed leaf C test targets are supported')
         row['leaf'] = '/'.join(parts[:-1])
     return expected
+
+
+def require_largefile_build(log, commands):
+    """A real variant build includes both offset-64 compilation and linking."""
+    built, linked = set(), set()
+    for line in log.splitlines():
+        args = line.split()
+        if (not args or Path(args[0]).name not in ('gcc', 'cc')
+                or '-o' not in args or args.index('-o') == len(args) - 1):
+            continue
+        product = Path(args[args.index('-o') + 1]).name
+        stem = product.removesuffix('.o').removesuffix('_64')
+        inputs = set(Path(token).name for token in args)
+        if ('-c' in args and {'-D_FILE_OFFSET_BITS=64', '-DTST_USE_NEWER64_SYSCALL=1'} <= set(args)
+                and product == stem + '_64.o' and stem + '.c' in inputs):
+            built.add(stem + '_64')
+        if '-c' not in args and product == stem + '_64' and product + '.o' in inputs:
+            linked.add(product)
+    if missing := set(commands) - (built & linked):
+        raise RuntimeError('missing upstream _64 compile/link evidence: ' + ', '.join(sorted(missing)))
 
 
 def guest_config(state, work, output, script, scratch, memory='2G'):
@@ -139,7 +160,18 @@ mkdir /work/continuation-elfs
         by_leaf.setdefault(row['leaf'], {})[row['command']] = True
     for leaf, commands in sorted(by_leaf.items()):
         sub = 'testcases/kernel/' + leaf
-        body += f'make -j2 -C {sub} ' + ' '.join(sorted(commands)) + '\n'
+        variants = [cmd for cmd in sorted(commands) if cmd.endswith('_64')]
+        options = ''
+        if variants:
+            # Listing the configured targets prevents an implicit make rule
+            # from synthesizing a test disabled by this release configuration.
+            body += (f"targets=$(make -s --no-print-directory -C {sub} "
+                     "--eval='screened-targets: ; @echo $(MAKE_TARGETS)' screened-targets)\n")
+            for variant in variants:
+                body += (f'case " $targets " in *" {variant} "*) ;; '
+                         f'*) echo "LTP_VARIANT_NOT_CONFIGURED {variant}"; exit 1 ;; esac\n')
+            options = 'VERBOSE=1 ' + ''.join(f'-W {cmd.removesuffix("_64")}.c ' for cmd in variants)
+        body += f'make -j2 -C {sub} {options}' + ' '.join(sorted(commands)) + '\n'
         for command in sorted(commands):
             elf = f'{sub}/{command}'
             body += (f'test -x {elf}\n'
@@ -170,6 +202,9 @@ echo LTP_BUILD_COMPLETE
     binaries = args.work / 'bin'
     binaries.mkdir()
     commands = sorted({r['command'] for r in cases})
+    variants = [cmd for cmd in commands if cmd.endswith('_64')]
+    if variants:
+        require_largefile_build((args.output / 'build.stdout').read_text(), variants)
     for cmd in commands:
         binary = binaries / cmd
         fs(scratch, f'dump /continuation-build/bin/{cmd} {binary}')

@@ -9,6 +9,8 @@ import re
 
 
 RELEASE = '20260529'
+NEWER64_LEAVES = frozenset({'fcntl', 'fstat', 'ftruncate', 'pread', 'preadv', 'preadv2', 'pwrite',
+                            'pwritev', 'pwritev2', 'sendfile', 'stat'})
 TOKEN = re.compile(r"""(?:"[^"]*"|'[^']*'|\S+)""")
 PLAIN = re.compile(r'[A-Za-z0-9_.+-]+')
 SECURITY = re.compile(
@@ -38,6 +40,26 @@ def security_hit(path):
     return None
 
 
+def newer64_base(name, command, args, source):
+    """Bind only the reviewed direct form <leaf>NN_64 -> <leaf>NN.c."""
+    source = Path(source)
+    parts = source.parts
+    if (len(parts) != 3 or parts[0] != 'syscalls' or parts[1] not in NEWER64_LEAVES
+            or name != command or args or not re.fullmatch(parts[1] + r'[0-9]{2}_64', command)):
+        return None
+    base = command.removesuffix('_64')
+    return base if source.name == base + '.c' else None
+
+
+def newer64_makefile(path):
+    makefile = path.with_name('Makefile')
+    if not makefile.is_file() or makefile.is_symlink():
+        return False
+    text = makefile.read_text()
+    return ('include $(abs_srcdir)/../utils/newer_64.mk' in text.splitlines()
+            and re.search(r'^%_64:\s*CPPFLAGS\s*\+=\s*-D_FILE_OFFSET_BITS=64(?:\s|$)', text, re.M) is not None)
+
+
 def gather(source, reviewed):
     calls = list(suite((source / 'runtest/syscalls').read_text()))
     cve = defaultdict(list)
@@ -57,9 +79,19 @@ def gather(source, reviewed):
         upstream = f'runtest/syscalls:{line}'
         source_paths = paths[cmd]
         security_sources = {f'runtest/cve:{n}' for n in cve[name] + cve[cmd]}
+        safety_paths = source_paths
+        if cmd.endswith('_64'):
+            base = cmd.removesuffix('_64')
+            # Neither a separate upstream invocation nor a build flag hides
+            # security evidence for the underlying source or base command.
+            safety_paths = source_paths + paths[base]
+            security_sources.update(f'runtest/cve:{n}' for n in cve[base])
+            source_paths = [p for p in paths[base] if not paths[cmd]
+                            and newer64_base(name, command, args, p.relative_to(source))
+                            and newer64_makefile(p)]
         if (name.lower().startswith('cve-') or cmd.lower().startswith('cve-')):
             security_sources.add(upstream)
-        for path in source_paths:
+        for path in safety_paths:
             hit = security_hit(path)
             if hit is not None:
                 security_sources.add(f'{path.relative_to(source)}:{hit}')

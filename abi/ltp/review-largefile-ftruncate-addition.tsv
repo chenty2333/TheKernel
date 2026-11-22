@@ -1,0 +1,2 @@
+case_name	source	reason
+ftruncate01_64	syscalls/ftruncate/ftruncate01.c	Generated offset-64 build of the already-reviewed 1-KiB file shrink, extension and exact zero-fill check

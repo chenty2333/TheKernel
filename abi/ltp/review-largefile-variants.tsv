@@ -1,0 +1,17 @@
+case_name	source	reason
+fcntl02_64	syscalls/fcntl/fcntl02.c	Generated offset-64 build of the already-reviewed small private F_DUPFD range checks; closes each duplicate
+fcntl03_64	syscalls/fcntl/fcntl03.c	Generated offset-64 build of the already-reviewed private F_GETFD query
+fcntl04_64	syscalls/fcntl/fcntl04.c	Generated offset-64 build of the already-reviewed private F_GETFL access mode query
+fcntl05_64	syscalls/fcntl/fcntl05.c	Generated offset-64 build of the already-reviewed uncontended private F_GETLK query and structure checks
+fcntl08_64	syscalls/fcntl/fcntl08.c	Generated offset-64 build of the already-reviewed private F_SETFL append and nonblocking flags
+fcntl29_64	syscalls/fcntl/fcntl29.c	Generated offset-64 build of the already-reviewed private F_DUPFD_CLOEXEC and F_GETFD checks
+fstat02_64	syscalls/fstat/fstat02.c	Generated offset-64 build of the already-reviewed 1-KiB private file owner, mode, size and hard-link checks
+pread01_64	syscalls/pread/pread01.c	Generated offset-64 build of the already-reviewed readback and offset preservation on a 4-KiB private file
+preadv01_64	syscalls/preadv/preadv01.c	Generated offset-64 build of the already-reviewed small positioned vector read and offset checks
+preadv201_64	syscalls/preadv2/preadv201.c	Generated offset-64 build of the already-reviewed bounded explicit and current-offset reads, flags zero
+pwrite01_64	syscalls/pwrite/pwrite01.c	Generated offset-64 build of the already-reviewed ordinary positioned writes and readback in a 4-KiB private file
+pwrite03_64	syscalls/pwrite/pwrite03.c	Generated offset-64 build of the already-reviewed zero-byte successful write without a buffer
+pwritev01_64	syscalls/pwritev/pwritev01.c	Generated offset-64 build of the already-reviewed small vector writes and unchanged private file offset
+pwritev201_64	syscalls/pwritev2/pwritev201.c	Generated offset-64 build of the already-reviewed bounded explicit and current-offset writes, flags zero
+sendfile02_64	syscalls/sendfile/sendfile02.c	Generated offset-64 build of the already-reviewed byte count and offset checks between two tiny private regular files
+stat02_64	syscalls/stat/stat02.c	Generated offset-64 build of the already-reviewed size checks and cleanup of two small private files
