@@ -6,6 +6,7 @@ import argparse
 import base64
 import csv
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,11 +15,14 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tomllib
 
 REPO = Path(__file__).resolve().parents[2]
 TIP = "296040a3eb82f20fc7f51afebc78a3f61f0c34bf"
 RETIRED_CAPTURE = "f72dd77dbd7303f9cf3fbc76b2f66a268f4d29ab"
+STOPPED_LEGACY_BOOT = "9363a3b160906e36a674e801d28bf0a6261c9e86"
+HOLD_ADJACENT_BOOT = "d9fa8f738725336ef6114500d7ac59a8c0f649bf"
 # The oldest independently completed full-corpus historical capture. Do not
 # assume that an unmeasured ancestor safely runs that corpus after a guest
 # stopped in the adjacent week. Such ancestors receive a normal boot only.
@@ -26,6 +30,8 @@ EARLIEST_CAPTURE_WEEK = "2026-09-28"
 STATE = Path.home() / ".cache/thekernel-targets/refactor-engineering"
 ROUND4 = STATE / "round4"
 CACHE = ROUND4 / "history-replay"
+JULY_CARGO = CACHE / "legacy-cargo-2025/attempt-2"
+JULY_CARGO_REVISIONS = {"d9fa8f73", "9363a3b1", "dbbaea9f"}
 DURABLE = Path.home() / "Documents/TheKernel/abi-results/round4"
 OUT = DURABLE / "continuation/history"
 TOOL = Path(__file__).resolve()
@@ -197,7 +203,7 @@ def run_stage(revision, stage, attempt):
 
 
 def run_snapshot(revision, attempt):
-    if revision == RETIRED_CAPTURE:
+    if revision in (RETIRED_CAPTURE, STOPPED_LEGACY_BOOT):
         raise Deferred("historical capture retired; no repeat")
     admit("build", whole=True)
     _, cache, output = paths(revision, attempt)
@@ -210,7 +216,9 @@ def run_snapshot(revision, attempt):
     (output / "revision").write_text(revision + "\n")
     rc = run_stage(revision, "build", attempt)
     if rc == 0:
-        if (output / "boot-transport").read_text().strip() == "no-safe-shell":
+        if revision == HOLD_ADJACENT_BOOT:
+            verdict = "build-only-boot-held"
+        elif (output / "boot-transport").read_text().strip() == "no-safe-shell":
             verdict = "build-only-no-shell"
         else:
             try:
@@ -223,7 +231,9 @@ def run_snapshot(revision, attempt):
                 if rc == 0:
                     verdict = (output / "outcome").read_text().strip()
                 else:
-                    verdict = stopped_stage(output, "boot", rc) or {35: "capture-failed"}.get(rc, "boot-failed")
+                    verdict = stopped_stage(output, "boot", rc) or {
+                        35: "capture-failed", 37: "build-only-boot-held"
+                    }.get(rc, "boot-failed")
     else:
         verdict = stopped_stage(output, "build", rc) or {
             33: "toolchain-unavailable", 34: "build-entrypoint-unavailable",
@@ -259,8 +269,11 @@ def classify_build_failure(output):
     stderr = (output / "build.stderr").read_text(errors="replace")
     if offline_miss(stderr):
         return "offline-dependency-unavailable"
-    if re.search(r"required input tree missing: \.\./(?:thekernel-|vISA/)", stderr):
+    if (re.search(r"required input tree missing: \.\./(?:thekernel-|vISA/)", stderr)
+            or "PLAT_CONFIG= is not a valid platform configuration file" in stderr):
         return "source-dependency-unavailable"
+    if "no usable cross toolchain found for architecture x86_64" in stderr:
+        return "native-toolchain-unavailable"
     if (("patch location " in stderr and "does not contain packages matching" in stderr)
             or ("failed to select a version for `thekernel-" in stderr
                 and "does not have that feature" in stderr
@@ -292,8 +305,11 @@ def print_report():
             # Initial attempts used the original, UEFI-only adapter.
             transport = "q35-uefi"
         verdict = (output / "status").read_text().strip() if (output / "status").is_file() else "no-terminal-status"
-        if revision == RETIRED_CAPTURE and verdict == "boot-failed":
+        if revision in (RETIRED_CAPTURE, STOPPED_LEGACY_BOOT) and verdict == "boot-failed":
             verdict = "guest-stopped"
+        if revision == HOLD_ADJACENT_BOOT and verdict == "boot-failed" and (
+                (output / "boot.exit").read_text().strip() == "37"):
+            verdict = "build-only-boot-held"
         if verdict == "build-failed":
             verdict = classify_build_failure(output)
         scored = {}
@@ -366,6 +382,37 @@ def stage_siblings(tree, checkout_root, names):
                 raise ValueError(f"failed to materialize pinned companion source: {name}")
 
 
+def direct_platform_config(tree, product):
+    # These older Makefiles ask cargo-axplat to find this default package.
+    # Recover the exact same config from the existing locked crate when the
+    # historical resolver cannot enumerate its workspace on the current host.
+    name = "axplat-x86-pc"
+    lock = tomllib.loads((tree / "Cargo.lock").read_text())
+    packages = [pkg for pkg in lock["package"] if pkg["name"] == name]
+    if len(packages) != 1 or packages[0].get("source") != "registry+https://github.com/rust-lang/crates.io-index":
+        raise ValueError("no uniquely locked registry package for the historical x86 platform")
+    pkg = packages[0]
+    stem = f"{name}-{pkg['version']}"
+    root = Path.home() / ".cargo/registry/cache"
+    for archive in sorted(root.glob(f"index.crates.io-*/{stem}.crate")):
+        with archive.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != pkg.get("checksum"):
+                continue
+        with tarfile.open(archive, "r:gz") as contents:
+            member = contents.getmember(f"{stem}/axconfig.toml")
+            if not member.isfile() or member.size > 64 * 1024:
+                raise ValueError("invalid locked x86 platform config member")
+            with contents.extractfile(member) as stream:
+                data = stream.read()
+        config = tomllib.loads(data.decode("utf-8"))
+        if (config.get("package"), config.get("arch"), config.get("platform")) != (name, "x86_64", "x86-pc"):
+            raise ValueError("locked config does not describe the selected x86 platform")
+        path = product / "locked-x86-platform.toml"
+        path.write_bytes(data)
+        return path
+    raise ValueError("locked x86 platform archive is absent from the offline cache")
+
+
 def build(revision, attempt):
     tree, cache, output = paths(revision, attempt)
     manifest_text = git(REPO, "show", revision + ":Cargo.toml")
@@ -408,6 +455,9 @@ def build(revision, attempt):
     for candidate in (private_toolchain, *sorted(private_toolchain.glob("attempt-*"))):
         if (candidate / ".accepted").is_file():
             env["RUSTUP_HOME"] = str(candidate / "rustup")
+    if revision[:8] in JULY_CARGO_REVISIONS and (JULY_CARGO / ".accepted").is_file():
+        env["CARGO_HOME"] = str(JULY_CARGO / "cargo")
+        print("CI_ARCHIVES private lock-verified crates.io source cache", flush=True)
     (cache / "tmp").mkdir()
     (output / "toolchain").write_text(tc + "\n")
     (output / "declared-toolchain").write_text(declared + "\n")
@@ -459,14 +509,27 @@ def build(revision, attempt):
         product = cache / "product"
         kernel_dir = product / "kernels"
         kernel_dir.mkdir(parents=True)
+        try:
+            platform = direct_platform_config(tree, product)
+        except (OSError, ValueError, KeyError, tarfile.TarError) as failure:
+            print(f"Cannot resolve locked native platform: {failure}", file=sys.stderr)
+            return 36
         argv = ["make", "-C", tree / "make", f"A={tree}", "ARCH=x86_64",
                 f"STATE_DIR={product}", f"TARGET_DIR={cache / 'target'}",
                 f"OUT_DIR={kernel_dir}", f"OUT_CONFIG={product / 'axconfig.toml'}",
+                f"PLAT_CONFIG={platform}",
                 "MEM=1G", "SMP=4", "BLK=y", "BUS=pci", "NO_AXSTD=y",
                 "AX_LIB=axfeat", "verbose=--locked",
                 "APP_FEATURES=qemu boot-shell smp" if legacy_shell else "APP_FEATURES=qemu smp"]
+        # The archived ext4 build explicitly supports these environment tools.
+        # Fedora supplies native x86-64 GNU tools without Debian's triple aliases.
         native_make = (tree / "make/build.mk").read_text()
         build_goal = "build-elf-fast" if re.search(r"^build-elf-fast:", native_make, re.MULTILINE) else "build"
+        if build_goal == "build-elf-fast":
+            argv.extend(f"{key}=/usr/bin/{binary}" for key, binary in (
+                ("CC", "gcc"), ("CXX", "g++"), ("AS", "as"), ("AR", "ar"),
+                ("OBJCOPY", "objcopy"), ("OBJDUMP", "objdump"), ("SIZE", "size"),
+            ))
         for goal in ("defconfig", build_goal):
             print("BUILD_ARGS", *argv, goal, flush=True)
             checked(*argv, goal, cwd=tree, env=env, timeout=1800)
@@ -532,6 +595,11 @@ def read_frames(console, output):
 
 
 def boot(revision, attempt):
+    if revision in (RETIRED_CAPTURE, STOPPED_LEGACY_BOOT):
+        raise ValueError("historical capture retired; no repeat")
+    if revision == HOLD_ADJACENT_BOOT:
+        print("BIOS boot not launched following an adjacent ordinary guest stop.", file=sys.stderr)
+        return 37
     sys.path.insert(0, str(REPO))
     from tools.qemu_runner.boot_artifacts import validate_thekernel_esp_kernel
     from tools.qemu_runner.kernel_benchmark import SHELL_MARKER
@@ -539,8 +607,6 @@ def boot(revision, attempt):
     from tools.qemu_runner.runner import RunConfig, run
 
     _, cache, output = paths(revision, attempt)
-    if revision == RETIRED_CAPTURE:
-        raise ValueError("historical capture retired; no repeat")
     if (output / "boot-transport").read_text().strip() == "no-safe-shell":
         raise ValueError("historical evaluator-only init is not an admitted boot")
     capture = allow_capture(revision)
@@ -671,7 +737,7 @@ def main():
                 if prior == "build-failed":
                     prior = classify_build_failure(previous.parent)
                 if prior not in ("source-dependency-unavailable", "toolchain-unavailable",
-                                  "offline-dependency-unavailable"):
+                                  "offline-dependency-unavailable", "native-toolchain-unavailable"):
                     continue
         elif attempt != 1:
             continue

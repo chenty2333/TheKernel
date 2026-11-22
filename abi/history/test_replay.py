@@ -1,7 +1,11 @@
 import base64
+from contextlib import redirect_stderr
 from datetime import datetime
+import hashlib
+import io
 from pathlib import Path
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -119,6 +123,38 @@ class HistoryTests(unittest.TestCase):
             self.assertFalse(replay.allow_capture("earlier"))
             self.assertFalse(replay.allow_capture(replay.RETIRED_CAPTURE))
             self.assertTrue(replay.allow_capture("qualified"))
+
+    def test_stopped_or_held_bios_boot_does_not_launch(self):
+        with self.assertRaisesRegex(ValueError, "no repeat"):
+            replay.boot(replay.STOPPED_LEGACY_BOOT, 1)
+        with redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(replay.boot(replay.HOLD_ADJACENT_BOOT, 1), 37)
+        self.assertIn("not launched", stderr.getvalue())
+
+    def test_native_platform_comes_from_the_locked_crate(self):
+        name = "axplat-x86-pc"
+        config = b'package = "axplat-x86-pc"\narch = "x86_64"\nplatform = "x86-pc"\n'
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            cache = directory / ".cargo/registry/cache/index.crates.io-test"
+            cache.mkdir(parents=True)
+            archive = cache / f"{name}-1.0.0.crate"
+            with tarfile.open(archive, "w:gz") as contents:
+                member = tarfile.TarInfo(f"{name}-1.0.0/axconfig.toml")
+                member.size = len(config)
+                contents.addfile(member, io.BytesIO(config))
+            lockfile = directory / "Cargo.lock"
+            checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+            lockfile.write_text(
+                f'[[package]]\nname = "{name}"\nversion = "1.0.0"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{checksum}"\n'
+            )
+            with patch.object(Path, "home", return_value=directory):
+                self.assertEqual(replay.direct_platform_config(directory, directory).read_bytes(), config)
+                archive.write_bytes(b"bad archive")
+                with self.assertRaisesRegex(ValueError, "archive is absent"):
+                    replay.direct_platform_config(directory, directory)
 
 
 if __name__ == "__main__":

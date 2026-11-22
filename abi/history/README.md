@@ -72,6 +72,14 @@ private attempt, not from current checkouts. A missing or ambiguous pin is
 reported as an unavailable source dependency, not a compile error.
 A pinned Cargo patch with a missing package or requested feature is an
 incompatible source combination; do not substitute a later pin.
+For the selected July BIOS revisions, a receipt-bearing private Cargo home
+can supply only the exact, SHA-256-verified registry archives in their
+archived locks. The replay still builds offline with `--locked`. The native
+BIOS platform config comes unchanged from the exact locked x86 crate, rather
+than from the current product or an incompatible old Cargo helper.
+The ELF-only build selects the host's native x86-64 GNU compiler and binutils
+through the archived ext4 build's explicit tool environment, without installing
+global compiler aliases.
 
 Detached worktrees reside under `~/Worktrees/TheKernel/abi-history/`, and
 disposable per-attempt products, Cargo targets, receipts and disks under the
@@ -108,3 +116,5 @@ The 2026-09-21 guest stopped; no score and no repeat. Older unqualified
 snapshots can only receive a normal shell boot and shutdown, without the
 probe or construction controls installed. A successful boot-only sample
 does not establish a comparable denominator.
+The 2026-07-13 guest also stopped during its ordinary BIOS boot; no repeat.
+The adjacent 2026-07-20 sample is limited to its build, without boot.
