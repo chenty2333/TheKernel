@@ -137,11 +137,11 @@ admission=/home/ava/Documents/TheKernel/abi-results/round4/experiment/_admission
 config=/absolute/disposable/lane/control/worker.json
 install -d -m 700 "$admission"
 phase=cold
-status=0
+rc=0
 python3 -I -B abi/experiment/build_dry_kernel.py --config "$config" --phase "$phase" \
     >"$admission/sealed-base-$phase.stdout" \
-    2>"$admission/sealed-base-$phase.stderr" || status=$?
-printf '%s\n' "$status" >"$admission/sealed-base-$phase.exit"
+    2>"$admission/sealed-base-$phase.stderr" || rc=$?
+printf '%s\n' "$rc" >"$admission/sealed-base-$phase.exit"
 ```
 
 After a successful guarded cold build and before modifying that output,
