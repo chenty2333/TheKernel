@@ -35,10 +35,10 @@ sites = [
 
 [[audit]]
 contract = "linux-socketpair"
-boundary = "Native socketpair checks type flags, reserves both descriptors, stores both numbers, creates the two sockets, and allocates their files. AF_UNIX ordinary create guards traced; provider pair results not expanded."
-providers = ["socket core","fdtable and file allocation","AF_UNIX create","x86 uaccess"]
+boundary = "Native socketpair checks type flags, reserves both descriptors, stores both numbers, creates the two sockets, and allocates their files. Alongside AF_UNIX create guards, this covers the lookup of unspecified raw protocols in the oracle's default registered IPv4 and IPv6 providers, not other provider results."
+providers = ["socket core","fdtable and file allocation","AF_UNIX create","AF_INET and AF_INET6 unspecified raw protocol lookup","x86 uaccess"]
 status = "bounded"
-omitted = ["Pair and other families' create callbacks, LSM hooks, and fdtable sysctl shrink race."]
+omitted = ["Pair callbacks and other provider create paths, including alternate protocol registrations and raw capability outcomes; LSM hooks; fdtable sysctl shrink race."]
 sites = [
     { at = "net/socket.c:1823", checks = ["unknown_type_flags"] },
     { at = "fs/file.c:590", checks = ["fd_limit"] },
@@ -53,6 +53,8 @@ sites = [
     { at = "net/socket.c:1593", checks = ["type_range"] },
     { at = "net/socket.c:1618", checks = ["socket_alloc"] },
     { at = "net/socket.c:1637", checks = ["unknown_family"] },
+    { at = "net/ipv4/af_inet.c:295", checks = ["inet_raw_no_protocol"] }, # Built-in wildcard: af_inet.c:1189-1195.
+    { at = "net/ipv6/af_inet6.c:140", checks = ["inet6_raw_no_protocol"] }, # Built-in wildcard: net/ipv6/raw.c:1300-1310.
     { at = "net/unix/af_unix.c:1144", checks = [] }, # EPROTONOSUPPORT
     { at = "net/unix/af_unix.c:1165", checks = [] }, # ESOCKTNOSUPPORT
     { at = "net/unix/af_unix.c:1091", checks = [] }, # ENFILE
