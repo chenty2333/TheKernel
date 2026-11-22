@@ -1334,6 +1334,11 @@ pub fn sys_getsockopt(
         &socket_ref,
         SocketOption::new(level as i32, optname as i32),
     ))?;
+    if pinned.backend()? == SocketBackendKind::Network
+        && matches!(&pinned.network()?.inner, AxSocket::Unix(_))
+    {
+        admit_unix_sockopt_level(level)?;
+    }
     debug!(
         "sys_getsockopt <= fd: {}, level: {}, optname: {}, optval: {:?}, optlen: {:?}",
         fd,
@@ -1763,11 +1768,12 @@ pub fn sys_getsockopt(
     Ok(0)
 }
 
-fn admit_unix_setsockopt_level(level: u32) -> AxResult {
+fn admit_unix_sockopt_level(level: u32) -> AxResult {
     if level != SOL_SOCKET {
-        // UNIX datagram/seqpacket have no provider method, while the stream
-        // method explicitly rejects non-SOL_SOCKET (net/unix/af_unix.c:938-939,
-        // 967-1038; net/socket.c:2362-2369).
+        // UNIX has neither get callback. For set, datagram and seqpacket have
+        // no callback, and stream rejects non-SOL_SOCKET itself
+        // (net/unix/af_unix.c:938-939, 967-1038; net/socket.c:2362-2369,
+        // 2453-2478).
         return Err(LinuxError::EOPNOTSUPP.into());
     }
     Ok(())
@@ -1812,7 +1818,7 @@ pub fn sys_setsockopt(
     if pinned.backend()? == SocketBackendKind::Network
         && matches!(&pinned.network()?.inner, AxSocket::Unix(_))
     {
-        admit_unix_setsockopt_level(level)?;
+        admit_unix_sockopt_level(level)?;
     }
 
     if pinned.backend()? == SocketBackendKind::AfAlg {
@@ -2434,10 +2440,10 @@ mod tests {
     }
 
     #[test]
-    fn unix_setsockopt_accepts_only_the_socket_level() {
-        assert_eq!(admit_unix_setsockopt_level(SOL_SOCKET), Ok(()));
+    fn unix_sockopt_accepts_only_the_socket_level() {
+        assert_eq!(admit_unix_sockopt_level(SOL_SOCKET), Ok(()));
         assert_eq!(
-            admit_unix_setsockopt_level(PROTO_IP).map_err(errno),
+            admit_unix_sockopt_level(PROTO_IP).map_err(errno),
             Err(LinuxError::EOPNOTSUPP)
         );
     }
