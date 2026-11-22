@@ -1,9 +1,9 @@
 """Run the private frozen ordinary-ABI specimen and preserve its physical transcript."""
 
 import argparse
+import json
 import os
 from pathlib import Path
-import re
 import secrets
 import shutil
 import subprocess
@@ -12,7 +12,9 @@ import tempfile
 
 from .bank import read_bank
 from .physical import directory_fd, read_regular
-from .recordio import MAX_SERIAL_BYTES, write_records
+from .recordio import (
+    ATTEMPT, MAX_SERIAL_BYTES, SLOT, check_linux_boot, subject_marker, write_records,
+)
 
 HERE = Path(__file__).parent
 GUARD = HERE.parents[2] / "tools/dev/host_timing_guard.py"
@@ -54,13 +56,34 @@ def linux_payload(work, payload, bzimage):
             "console=ttyS0 rdinit=/init panic=1 loglevel=6"]
 
 
-def thekernel_payload(work, payload, esp_source, rootfs_source):
+def thekernel_payload(work, payload, esp_source, rootfs_source, *, kernel_source=None, binding=None):
     esp, rootfs, vars_image = (work / name for name in ("boot.esp", "rootfs.ext4", "vars.fd"))
-    private_clone(esp_source, esp)
+    if kernel_source is not None:
+        from tools.qemu_runner.boot_artifacts import validate_thekernel_esp_kernel
+
+        for source in (kernel_source, esp_source):
+            if source.resolve(strict=True) != source or not source.is_file():
+                raise ValueError("subject kernel and ESP must be physical files")
+        kernel = work / "kernel-x86_64"
+        private_clone(kernel_source, kernel)
+        private_clone(esp_source, esp)
+        validate_thekernel_esp_kernel(kernel, esp)
+    else:
+        private_clone(esp_source, esp)
     private_clone(rootfs_source, rootfs)
     shutil.copyfile(OVMF / "OVMF_VARS.fd", vars_image)
     (work / "evaluator").write_bytes(payload)
     init = (HERE / "thekernel-init.sh").read_bytes()
+    if binding is not None:
+        for phase, command in (
+            ("BEGIN", b"/abi-independent-specimen || status=$?"),
+            ("END", b"exec /bin/busybox poweroff -f"),
+        ):
+            anchor = command + b"\n"
+            if init.count(anchor) != 1:
+                raise ValueError("unexpected subject carrier template")
+            marker = subject_marker(phase, binding["slot"], binding["attempt"], binding["run_id"])
+            init = init.replace(anchor, b"printf '%s\\n' '" + marker + b"'\n" + anchor)
     (work / "shell-init.sh").write_bytes(init)
     edits = work / "debugfs.commands"
     edits.write_text(
@@ -90,6 +113,12 @@ def thekernel_payload(work, payload, esp_source, rootfs_source):
     ]
 
 
+def write_json(path, value):
+    with path.open("x", encoding="ascii") as out:
+        json.dump(value, out, sort_keys=True)
+        out.write("\n")
+
+
 def run_worker(args):
     if os.environ.get("ROUND4_GUARD_PID") != str(os.getppid()):
         raise ValueError("worker must be the direct child of host_timing_guard.py")
@@ -97,6 +126,8 @@ def run_worker(args):
     payload = read_regular(args.bank.with_name("evaluator"), MAX_ELF_BYTES, read_only=True)
     if not payload.startswith(b"\x7fELF\x02\x01"):
         raise ValueError("frozen specimen is not a little-endian ELF64")
+    binding = ({"slot": args.slot, "attempt": args.attempt, "run_id": secrets.token_hex(16)}
+               if args.kernel else None)
     stdout = args.output / "raw_serial.log"
     # Original physical output directory was reserved by launch() before guard.
     with stdout.open("xb"), (args.output / "qemu.stderr").open("xb") as errors:
@@ -109,7 +140,12 @@ def run_worker(args):
         if args.linux:
             command.extend(linux_payload(args.worker, payload, args.linux))
         else:
-            command.extend(thekernel_payload(args.worker, payload, args.esp, args.rootfs))
+            command.extend(thekernel_payload(args.worker, payload, args.esp, args.rootfs,
+                                             kernel_source=args.kernel, binding=binding))
+            if binding is not None:
+                write_json(args.output / "artifact-inputs.json",
+                           {"kernel": str(args.kernel), "esp": str(args.esp)})
+                write_json(args.output / "subject-binding.json", binding)
         try:
             code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=errors, timeout=TIMEOUT, cwd=args.worker).returncode
@@ -120,10 +156,7 @@ def run_worker(args):
     if code != 0:
         return 1
     if args.linux:
-        serial = read_regular(stdout, MAX_SERIAL_BYTES)
-        releases = re.findall(rb"(?m)^\[.*?\]\s+Linux version ([^ \r\n]+)", serial)
-        if releases != [b"7.2.3"]:
-            raise ValueError("private reference did not boot Linux 7.2.3")
+        check_linux_boot(read_regular(stdout, MAX_SERIAL_BYTES).splitlines())
     return 0
 
 
@@ -147,6 +180,9 @@ def launch(args):
                 command.extend(("--linux", str(args.linux)))
             else:
                 command.extend(("--esp", str(args.esp), "--rootfs", str(args.rootfs)))
+                if args.kernel:
+                    command.extend(("--kernel", str(args.kernel), "--slot", args.slot,
+                                    "--attempt", args.attempt))
             status = subprocess.run(command, stdout=out, stderr=subprocess.STDOUT, env=env).returncode
             with (args.output / "guard.exit").open("x", encoding="ascii") as output:
                 output.write(f"{status}\n")
@@ -154,7 +190,9 @@ def launch(args):
                 return status if status > 0 else 1
             with (args.output / ".accepted").open("xb") as output:
                 output.write(read_regular(receipt, 64))
-    write_records(args.output, args.bank)
+    write_records(args.output, args.bank,
+                  subject=(args.slot, args.attempt) if args.kernel else None,
+                  linux=args.linux is not None)
     return 0
 
 
@@ -166,10 +204,17 @@ def main():
     modes.add_argument("--linux", type=lambda path: Path(path).absolute())
     modes.add_argument("--esp", type=lambda path: Path(path).absolute())
     parser.add_argument("--rootfs", type=lambda path: Path(path).absolute())
+    parser.add_argument("--kernel", type=lambda path: Path(path).absolute())
+    parser.add_argument("--slot")
+    parser.add_argument("--attempt")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if bool(args.esp) != bool(args.rootfs):
         parser.error("--esp and --rootfs must be paired")
+    if any(value is not None for value in (args.kernel, args.slot, args.attempt)):
+        if (not args.esp or not args.kernel or not SLOT.fullmatch(args.slot or "")
+                or not ATTEMPT.fullmatch(args.attempt or "")):
+            parser.error("subject mode requires --esp/--rootfs, --kernel, --slot and --attempt")
     return run_worker(args) if args.worker else launch(args)
 
 

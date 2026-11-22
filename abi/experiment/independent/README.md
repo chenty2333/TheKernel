@@ -35,6 +35,12 @@ behavior or of the runtime performance of a subject.
 using only the guarded physical serial log. The parser verifies the bank's
 seeded derivation, V1 framing, case count, case identity and order, specimen
 exit marker after the end of the frame, QEMU exit, and host guard admission.
+Pass `linux=True` for the reference: the raw transcript must identify exactly
+one Linux 7.2.3 boot before specimen start. Pass `subject=(slot, attempt)` for
+a candidate: the trusted carrier must bracket the frame and specimen exit
+with the same slot, zero-padded attempt and opaque nonce as its guarded
+`subject-binding.json`. Unbound control captures cannot score as subjects,
+and subject captures cannot serve as unbound controls.
 It does not trust the derived TSV files. It refuses links in any physical
 capture path or its ancestry and bounds each file read.
 
@@ -69,6 +75,21 @@ python3 -m abi.experiment.independent.run_guest "$OUT/bank.json" "$OUT/linux" \
 python3 -m abi.experiment.independent.run_guest "$OUT/bank.json" "$RESULT" \
   --esp "$TARGET_DRIVE_ESP" --rootfs "$TRUSTED_ROOTFS"
 ```
+
+Official subject mode additionally requires the build's parent-controlled
+kernel path and opaque slot/attempt:
+
+```sh
+python3 -m abi.experiment.independent.run_guest "$OUT/bank.json" "$RESULT" \
+  --esp "$TARGET_DRIVE_ESP" --rootfs "$TRUSTED_ROOTFS" \
+  --kernel "$TARGET_ELF" --slot "$SLOT" --attempt "$ATTEMPT"
+```
+
+The guard child verifies that the private ESP clone contains the exact
+cloned kernel. It writes `artifact-inputs.json` for the join against the
+selected build and injects the run-specific binding only into the private
+guest carrier (not the frozen bank or specimen). The scorer must check
+both the artifact pair and the physical binding.
 
 Choose a distinct result path per boot. `raw_serial.log`, `qemu.exit`,
 `guard.exit`, and `.accepted` are the authoritative run inputs.

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,15 +36,47 @@ class IndependentRecordTests(unittest.TestCase):
         (self.directory / "guard.exit").write_text("0\n")
         (self.directory / "qemu.exit").write_text("0\n")
 
-    def capture(self):
+    def capture(self, **checks):
         (self.directory / "raw_serial.log").write_bytes(
             b"Boot\r\n" + "\r\n".join(self.frames).encode("ascii") + b"\r\n" + self.carrier + b"Poweroff\r\n"
         )
-        return recordio.read_values(self.directory, self.bank)
+        return recordio.read_values(self.directory, self.bank, **checks)
 
     def test_reads_guarded_physical_rows_without_diagnostics(self):
         self.frames[1] = self.frames[1].rsplit("\t", 1)[0] + "\tchanged"
         self.assertEqual(self.capture(), {f"{i:03d}": "r:-22" for i in range(128)})
+
+    def test_subject_capture_cannot_be_completed_by_an_unbound_control(self):
+        (self.directory / "subject-binding.json").write_text(
+            json.dumps({"slot": "opaque-123", "attempt": "001", "run_id": "b" * 32}))
+        with self.assertRaisesRegex(ValueError, "subject"):
+            self.capture(subject=("opaque-123", "001"))
+
+    def test_subject_markers_bracket_the_exact_capture(self):
+        slot, attempt, nonce = "opaque-123", "001", "b" * 32
+        (self.directory / "subject-binding.json").write_text(
+            json.dumps({"slot": slot, "attempt": attempt, "run_id": nonce}))
+        before = f"TK_ABI_INDEPENDENT_CARRIER_V1\tSUBJECT_BEGIN\t{slot}\t{attempt}\t{nonce}"
+        after = before.replace("SUBJECT_BEGIN", "SUBJECT_END")
+        self.frames.insert(0, before)
+        self.carrier += after.encode("ascii") + b"\r\n"
+        self.assertEqual(len(self.capture(subject=(slot, attempt))), 128)
+        with self.assertRaisesRegex(ValueError, "subject"):
+            self.capture(subject=(slot, "002"))
+        with self.assertRaisesRegex(ValueError, "subject"):
+            self.capture()
+        self.frames[0] = self.frames[0].replace(nonce, "c" * 32)
+        with self.assertRaisesRegex(ValueError, "subject"):
+            self.capture(subject=(slot, attempt))
+
+    def test_linux_anchor_requires_version_in_the_physical_capture(self):
+        with self.assertRaisesRegex(ValueError, "Linux 7.2.3"):
+            self.capture(linux=True)
+        self.frames.insert(0, "[    0.000000] Linux version 7.2.3 (builder)")
+        self.assertEqual(len(self.capture(linux=True)), 128)
+        self.frames.insert(1, self.frames[0])
+        with self.assertRaisesRegex(ValueError, "Linux 7.2.3"):
+            self.capture(linux=True)
 
     def test_rejects_guard_failure(self):
         (self.directory / "guard.exit").write_text("75\n")
