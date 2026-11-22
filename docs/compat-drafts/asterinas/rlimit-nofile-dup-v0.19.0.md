@@ -12,7 +12,14 @@ stopped at `ERRNO_SETUP_ERROR eventfd:FULL_TABLE`; it did not observe an
 The separately repeated [fixed-435 diagnostic](continuation-fixed-435-v0.19.0.md)
 again passed the Linux control and failed the Asterinas control with the
 same diagnostic. All 55 fixtures that require the same full-table setup
-stopped before the tested syscall.
+stopped before the tested syscall. The [triage lists all 55 labels
+individually](errno-triage-435-v0.19.0.md#descriptor-table-control--55-not-executed).
+That prerequisite is specific to the soft-limit fill. The other three
+controls passed in this capture; ordinary FD operations that did not need a
+full table were not blocked by this failure in the separate prerequisite
+readout. No target syscall errno was observed for any of the 55 rows, and
+there is no basis to infer the behavior of their tested syscalls at a full
+table.
 
 **Release source.** [The rlimit setter][set] updates [the stored limit][store].
 But [`sys_dup()`][dup] calls [`FileTable::dup_ceil()`][ceil], which selects

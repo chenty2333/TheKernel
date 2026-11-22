@@ -14,7 +14,10 @@ run is used as calibration or added to these totals.
 | Frozen fixture-prerequisite policy, numeric only | 320 | 60 | Not adjudicated | 55 unexercised |
 | Fixture-prerequisite policy, with the release-source adjudication below | 320 | 41 | 19 | 55 unexercised |
 
-The 41 remaining differences are numerical, not 41 confirmed bugs. The
+The 41 remaining differences are numerical, not 41 confirmed bugs.
+The [separate ordinary errno triage](errno-triage-435-v0.19.0.md) separates
+five single-condition rows, 24 pure reported-error-order rows and 12 pending
+rows without changing this readout. The
 [pre-run manifest](../../../abi/diagnostic/prerequisites/fixtures.tsv)
 binds all full-table and mixed-error-plus-full-table inputs to the
 actual `prepare_fds(1)` call. All 55 of these Asterinas children stopped
