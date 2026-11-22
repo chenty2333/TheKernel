@@ -50,3 +50,20 @@ input constructors, observation parser and scoring never import a target
 implementation. No lane in this table implies a completed run. If the strict controls or
 setup fail, the [isolated diagnostic lane](../diagnostic/README.md) can
 record what happened to later cases without changing the original verdict.
+
+## Shared host schedule
+
+On this host only the handed-off 10:00–22:00 JST slice is available to
+TheKernel. OS/12 may still hold its previous group at 10:00; wait for its
+timing marker to be released **off the host**, not by starting a sleeping
+shell, Python build driver or queued guest. Never remove the marker. In the
+other slice leave no TheKernel jobs on the host.
+
+Before starting a job allow for its worst-case execution and cleanup. For
+example, the worktree's `tools/dev/host_timing_guard.py --budget-seconds N
+--accept NEW_PRIVATE_RECEIPT COMMAND ...` refuses immediately if the budget
+does not fit. It terminates its private process tree on overlap or expiration.
+There is a two-minute handback margin. Give an orchestration process spanning
+several stages a whole-job budget as well as the individual guest guards.
+Blind participant runs use one slice for implementation, sealed rebuild and
+judging. A historical user-cancelled launch is not a kernel result.
