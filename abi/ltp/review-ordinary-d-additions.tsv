@@ -1,0 +1,33 @@
+case_name	source	reason
+getdomainname01	syscalls/getdomainname/getdomainname01.c	read the libc domain-name interface into a stack buffer; no UTS changes
+getegid01	syscalls/getegid/getegid01.c	compare effective group ID with the effective Gid field in /proc/self/status
+getegid02	syscalls/getegid/getegid02.c	compare effective group ID with the existing account's primary group; assumes the runner chose that group
+geteuid01	syscalls/geteuid/geteuid01.c	read the current process's effective user ID without a credential change
+geteuid02	syscalls/geteuid/geteuid02.c	compare effective user ID with the effective Uid field in /proc/self/status
+getgid03	syscalls/getgid/getgid03.c	compare real group ID with the existing account's primary group; assumes the runner chose that group
+gethostname01	syscalls/gethostname/gethostname01.c	read the libc hostname interface into a stack buffer; no UTS changes
+getitimer01	syscalls/getitimer/getitimer01.c	query the three process-local interval timers, briefly arm each and immediately disarm it without waiting for expiration
+getpgid01	syscalls/getpgid/getpgid01.c	single reaped child reads inherited process group; also checks private guest init's group against /proc/1/stat
+getpid02	syscalls/getpid/getpid02.c	single reaped child's PID and parent PID checked against fork result and parent identity; one shared pid_t
+getppid02	syscalls/getppid/getppid02.c	single child's parent ID compared to parent PID while the LTP runner waits for the child
+getpgrp01	syscalls/getpgrp/getpgrp01.c	compare current process group ID returned by getpgrp and getpgid(0)
+getpriority01	syscalls/getpriority/getpriority01.c	read process, group and user priorities under the runner's default niceness; no priority changes
+getpriority02	syscalls/getpriority/getpriority02.c	query with an out-of-range selector and absent IDs; no priority changes
+getresgid01	syscalls/getresgid/getresgid01.c	query current real, effective and saved group IDs assuming unchanged runner credentials; no set-ID operations
+getresuid01	syscalls/getresuid/getresuid01.c	query current real, effective and saved user IDs assuming unchanged runner credentials; no set-ID operations
+getrlimit01	syscalls/getrlimit/getrlimit01.c	read own soft and hard limits for the fixed resource list without modifying a limit
+getrlimit02	syscalls/getrlimit/getrlimit02.c	read-only resource query with invalid resource selector or inaccessible output
+getrlimit03	syscalls/getrlimit/getrlimit03.c	compare current limits returned by raw getrlimit and read-only prlimit64; never passes a new limit
+getsid01	syscalls/getsid/getsid01.c	compare inherited session ID in one child, then wait for that child
+gettid01	syscalls/gettid/gettid01.c	check single-thread PID and TID against procfs Pid and Tgid using direct getter syscalls
+getuid03	syscalls/getuid/getuid03.c	compare own real user ID with the first Uid field in /proc/self/status
+sched_getparam01	syscalls/sched_getparam/sched_getparam01.c	read scheduling parameters of self and its waiting parent through libc and raw variants; requires ordinary zero priority
+setpgid01	syscalls/setpgid/setpgid01.c	retain own process group and create a private group in a reaped child; no other process group changes
+sysinfo01	syscalls/sysinfo/sysinfo01.c	read system counters and compare bounded uptime/load snapshots and memory totals with procfs; no load generation
+sysinfo02	syscalls/sysinfo/sysinfo02.c	ordinary EFAULT for an inaccessible private output mapping in a read-only system information query
+timer_getoverrun01	syscalls/timer_getoverrun/timer_getoverrun01.c	query a single unarmed own timer, delete it and verify the ordinary invalid-ID result
+timer_gettime01	syscalls/timer_gettime/timer_gettime01.c	read a single unarmed timer's zero state and check invalid timer ID and NULL output; no timed delivery
+timerfd_gettime01	syscalls/timerfd/timerfd_gettime01.c	query validation with an unarmed timerfd, invalid fd, inaccessible output and owned ordinary file; no timed delivery
+times01	syscalls/times/times01.c	read own process accounting into a stack buffer without creating timed work
+uname01	syscalls/uname/uname01.c	read UTS data into a stack structure and check the Linux sysname; does not change it
+uname02	syscalls/uname/uname02.c	ordinary EFAULT for an inaccessible private output mapping; no UTS changes
