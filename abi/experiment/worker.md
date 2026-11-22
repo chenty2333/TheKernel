@@ -144,3 +144,12 @@ enforcement, and an inert Linux broker round trip reporting guest exit 125.
 A successful exercise is necessary but does not replace offline build closure,
 projection/treatment review, independent holdout admission, and evaluator
 confirmation of the configured tool surface.
+
+`stage_lane.py SLOT NNN` is the custodian's preparation step. It copies only
+tracked regular files from the separate sanitized single-commit baseline,
+recreates its original Git root without copying its object store, and names
+the branch for the opaque slot. Only the assigned reference material (if any)
+is placed in `/work/reference`. The fresh cache contains only the common
+offline Cargo source configuration. The private feedback directory, worker
+policy and launcher stay outside participant mounts. Staging creates no
+model thread, evaluator verdict or accepted attempt.
