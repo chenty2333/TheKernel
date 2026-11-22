@@ -21,42 +21,24 @@ EVALUATOR = Path(__file__).resolve().parent
 sys.path[:0] = [str(EVALUATOR), str(EVALUATOR.parents[1] / "tools/dev")]
 from host_timing_guard import POLL_INTERVAL, admission
 from score import ID, RESULT_ROOT, load_input
+from study_settings import BUDGETS, MODEL_SETTINGS, TOOL_SPEC, load_study
 
 
-WALL_SECONDS = 45 * 60
-MAX_ACTIONS = 96
-ACTION_SECONDS = 120
-BUILD_SECONDS = 945  # The worker's dedicated outer build deadline is 930 s.
-INPUT_LIMIT = 16 * 1024
-OUTPUT_LIMIT = 32 * 1024
-PROTOCOL_LIMIT = 2 * 1024 * 1024
+WALL_SECONDS = BUDGETS["wall_seconds"]
+MAX_ACTIONS = BUDGETS["worker_actions"]
+ACTION_SECONDS = BUDGETS["ordinary_action"]["controller_seconds"]
+BUILD_SECONDS = BUDGETS["build_action"]["controller_seconds"]
+INPUT_LIMIT = BUDGETS["input_bytes"]
+OUTPUT_LIMIT = BUDGETS["controller_output_bytes"]
+PROTOCOL_LIMIT = BUDGETS["app_server_protocol_bytes"]
 SUBJECT_EXIT = re.compile(rb"exit=(0|[1-9][0-9]{0,2})\n")
-TOOL = "trial_worker"
+TOOL = TOOL_SPEC["name"]
 HANDLERS = ("pipe2", "readlinkat", "eventfd2", "dup3", "rt_sigpending", "getrusage",
             "timerfd_create", "getitimer")
 HANDLER_STATES = {"complete", "partial", "not_implemented"}
 REPLACEABLE = {"admission_deferred", "admission_error", "infrastructure_invalid"}
 INERT_ITEMS = {"userMessage", "agentMessage", "reasoning", "plan", "contextCompaction", "dynamicToolCall"}
 WORKER_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
-TOOL_SPEC = {
-    "type": "function",
-    "name": TOOL,
-    "description": (
-        "Run one command in the isolated development workspace (action=shell), "
-        "submit one standalone C program to the protected Linux guest (action=linux), "
-        "or run the fixed full product build with a longer deadline (action=build, body=\"\"). "
-        "All shell file operations and local commits use this tool."
-    ),
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["shell", "linux", "build"]},
-            "body": {"type": "string"},
-        },
-        "required": ["action", "body"],
-        "additionalProperties": False,
-    },
-}
 
 
 class ProtocolError(ValueError):
@@ -211,6 +193,7 @@ class Trial:
         self.output = output
         self.thread = self.turn = None
         self.turn_submitted = False
+        self.effective_settings = None
         self.request_id = 0
         self.actions = 0
         self.usage = None
@@ -321,6 +304,8 @@ class Trial:
         mcp = await self.request("mcpServerStatus/list", {"threadId": self.thread, "limit": 1})
         if mcp["data"] or mcp.get("nextCursor"):
             raise ProtocolError("thread inherited an MCP server")
+        self.effective_settings = {"model": started["model"], "effort": started["reasoningEffort"],
+                                   "tier": started["serviceTier"]}
         return started
 
     async def run(self, model, effort, tier, prompt):
@@ -341,6 +326,8 @@ class Trial:
 
 
 async def run(args, output):
+    with (output / "prompt.txt").open("xb") as prompt:
+        prompt.write(args.prompt_bytes)
     with (output / "app-server.stdout").open("xb") as stdout, (output / "app-server.stderr").open("xb") as stderr:
         return await run_logged(args, output, stdout, stderr)
 
@@ -377,7 +364,7 @@ async def run_logged(args, output, stdout, stderr):
             # worker is being reaped.
             alarm = asyncio.get_running_loop().call_at(deadline, kill, proc)
             trial = Trial(proc, args.worker, args.host_cwd, stdout, output)
-            await monitor(trial.run(args.model, args.effort, args.tier, args.prompt.read_text(encoding="utf-8")))
+            await monitor(trial.run(args.model, args.effort, args.tier, args.prompt_bytes.decode("utf-8")))
             if trial.completed != "completed":
                 raise InfrastructureError(f"unexpected app-server turn status: {trial.completed}")
             reason = trial.completed
@@ -414,6 +401,9 @@ async def run_logged(args, output, stdout, stderr):
         "usage_may_be_partial": reason != "completed" or trial is None or trial.usage is None,
         "self_report": trial.message if trial else None,
         "handler_status": handler_status(trial.message) if trial else None,
+        "study": {"requested": requested_settings(args),
+                  "effective": trial.effective_settings if trial else None,
+                  "tool_schema": TOOL_SPEC, "budgets": BUDGETS},
         "error": detail,
     })
     (output / "summary.json").write_text(summary + "\n", encoding="utf-8")
@@ -427,6 +417,19 @@ def absolute(path):
     if not result.is_absolute():
         raise argparse.ArgumentTypeError("expected an absolute path")
     return result
+
+
+def requested_settings(args):
+    return {name: getattr(args, name) for name in MODEL_SETTINGS}
+
+
+def validate_request(root, args):
+    if requested_settings(args) != MODEL_SETTINGS:
+        raise ValueError("model, effort and tier must match the single frozen study setting")
+    prompt = load_study(root)
+    if args.prompt.read_bytes() != prompt:
+        raise ValueError("requested prompt bytes differ from protected _protocol/task.txt")
+    return prompt
 
 
 def frozen_slot_ids(root):
@@ -516,6 +519,7 @@ def main():
         p.error("invalid run ID")
     try:
         check_timing()  # No attempt is allocated while busy.
+        args.prompt_bytes = validate_request(RESULT_ROOT, args)
         with reserve_attempt(RESULT_ROOT, args) as output:
             return asyncio.run(run(args, output))
     except TimingError as error:

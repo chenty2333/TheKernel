@@ -10,6 +10,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, patch
 
 import controller
+from study_settings import MODEL_SETTINGS, STUDY_SETTINGS
 
 
 class WorkerReplyTests(TestCase):
@@ -104,6 +105,27 @@ class SlotAttemptTests(TestCase):
             with controller.reserve_attempt(self.root, self.args(2)):
                 self.fail("slot with official evidence reopened")
 
+    def test_same_study_requires_exact_requested_model_and_prompt_bytes(self):
+        plan = self.root / "_protocol"
+        plan.mkdir()
+        frozen = plan / "task.txt"
+        frozen.write_bytes(b"One shared task.\n")
+        settings = plan / "settings.json"
+        settings.write_text(json.dumps(STUDY_SETTINGS))
+        for path in (frozen, settings):
+            path.chmod(0o400)
+        supplied = self.root / "requested.txt"
+        supplied.write_bytes(frozen.read_bytes())
+        args = SimpleNamespace(prompt=supplied, **MODEL_SETTINGS)
+        self.assertEqual(controller.validate_request(self.root, args), frozen.read_bytes())
+        args.model = "other-model"
+        with self.assertRaisesRegex(ValueError, "model, effort and tier"):
+            controller.validate_request(self.root, args)
+        args.model = MODEL_SETTINGS["model"]
+        supplied.write_bytes(b"One shared task.\r\n")
+        with self.assertRaisesRegex(ValueError, "prompt bytes"):
+            controller.validate_request(self.root, args)
+
 
 class TrialIntegrityTests(IsolatedAsyncioTestCase):
     async def test_startup_timing_deferral_is_not_a_started_attempt(self):
@@ -111,7 +133,7 @@ class TrialIntegrityTests(IsolatedAsyncioTestCase):
             controller, "check_timing", side_effect=controller.TimingError("busy")
         ), patch.object(controller.asyncio, "create_subprocess_exec", new_callable=AsyncMock) as spawn:
             output = Path(temp)
-            code = await controller.run_logged(SimpleNamespace(run_id="opaque", attempt=1), output,
+            code = await controller.run_logged(SimpleNamespace(run_id="opaque", attempt=1, **MODEL_SETTINGS), output,
                                                io.BytesIO(), io.BytesIO())
             summary = json.loads((output / "summary.json").read_text())
             self.assertEqual(code, 75)

@@ -284,8 +284,13 @@ def main():
     args = p.parse_args()
     try:
         doc = load_input(args.verdicts)
-        evidence_dirs = validate(doc, RESULT_ROOT)
-        result = score(doc, RESULT_ROOT, evidence_dirs=evidence_dirs)
+        evidence_dirs, secondary = validate(doc, RESULT_ROOT)
+        runs = {slot: (row if secondary[slot]["status"] == "valid" else
+                       {**row, "cases": {key: cells for key, cells in row["cases"].items() if key != "spec"}})
+                for slot, row in doc["runs"].items()}
+        result = score({**doc, "runs": runs}, RESULT_ROOT, evidence_dirs=evidence_dirs)
+        for slot, evidence in secondary.items():
+            result["runs"][slot]["secondary_evidence"] = evidence
     except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError) as error:
         p.exit(2, f"score: {error}\n")
     print(json.dumps(result, indent=2))

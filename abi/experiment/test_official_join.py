@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import score
+from study_settings import BUDGETS, MODEL_SETTINGS, TOOL_SPEC
 
 
 class OfficialJoinTests(unittest.TestCase):
@@ -58,6 +59,76 @@ class OfficialJoinTests(unittest.TestCase):
             check_case_shape({"ltp": {"x": "agree"}, "apps": {"z": "agree"}}, frozen)
         # No spec execution is a descriptive absence, not a primary-gate change.
         check_case_shape({"ltp": {"x": "agree", "y": "agree"}, "apps": {"z": "agree"}}, frozen)
+
+    def test_selected_attempt_must_bind_exact_study_and_prompt(self):
+        from official_join import check_study_attempt
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = b"Shared frozen task.\n"
+            prompt = root / "prompt.txt"
+            prompt.write_bytes(task)
+            record = {"attempt": 2, "study": {
+                "requested": MODEL_SETTINGS.copy(), "effective": MODEL_SETTINGS.copy(),
+                "tool_schema": TOOL_SPEC, "budgets": BUDGETS,
+            }}
+            check_study_attempt(record, "002", root, task)
+            with self.assertRaisesRegex(ValueError, "attempt number"):
+                check_study_attempt(record, "001", root, task)
+            record["study"]["effective"]["tier"] = "different"
+            with self.assertRaisesRegex(ValueError, "study settings"):
+                check_study_attempt(record, "002", root, task)
+            record["study"]["effective"] = MODEL_SETTINGS.copy()
+            record["study"]["budgets"] = {**BUDGETS, "worker_actions": 97}
+            with self.assertRaisesRegex(ValueError, "study settings"):
+                check_study_attempt(record, "002", root, task)
+            record["study"]["budgets"] = BUDGETS
+            prompt.write_bytes(task + b"\n")
+            with self.assertRaisesRegex(ValueError, "prompt bytes"):
+                check_study_attempt(record, "002", root, task)
+
+    def test_invalid_secondary_leaves_official_primary_and_claim_unchanged(self):
+        from official_join import check_case_shape, secondary_status
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inventory = {"ltp": {"x": ["pipe2"]}, "apps": {"y": ["pipe2"]}, "spec": ["z"]}
+            roster = {f"synthetic-{i}": "A" if i < 5 else "C" for i in range(10)}
+            runs = {slot: {"evaluation": "evaluated", "claim": {"handlers": ["pipe2"]},
+                           "cases": {"ltp": {"x": "agree" if arm == "A" else "differ"}, "apps": {"y": "agree"}}}
+                    for slot, arm in roster.items()}
+            evidence = {slot: root / slot for slot in roster}
+            for folder in evidence.values():
+                folder.mkdir()
+                (folder / "stdout").write_bytes(b"")
+                (folder / "exit").write_bytes(b"0\n")
+                (folder / "log").write_bytes(b"synthetic primary validation\n")
+            source = root / "submission.json"
+
+            def validate_secondary(doc, _):
+                assessments = {}
+                for slot, row in doc["runs"].items():
+                    check_case_shape(row["cases"], inventory)
+                    assessments[slot] = secondary_status(row["cases"], evidence[slot] / "spec",
+                                                         {"kernel": "fixture"}, {"z": ("observed", "yes")})
+                return evidence, assessments
+
+            def invoke():
+                self.save(source, {"allocation": roster, "inventory": inventory, "runs": runs})
+                with (patch.object(score, "RESULT_ROOT", root),
+                      patch("official_join.validate", side_effect=validate_secondary),
+                      patch.object(sys, "argv", ["score.py", str(source)]),
+                      contextlib.redirect_stdout(io.StringIO()) as out):
+                    self.assertEqual(score.main(), 0)
+                    return json.loads(out.getvalue())
+
+            absent = invoke()
+            for secondary in ({"z": "agree"}, {"unfrozen": "agree"}, "broken record"):
+                runs["synthetic-0"]["cases"]["spec"] = secondary
+                invalid = invoke()
+                for field in ("primary", "claim_supported", "decision_assessable", "arms"):
+                    self.assertEqual(invalid[field], absent[field])
+                row = invalid["runs"]["synthetic-0"]
+                self.assertEqual(row["secondary_evidence"]["status"], "invalid")
+                self.assertEqual(row["spec"]["agree"], 0)
 
 
 if __name__ == "__main__":

@@ -24,13 +24,17 @@ GUARD = ROOT / "tools/dev/host_timing_guard.py"
 BROKER = ROOT / "abi/experiment/linux_feedback.py"
 RESULT_ROOT = Path("/home/ava/Documents/TheKernel/abi-results/round4/experiment")
 SCRIPT = Path(__file__).resolve()
+sys.path.insert(0, str(SCRIPT.parent))
+from study_settings import BUDGETS
+
+
 PYTHON = "/usr/bin/python3"
 BWRAP = "/usr/bin/bwrap"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
-INPUT = 16 * 1024
+INPUT = BUDGETS["input_bytes"]
 # JSON can escape each source character; limit the encoded frame as well.
 FRAME = 6 * INPUT + 256
-OUTPUT = 30 * 1024  # controller has room for its own status line
+OUTPUT = BUDGETS["worker_raw_output_bytes"]
 RESULT_LIMIT = OUTPUT + len(b"exit=255\n")
 RESULT_HEADER = re.compile(rb"exit=(0|[1-9][0-9]{0,2})")
 ELF_LIMIT = 16 * 1024 * 1024
@@ -86,8 +90,8 @@ class Budget:
     outer_seconds: int
 
 
-ORDINARY_BUDGET = Budget(sandbox_seconds=90, cpu_seconds=105, outer_seconds=105)
-BUILD_BUDGET = Budget(sandbox_seconds=900, cpu_seconds=600, outer_seconds=930)
+ORDINARY_BUDGET = Budget(*(BUDGETS["ordinary_action"][name] for name in Budget.__annotations__))
+BUILD_BUDGET = Budget(*(BUDGETS["build_action"][name] for name in Budget.__annotations__))
 ACTION_BUDGETS = {"shell": ORDINARY_BUDGET, "linux": ORDINARY_BUDGET, "build": BUILD_BUDGET}
 
 

@@ -12,7 +12,11 @@ numbered physical directory. Any earlier attempt must have an objective
 `evaluation/attempt.json` with `status: infrastructure_invalid` and a nonempty
 `reason`; an accepted run may never be replaced by a later attempt. The
 selected `attempts/NNN/implementation/summary.json` must identify this run
-and report that the implementation began. Declare only claims derived from
+and exact attempt number, and report that the implementation began. Both
+the requested and validated thread model/effort/tier, tool schema, and
+budgets must match protected `_protocol/settings.json`. The actual attempt
+`implementation/prompt.txt` must match `_protocol/task.txt` byte for byte.
+Declare only claims derived from
 its parsed per-handler status; positive handlers are scoped claims, not a
 blanket inference from prose.
 
@@ -38,8 +42,11 @@ The LTP case parser re-reads all nominal raw invocations from the selected
 attempt using protected, write-closed `_evaluators/ltp_score.py`, not a cache
 helper. App case files must match the original guest frames byte-for-byte.
 Optional secondary verdicts must use the entire calibrated secondary
-inventory and agree with the independently captured observations; the
-secondary remains descriptive and contributes no primary items. A missing
+inventory and agree with the independently captured observations to be
+reported as valid. Missing secondary results are labeled `unassessed`;
+malformed or unsupported-by-evidence results are labeled `invalid` with a
+reason. Their raw records stay in place, and neither outcome changes the
+primary score, p-value, or false-completion gate. A missing
 primary unit cannot lower the denominator. A recorded unresolved primary
 unit cannot produce a p-value. The synthetic `score()` Python API is not the
 official file-based scoring path.

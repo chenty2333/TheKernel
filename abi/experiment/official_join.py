@@ -14,6 +14,7 @@ from runpy import run_path
 import stat
 
 from score import ID, PRIMARY, VERDICTS, label_list, load_input, require
+from study_settings import BUDGETS, MODEL_SETTINGS, TOOL_SPEC, load_study, same_json
 
 
 ATTEMPT = re.compile(r"00[1-9]|0[1-9][0-9]|[1-9][0-9][0-9]")
@@ -97,9 +98,20 @@ def spec_records(directory, expected):
 def check_case_shape(cases, inventory):
     require(isinstance(cases, dict) and set(PRIMARY) <= cases.keys() <= inventory.keys(),
             "missing primary stratum or unknown case stratum")
-    for name, cells in cases.items():
+    for name in PRIMARY:
+        cells = cases[name]
         require(isinstance(cells, dict) and set(cells) == set(inventory[name])
                 and all(value in VERDICTS for value in cells.values()), f"missing or invalid frozen {name} unit")
+
+
+def check_study_attempt(record, number, implementation, frozen_prompt):
+    require(type(record.get("attempt")) is int and record["attempt"] == int(number),
+            "implementation summary does not identify the selected attempt number")
+    expected = {"requested": MODEL_SETTINGS, "effective": MODEL_SETTINGS,
+                "tool_schema": TOOL_SPEC, "budgets": BUDGETS}
+    require(same_json(record.get("study"), expected), "selected implementation differs from the frozen study settings")
+    require(raw(implementation / "prompt.txt") == frozen_prompt,
+            "selected implementation prompt bytes differ from the frozen task")
 
 
 def input_pair(pair, slot, attempt):
@@ -255,9 +267,25 @@ def guard_spec(directory, proposed, pair, oracle):
             "secondary verdict not supported by actual capture")
 
 
+def secondary_status(cases, directory, pair, oracle):
+    if "spec" not in cases:
+        return {"status": "unassessed", "reason": "no secondary verdict submitted"}
+    if pair is None:
+        return {"status": "invalid", "reason": "no evaluated candidate for submitted secondary verdicts"}
+    try:
+        proposed = cases["spec"]
+        require(isinstance(proposed, dict) and set(proposed) == set(oracle)
+                and all(value in VERDICTS for value in proposed.values()), "missing or invalid frozen spec unit")
+        guard_spec(directory, proposed, pair, oracle)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError) as error:
+        return {"status": "invalid", "reason": str(error)}
+    return {"status": "valid"}
+
+
 def validate(doc, root):
     """Return the selected physical raw directories, or fail before any statistics."""
     physical(root, directory=True)
+    task = load_study(root)
     roster, inventory, spec_oracle = freeze(root)
     require(isinstance(doc, dict) and set(doc) == {"allocation", "inventory", "runs"}
             and doc["allocation"] == roster, "submitted roster is not the exact frozen allocation")
@@ -266,13 +294,16 @@ def validate(doc, root):
             "missing or unfrozen run")
     handlers = {name for s in PRIMARY for names in inventory[s].values() for name in names}
     directories = {}
+    secondary = {}
     used_pairs = set()
     for slot, row in doc["runs"].items():
         number, attempt = select_attempt(root, slot)
-        implementation = read_json(attempt / "implementation/summary.json")
+        implementation_dir = attempt / "implementation"
+        implementation = read_json(implementation_dir / "summary.json")
         require(implementation.get("run_id") == slot and implementation.get("participant_started") is True
                 and implementation.get("status") in ("completed", "action_limit", "wall_limit"),
                 "selected attempt is not an admitted implementation in this slot")
+        check_study_attempt(implementation, number, implementation_dir, task)
         require(isinstance(row, dict) and {"evaluation", "claim", "cases"} <= row.keys(),
                 "malformed submitted run")
         claim = row["claim"]
@@ -286,23 +317,22 @@ def validate(doc, root):
         require(raw(evaluation / "log"), "missing aggregate raw attempt log")
         physical(evaluation / "stdout")
         status = exit_status(evaluation / "exit")
+        cases, pair = row["cases"], None
         if row["evaluation"] == "candidate_failure":
-            require(status != b"0\n" and row["cases"] == {}
+            require(status != b"0\n" and isinstance(cases, dict) and cases.keys() <= {"spec"}
                     and isinstance(row.get("cause"), str) and row["cause"].strip()
                     and disposition.get("reason") == row["cause"],
                     "candidate failure lacks attributable nonzero raw evidence")
         else:
             require(row["evaluation"] == "evaluated" and status == b"0\n",
                     "no adjudicable accepted attempt with a clean aggregate exit")
-            check_case_shape(row["cases"], inventory)
-            cases = row["cases"]
+            check_case_shape(cases, inventory)
             pair = input_pair(read_json(evaluation / "build-inputs.json"), slot, number)
             require(pair["kernel"] not in used_pairs, "same candidate artifact path reused by multiple slots")
             used_pairs.add(pair["kernel"])
             guard_ltp(evaluation / "ltp", cases["ltp"], pair, inventory["ltp"],
                       root / "_evaluators/ltp_score.py")
             guard_apps(evaluation / "apps", cases["apps"], pair)
-            if "spec" in cases:
-                guard_spec(evaluation / "spec", cases["spec"], pair, spec_oracle)
+        secondary[slot] = secondary_status(cases, evaluation / "spec", pair, spec_oracle)
         directories[slot] = evaluation
-    return directories
+    return directories, secondary

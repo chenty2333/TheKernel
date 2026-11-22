@@ -37,8 +37,10 @@ candidate outcome, not before the random draw. Do not redraw, pair blocks,
 add slots, or change eligibility based on a subject. The grader does not see
 the assignment until verdicts and completion claims are finalized.
 
-Use the same prompt, model snapshot, effort, tier, tools and caps in every
-attempt. Only the supplied files change. Keep launch conditions comparable;
+Use the same protected prompt bytes, model, effort, tier, tool schema and
+caps in every attempt. The controller checks `_protocol/task.txt` and
+`_protocol/settings.json` before launch; treatment files are separate.
+Only the supplied files change. Keep launch conditions comparable;
 do not relay results, patches, hints or chats. Agents can see their own inputs
 but not their arm label or hypothesis; this is not double-blind.
 
@@ -480,8 +482,10 @@ requests** with equal input/output limits; the named build consumes one
 request and stays inside the 45 min. Shell and Linux use a 120 s controller
 watchdog (worker 105 s, inner 90 s). The fixed full build has a 945 s
 controller watchdog (worker 930 s, inner 900 s and 600 s per-process CPU).
-Choose the same approved model snapshot, effort and tier before any subjects
-start. No launch or spend is authorized here.
+The sole frozen request uses `gpt-6-astra`, `max`, and `default`. The
+controller records the verified thread's returned settings with the requested
+settings and immutable caps; this is not an online serving admission.
+No launch or spend is authorized here.
 There is no token cap in this design; measure actual provider-reported input,
 cached, output and reasoning usage separately when available. A budget stop
 is a result, not a trigger for extra attempts.
@@ -506,7 +510,10 @@ home paths within that slot. The custodian also verifies the worker actually
 targets a fresh lane with no prior workspace or build state. The controller
 writes received app-server protocol to `implementation/app-server.stdout`,
 the process stderr and observed process exit alongside it, and a separate
-`implementation/summary.json` for trial status. The controller may stop the
+`implementation/summary.json` for trial status, attempt number and study
+settings, plus the exact `implementation/prompt.txt`. The official join
+requires all ten accepted attempts to match the same protected study files.
+The controller may stop the
 app-server even on turn completion; received lines are a prefix, and the
 server process exit is not the participant or grader verdict. Each dispatched
 worker call also records `worker-NNN.stdout`, `worker-NNN.stderr`, and its
