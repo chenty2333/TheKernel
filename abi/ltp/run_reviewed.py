@@ -123,8 +123,19 @@ exit "$rc"
 def stage_gvisor(image, out, cases, elfs):
     bundle = '/opt/gvisor/bundle'
     sandbox = bundle + '/rootfs'
-    for path in ('/mnt', INPUT, f'{INPUT}/bin', '/mnt/ltp-private', SCRATCH):
+    for path in ('/etc', '/mnt', INPUT, f'{INPUT}/bin', '/mnt/ltp-private', SCRATCH):
         fs(image, f'mkdir {sandbox}{path}', write=True)
+    # The root filesystem is otherwise minimal. getegid02/getgid03 need
+    # libc getpwuid(65534) to resolve the same guest account as native lanes.
+    for name, content in (
+        ('passwd', 'root:!:0:0:root:/root:/bin/sh\nnobody:!:65534:65534:ltp runner:/var/empty:/bin/sh\n'),
+        ('group', 'root:!:0:\nnobody:!:65534:\n'),
+    ):
+        database = image.parent / name
+        database.write_text(content)
+        pathname = f'{sandbox}/etc/{name}'
+        install(image, database, pathname, '0100644')
+        match_bytes(image, pathname, database)
     for key, value in (('uid', 65534), ('gid', 65534), ('mode', '040700')):
         fs(image, f'set_inode_field {sandbox}{SCRATCH} {key} {value}', write=True)
     carrier = image.parent / 'gvisor-pid1-busybox'

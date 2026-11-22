@@ -149,17 +149,21 @@ For example, after assembling a single review TSV:
 ```sh
 guard='tools/dev/host_timing_guard.py'
 # Set THEKERNEL_STATE_DIR to the worktree's private target cache.
-THEKERNEL_LOCAL_LANE=ltp-screen python3 -IB "$guard" --wait --accept "$freeze_receipt" \
+THEKERNEL_LOCAL_LANE=ltp-screen python3 -IB "$guard" --budget-seconds 60 --accept "$freeze_receipt" \
   python3 -IB abi/ltp/screen.py "$source_intake" "$review_tsv" "$frozen"
-THEKERNEL_LOCAL_LANE=ltp-build python3 -IB "$guard" --wait --accept "$build/.accepted" \
+THEKERNEL_LOCAL_LANE=ltp-build python3 -IB "$guard" --budget-seconds 660 --accept "$build/.accepted" \
   python3 -IB abi/ltp/build_reviewed.py --state "$THEKERNEL_STATE_DIR" \
   --frozen "$frozen" --review "$review_tsv" --seed "$accepted_guest_build_disk" \
   --work "$build" --output "$build_logs"
-THEKERNEL_LOCAL_LANE=ltp-continuation python3 -IB "$guard" --wait --accept "$work/.accepted" \
+THEKERNEL_LOCAL_LANE=ltp-continuation python3 -IB "$guard" --budget-seconds 960 --accept "$work/.accepted" \
   python3 -IB abi/ltp/run_reviewed.py "$lane" --state "$THEKERNEL_STATE_DIR" \
   --frozen "$frozen" --review "$review_tsv" --build "$build" \
   --work "$work" --output "$lane_logs" --product "$fixed_thekernel_artifacts"
 ```
+
+Start only after the daytime handoff. If a marker, lane lock or remaining
+daylight budget defers an action, stop; never queue, poll or automatically
+retry. The budget must cover the entire command, not just its guest boot.
 
 The reusable build disk is the pinned Linux 7.2.3 guest's signed Alpine
 dependency environment with the verified, configured release and static
@@ -170,7 +174,8 @@ before and after execution, with no host test launches. The Linux and
 TheKernel lanes use a private app rootfs clone and the same guest launch
 carrier and unprivileged UID/GID 65534. The gVisor lane uses
 `release-20261116.0` systrap with a fresh OCI container per case, also
-UID/GID 65534 and no network; this is a different execution environment.
+UID/GID 65534, a matching `nobody` name-service entry, and no network;
+this is a different execution environment.
 Every case has a 45-second TERM/5-second KILL limit and the guest run also
 has an overall deadline. The native carrier records whether it sent a
 deadline signal. In gVisor, the outer BusyBox supervisor exposes no such
