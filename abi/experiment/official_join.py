@@ -426,7 +426,9 @@ def implementation_metrics(evaluation):
     """These are descriptive costs, never inputs to either statistical decision."""
     attempt = evaluation.parent
     summary = read_json(attempt / "implementation/summary.json")
-    raw_run = physical(Path(read_json(attempt / "shift.json")["raw"]), directory=True)
+    shift = read_json(attempt / "shift.json")
+    raw_run = physical(Path(shift["raw"]), directory=True)
+    interval = datetime.fromisoformat(shift["end"]) - datetime.fromisoformat(shift["start"])
     commits = None
     try:
         if exit_status(raw_run / "commits.exit") == b"0\n":
@@ -436,6 +438,8 @@ def implementation_metrics(evaluation):
     except (OSError, ValueError):
         pass
     return {"status": summary["status"], "elapsed_seconds": summary.get("elapsed_seconds"),
+            "whole_run_seconds": interval.total_seconds(), "started_jst": shift["start"],
+            "finished_jst": shift["end"],
             "worker_actions": summary.get("worker_actions"), "commits": commits,
             "provider_usage": summary.get("reported_token_usage"),
             "usage_may_be_partial": summary.get("usage_may_be_partial"), "raw": str(attempt)}

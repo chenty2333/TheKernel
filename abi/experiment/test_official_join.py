@@ -44,6 +44,24 @@ class OfficialJoinTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2)
             self.assertEqual(stdout.getvalue(), "")
 
+    def test_costs_are_descriptive_and_commit_counter_needs_a_successful_frame(self):
+        from official_join import implementation_metrics
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            raw = base / "run"
+            raw.mkdir()
+            (raw / "commits.exit").write_text("0\n")
+            (raw / "commits.stdout").write_text("exit=0\n2\n")
+            self.save(base / "shift.json", {"raw": str(raw), "start": "2026-11-22T17:15:01+09:00",
+                                           "end": "2026-11-22T17:36:01+09:00"})
+            self.save(base / "implementation/summary.json", {"status":"completed", "elapsed_seconds":888,
+                                                            "reported_token_usage":{"inputTokens":11}})
+            result = implementation_metrics(base / "evaluation")
+            self.assertEqual((result["commits"], result["whole_run_seconds"], result["elapsed_seconds"]),
+                             (2, 1260, 888))
+            (raw / "commits.stdout").write_text("exit=1\n2\n")
+            self.assertIsNone(implementation_metrics(base / "evaluation")["commits"])
+
     def test_candidate_cannot_borrow_different_slot_artifact_paths(self):
         from official_join import input_pair
         pair = {"kernel": "/protected/cache/slot-b/001/after/kernel-x86_64",
