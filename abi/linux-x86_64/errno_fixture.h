@@ -21,23 +21,53 @@
 
 /* The native kernel uses a one-word signal set and signed 64-bit time
  * fields. Keep zero input storage separate from scratch copyout buffers. */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_wait_sigset)
 static const unsigned long wait_sigset = 1UL << (SIGUSR1 - 1);
+#endif /* ERRNO_NEED_wait_sigset */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_zero_time)
 static const long zero_time[4];
+#endif /* ERRNO_NEED_zero_time */
 #ifndef ERRNO_CONTROLS
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_scratch)
 static unsigned long scratch[512];
+#endif /* ERRNO_NEED_scratch */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_empty_sigset)
 static const unsigned long empty_sigset;
+#endif /* ERRNO_NEED_empty_sigset */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_negative_time)
 static const long negative_time[4] = {-1, 0, 0, 0};
+#endif /* ERRNO_NEED_negative_time */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_negative_expiration)
 static const long negative_expiration[4] = {0, 0, -1, 0};
+#endif /* ERRNO_NEED_negative_expiration */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_invalid_nsec)
 static const long invalid_nsec[2] = {0, 1000000000L};
+#endif /* ERRNO_NEED_invalid_nsec */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_negative_usec)
 static const long negative_usec[2] = {0, -1};
+#endif /* ERRNO_NEED_negative_usec */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_immediate_timeout)
 static long immediate_timeout[2];
+#endif /* ERRNO_NEED_immediate_timeout */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_ignored_pollfd)
 static struct pollfd ignored_pollfd = {.fd = -1};
+#endif /* ERRNO_NEED_ignored_pollfd */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_invalid_altstack)
 static const stack_t invalid_altstack = {.ss_flags = 4};
+#endif /* ERRNO_NEED_invalid_altstack */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_small_altstack)
 static const stack_t small_altstack = {.ss_sp = scratch, .ss_size = 1};
+#endif /* ERRNO_NEED_small_altstack */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_ids)
 static unsigned int ids[3];
+#endif /* ERRNO_NEED_ids */
 /* Even a target which forgets the iovcnt check sees bounded zero-length I/O. */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_empty_iovs)
 static const struct iovec empty_iovs[1025];
+#endif /* ERRNO_NEED_empty_iovs */
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_negative_iov)
 static const struct iovec negative_iov[] = {{.iov_base = scratch, .iov_len = (size_t)-1}};
+#endif /* ERRNO_NEED_negative_iov */
 #endif
 
 static struct rlimit original;
@@ -82,6 +112,7 @@ static int restore_fds(void) {
     return 0;
 }
 
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_close_unexpected_fd)
 static int close_unexpected_fd(long fd) {
     /* A newly allocated descriptor cannot alias a capture descriptor. */
     if (fd <= STDERR_FILENO || fd > INT_MAX) {
@@ -91,7 +122,9 @@ static int close_unexpected_fd(long fd) {
     if (close((int)fd)) { perror("close unexpected fixture fd"); return -1; }
     return 0;
 }
+#endif /* ERRNO_NEED_close_unexpected_fd */
 
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_close_pair)
 static int close_pair(const int fds[2]) {
     int failed = 0;
     for (int i = 0; i < 2; i++) {
@@ -99,7 +132,9 @@ static int close_pair(const int fds[2]) {
     }
     return failed;
 }
+#endif /* ERRNO_NEED_close_pair */
 
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_wait_signal)
 struct wait_signal_state {
     struct sigaction disposition;
     sigset_t mask;
@@ -155,7 +190,9 @@ static int prepare_wait_signal(struct wait_signal_state *state) {
     return 0;
 }
 
+#endif /* ERRNO_NEED_wait_signal */
 #ifndef ERRNO_CONTROLS
+#if !defined(ERRNO_SELECTED_FIXTURES) || defined(ERRNO_NEED_child)
 static pid_t fixture_child(void) {
     pid_t child = fork();
     if (!child) _exit(0);
@@ -171,6 +208,7 @@ static int reap_child(pid_t child) {
     return result == child || (result < 0 && errno == ECHILD) ? 0 : -1;
 }
 
+#endif /* ERRNO_NEED_child */
 #ifdef ERRNO_STANDALONE
 static int setup_failure(const char *label) {
     printf("ERRNO_SETUP_ERROR %s\n", label);

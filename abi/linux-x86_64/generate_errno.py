@@ -522,10 +522,58 @@ def arguments(call, combo):
     return args, full
 
 
-def generate(contracts, *, standalone=False):
+def fixture_preamble(body=None):
+    """Instantiate the shared C fixture library for a selected program.
+
+    The full/default and control renderings remove only the library's named
+    feature-guard lines, retaining their historical bytes. A selected program
+    keeps those guards and enables symbols referenced by its real case body;
+    helper dependencies are explicit, not dummy calls or warning suppression.
+    """
+    header = FIXTURE_HEADER.read_text(encoding="utf-8")
+    opening = re.compile(
+        r"^#if !defined\(ERRNO_SELECTED_FIXTURES\) \|\| defined\(ERRNO_NEED_([a-z_]+)\)$"
+    )
+    closing = re.compile(r"^#endif /\* ERRNO_NEED_([a-z_]+) \*/$")
+    lines = header.splitlines(keepends=True)
+    if body is None:
+        return "".join(line for line in lines
+                       if not opening.fullmatch(line.rstrip("\n"))
+                       and not closing.fullmatch(line.rstrip("\n"))).rstrip()
+    features = {match[1] for line in lines
+                if (match := opening.fullmatch(line.rstrip("\n")))}
+    symbols = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", body))
+    needed = features & symbols
+    for feature, users in {
+        "wait_signal": {"prepare_wait_signal", "restore_wait_signal"},
+        "child": {"fixture_child", "reap_child"},
+    }.items():
+        if symbols & users:
+            needed.add(feature)
+    dependencies = {
+        "wait_signal": {"wait_sigset"},
+        "close_pair": {"close_unexpected_fd"},
+        "small_altstack": {"scratch"},
+        "negative_iov": {"scratch"},
+    }
+    while True:
+        expanded = needed | set().union(*(dependencies.get(key, set()) for key in needed))
+        if expanded == needed:
+            break
+        needed = expanded
+    if not needed <= features:
+        raise ValueError("fixture library is missing a required feature guard")
+    defines = ["#define ERRNO_SELECTED_FIXTURES"]
+    defines.extend(f"#define ERRNO_NEED_{key}" for key in sorted(needed))
+    return "\n".join((*defines, header.rstrip()))
+
+
+def generate(contracts, *, standalone=False, selective=False):
+    if selective and not standalone:
+        raise ValueError("selective fixture rendering requires standalone output")
     out = ['/* Generated from abi/linux-x86_64/errno.toml by generate_errno.py. */']
     if standalone:
-        out.extend(['#define ERRNO_STANDALONE', FIXTURE_HEADER.read_text(encoding="utf-8").rstrip()])
+        out.extend(['#define ERRNO_STANDALONE', ''])
     else:
         out.append('#include "../errno_priority_fixture.h"')
     out.extend(['', 'int main(void) {'])
@@ -600,6 +648,8 @@ def generate(contracts, *, standalone=False):
         out.extend(['    puts("THEKERNEL_ERRNO_COMPLETE");', '    if (failed) return 1;',
                     '    puts("THEKERNEL_ERRNO_PRIORITY_OK");', '    return 0;'])
     out.extend(['}', ''])
+    if standalone:
+        out[2] = fixture_preamble("\n".join(out[3:]) if selective else None)
     return "\n".join(out)
 
 
@@ -623,7 +673,7 @@ def generate_controls():
     return "\n".join((
         "/* Nominal fixture controls, not errno observations. */",
         "#define ERRNO_CONTROLS",
-        FIXTURE_HEADER.read_text(encoding="utf-8").rstrip(),
+        fixture_preamble(),
         "",
         CONTROLS_SOURCE.read_text(encoding="utf-8").rstrip(),
         "",
@@ -654,7 +704,7 @@ def main():
             parser.error("--output, --registry, and --spec must name different files")
 
         contracts = select_contracts(load_contracts(spec), args.contract)
-        source = generate(contracts, standalone=True)
+        source = generate(contracts, standalone=True, selective=args.contract is not None)
         registry = registry_for(contracts)
         if not registry["cases"]:
             raise ValueError("no executable cases in the errno spec")

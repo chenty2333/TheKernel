@@ -85,6 +85,13 @@ alias. Omitting `--contract` still generates the entire corpus; `--controls`
 does not accept a selector. Selection uses the same fixture construction,
 observation stream and registry generation as the default program.
 
+Selected standalone programs instantiate only the shared C fixture-library
+definitions their cases need, including explicit helper dependencies. This
+supports the same strict `-std=c11 -Wall -Wextra -Werror -O2 -static` build as
+the full corpus, without unused-warning exceptions or artificial calls.
+Default, older-spec and nominal-control rendering retains the original
+preamble text; the selection guards are only active for selected output.
+
 The cachestat/getcwd follow-up adds 12 bounded observations, yielding 435 in
 the full corpus. It is a new cohort requiring its own Linux calibration;
 this does not update the archived 423-input experiment or its verdicts.

@@ -33,6 +33,46 @@ class ControlSourceTests(unittest.TestCase):
 
 
 class FollowupCohortTests(unittest.TestCase):
+    def test_selected_fixture_library_instantiates_only_needed_state(self):
+        import generate_errno as generator
+        selected = generator.select_contracts(
+            generator.load_contracts(), ["linux-cachestat", "linux-getcwd"],
+        )
+        source = generator.generate(selected, standalone=True, selective=True)
+        defines = {line for line in source.splitlines()
+                   if line.startswith("#define ERRNO_NEED_")}
+        self.assertEqual(defines, {"#define ERRNO_NEED_scratch"})
+        self.assertIn("#define ERRNO_SELECTED_FIXTURES\n", source)
+        self.assertNotIn("-Wunused", source)
+        self.assertNotIn("__attribute__((unused))", source)
+
+    def test_selected_fixture_library_keeps_transitive_helper_dependencies(self):
+        import generate_errno as generator
+        contracts = generator.load_contracts()
+        for name, required in (
+            ("linux-rt_sigtimedwait", {"wait_signal", "wait_sigset"}),
+            ("linux-wait4", {"child"}),
+            ("linux-socketpair", {"close_pair", "close_unexpected_fd"}),
+            ("linux-sigaltstack", {"small_altstack", "scratch"}),
+            ("linux-readv", {"negative_iov", "scratch"}),
+        ):
+            with self.subTest(name=name):
+                source = generator.generate(generator.select_contracts(contracts, [name]),
+                                            standalone=True, selective=True)
+                for feature in required:
+                    self.assertIn(f"#define ERRNO_NEED_{feature}\n", source)
+
+    def test_default_and_control_renderings_keep_the_original_library_text(self):
+        import generate_errno as generator
+        default = generator.generate(generator.load_contracts(), standalone=True)
+        controls = generator.generate_controls()
+        for source in (default, controls):
+            self.assertNotIn("ERRNO_SELECTED_FIXTURES", source)
+            self.assertNotIn("ERRNO_NEED_", source)
+        self.assertIn("static int prepare_wait_signal(", default)
+        with self.assertRaises(ValueError):
+            generator.generate(generator.load_contracts(), selective=True)
+
     def test_exact_selector_preserves_spec_order_and_default_is_all(self):
         import generate_errno as generator
         contracts = generator.load_contracts()
@@ -106,6 +146,7 @@ class FollowupCohortTests(unittest.TestCase):
                 generator.main()
             data = json.loads(registry.read_text())
             self.assertEqual(len(data["cases"]), 12)
+            self.assertIn("#define ERRNO_SELECTED_FIXTURES\n", source.read_text())
             before = (source.read_bytes(), registry.read_bytes())
             for names in (["linux-absent"], ["linux-getcwd", "linux-getcwd"]):
                 request = [arg for name in names for arg in ("--contract", name)]
