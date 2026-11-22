@@ -233,13 +233,14 @@ APP_FRAME_FILES = {
 
 
 def guard_apps(directory, proposed, pair):
-    from app_judge import COLLECTOR, revalidate
+    from app_judge import COLLECTOR, linux_capture_path, revalidate
 
     accepted(directory, pair)
-    anchor = directory.parents[4] / "_reference-apps"
+    study = directory.parents[4]
+    subject = (directory.parents[3].name, directory.parents[1].name)
     require(read_json(directory / "observations.json").get("collector") == COLLECTOR,
             "legacy app collectors cannot supply this study's verdicts")
-    require(revalidate(directory, anchor) == proposed,
+    require(revalidate(directory, study / "_reference-apps", linux_capture_path(study), subject=subject) == proposed,
             "app verdict not supported by the observer and raw result")
     report = read_json(directory / "observations.json")
     require(all(report.get(k) is True for k in ("guest_valid", "python_identified", "guest_protocol_complete"))

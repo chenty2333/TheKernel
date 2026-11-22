@@ -71,6 +71,9 @@ def emit_file(case, key, path):
 
 
 def main():
+    binding = ' '.join(sys.argv[1:])
+    if binding:
+        print(f'APPJC_SUBJECT_BEGIN {binding}', flush=True)
     print('APPJC_PYTHON ' + sys.version.split()[0], flush=True)
     Path('/run').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='round4-app-judge.', dir='/run') as scratch:
@@ -103,6 +106,8 @@ def main():
                 emit(case, f'{phase}.exit', status)
             print(f'APPJC_END {case}', flush=True)
     print('APPJC_COMPLETE', flush=True)
+    if binding:
+        print(f'APPJC_SUBJECT_END {binding}', flush=True)
 
 
 if __name__ == '__main__':

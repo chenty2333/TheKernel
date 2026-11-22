@@ -5,7 +5,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from evaluate_attempt import Evaluation, attempt_path, decide, load
+from evaluate_attempt import (
+    ACCEPTED, Evaluation, attempt_path, decide, load, record, require_candidate_build,
+)
 
 
 INVENTORY = {"ltp": {"ltp-case": ["pipe2"]}, "apps": {"app-case": ["readlinkat"]}}
@@ -20,6 +22,32 @@ class EvaluateAttemptTests(unittest.TestCase):
                               ("a/b", "001"), ("slot", "002/..")):
             with self.subTest(slot=slot, attempt=attempt), self.assertRaises(ValueError):
                 attempt_path(Path("/blind"), slot, attempt)
+
+    def test_formal_pair_requires_exact_sealed_guarded_build(self):
+        with TemporaryDirectory() as work:
+            cache = Path(work) / "cache"
+            build = cache / "candidate-build/opaque/001"
+            build.mkdir(parents=True)
+            attempt = Path(work) / "study/opaque/attempts/001"
+            manifest = attempt / "candidate-build"
+            manifest.mkdir(parents=True)
+            pair = {"kernel": str(build / "kernel-x86_64"),
+                    "esp": str(build / "kernel-x86_64-drive.esp")}
+            for path in map(Path, pair.values()):
+                path.touch(mode=0o400)
+            record(manifest / "build-result.json", {
+                "slot": "opaque", "attempt": "001", "status": "ready", "artifact_inputs": pair,
+            })
+            (manifest / ".accepted").write_bytes(ACCEPTED)
+            status = manifest / "guard.exit"
+            status.write_bytes(b"0\n")
+            require_candidate_build(cache, attempt, "opaque", "001", pair)
+            wrong = {**pair, "esp": str(cache / "other-esp")}
+            with self.assertRaisesRegex(ValueError, "exact accepted"):
+                require_candidate_build(cache, attempt, "opaque", "001", wrong)
+            status.write_bytes(b"75\n")
+            with self.assertRaisesRegex(ValueError, "exact accepted"):
+                require_candidate_build(cache, attempt, "opaque", "001", pair)
 
     def test_unavailable_independent_does_not_change_primary(self):
         cases, disposition = decide(PRIMARY, None, None, INVENTORY)

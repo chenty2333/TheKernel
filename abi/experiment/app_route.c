@@ -45,6 +45,7 @@ struct task {
     bool pending;
     bool start_exec;
     bool release_path;
+    bool body_marker;
     uint64_t nr;
     int32_t a, b;
 };
@@ -109,7 +110,7 @@ static bool app_exec(pid_t tid, const struct sysinfo *info, const char *name) {
     if (!strcmp(name, "active-release"))
         return is_text(tid, file, "/bin/busybox") && is_arg(tid, args, 1, "readlink");
     return is_text(tid, file, "/usr/bin/python3") &&
-           is_arg(tid, args, 1, "-IB") && is_arg(tid, args, 2, WORK "/workload.py") &&
+           is_arg(tid, args, 1, "-IB") && is_arg(tid, args, 2, WORK "/app_trace_start.py") &&
            is_arg(tid, args, 3, name);
 }
 
@@ -141,13 +142,16 @@ static int follow(FILE *out, pid_t leader, const char *name, int *result) {
     const uintptr_t options = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEFORK |
         PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
     struct task tasks[MAX_TASKS] = {{.tid = leader}};
-    bool started = false, ended = false;
+    bool started = false, ended = false, launched = false;
+    bool python = strcmp(name, "catalog-pipeline") && strcmp(name, "active-release");
+    char marker[64];
+    snprintf(marker, sizeof(marker), "TK_APP_BODY:%s", name);
     unsigned records = 0;
     int first;
     if (waitpid(leader, &first, 0) != leader || !WIFSTOPPED(first) || WSTOPSIG(first) != SIGSTOP ||
         observe(PTRACE_SETOPTIONS, leader, 0, options) || observe(PTRACE_SYSCALL, leader, 0, 0))
         return -1;
-    fprintf(out, "APPROUTE 2 %d\n", leader);
+    fprintf(out, "APPROUTE 3 %d\n", leader);
     for (;;) {
         int status;
         pid_t tid = waitpid(-1, &status, __WALL);
@@ -184,7 +188,10 @@ static int follow(FILE *out, pid_t leader, const char *name, int *result) {
             if (info.operation == ENTRY_INFO && size >= 80) {
                 t->nr = info.entry.nr;
                 t->pending = true;
-                t->start_exec = !started && tid == leader && t->nr == SYS_execve && app_exec(tid, &info, name);
+                t->start_exec = !launched && tid == leader && t->nr == SYS_execve && app_exec(tid, &info, name);
+                t->body_marker = python && launched && !started && tid == leader &&
+                    t->nr == SYS_write && (int32_t)info.entry.args[0] == -1 &&
+                    info.entry.args[2] == strlen(marker) && is_text(tid, info.entry.args[1], marker);
                 t->a = t->b = 0;
                 if (t->nr == SYS_dup2 || t->nr == SYS_dup3) {
                     t->a = (int32_t)info.entry.args[0];
@@ -194,6 +201,10 @@ static int follow(FILE *out, pid_t leader, const char *name, int *result) {
                     (t->nr == SYS_readlink || t->nr == SYS_readlinkat) &&
                     deployment_path(tid, info.entry.args[t->nr == SYS_readlinkat]);
             } else if (info.operation == EXIT_INFO && size >= 33) {
+                if (t->pending && t->body_marker && info.exit.value == -EBADF) {
+                    fprintf(out, "START %d\n", leader);
+                    started = true;
+                }
                 if (t->pending && target(t->nr)) {
                     if (records++ == MAX_RECORDS)
                         return -1;
@@ -206,9 +217,12 @@ static int follow(FILE *out, pid_t leader, const char *name, int *result) {
                 return -1;
             }
         } else if (sig == SIGTRAP && event) {
-            if (event == PTRACE_EVENT_EXEC && t->start_exec && tid == leader && !started) {
-                fprintf(out, "START %d\n", leader);
-                started = true;
+            if (event == PTRACE_EVENT_EXEC && t->start_exec && tid == leader && !launched) {
+                launched = true;
+                if (!python) {
+                    fprintf(out, "START %d\n", leader);
+                    started = true;
+                }
             } else if (event != PTRACE_EVENT_EXEC && event != PTRACE_EVENT_FORK &&
                        event != PTRACE_EVENT_VFORK && event != PTRACE_EVENT_CLONE) {
                 return -1;
@@ -251,8 +265,11 @@ int main(int argc, char **argv) {
             _exit(125);
         if (active_release)
             execl("/bin/busybox", "/bin/busybox", "readlink", argv[3], (char *)NULL);
-        else
+        else if (!strcmp(argv[1], "catalog-pipeline"))
             execl("/bin/busybox", "/bin/busybox", "sh", WORK "/workload.sh", argv[1], (char *)NULL);
+        else
+            execl("/usr/bin/python3", "/usr/bin/python3", "-IB", WORK "/app_trace_start.py",
+                  argv[1], (char *)NULL);
         _exit(126);
     }
     int result = 125;

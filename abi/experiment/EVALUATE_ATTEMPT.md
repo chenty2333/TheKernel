@@ -14,8 +14,12 @@ Add `--with-spec` to capture the existing optional secondary holdout.
 `--dry-run` requires a fresh opaque control directory and writes only
 under `round4/continuation/evaluator/`, never in a formal slot. Actual
 candidate attempts must already exist; any existing evaluation is refused.
-Run outside a timing guard: each existing lane owns its own
-`host_timing_guard.py --wait`, receipt and private guest storage.
+The input pair must be the exact immutable pair in that slot/attempt's
+durable successful candidate build result and original guard receipt.
+Run outside a timing guard: each lane owns its own bounded
+`host_timing_guard.py` invocation, receipt and private guest storage.
+Use an admitted daytime handoff; the coordinator does not wait for a later
+handoff or retry a deferred lane.
 
 The coordinator consumes the existing launcher receipts and reparses raw
 outputs using the original app/LTP/spec validators. The two primary strata

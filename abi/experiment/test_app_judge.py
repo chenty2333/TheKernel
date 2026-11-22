@@ -1,12 +1,16 @@
 """Focused tests of scoring the bounded route ledger."""
 import base64
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 
-from app_judge import capture_frames, verdict
+from app_judge import binding_fields, binding_matches, capture_frames, verdict
 
 
 def records(rows, rc=0, complete=True):
-    lines = ["APPROUTE 2 21", *rows]
+    lines = ["APPROUTE 3 21", *rows]
     if complete:
         lines.append(f"END {rc}")
     return ("\n".join(lines) + "\n").encode()
@@ -29,6 +33,41 @@ class RouteVerdictTests(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.assertEqual(verdict(evidence(records(rows)), b"served\n",
                                          {"eventfd2": ["eventfd2"]})[0], "unresolved")
+
+    def test_interpreter_startup_route_does_not_count_as_body(self):
+        trace = records(["CALL 21 290 3 0 0 0", "START 21"])
+        self.assertEqual(verdict(evidence(trace), b"served\n",
+                                 {"eventfd2": ["eventfd2"]})[0], "unresolved")
+
+    def test_trace_helper_preserves_native_uncaught_exception_bytes(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            workload = root / "workload.py"
+            workload.write_text("def handoff_queue():\n    raise OSError(38, 'Function not implemented')\n"
+                                "handoff_queue()\n")
+            shim = root / "trace_shim.py"
+            text = Path(__file__).with_name("app_trace_start.py").read_text()
+            shim.write_text(text.replace('"/opt/round4-app-judge/workload.py"', repr(str(workload)), 1))
+            native, replay = (subprocess.run((sys.executable, "-IB", str(program), "handoff-queue"),
+                                             capture_output=True, check=False)
+                              for program in (workload, shim))
+            self.assertEqual(native.returncode, 1)
+            self.assertIn(b"Function not implemented", native.stderr)
+            self.assertEqual((replay.returncode, replay.stdout, replay.stderr),
+                             (native.returncode, native.stdout, native.stderr))
+
+    def test_attempt_markers_bind_console_order_and_nonce(self):
+        subject = ("x012", "001")
+        binding = {"slot": subject[0], "attempt": subject[1], "nonce": "a" * 32}
+        token = " ".join(binding_fields(binding, subject)).encode()
+        start, end = (b"APPJC_SUBJECT_" + word + b" " + token + b"\n" for word in (b"BEGIN", b"END"))
+        frame = b"APPJC_PYTHON 3.14.0\nAPPJC_COMPLETE\n"
+        self.assertTrue(binding_matches(start + frame + end, binding))
+        self.assertFalse(binding_matches(frame + start + end, binding))
+        self.assertFalse(binding_matches(start + frame + end.replace(b"a", b"b"), binding))
+        self.assertFalse(binding_matches(start + frame + end, None))
+        with self.assertRaises(ValueError):
+            binding_fields(binding, ("other-slot", "001"))
 
     def test_trace_failure_is_not_an_app_difference(self):
         rows = ["START 21", "CALL 21 290 -38 0 0 0"]

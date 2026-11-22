@@ -3,12 +3,16 @@
 import argparse
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 
-from app_judge import ACCEPTED, FRAME_FILES, load_anchor, project_cases, report_from_console
+from app_judge import (
+    ACCEPTED, ATTEMPT, FRAME_FILES, SLOT, binding_fields, load_anchor, load_calibrated,
+    project_cases, report_from_console,
+)
 
 SRC = Path(__file__).resolve().parent
 REPO = SRC.parents[1]
@@ -24,6 +28,7 @@ from tools.qemu_runner.runner import RunConfig, run
 GUEST = "/opt/round4-app-judge"
 INIT = "/etc/thekernel/shell-init.sh"
 LANE = "app-ground-boot"
+JOB_SECONDS = "330"
 RESULTS = Path.home() / "Documents/TheKernel/abi-results/round4"
 
 
@@ -56,6 +61,7 @@ def stage_disk(root, args):
     for name in ("workload.sh", "workload.py"):
         install(root, args.anchor / name, f"{GUEST}/{name}", "0100444")
     install(root, SRC / "app_judge_guest.py", f"{GUEST}/capture.py", "0100444")
+    install(root, SRC / "app_trace_start.py", f"{GUEST}/app_trace_start.py", "0100444")
     install(root, args.observer, f"{GUEST}/app_route", "0100555")
 
 
@@ -64,15 +70,24 @@ def run_guest(args, work):
             or os.environ.get("THEKERNEL_LOCAL_LANE") != LANE):
         raise RuntimeError("App VM runner must be a direct child of its timing guard")
     refuse_if_busy()
-    anchor, py = load_anchor(args.anchor)
+    binding = None
+    if args.target == "linux":
+        anchor, py = load_anchor(args.anchor)
+    else:
+        anchor, py = load_calibrated(args.anchor, args.linux_anchor)
+        binding = {"slot": args.slot, "attempt": args.attempt, "nonce": secrets.token_hex(16)}
     if args.observer_receipt.read_bytes() != ACCEPTED:
         raise RuntimeError("App observer not built through accepted host timing guard")
     current = args.output
     current.mkdir(mode=0o700)
     write_json(current / "artifact-inputs.json", {"kernel": str(args.kernel), "esp": str(args.esp)})
     boot_commands = current / "commands"
+    suffix = ""
+    if binding is not None:
+        suffix = " " + " ".join(binding_fields(binding, (args.slot, args.attempt)))
+        write_json(current / "subject-binding.json", binding)
     with boot_commands.open("x") as f:
-        f.write(f"/usr/bin/python3 -IB {GUEST}/capture.py\n/bin/busybox poweroff -f\nexit\n")
+        f.write(f"/usr/bin/python3 -IB {GUEST}/capture.py{suffix}\n/bin/busybox poweroff -f\nexit\n")
     console_path = current / "console.log"
     with tempfile.TemporaryDirectory(prefix="real-apps-", dir=work / "scratch") as temp:
         guest = Path(temp)
@@ -103,7 +118,7 @@ def run_guest(args, work):
             valid = False
     else:
         valid = valid and b"THEKERNEL_PLATFORM_SERVICES_READY" in console
-    frames, report = report_from_console(console, anchor, py, bool(valid))
+    frames, report = report_from_console(console, anchor, py, bool(valid), binding)
     for case, files in frames.items():
         leaf = current / case
         leaf.mkdir()
@@ -122,8 +137,18 @@ def main():
     parser.add_argument("--target", choices=("thekernel", "linux"), required=True)
     for label in ("kernel", "esp", "rootfs", "anchor", "observer", "observer-receipt", "output", "receipt"):
         parser.add_argument("--" + label, type=Path, required=True)
+    parser.add_argument("--linux-anchor", type=Path)
+    parser.add_argument("--slot")
+    parser.add_argument("--attempt")
     parser.add_argument("--guard-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.target == "thekernel":
+        if (args.linux_anchor is None or not SLOT.fullmatch(args.slot or "")
+                or not ATTEMPT.fullmatch(args.attempt or "")):
+            parser.error("TheKernel evaluation needs a current Linux anchor and opaque slot/attempt")
+        args.linux_anchor = args.linux_anchor.resolve(strict=True)
+    elif any((args.linux_anchor, args.slot, args.attempt)):
+        parser.error("Linux calibration is not a subject capture")
     host_state = Path(os.environ["THEKERNEL_STATE_DIR"]).resolve(strict=True)
     work = host_state / "round4"
     args.output = args.output.resolve()
@@ -141,7 +166,8 @@ def main():
         return 0
     if not (Path.home() / ".cache/host-timing").is_dir():
         parser.error("The live OS/12 timing directory is missing")
-    command = [sys.executable, "-B", REPO / "tools/dev/host_timing_guard.py", "--wait", "--accept", args.receipt,
+    command = [sys.executable, "-B", REPO / "tools/dev/host_timing_guard.py",
+               "--budget-seconds", JOB_SECONDS, "--accept", args.receipt,
                sys.executable, "-B", Path(__file__).resolve(), "--guard-child", *sys.argv[1:]]
     with tempfile.TemporaryDirectory(prefix="app-guard-", dir=work / "scratch") as tmp:
         scratch = Path(tmp)

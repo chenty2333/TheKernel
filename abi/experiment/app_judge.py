@@ -2,11 +2,20 @@
 
 import base64
 import json
+from pathlib import Path
 import re
 
 
-COLLECTOR = "ptrace-x86_64-v2"
+COLLECTOR = "ptrace-x86_64-v3.1"
+CONTROL_SUFFIX = "-3-final"
 ACCEPTED = b"completed without a detected overlap\n"
+SLOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+ATTEMPT = re.compile(r"00[1-9]|0[1-9][0-9]|[1-9][0-9][0-9]")
+NONCE = re.compile(r"[0-9a-f]{32}")
+RELEASE = re.compile(rb"^(?:\[\s*\d+\.\d+\]\s+)?Linux version (\S+)", re.M)
+CONTROL_SUBJECTS = {"fixed": ("control-app-fixed", "001"), "stub": ("control-app-stub", "001")}
+
+
 FRAME_FILES = {
     "native.stdout": "stdout", "native.stderr": "stderr", "native.exit": "exit",
     "native.setup": "native.setup", "route.stdout": "route.stdout", "route.stderr": "route.stderr",
@@ -20,6 +29,19 @@ REPEATED = {"rt_sigpending", "getrusage", "getitimer"}
 ZERO = REPEATED | {"pipe", "pipe2"}
 STAT = re.compile(rb"-?(?:0|[1-9][0-9]{0,2})")
 ENTRY = re.compile(rb"CALL ([1-9][0-9]*) ([0-9]+) (-?[0-9]+) (-?[0-9]+) (-?[0-9]+) ([01])")
+
+def linux_capture_path(study):
+    return study.parent / "continuation/app-judge" / f"linux{CONTROL_SUFFIX}"
+
+
+def binding_fields(binding, subject):
+    if (not isinstance(binding, dict) or binding.keys() != {"slot", "attempt", "nonce"}
+            or not all(isinstance(v, str) for v in binding.values())
+            or (binding["slot"], binding["attempt"]) != subject
+            or not SLOT.fullmatch(binding["slot"]) or not ATTEMPT.fullmatch(binding["attempt"])
+            or not NONCE.fullmatch(binding["nonce"])):
+        raise ValueError("Invalid app subject binding")
+    return binding["slot"], binding["attempt"], binding["nonce"]
 
 
 def loud_json(path):
@@ -58,7 +80,7 @@ def decode_route(trace, expected):
     if not trace.endswith(b"\n"):
         return False, []
     lines = trace.splitlines()
-    if len(lines) < 2 or not re.fullmatch(rb"APPROUTE 2 ([1-9][0-9]*)", lines[0]):
+    if len(lines) < 2 or not re.fullmatch(rb"APPROUTE 3 ([1-9][0-9]*)", lines[0]):
         return False, []
     if lines[-1] != b"END " + expected.rstrip(b"\n"):
         return False, []
@@ -175,10 +197,25 @@ def capture_frames(console, names, python_version):
     return frames, identified == [python_version.encode()], whole
 
 
-def report_from_console(console, anchor, python_version, guest_valid):
+def binding_matches(console, binding):
+    lines = console.replace(b"\r", b"").splitlines()
+    markers = [(i, line) for i, line in enumerate(lines) if line.startswith(b"APPJC_SUBJECT_")]
+    if binding is None:
+        return not markers
+    token = " ".join(binding_fields(binding, (binding["slot"], binding["attempt"]))).encode("ascii")
+    events = [i for i, line in enumerate(lines)
+              if line.startswith((b"APPJC ", b"APPJC_END ", b"APPJC_PYTHON ")) or line == b"APPJC_COMPLETE"]
+    return (len(markers) == 2 and bool(events)
+            and markers[0][0] < events[0] <= events[-1] < markers[1][0]
+            and [line for _, line in markers] ==
+                [b"APPJC_SUBJECT_" + phase + b" " + token for phase in (b"BEGIN", b"END")])
+
+
+def report_from_console(console, anchor, python_version, guest_valid, binding=None):
     raw, identified, complete = capture_frames(console, anchor, python_version)
+    complete = complete and binding_matches(console, binding)
     report = {"collector": COLLECTOR, "guest_valid": guest_valid, "python_identified": identified,
-              "guest_protocol_complete": complete, "workloads": {}}
+              "guest_protocol_complete": complete, "subject_binding": binding, "workloads": {}}
     for name, (expected, handlers) in anchor.items():
         if guest_valid and identified and complete:
             status, why, routes = verdict(raw[name], expected, handlers)
@@ -192,27 +229,90 @@ def project_cases(report):
     return {name: row["status"] for name, row in report["workloads"].items()}
 
 
-def revalidate(directory, anchor):
-    """Recompute the verdict from accepted log frames and exact physical case files."""
-    expected, python_version = load_anchor(anchor)
-    console_path = directory / "console.log"
-    if console_path.resolve(strict=True) != console_path:
-        raise ValueError("Non-physical app console")
-    console = console_path.read_bytes()
-    if b"THEKERNEL_PLATFORM_SERVICES_READY" not in console:
+def raw_file(path):
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise ValueError(f"Non-physical app evidence: {path}")
+    return path.read_bytes()
+
+
+def read_capture(directory, anchor, python_version, *, linux=False, subject=None):
+    """Verify the guard, genuine boot, console protocol and individual raw files."""
+    if raw_file(directory / ".accepted") != ACCEPTED or raw_file(directory / "guard.exit") != b"0\n":
+        raise ValueError("Missing an accepted app timing guard")
+    console = raw_file(directory / "console.log")
+    if linux:
+        if RELEASE.findall(console.replace(b"\r", b"")) != [b"7.2.3"]:
+            raise ValueError("App calibration did not boot exactly one Linux 7.2.3 kernel")
+    elif b"THEKERNEL_PLATFORM_SERVICES_READY" not in console:
         raise ValueError("Absent TheKernel platform readiness")
-    records, report = report_from_console(console, expected, python_version, True)
+    binding_path = directory / "subject-binding.json"
+    if subject is None:
+        if binding_path.exists() or binding_path.is_symlink():
+            raise ValueError("Unexpected binding on Linux app calibration")
+        binding = None
+    else:
+        binding = json.loads(raw_file(binding_path))
+        binding_fields(binding, subject)
+    records, report = report_from_console(console, anchor, python_version, True, binding)
     if (not report["guest_protocol_complete"] or not report["python_identified"]
-            or report != loud_json(directory / "observations.json")):
+            or report != json.loads(raw_file(directory / "observations.json"))):
         raise ValueError("App report does not match this collector and console")
     for name, fields in records.items():
         if fields.keys() != FRAME_FILES.keys():
             raise ValueError(f"Missing raw individual app record: {name}")
         for field, value in fields.items():
-            path = directory / name / FRAME_FILES[field]
-            if path.resolve(strict=True) != path or path.read_bytes() != value:
+            if raw_file(directory / name / FRAME_FILES[field]) != value:
                 raise ValueError(f"Individual app raw file differs from the actual console: {name}/{field}")
     cases = project_cases(report)
-    if loud_json(directory / "cases.json") != cases:
+    if json.loads(raw_file(directory / "cases.json")) != cases:
         raise ValueError("App verdicts do not match the collector")
     return cases
+
+
+def load_calibrated(anchor, linux_capture):
+    """Old declarations define the units; current Linux raw proves expected outcomes."""
+    expected, python_version = load_anchor(anchor)
+    cases = read_capture(linux_capture, expected, python_version, linux=True)
+    if set(cases.values()) != {"agree"}:
+        raise ValueError("Current app collector is not calibrated on every Linux unit")
+    # The expected bytes now come from the revalidated current collector,
+    # not merely the prior declarations captured in load_anchor.
+    return {name: (raw_file(linux_capture / name / "stdout"), handlers)
+            for name, (_, handlers) in expected.items()}, python_version
+
+
+def revalidate(directory, anchor, linux_capture, *, subject):
+    """Recompute bound candidate app verdicts using revalidated Linux receipts."""
+    expected, python_version = load_calibrated(anchor, linux_capture)
+    return read_capture(directory, expected, python_version, subject=subject)
+
+
+def preflight_study_controls(directory, anchor):
+    """Admission requires all three genuine, current-version app controls."""
+    cache = Path.home() / ".cache/thekernel-targets/refactor-engineering"
+    round4 = cache / "round4"
+    fixed = round4 / "fixed-31259e91-shell-mem1g"
+    stub = round4 / "experiment-stub-shell-mem1g"
+    if any(raw_file(receipt) != ACCEPTED for receipt in (
+            round4 / "app-judge-continuation/build-observer-3.accepted",
+            round4 / "fixed-31259e91-shell-mem1g.accepted", stub / ".accepted")):
+        raise ValueError("Current app controls require accepted observer and kernel assets")
+    expected_pairs = {
+        "linux": (cache / "linux-7.2.3-apps-oracle/build-7.2.3/arch/x86/boot/bzImage",
+                  cache / "out/linux-7.2.3/apps.esp"),
+        **{name: (products / "kernel-x86_64", products / "kernel-x86_64-drive.esp")
+           for name, products in (("fixed", fixed), ("stub", stub))},
+    }
+    for label, (kernel, esp) in expected_pairs.items():
+        pair = json.loads(raw_file(directory / f"{label}{CONTROL_SUFFIX}/artifact-inputs.json"))
+        if pair != {"kernel": str(kernel.resolve(strict=True)), "esp": str(esp.resolve(strict=True))}:
+            raise ValueError(f"Unexpected kernel/ESP in app control: {label}")
+    expected, python_version = load_calibrated(anchor, directory / f"linux{CONTROL_SUFFIX}")
+    controls = {"linux": len(expected)}
+    for label, subject in CONTROL_SUBJECTS.items():
+        scored = read_capture(directory / f"{label}{CONTROL_SUFFIX}", expected, python_version, subject=subject)
+        required = "agree" if label == "fixed" else "differ"
+        if set(scored.values()) != {required}:
+            raise ValueError(f"Incomplete app control: {label}")
+        controls[label] = len(scored)
+    return controls

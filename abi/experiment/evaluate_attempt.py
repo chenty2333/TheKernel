@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 
-from app_judge import revalidate as revalidate_app
+from app_judge import ACCEPTED, linux_capture_path, revalidate as revalidate_app
 from independent.recordio import read_values
 from official_join import accepted, check_case_shape, guard_apps, guard_ltp, guard_spec, input_pair, read_spec_oracle
 
@@ -57,6 +57,20 @@ def attempt_path(root, run_id, attempt):
     if ID.fullmatch(run_id) is None or NUMBER.fullmatch(attempt) is None:
         raise ValueError("Expected an opaque slot id and a three-digit attempt number")
     return root / run_id / "attempts" / attempt
+
+
+def require_candidate_build(cache, attempt_dir, run_id, attempt, pair):
+    manifest = physical(attempt_dir / "candidate-build", directory=True)
+    directory = physical(cache / "candidate-build" / run_id / attempt, directory=True)
+    result = load(physical(manifest / "build-result.json"))
+    canonical = {key: str(directory / name) for key, name in
+                 (("kernel", "kernel-x86_64"), ("esp", "kernel-x86_64-drive.esp"))}
+    if (not isinstance(result, dict) or result.get("slot") != run_id or result.get("attempt") != attempt
+            or result.get("status") != "ready" or result.get("artifact_inputs") != canonical
+            or pair != canonical or physical(manifest / ".accepted").read_bytes() != ACCEPTED
+            or physical(manifest / "guard.exit").read_bytes() != b"0\n"
+            or any(physical(Path(path)).stat().st_mode & 0o222 for path in canonical.values())):
+        raise ValueError("Pair is not this attempt's exact accepted sealed candidate build")
 
 
 def decide(primary, independent, optional, inventory):
@@ -133,9 +147,9 @@ class Evaluation:
         guard_out = Path(f"{scratch}.guard")
         if scratch.exists():
             raise ValueError("LTP attempt scratch already exists")
-        guarded = (*PY, GUARD, "--wait", "--accept", scratch / ".accepted", *PY,
+        guarded = (*PY, GUARD, "--budget-seconds", "900", "--accept", scratch / ".accepted", *PY,
                    private / "run-product-ltp.py", scratch, "--kernel", self.pair["kernel"], "--esp", self.pair["esp"])
-        rc = self.call("ltp-guest", guarded, prefix=guard_out, lane="ltp-eval")
+        rc = self.call("ltp-guest", guarded, prefix=guard_out, lane=f"ltp-{self.token}")
         dest = self.output / "ltp"
         status = None
         try:
@@ -160,12 +174,14 @@ class Evaluation:
     def apps(self):
         observer = self.cache / "app-judge-continuation"
         anchor = self.study / "_reference-apps"
+        linux = linux_capture_path(self.study)
 
         def capture(leaf):
             return self.call("apps-launch", (*PY, HERE / "run_app_judge.py", "--target", "thekernel",
                 "--kernel", self.pair["kernel"], "--esp", self.pair["esp"],
                 "--rootfs", STATE / "round3/podman-fix.aSwHIe/rootfs.ext4", "--anchor", anchor,
-                "--observer", observer / "app_route-v2", "--observer-receipt", observer / "build-observer-2.accepted",
+                "--observer", observer / "app_route-v3", "--observer-receipt", observer / "build-observer-3.accepted",
+                "--linux-anchor", linux, "--slot", self.run_id, "--attempt", self.attempt,
                 "--output", leaf, "--receipt", self.receipt("apps")))
 
         dest = self.output / "apps"
@@ -175,7 +191,7 @@ class Evaluation:
         cases = load(dest / "cases.json")
         if self.dry:
             accepted(dest, self.pair)
-            if cases != revalidate_app(dest, anchor):
+            if cases != revalidate_app(dest, anchor, linux, subject=(self.run_id, self.attempt)):
                 raise ValueError("Dry-control app output invalid")
         else:
             guard_apps(dest, cases, self.pair)
@@ -200,8 +216,22 @@ class Evaluation:
         oracle = read_spec_oracle(self.study, list(load(private / "linux-7.2.3/calibrated.json")["spec_inventory"]))
 
         def capture(leaf):
-            return self.call("spec-launch", (*PY, private / "guarded_target.py", leaf,
-                             Path(self.pair["kernel"]).parent, "--receipt", self.receipt("spec")))
+            receipt = self.receipt("spec")
+            prefix = self.output / "spec-launch"
+            scope = "spec-" + self.token
+            rc = self.call("spec-launch", (*PY, GUARD, "--budget-seconds", "350", "--accept", receipt,
+                           *PY, private / "run_target.py", leaf, Path(self.pair["kernel"]).parent), lane=scope)
+            leaf.mkdir(mode=0o700, exist_ok=True)
+            for suffix in ("stdout", "stderr", "exit"):
+                shutil.copyfile(Path(f"{prefix}.{suffix}"), leaf / f"guard.{suffix}")
+            if rc or not receipt.is_file() or receipt.read_bytes() != ACCEPTED:
+                return rc or 1
+            (leaf / ".accepted").write_bytes(receipt.read_bytes())
+            source, = (private / "linux-7.2.3").glob("linux-*")
+            rc = self.call("spec-readout", (*PY, private / "readout.py", source, leaf), prefix=leaf / "readout")
+            if not rc:
+                record(leaf / "cases.json", load(leaf / "readout.stdout")["cases"])
+            return rc
 
         dest = self.output / "spec"
         code = self.moved("spec", capture, private) if self.dry else capture(dest)
@@ -280,6 +310,7 @@ def main():
         if not args.dry_run:
             input_pair(pair, args.slot, args.attempt)
             physical(attempt, directory=True)
+            require_candidate_build(STATE / "round4", attempt, args.slot, args.attempt, pair)
         else:
             physical(root, directory=True)
             # A dry-control path may never traverse a pre-existing slot
