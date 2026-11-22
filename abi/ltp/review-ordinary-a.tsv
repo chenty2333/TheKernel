@@ -1,0 +1,13 @@
+case_name	source	reason
+pipe2_01	syscalls/pipe2/pipe2_01.c	ordinary pipe descriptor flags including O_DIRECT, without packet I/O
+readlinkat01	syscalls/readlinkat/readlinkat01.c	ordinary symlink reads using temporary directory descriptors
+readlinkat02	syscalls/readlinkat/readlinkat02.c	ordinary invalid path, size and descriptor argument checks
+eventfd2_01	syscalls/eventfd2/eventfd2_01.c	ordinary event counter descriptor flags
+eventfd2_02	syscalls/eventfd2/eventfd2_02.c	ordinary event descriptor nonblocking flag checks
+dup3_01	syscalls/dup3/dup3_01.c	ordinary descriptor close-on-exec flag checks
+dup3_02	syscalls/dup3/dup3_02.c	ordinary same-descriptor and invalid-flags argument rejection
+sigpending02	syscalls/sigpending/sigpending02.c	ordinary pending self-signal and bad buffer checks for named API variants
+getrusage01	syscalls/getrusage/getrusage01.c	ordinary process and child resource-accounting measurements
+getrusage02	syscalls/getrusage/getrusage02.c	ordinary invalid selector and user buffer checks for named API variants
+timerfd_create01	syscalls/timerfd/timerfd_create01.c	ordinary timer descriptor flag checks
+getitimer02	syscalls/getitimer/getitimer02.c	ordinary invalid selector and user buffer checks

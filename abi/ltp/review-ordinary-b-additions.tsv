@@ -1,0 +1,37 @@
+case_name	source	reason
+memfd_create02	syscalls/memfd_create/memfd_create02.c	argument validation for descriptor names and flags; no privileged setup
+sigaltstack02	syscalls/sigaltstack/sigaltstack02.c	invalid flags and insufficient stack size in the current process
+lseek02	syscalls/lseek/lseek02.c	invalid seek modes and seeking on private FIFOs
+sched_get_priority_max02	syscalls/sched_get_priority_max/sched_get_priority_max02.c	read-only invalid scheduling policy query
+sched_get_priority_min02	syscalls/sched_get_priority_min/sched_get_priority_min02.c	read-only invalid scheduling policy query
+close01	syscalls/close/close01.c	ordinary close on a private file pipe and socket
+close02	syscalls/close/close02.c	invalid descriptor and second close on a private file
+dup01	syscalls/dup/dup01.c	check duplicate descriptor refers to same private inode
+dup02	syscalls/dup/dup02.c	invalid source descriptors
+dup201	syscalls/dup2/dup201.c	invalid source or destination descriptor
+eventfd2_03	syscalls/eventfd2/eventfd2_03.c	private parent-child wakeup and semaphore writes and reads
+getpid01	syscalls/getpid/getpid01.c	process and its own child query their PIDs
+getppid01	syscalls/getppid/getppid01.c	read-only parent PID bounds
+getuid01	syscalls/getuid/getuid01.c	read-only UID query
+lseek01	syscalls/lseek/lseek01.c	seeking and reading test-local data
+poll01	syscalls/poll/poll01.c	pipe descriptor read and write readiness
+poll02	syscalls/poll/poll02.c	short readiness wait without data
+poll03	syscalls/poll/poll03.c	pipe read end hangup on writer close
+poll04	syscalls/poll/poll04.c	invalid descriptor readiness status
+fcntl01	syscalls/fcntl/fcntl01.c	ordinary fd duplication and local file flag round trip
+fcntl02	syscalls/fcntl/fcntl02.c	ordinary descriptor lower-bound duplication
+chdir02	syscalls/chdir/chdir02.c	repeated slash path length handling; no file creation or mounts
+fchdir01	syscalls/fchdir/fchdir01.c	change cwd by private directory descriptor
+getcwd01	syscalls/getcwd/getcwd01.c	invalid output buffers and lengths
+getcwd02	syscalls/getcwd/getcwd02.c	read current temporary directory path with ordinary buffers
+stat02	syscalls/stat/stat02.c	read file size and metadata for disposable sample
+ftruncate01	syscalls/ftruncate/ftruncate01.c	shrink and extend disposable plain file
+truncate02	syscalls/truncate/truncate02.c	plain file length data and seek offset checks
+clock_getres01	syscalls/clock_getres/clock_getres01.c	read-only clock resolution variants
+clock_nanosleep02	syscalls/clock_nanosleep/clock_nanosleep02.c	successful timed sleeps through the upstream duration harness
+nanosleep01	syscalls/nanosleep/nanosleep01.c	short self sleep and elapsed clock check
+nanosleep02	syscalls/nanosleep/nanosleep02.c	private child interrupted by parent signal; remaining time check
+time01	syscalls/time/time01.c	read epoch seconds and compare to local reference
+gettimeofday01	syscalls/gettimeofday/gettimeofday01.c	invalid time-query output buffers
+gettimeofday02	syscalls/gettimeofday/gettimeofday02.c	bounded ten-second loop of read-only clock queries
+timerfd_settime01	syscalls/timerfd/timerfd_settime01.c	invalid timer set arguments on private descriptors

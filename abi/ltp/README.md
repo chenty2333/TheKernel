@@ -119,3 +119,70 @@ Thus the specific special-file input is absent from those named LTP cases
 by source inspection. This is **not** a result for the complete LTP suite,
 a claim that unrelated programs never call truncate, or evidence that a test
 not run passed.
+
+## Screened continuation runs
+
+This is separate from the unfiltered Kirk inventory check and from the
+11-unit blinded LTP evaluator. No attempt here runs the untouched
+`runtest/syscalls` suite. Start from the checksum-verified release source
+in the existing native Linux guest build disk; extract only `VERSION`,
+`runtest` and the syscall source tree for inspection. `screen.py` accepts
+this source intake layout with `syscalls/` rooted at
+`testcases/kernel/syscalls/`.
+
+`screen.py` enumerates all 1,506 exact case names, commands and arguments.
+It excludes matches to upstream `runtest/cve` by case **or command** and
+looks for security tags and regression notes in resolved source. Absence of
+a match is **not** admission. Only explicit positive source reviews of the
+invocation and its setup enter `manifest.json`; everything else is held
+unreviewed. A review that conflicts with security evidence is an error. The
+`review-ordinary-*.tsv` shards admit ordinary direct C programs only. This
+does not purport to have adjudicated every unreviewed test or all upstream
+security regressions. Never run a held or excluded entry, or feed the
+unfiltered release file to the launch transport.
+
+For example, after assembling a single review TSV:
+
+```sh
+guard='tools/dev/host_timing_guard.py'
+# Set THEKERNEL_STATE_DIR to the worktree's private target cache.
+THEKERNEL_LOCAL_LANE=ltp-screen python3 -IB "$guard" --wait --accept "$freeze_receipt" \
+  python3 -IB abi/ltp/screen.py "$source_intake" "$review_tsv" "$frozen"
+THEKERNEL_LOCAL_LANE=ltp-build python3 -IB "$guard" --wait --accept "$build/.accepted" \
+  python3 -IB abi/ltp/build_reviewed.py --state "$THEKERNEL_STATE_DIR" \
+  --frozen "$frozen" --review "$review_tsv" --seed "$accepted_guest_build_disk" \
+  --work "$build" --output "$build_logs"
+THEKERNEL_LOCAL_LANE=ltp-continuation python3 -IB "$guard" --wait --accept "$work/.accepted" \
+  python3 -IB abi/ltp/run_reviewed.py "$lane" --state "$THEKERNEL_STATE_DIR" \
+  --frozen "$frozen" --review "$review_tsv" --build "$build" \
+  --work "$work" --output "$lane_logs" --product "$fixed_thekernel_artifacts"
+```
+
+The reusable build disk is the pinned Linux 7.2.3 guest's signed Alpine
+dependency environment with the verified, configured release and static
+LTP libraries, not a host install. The builder clones that disk and runs
+`make` on explicit screened leaf targets only. The runner performs
+byte-equality checks for each selected static ELF in each cloned image
+before and after execution, with no host test launches. The Linux and
+TheKernel lanes use a private app rootfs clone and the same guest launch
+carrier and unprivileged UID/GID 65534. The gVisor lane uses
+`release-20261116.0` systrap with a fresh OCI container per case, also
+UID/GID 65534 and no network; this is a different execution environment.
+Every case has a 45-second TERM/5-second KILL limit and the guest run also
+has an overall deadline. No FreeBSD LTP lane is authorized.
+
+Preserve the actual guard stdout, stderr and exit outside the cache, even
+when a lane fails. For a guard-accepted run copy its existing `.accepted`
+and the recorded exit as `guard.exit` into its durable lane directory.
+`observations.tsv` links the unchanged per-case stdout/stderr and preserves
+exit, elapsed monotonic time and counters. An invalid or incomplete
+transport is not a run result. `compare_reviewed.py MANIFEST LINUX TARGET…`
+uses accepted same-manifest lanes only. The denominator is the exact whole
+Linux PASS set; all other Linux observations remain in its exclusions.
+TIMEOUT is visible and counts as non-PASS, even after partial assertions.
+The pinned release has both modern terminal summaries and legacy numbered
+assertions. A silent exit 0 never becomes a pass. To derive a separate
+numbered-assertion readout from saved data, use
+`readout_reviewed.py MANIFEST LANE…` followed by `compare_reviewed.py` with
+`--readout observations-numbered.tsv`; it does not launch or overwrite a
+case. The preview `screen.tsv` review count is not an execution count.

@@ -1,0 +1,25 @@
+case_name	source	reason
+read01	syscalls/read/read01.c	read and verify bytes from an owned temporary file
+read02	syscalls/read/read02.c	bad descriptor and ordinary buffer or directory checks with owned scratch input
+write01	syscalls/write/write01.c	verify successful counts for varying writes to a temporary regular file
+write02	syscalls/write/write02.c	write zero bytes with a null buffer to an owned file
+write03	syscalls/write/write03.c	verify failed write leaves owned file content unchanged
+pread01	syscalls/pread/pread01.c	compare positioned read data and unchanged offset on an owned file
+pread02	syscalls/pread/pread02.c	negative offset and invalid descriptors using private file and pipe
+pwrite01	syscalls/pwrite/pwrite01.c	compare positioned writes and offsets on an owned file
+pwrite02	syscalls/pwrite/pwrite02.c	negative offset and invalid descriptors using private file and pipe
+readv02	syscalls/readv/readv02.c	ordinary bad descriptors, vector counts and buffers on private input
+writev01	syscalls/writev/writev01.c	ordinary scatter-gather write and errors using owned file and pipe
+pipe01	syscalls/pipe/pipe01.c	create one private pipe and compare bytes written and read
+select01	syscalls/select/select01.c	readiness checks on private regular files, FIFO and pipe
+select02	syscalls/select/select02.c	bounded select timeout on a private pipe
+pselect01	syscalls/pselect/pselect01.c	bounded pselect timeout samples without external signals
+epoll_create01	syscalls/epoll_create/epoll_create01.c	create and close ordinary epoll descriptors
+epoll_create02	syscalls/epoll_create/epoll_create02.c	reject invalid legacy epoll size
+epoll_create1_01	syscalls/epoll_create1/epoll_create1_01.c	check close-on-exec flag on owned epoll fd
+epoll_create1_02	syscalls/epoll_create1/epoll_create1_02.c	reject invalid flags for a new epoll instance
+epoll_ctl01	syscalls/epoll_ctl/epoll_ctl01.c	add modify and delete registrations for a private pipe
+epoll_ctl02	syscalls/epoll_ctl/epoll_ctl02.c	ordinary invalid operation, fd and event buffer checks on private pipe and directory
+getrandom01	syscalls/getrandom/getrandom01.c	getrandom rejects a null buffer with nonzero size
+getrandom02	syscalls/getrandom/getrandom02.c	verify ordinary small buffer population with supported random flags
+getrandom03	syscalls/getrandom/getrandom03.c	verify small reads of at most 127 bytes of guest randomness
