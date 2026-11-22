@@ -6,7 +6,7 @@ kernel and ESP. It does not read treatment assignments, implementation
 reports or model files, and never writes an accepted-attempt locator.
 
 ```sh
-python3 -B abi/experiment/evaluate_attempt.py --slot "$opaque" --attempt 001 \
+python3 -B tools/dev/host_timing_guard.py --budget-seconds 1500 python3 -IB abi/experiment/evaluate_attempt.py --slot "$opaque" --attempt 001 \
   --kernel "$candidate/kernel-x86_64" --esp "$candidate/kernel-x86_64-drive.esp"
 ```
 
@@ -35,3 +35,7 @@ their original guard records. `cases.json` contains an accepted primary
 projection and optional valid spec verdicts only. Missing or invalid primary
 evidence is unresolved, not candidate failure or permission to retry.
 Adjudication and accepted-attempt selection remain separate.
+
+For a live slot the outer guard is already owned by `conduct_slot.py`. A
+standalone control requires its own bounded daytime supervisor; never queue
+the coordinator on the host. All per-guest guards remain in force.

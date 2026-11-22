@@ -305,6 +305,8 @@ def main():
     os.umask(0o077)
     if not (Path.home() / ".cache/host-timing").is_dir():
         parser.error("Live host timing directory is not provisioned")
+    if not os.environ.get("ROUND4_GUARD_PID"):
+        parser.error("run the matching evaluator under a bounded daytime watchdog")
     # The complete participant has an outer daytime watchdog. Each private
     # guest still has its own guard and receipt; call() does not pass down an
     # outer guard identity or reuse its lane.
