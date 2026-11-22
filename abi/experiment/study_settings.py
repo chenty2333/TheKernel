@@ -6,7 +6,8 @@ import stat
 from score import load_input
 
 
-MODEL_SETTINGS = {"model": "gpt-6-astra", "effort": "max", "tier": "default"}
+SETTINGS_FILE = "settings-continuation.json"
+MODEL_SETTINGS = {"model": "gpt-6.2-astra", "effort": "xhigh", "tier": "default"}
 TOOL_SPEC = {
     "type": "function",
     "name": "trial_worker",
@@ -58,7 +59,7 @@ def protected_file(path):
 
 def load_study(root):
     directory = root / "_protocol"
-    if not same_json(load_input(protected_file(directory / "settings.json")), STUDY_SETTINGS):
+    if not same_json(load_input(protected_file(directory / SETTINGS_FILE)), STUDY_SETTINGS):
         raise ValueError("frozen study settings differ from the controller/worker contract")
     task = protected_file(directory / "task.txt").read_bytes()
     if not task.decode("utf-8").strip():

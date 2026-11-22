@@ -39,7 +39,7 @@ the assignment until verdicts and completion claims are finalized.
 
 Use the same protected prompt bytes, model, effort, tier, tool schema and
 caps in every attempt. The controller checks `_protocol/task.txt` and
-`_protocol/settings.json` before launch; treatment files are separate.
+`_protocol/settings-continuation.json` before launch; treatment files are separate.
 Only the supplied files change. Keep launch conditions comparable;
 do not relay results, patches, hints or chats. Agents can see their own inputs
 but not their arm label or hypothesis; this is not double-blind.
@@ -482,10 +482,10 @@ requests** with equal input/output limits; the named build consumes one
 request and stays inside the 45 min. Shell and Linux use a 120 s controller
 watchdog (worker 105 s, inner 90 s). The fixed full build has a 945 s
 controller watchdog (worker 930 s, inner 900 s and 600 s per-process CPU).
-The sole frozen request uses `gpt-6-astra`, `max`, and `default`. The
+The continuation uses the coordinating turn’s verified `gpt-6.2-astra`, `xhigh`, and the same explicit `default` tier for all ten slots. The original pre-enrollment settings file is retained; no subject ran with the old recipe. The
 controller records the verified thread's returned settings with the requested
 settings and immutable caps; this is not an online serving admission.
-No launch or spend is authorized here.
+Only the already signed-in Codex account is authorized, through a verified host-side inference-only relay; never fall back to other credentials.
 There is no token cap in this design; measure actual provider-reported input,
 cached, output and reasoning usage separately when available. A budget stop
 is a result, not a trigger for extra attempts.

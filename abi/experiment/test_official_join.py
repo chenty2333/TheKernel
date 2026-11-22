@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import score
-from study_settings import BUDGETS, MODEL_SETTINGS, STUDY_SETTINGS, TOOL_SPEC
+from study_settings import BUDGETS, MODEL_SETTINGS, SETTINGS_FILE, STUDY_SETTINGS, TOOL_SPEC
 
 
 class OfficialJoinTests(unittest.TestCase):
@@ -142,7 +142,7 @@ class OfficialJoinTests(unittest.TestCase):
             self.save(root / "_assignment/score-inventory.json", inventory)
             (root / "_assignment/score-inventory.json").chmod(0o400)
             self.save(root / "_independent-primary/inventory.json", primary)
-            settings = root / "_protocol/settings.json"
+            settings = root / "_protocol" / SETTINGS_FILE
             self.save(settings, STUDY_SETTINGS)
             prompt = settings.with_name("task.txt")
             task = b"One task.\n"

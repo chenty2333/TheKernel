@@ -10,7 +10,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, patch
 
 import controller
-from study_settings import MODEL_SETTINGS, STUDY_SETTINGS
+from study_settings import MODEL_SETTINGS, SETTINGS_FILE, STUDY_SETTINGS
 
 
 class WorkerReplyTests(TestCase):
@@ -110,7 +110,7 @@ class SlotAttemptTests(TestCase):
         plan.mkdir()
         frozen = plan / "task.txt"
         frozen.write_bytes(b"One shared task.\n")
-        settings = plan / "settings.json"
+        settings = plan / SETTINGS_FILE
         settings.write_text(json.dumps(STUDY_SETTINGS))
         for path in (frozen, settings):
             path.chmod(0o400)

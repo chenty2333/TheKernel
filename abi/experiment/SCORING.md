@@ -15,7 +15,7 @@ numbered physical directory. Any earlier attempt must have an objective
 selected `attempts/NNN/implementation/summary.json` must identify this run
 and exact attempt number, and report that the implementation began. Both
 the requested and validated thread model/effort/tier, tool schema, and
-budgets must match protected `_protocol/settings.json`. The actual attempt
+budgets must match protected `_protocol/settings-continuation.json`. The actual attempt
 `implementation/prompt.txt` must match `_protocol/task.txt` byte for byte.
 Declare only claims derived from
 its parsed per-handler status; positive handlers are scoped claims, not a
