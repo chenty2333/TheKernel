@@ -1,0 +1,12 @@
+case_name	source	reason
+alarm02	syscalls/alarm/alarm02.c	Set and immediately cancel three long process-local alarms; no blocking for their scheduled expiry
+alarm03	syscalls/alarm/alarm03.c	Cancel one alarm independently in the parent and its single child and compare the two return values
+alarm05	syscalls/alarm/alarm05.c	Replace a private ten-second SIGALRM with a one-second alarm; bounded sleeps check the previous duration and delivery
+alarm06	syscalls/alarm/alarm06.c	Cancel a two-second private SIGALRM after one second and check that no signal arrives
+alarm07	syscalls/alarm/alarm07.c	Count the private parent's alarm delivery across one fork without sending any signal to external processes
+capget01	syscalls/capget/capget01.c	Read the calling process's capabilities through three ABI versions after asking the harness to drop CAP_NET_RAW, never grant a capability
+getcpu01	syscalls/getcpu/getcpu01.c	Pin only the caller to its highest allowed CPU and compare getcpu with the affinity mask and read-only guest NUMA topology
+getpagesize01	syscalls/getpagesize/getpagesize01.c	Compare the two public libc reports of page size; no mapping, device or privileged operation
+getcwd03	syscalls/getcwd/getcwd03.c	Compare the current directory reached by its name and a private temporary symlink
+getpeername01	syscalls/getpeername/getpeername01.c	Check normal peer-name errors on locally owned sockets, a private socket pair and /dev/null; no outbound connections
+getsockname01	syscalls/getsockname/getsockname01.c	Check documented name-query errors with one private socket bound to an ephemeral port and /dev/null; no external peer
