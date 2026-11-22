@@ -9,7 +9,7 @@ and its result; it is not counted as another run. March 30 through November
 up to the pinned tip. Build results do not affect selection.
 
 This is one finite, separately Linux-calibrated set, not a general Linux ABI
-compatibility score. Every guest runs the same already calibrated 435-case
+compatibility score. Every scored guest runs the same calibrated 435-case
 static x86-64 probe and four companion construction controls, without a
 filter or dynamic regeneration. Read the reference registry, captures and
 acceptance receipt from `calibration/extended-435-linux`; the probe and
@@ -43,6 +43,8 @@ only its own guard. A return of 75 invalidates an interrupted stage even
 if partial output exists. Explicit `--retry-discarded REV` starts a new
 detached checkout, cache, image and output directory after an interrupted
 attempt. It does not resume or overwrite the earlier attempt.
+`--retry-prerequisite REV` is only for an explicitly supplied missing
+dependency after a failed admission; it does not retry a guest that stopped.
 
 Each revision uses its native build entry point: explicit drive-rootfs
 product CLI where present, the August 24 CLI's implicit separate drive, or
@@ -63,6 +65,10 @@ with the minimal x86-64 target and native build components. A private
 toolchain is used only with its adjacent `.accepted` receipt. The two older
 floating `nightly` declarations use `nightly-2026-08-23`, the first dated
 nightly pinned by the next selected revision, not a trial-and-error choice.
+When an archived workspace resolves sibling Cargo paths, these come from the
+exact local Git objects pinned by that version's CI, materialized below the
+private attempt, not from current checkouts. A missing or ambiguous pin is
+reported as an unavailable source dependency, not a compile error.
 
 Detached worktrees reside under `~/Worktrees/TheKernel/abi-history/`, and
 disposable per-attempt products, Cargo targets, receipts and disks under the
@@ -94,3 +100,8 @@ historical unsupported-profile waivers. Leave cells blank for unscored
 attempts. Carried rows display the status of their same revision, not another
 measurement. A complete observation or an independently resolved chronology
 does not prove the cause or source location of a disagreement.
+
+The 2026-09-21 guest stopped; no score and no repeat. Older unqualified
+snapshots can only receive a normal shell boot and shutdown, without the
+probe or construction controls installed. A successful boot-only sample
+does not establish a comparable denominator.

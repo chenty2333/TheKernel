@@ -18,6 +18,11 @@ import tomllib
 
 REPO = Path(__file__).resolve().parents[2]
 TIP = "296040a3eb82f20fc7f51afebc78a3f61f0c34bf"
+RETIRED_CAPTURE = "f72dd77dbd7303f9cf3fbc76b2f66a268f4d29ab"
+# The oldest independently completed full-corpus historical capture. Do not
+# assume that an unmeasured ancestor safely runs that corpus after a guest
+# stopped in the adjacent week. Such ancestors receive a normal boot only.
+EARLIEST_CAPTURE_WEEK = "2026-09-28"
 STATE = Path.home() / ".cache/thekernel-targets/refactor-engineering"
 ROUND4 = STATE / "round4"
 CACHE = ROUND4 / "history-replay"
@@ -37,6 +42,10 @@ MIN_FREE = 20 * (1 << 30)
 STAGE_SECONDS = {"build": 900, "boot": 315}
 START_MEMORY_KIB = {"build": 12 << 20, "boot": 6 << 20}
 ACTIVE_MEMORY_KIB = 4 << 20
+COMPANIONS = {
+    "thekernel-ax": ("ax", "THEKERNEL_AX_REF"),
+    "thekernel-linux-abi": ("linux_abi", "THEKERNEL_LINUX_ABI_REF"),
+}
 # The two historical snapshots declaring the floating "nightly" alias use the
 # first dated nightly pinned by the next selected snapshot (already installed).
 FLOATING_NIGHTLY = "nightly-2026-08-23"
@@ -187,6 +196,8 @@ def run_stage(revision, stage, attempt):
 
 
 def run_snapshot(revision, attempt):
+    if revision == RETIRED_CAPTURE:
+        raise Deferred("historical capture retired; no repeat")
     admit("build", whole=True)
     _, cache, output = paths(revision, attempt)
     if output.exists():
@@ -211,9 +222,9 @@ def run_snapshot(revision, attempt):
                 verdict = stopped_stage(output, "boot", rc) or {35: "capture-failed"}.get(rc, "boot-failed")
     else:
         verdict = stopped_stage(output, "build", rc) or {
-            33: "toolchain-unavailable", 34: "build-entrypoint-unavailable"}.get(rc, "build-failed")
-        if verdict == "build-failed" and offline_miss((output / "build.stderr").read_text(errors="replace")):
-            verdict = "offline-dependency-unavailable"
+            33: "toolchain-unavailable", 34: "build-entrypoint-unavailable",
+            36: "source-dependency-unavailable",
+        }.get(rc, classify_build_failure(output))
     (output / "status").write_text(verdict + "\n")
     return verdict
 
@@ -240,6 +251,15 @@ def offline_miss(stderr):
     ))
 
 
+def classify_build_failure(output):
+    stderr = (output / "build.stderr").read_text(errors="replace")
+    if offline_miss(stderr):
+        return "offline-dependency-unavailable"
+    if "required input tree missing: ../thekernel-" in stderr:
+        return "source-dependency-unavailable"
+    return "build-failed"
+
+
 def next_attempt(revision):
     attempt = 1
     while paths(revision, attempt)[2].exists():
@@ -263,12 +283,15 @@ def print_report():
             # Initial attempts used the original, UEFI-only adapter.
             transport = "q35-uefi"
         verdict = (output / "status").read_text().strip() if (output / "status").is_file() else "no-terminal-status"
-        if verdict == "build-failed" and offline_miss((output / "build.stderr").read_text(errors="replace")):
-            verdict = "offline-dependency-unavailable"
+        if revision == RETIRED_CAPTURE and verdict == "boot-failed":
+            verdict = "guest-stopped"
+        if verdict == "build-failed":
+            verdict = classify_build_failure(output)
         scored = {}
-        if verdict in ("all-match", "differences", "unscored"):
+        if verdict in ("all-match", "differences", "unscored", "boot-only-safety-hold"):
             if not all((output / f"{phase}.accepted").is_file() for phase in ("build", "boot")):
                 raise ValueError(f"missing timing receipts for {revision} attempt {attempt}")
+        if verdict in ("all-match", "differences", "unscored"):
             summary = (output / "comparison.stdout").read_text().splitlines()[-1]
             scored = dict(re.findall(r"([a-z_]+)=([0-9]+)", summary))
             if scored.get("observations") != "435":
@@ -285,9 +308,60 @@ def supports_direct_shell(manifest, qemu_make):
     )
 
 
+def allow_capture(revision):
+    return revision != RETIRED_CAPTURE and any(
+        week >= EARLIEST_CAPTURE_WEEK and chosen == revision and kind == "selected"
+        for week, _, chosen, _, kind in sunday_weeks()
+    )
+
+
+def sibling_refs(names, config, workflow):
+    pins = {}
+    for name in names:
+        key, env = COMPANIONS[name]
+        if config:
+            source = tomllib.loads(config)["source"][key]
+            if source["path"] != name or source["repository"] != f"chenty2333/{name}":
+                raise ValueError(f"companion source is not the checked-in {name} CI input")
+            values = {source["ref"]}
+        else:
+            values = set(re.findall(rf"^[ \t]+{env}:[ \t]*([0-9a-f]{{40}})$", workflow, re.MULTILINE))
+            values.update(re.findall(rf"repository: chenty2333/{name}\n[ \t]+ref: ([0-9a-f]{{40}})", workflow))
+        if len(values) != 1 or not re.fullmatch(r"[0-9a-f]{40}", next(iter(values), "")):
+            raise ValueError(f"no unambiguous historical CI revision for {name}")
+        pins[name] = values.pop()
+    return pins
+
+
+def stage_siblings(tree, checkout_root, names):
+    config = tree / "config/source-combination.toml"
+    workflow = tree / ".github/workflows/ci.yml"
+    refs = sibling_refs(names, config.read_text() if config.is_file() else "",
+                        workflow.read_text() if workflow.is_file() else "")
+    for name, pin in refs.items():
+        source = Path.home() / "Desktop" / name
+        if git(source, "rev-parse", "--verify", pin + "^{commit}") != pin:
+            raise ValueError(f"pinned local companion revision unavailable: {name}")
+        target = checkout_root / name
+        target.mkdir()
+        print(f"CI_COMPANION {name} {pin}", flush=True)
+        # Stream only the immutable selected tree; no tracking ref or worktree
+        # in the original companion repository is changed.
+        with subprocess.Popen(["git", "-C", source, "archive", pin], stdout=subprocess.PIPE) as archive:
+            checked("tar", "-x", "--no-same-owner", "-C", target, stdin=archive.stdout)
+            if archive.wait():
+                raise ValueError(f"failed to materialize pinned companion source: {name}")
+
+
 def build(revision, attempt):
     tree, cache, output = paths(revision, attempt)
+    manifest_text = git(REPO, "show", revision + ":Cargo.toml")
+    siblings = sorted(set(re.findall(r'path\s*=\s*"\.\./(thekernel-ax|thekernel-linux-abi)/', manifest_text)))
     WORKTREES.mkdir(mode=0o700, exist_ok=True)
+    if siblings:
+        checkout_root = tree
+        checkout_root.mkdir()
+        tree = checkout_root / "TheKernel"
     if not tree.exists():
         checked("git", "-C", REPO, "worktree", "add", "--detach", tree, revision)
     if git(tree, "rev-parse", "HEAD") != revision or git(tree, "status", "--porcelain"):
@@ -299,7 +373,7 @@ def build(revision, attempt):
     # QEMU -kernel although the public Make wrapper only exposed rv/la.
     # Require the source's boot-shell feature; the older evaluator init
     # otherwise executes workloads unrelated to this fixed cohort.
-    manifest = tomllib.loads((tree / "Cargo.toml").read_text())
+    manifest = tomllib.loads(manifest_text)
     qemu = tree / "make/qemu.mk"
     qemu_make = qemu.read_text() if qemu.is_file() else ""
     legacy_shell = supports_direct_shell(manifest, qemu_make)
@@ -317,14 +391,21 @@ def build(revision, attempt):
         "LC_ALL": "C.UTF-8",
     }
     private_toolchain = CACHE / "toolchains" / tc
-    if (private_toolchain / ".accepted").is_file():
-        env["RUSTUP_HOME"] = str(private_toolchain / "rustup")
+    for candidate in (private_toolchain, *sorted(private_toolchain.glob("attempt-*"))):
+        if (candidate / ".accepted").is_file():
+            env["RUSTUP_HOME"] = str(candidate / "rustup")
     (cache / "tmp").mkdir()
     (output / "toolchain").write_text(tc + "\n")
     (output / "declared-toolchain").write_text(declared + "\n")
     tc_status = subprocess.run(["rustup", "run", tc, "rustc", "--version"], env=env, cwd=tree).returncode
     if tc_status:
         return 33
+    if siblings:
+        try:
+            stage_siblings(tree, checkout_root, siblings)
+        except (OSError, ValueError, subprocess.CalledProcessError) as failure:
+            print(f"Cannot stage historical companion prerequisites: {failure}", file=sys.stderr)
+            return 36
     transport = "q35-uefi"
     if cli.is_file():
         help_text = subprocess.check_output([sys.executable, "-B", cli, "build", "--help"],
@@ -441,6 +522,9 @@ def boot(revision, attempt):
     from tools.qemu_runner.runner import RunConfig, run
 
     _, cache, output = paths(revision, attempt)
+    if revision == RETIRED_CAPTURE:
+        raise ValueError("historical capture retired; no repeat")
+    capture = allow_capture(revision)
     if not (cache / "build.accepted").is_file():
         raise ValueError("build not admitted by guard")
     artifact, esp_path = json.loads((cache / "artifacts.json").read_text())
@@ -464,13 +548,17 @@ def boot(revision, attempt):
         debugfs(disk, "mkdir /musl")
         debugfs(disk, "symlink /musl/busybox /bin/busybox")
         marker = "Entering TheKernel boot shell. Exit the shell to power off."
-    script = cache / "guest.sh"
-    script.write_text(guest_script())
-    install(disk, WHOLE / "probe", "/round4-fixture")
-    install(disk, CONTROLS / "errno-controls", "/round4-controls")
-    install(disk, script, "/round4-guest")
     command = output / "commands"
-    command.write_text("/bin/busybox sh /round4-guest\n/bin/busybox poweroff -f\nexit\n")
+    if capture:
+        script = cache / "guest.sh"
+        script.write_text(guest_script())
+        install(disk, WHOLE / "probe", "/round4-fixture")
+        install(disk, CONTROLS / "errno-controls", "/round4-controls")
+        install(disk, script, "/round4-guest")
+    else:
+        (output / "probe-policy").write_text("ordinary boot only; no independently qualified capture\n")
+    command.write_text(("/bin/busybox sh /round4-guest\n" if capture else "") +
+                       "/bin/busybox poweroff -f\nexit\n")
     console = output / "console.log"
     result = run(RunConfig(
         arch="x86_64", kernel=kernel, esp=esp, rootfs=disk, rootfs_transport="drive",
@@ -483,6 +571,11 @@ def boot(revision, attempt):
     ))
     if not result.guest_clean_shutdown or result.error_message or result.runner_termination_reason:
         raise ValueError(f"guest did not cleanly shut down: {result.error_message or result.runner_termination_reason}")
+    if not capture:
+        if marker.encode() not in console.read_bytes():
+            raise ValueError("ordinary boot did not reach the historical shell marker")
+        (output / "outcome").write_text("boot-only-safety-hold\n")
+        return 0
     try:
         read_frames(console, output)
     except ValueError as failure:
@@ -513,6 +606,8 @@ def main():
     p.add_argument("--next", action="store_true", help="run just the newest pending selected revision")
     p.add_argument("--retry-discarded", action="store_true",
                    help="allow one fresh attempt after that revision's last interruption")
+    p.add_argument("--retry-prerequisite", action="store_true",
+                   help="allow one fresh attempt after explicitly repairing a missing prerequisite")
     p.add_argument("--inner", choices=("build", "boot"), help=argparse.SUPPRESS)
     p.add_argument("--attempt", type=int, default=1, help=argparse.SUPPRESS)
     a = p.parse_args()
@@ -536,18 +631,29 @@ def main():
         if any(x not in revisions for x in resolved) or len(set(resolved)) != len(resolved):
             p.error("run only distinct selected historical revisions")
         revisions = [x for x in revisions if x in resolved]
-    if len(a.revisions) > 1 or bool(a.revisions) == a.next or (a.next and a.retry_discarded):
+    retry = a.retry_discarded or a.retry_prerequisite
+    if (len(a.revisions) > 1 or bool(a.revisions) == a.next or (a.next and retry)
+            or (a.retry_prerequisite and a.retry_discarded)):
         p.error("choose one explicit revision or --next; retries require an explicit revision")
     pending = []
     for revision in revisions:
         attempt = next_attempt(revision)
-        if a.retry_discarded:
+        if retry:
             if attempt == 1:
                 continue
             previous = paths(revision, attempt - 1)[2] / "status"
-            if not previous.is_file() or not previous.read_text().startswith(
+            if not previous.is_file():
+                continue
+            prior = previous.read_text().strip()
+            if a.retry_discarded and not prior.startswith(
                     ("timing-discarded-", "cancelled-", "memory-discarded-", "budget-discarded-", "deferred-before-")):
                 continue
+            if a.retry_prerequisite:
+                if prior == "build-failed":
+                    prior = classify_build_failure(previous.parent)
+                if prior not in ("source-dependency-unavailable", "toolchain-unavailable",
+                                  "offline-dependency-unavailable"):
+                    continue
         elif attempt != 1:
             continue
         pending.append((revision, attempt))

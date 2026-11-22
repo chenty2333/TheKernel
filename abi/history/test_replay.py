@@ -87,6 +87,26 @@ class HistoryTests(unittest.TestCase):
             stderr.write_text("discard run: declared work budget expired\n")
             self.assertEqual(replay.stopped_stage(output, "build", 75), "budget-discarded-build")
 
+    def test_historical_source_pins_must_be_exact_and_unambiguous(self):
+        pin = "1" * 40
+        ci = f"env:\n  THEKERNEL_AX_REF: {pin}\n"
+        name = "thekernel-ax"
+        self.assertEqual(replay.sibling_refs([name], "", ci), {name: pin})
+        self.assertEqual(replay.sibling_refs([name], "", f"repository: chenty2333/{name}\n  ref: {pin}\n"), {name: pin})
+        with self.assertRaisesRegex(ValueError, "unambiguous"):
+            replay.sibling_refs([name], "", ci + f"  THEKERNEL_AX_REF: {'2' * 40}\n")
+
+    def test_early_guest_receives_only_the_normal_boot(self):
+        def row(week, revision):
+            return week, week, revision, week, "selected"
+        with patch.object(replay, "sunday_weeks", return_value=[
+            row("2026-09-14", "earlier"), row("2026-09-21", replay.RETIRED_CAPTURE),
+            row("2026-09-28", "qualified"),
+        ]):
+            self.assertFalse(replay.allow_capture("earlier"))
+            self.assertFalse(replay.allow_capture(replay.RETIRED_CAPTURE))
+            self.assertTrue(replay.allow_capture("qualified"))
+
 
 if __name__ == "__main__":
     unittest.main()
