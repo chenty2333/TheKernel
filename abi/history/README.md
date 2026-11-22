@@ -26,20 +26,23 @@ From the branch worktree:
 
 ```sh
 python3 -I -B abi/history/replay.py --select
-python3 -I -B abi/history/replay.py
-python3 -I -B abi/history/replay.py --retry-discarded
+python3 -I -B abi/history/replay.py --next
+python3 -I -B abi/history/replay.py --retry-discarded 65ec56c8
 python3 -I -B abi/history/replay.py --report
 ```
 
-Run one orchestrator at a time. With positional revisions, only the locked
-selections are accepted; the default visits all selected weeks from newest to
-oldest. Use `--limit N` only to limit how many **pending** entries are started,
-not to redefine the cohort. Each actual build and boot is a separately
-guarded `--wait` action with the `history-replay` lane and its own acceptance
-path. A return of 75 invalidates that attempt even if some expected output
-exists. `--retry-discarded` starts one new detached checkout, product cache,
-rootfs copy and raw output directory for each last discarded attempt. It
-does not resume or overwrite the earlier attempt.
+Only run after the daytime handoff. Each invocation attempts **one** selected
+revision: an explicit ID or the newest pending one with `--next`. There is
+no host waiting for admission and no background loop or automatic retry.
+The parent checks the OS/12 marker, local memory and space, and that a full
+build plus boot can finish by 21:58 JST; it rechecks before boot. The build
+and boot phases use separate guarded budgets of 900 and 315 seconds, named
+`history-replay` and with their own acceptance paths. If available host
+memory drops below 4 GiB while running, the parent requests teardown of
+only its own guard. A return of 75 invalidates an interrupted stage even
+if partial output exists. Explicit `--retry-discarded REV` starts a new
+detached checkout, cache, image and output directory after an interrupted
+attempt. It does not resume or overwrite the earlier attempt.
 
 Each revision uses its native build entry point: explicit drive-rootfs
 product CLI where present, the August 24 CLI's implicit separate drive, or

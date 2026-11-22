@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import replay
@@ -62,6 +63,29 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(replay.supports_direct_shell(features, qemu))
         self.assertFalse(replay.supports_direct_shell({}, qemu))
         self.assertFalse(replay.supports_direct_shell(features, qemu.replace("x86_64", "riscv64")))
+
+    def test_parent_does_not_start_without_full_daytime_budget_or_memory(self):
+        late = datetime.fromisoformat("2026-11-22T21:40:00+09:00")
+        daytime = datetime.fromisoformat("2026-11-22T12:00:00+09:00")
+        with patch.object(replay, "datetime") as clock, patch.object(replay, "available_memory") as memory, \
+                patch.object(replay.subprocess, "run") as run:
+            clock.now.return_value = late
+            with self.assertRaisesRegex(replay.Deferred, "insufficient daytime"):
+                replay.admit("build", whole=True)
+            clock.now.return_value = daytime
+            memory.return_value = 4096
+            with self.assertRaisesRegex(replay.Deferred, "insufficient host memory"):
+                replay.admit("boot")
+            run.assert_not_called()
+
+    def test_unstarted_guard_decline_is_not_a_build_failure(self):
+        with TemporaryDirectory() as temp:
+            output = Path(temp)
+            stderr = output / "build.stderr"
+            stderr.write_text("deferred: marker; no child started\n")
+            self.assertEqual(replay.stopped_stage(output, "build", 75), "deferred-before-build")
+            stderr.write_text("discard run: declared work budget expired\n")
+            self.assertEqual(replay.stopped_stage(output, "build", 75), "budget-discarded-build")
 
 
 if __name__ == "__main__":

@@ -34,6 +34,9 @@ WORKTREES = REPO.parent / "abi-history"
 JST = timezone(timedelta(hours=9))
 CONTROL_NAMES = ("rt_sigtimedwait", "fd_table", "pwrite64", "fchdir")
 MIN_FREE = 20 * (1 << 30)
+STAGE_SECONDS = {"build": 900, "boot": 315}
+START_MEMORY_KIB = {"build": 12 << 20, "boot": 6 << 20}
+ACTIVE_MEMORY_KIB = 4 << 20
 # The two historical snapshots declaring the floating "nightly" alias use the
 # first dated nightly pinned by the next selected snapshot (already installed).
 FLOATING_NIGHTLY = "nightly-2026-08-23"
@@ -127,17 +130,56 @@ def paths(revision, attempt=1):
     return tree, cache, output
 
 
+class Deferred(RuntimeError):
+    """Admission failed without starting further host work."""
+
+
+def available_memory():
+    memory = re.search(r"^MemAvailable:\s+([0-9]+) kB$",
+                       Path("/proc/meminfo").read_text(), re.MULTILINE)
+    return int(memory[1]) if memory else 0
+
+
+def admit(stage, *, whole=False):
+    now = datetime.now(JST)
+    close = now.replace(hour=21, minute=58, second=0, microsecond=0)
+    seconds = sum(STAGE_SECONDS.values()) + 10 if whole else STAGE_SECONDS[stage] + 5
+    if now.hour < 10 or (close - now).total_seconds() < seconds:
+        raise Deferred("insufficient daytime window for this attempt")
+    if available_memory() < START_MEMORY_KIB[stage]:
+        raise Deferred(f"insufficient host memory before {stage}")
+    status = subprocess.run([sys.executable, "-I", "-B", GUARD, "--status"], capture_output=True, text=True)
+    if status.returncode:
+        raise Deferred(status.stderr.strip() or "timing guard deferred admission")
+
+
 def run_stage(revision, stage, attempt):
     _, cache, output = paths(revision, attempt)
     receipt = cache / f"{stage}.accepted"
     assert cache.is_dir() and output.is_dir()
     with (output / f"{stage}.stdout").open("xb") as out, (output / f"{stage}.stderr").open("xb") as err:
-        rc = subprocess.run(
-            [sys.executable, "-I", "-B", GUARD, "--wait", "--accept", receipt,
-             sys.executable, "-I", "-B", TOOL, "--inner", stage, "--attempt", str(attempt), revision],
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", GUARD, "--budget-seconds", str(STAGE_SECONDS[stage]),
+             "--accept", receipt, sys.executable, "-I", "-B", TOOL,
+             "--inner", stage, "--attempt", str(attempt), revision],
             env={**os.environ, "THEKERNEL_STATE_DIR": str(STATE), "THEKERNEL_LOCAL_LANE": "history-replay"},
             stdout=out, stderr=err,
-        ).returncode
+        )
+        try:
+            while True:
+                try:
+                    rc = proc.wait(timeout=2)
+                    break
+                except subprocess.TimeoutExpired:
+                    if available_memory() < ACTIVE_MEMORY_KIB:
+                        (output / f"{stage}.stop-reason").write_text("insufficient host memory\n")
+                        proc.terminate()
+                        rc = proc.wait()
+                        break
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait()
     (output / f"{stage}.exit").write_text(f"{rc}\n")
     if rc == 0:
         shutil.copyfile(receipt, output / receipt.name)
@@ -145,6 +187,7 @@ def run_stage(revision, stage, attempt):
 
 
 def run_snapshot(revision, attempt):
+    admit("build", whole=True)
     _, cache, output = paths(revision, attempt)
     if output.exists():
         return "existing"
@@ -155,18 +198,39 @@ def run_snapshot(revision, attempt):
     (output / "revision").write_text(revision + "\n")
     rc = run_stage(revision, "build", attempt)
     if rc == 0:
-        rc = run_stage(revision, "boot", attempt)
-        if rc == 0:
-            verdict = (output / "outcome").read_text().strip()
+        try:
+            admit("boot")
+        except Deferred as error:
+            (output / "boot.stop-reason").write_text(str(error) + "\n")
+            verdict = "deferred-before-boot"
         else:
-            verdict = {75: "timing-discarded-boot", 35: "capture-failed"}.get(rc, "boot-failed")
+            rc = run_stage(revision, "boot", attempt)
+            if rc == 0:
+                verdict = (output / "outcome").read_text().strip()
+            else:
+                verdict = stopped_stage(output, "boot", rc) or {35: "capture-failed"}.get(rc, "boot-failed")
     else:
-        verdict = {75: "timing-discarded-build", 33: "toolchain-unavailable",
-                   34: "build-entrypoint-unavailable"}.get(rc, "build-failed")
+        verdict = stopped_stage(output, "build", rc) or {
+            33: "toolchain-unavailable", 34: "build-entrypoint-unavailable"}.get(rc, "build-failed")
         if verdict == "build-failed" and offline_miss((output / "build.stderr").read_text(errors="replace")):
             verdict = "offline-dependency-unavailable"
     (output / "status").write_text(verdict + "\n")
     return verdict
+
+
+def stopped_stage(output, stage, rc):
+    stderr = (output / f"{stage}.stderr").read_text(errors="replace")
+    if (output / f"{stage}.stop-reason").is_file():
+        return f"memory-discarded-{stage}"
+    if any(line.startswith("deferred:") for line in stderr.splitlines()):
+        return f"deferred-before-{stage}"
+    if rc == 75:
+        if "declared work budget expired" in stderr:
+            return f"budget-discarded-{stage}"
+        return f"timing-discarded-{stage}"
+    if rc in (-15, -2, 130, 143):
+        return f"cancelled-{stage}"
+    return None
 
 
 def offline_miss(stderr):
@@ -446,9 +510,9 @@ def main():
     p.add_argument("revisions", nargs="*")
     p.add_argument("--select", action="store_true")
     p.add_argument("--report", action="store_true")
-    p.add_argument("--limit", type=int)
+    p.add_argument("--next", action="store_true", help="run just the newest pending selected revision")
     p.add_argument("--retry-discarded", action="store_true",
-                   help="make one fresh attempt for each latest timing discard")
+                   help="allow one fresh attempt after that revision's last interruption")
     p.add_argument("--inner", choices=("build", "boot"), help=argparse.SUPPRESS)
     p.add_argument("--attempt", type=int, default=1, help=argparse.SUPPRESS)
     a = p.parse_args()
@@ -472,8 +536,8 @@ def main():
         if any(x not in revisions for x in resolved) or len(set(resolved)) != len(resolved):
             p.error("run only distinct selected historical revisions")
         revisions = [x for x in revisions if x in resolved]
-    if a.limit is not None and a.limit < 1:
-        p.error("--limit must be positive")
+    if len(a.revisions) > 1 or bool(a.revisions) == a.next or (a.next and a.retry_discarded):
+        p.error("choose one explicit revision or --next; retries require an explicit revision")
     pending = []
     for revision in revisions:
         attempt = next_attempt(revision)
@@ -481,13 +545,23 @@ def main():
             if attempt == 1:
                 continue
             previous = paths(revision, attempt - 1)[2] / "status"
-            if not previous.is_file() or not previous.read_text().startswith("timing-discarded-"):
+            if not previous.is_file() or not previous.read_text().startswith(
+                    ("timing-discarded-", "cancelled-", "memory-discarded-", "budget-discarded-", "deferred-before-")):
                 continue
         elif attempt != 1:
             continue
         pending.append((revision, attempt))
-    for revision, attempt in pending[:a.limit]:
-        print(revision, attempt, run_snapshot(revision, attempt), flush=True)
+    if not pending:
+        p.error("no eligible pending attempt")
+    revision, attempt = pending[0]
+    try:
+        verdict = run_snapshot(revision, attempt)
+    except Deferred as error:
+        print(error, file=sys.stderr)
+        return 75
+    print(revision, attempt, verdict, flush=True)
+    if verdict.startswith(("timing-discarded-", "cancelled-", "memory-discarded-", "budget-discarded-", "deferred-before-")):
+        return 75
     return 0
 
 
