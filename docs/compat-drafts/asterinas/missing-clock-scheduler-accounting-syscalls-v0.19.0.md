@@ -46,10 +46,24 @@ that entry point. This follows from the tagged dispatch, not an
 application measurement. No valid-input result or libc/vDSO fallback was
 measured for these four syscalls in this comparison.
 
+## Separate selected-12 cohort: `cachestat` (451)
+
+The [same release's native x86-64 table][dispatch-cachestat] does not
+register 451, so `cachestat` takes the [same default `ENOSYS` branch][fallback],
+before descriptor, flags, or user-buffer validation. In the separate
+`selected-12-asterinas-control-failed` cohort, the Linux 7.2.3 calibration
+matched all 12 fixed inputs. Asterinas returned `ENOSYS` (38) on 9/9
+`cachestat` inputs; the paired Linux results were four `EBADF`, three
+`EFAULT`, and two `EINVAL`. The other 3/3 inputs, all `getcwd`, matched
+the Linux results. Asterinas still failed its `fd_table` control, so these
+are descriptive raw outcomes only, not official conformance results.
+This cohort is counted separately from the ten observations above.
+
 [dispatch]: https://github.com/asterinas/asterinas/blob/v0.19.0/kernel/core/src/syscall/arch/x86.rs#L188
 [dispatch-times]: https://github.com/asterinas/asterinas/blob/v0.19.0/kernel/core/src/syscall/arch/x86.rs#L278-L281
 [dispatch-rr]: https://github.com/asterinas/asterinas/blob/v0.19.0/kernel/core/src/syscall/arch/x86.rs#L319-L323
 [dispatch-timers]: https://github.com/asterinas/asterinas/blob/v0.19.0/kernel/core/src/syscall/arch/x86.rs#L356-L362
+[dispatch-cachestat]: https://github.com/asterinas/asterinas/blob/v0.19.0/kernel/core/src/syscall/arch/x86.rs#L427-L432
 [fallback]: https://github.com/asterinas/asterinas/blob/v0.19.0/kernel/core/src/syscall/mod.rs#L317-L337
 [clock]: https://github.com/asterinas/asterinas/blob/v0.19.0/kernel/core/src/syscall/clock_gettime.rs
 [timer-create]: https://github.com/asterinas/asterinas/blob/v0.19.0/kernel/core/src/syscall/timer_create.rs

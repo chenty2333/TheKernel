@@ -43,3 +43,17 @@ submitted to a third party.
 | [setitimer and timerfd_settime accept a negative interval with zero expiration](timer-negative-interval.md) | 4 |
 | [timerfd_settime checks flags and descriptor before importing the new timer](timerfd-settime-input-order.md) | 5 |
 | [wait4 treats INT_MIN as an ordinary negative process-group selector](wait4-int-min-selector.md) | 1 |
+
+## Expanded cohort (435 inputs, a separate run)
+
+The same release produced 364 numeric matches and 71 numeric differences.
+All three new `getcwd` inputs matched. The nine new `cachestat` inputs hit
+the release's [missing native dispatch entry](cachestat-missing-amd64-dispatch.md).
+The expanded release profile therefore gives **364 matches, 57 differences and
+14 documented unsupported observations** (nine `cachestat`, five
+`sched_rr_get_interval`). Both the raw and the profiled comparison still
+return a nonzero verdict. Do not sum this cohort with the 423-input one.
+
+The [priority-bounds draft](sched-priority-bound-stubs.md) includes a separate
+stock-command consequence: `busybox chrt -m` exits normally on both kernels
+but prints different FIFO and RR bounds.
