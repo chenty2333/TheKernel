@@ -30,8 +30,14 @@ EARLIEST_CAPTURE_WEEK = "2026-09-28"
 STATE = Path.home() / ".cache/thekernel-targets/refactor-engineering"
 ROUND4 = STATE / "round4"
 CACHE = ROUND4 / "history-replay"
-JULY_CARGO = CACHE / "legacy-cargo-2025/attempt-2"
-JULY_CARGO_REVISIONS = {"d9fa8f73", "9363a3b1", "dbbaea9f"}
+CARGO_INPUTS = {
+    revision: CACHE / bundle
+    for bundle, revisions in (
+        ("legacy-cargo-2025/attempt-2", ("d9fa8f73", "9363a3b1", "dbbaea9f")),
+        ("june-x86-cargo", ("c52dc6f7", "6a11fdb6")),
+    )
+    for revision in revisions
+}
 DURABLE = Path.home() / "Documents/TheKernel/abi-results/round4"
 OUT = DURABLE / "continuation/history"
 TOOL = Path(__file__).resolve()
@@ -455,8 +461,9 @@ def build(revision, attempt):
     for candidate in (private_toolchain, *sorted(private_toolchain.glob("attempt-*"))):
         if (candidate / ".accepted").is_file():
             env["RUSTUP_HOME"] = str(candidate / "rustup")
-    if revision[:8] in JULY_CARGO_REVISIONS and (JULY_CARGO / ".accepted").is_file():
-        env["CARGO_HOME"] = str(JULY_CARGO / "cargo")
+    private_cargo = CARGO_INPUTS.get(revision[:8])
+    if private_cargo is not None and (private_cargo / ".accepted").is_file():
+        env["CARGO_HOME"] = str(private_cargo / "cargo")
         print("CI_ARCHIVES private lock-verified crates.io source cache", flush=True)
     (cache / "tmp").mkdir()
     (output / "toolchain").write_text(tc + "\n")

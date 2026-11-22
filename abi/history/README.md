@@ -72,9 +72,10 @@ private attempt, not from current checkouts. A missing or ambiguous pin is
 reported as an unavailable source dependency, not a compile error.
 A pinned Cargo patch with a missing package or requested feature is an
 incompatible source combination; do not substitute a later pin.
-For the selected July BIOS revisions, a receipt-bearing private Cargo home
-can supply only the exact, SHA-256-verified registry archives in their
-archived locks. The replay still builds offline with `--locked`. The native
+For the selected July BIOS revisions and the two June build-only attempts,
+a receipt-bearing private Cargo home can supply only the exact,
+SHA-256-verified registry archives in their archived locks. The replay still
+builds offline with `--locked`. The native
 BIOS platform config comes unchanged from the exact locked x86 crate, rather
 than from the current product or an incompatible old Cargo helper.
 The ELF-only build selects the host's native x86-64 GNU compiler and binutils
