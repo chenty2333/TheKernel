@@ -1,0 +1,17 @@
+case_name	source	reason
+open01	syscalls/open/open01.c	ordinary sticky or directory open flags on owned temporary paths
+open03	syscalls/open/open03.c	create and open one owned temporary file read-write
+open06	syscalls/open/open06.c	check ENXIO on an owned FIFO with no reader
+open07	syscalls/open/open07.c	ordinary O_NOFOLLOW checks on private files directories and symlinks
+open09	syscalls/open/open09.c	verify invalid I/O direction on a private read-only or write-only fd
+open13	syscalls/open/open13.c	check ordinary O_PATH descriptor restrictions on a private file and its duplicate
+open15	syscalls/open/open15.c	compare reading and writing through an owned symlink and its regular file
+openat01	syscalls/openat/openat01.c	open private paths using absolute and relative forms and verify invalid directory descriptor cases
+fcntl03	syscalls/fcntl/fcntl03.c	read descriptor flags from one private owned file descriptor
+fcntl04	syscalls/fcntl/fcntl04.c	read file status flags from one private owned file descriptor
+fcntl05	syscalls/fcntl/fcntl05.c	query ordinary lock state for one owned file and validate returned fields
+fcntl08	syscalls/fcntl/fcntl08.c	set ordinary local-file status flags on one owned descriptor
+fcntl09	syscalls/fcntl/fcntl09.c	apply ordinary byte-range read and write locks on private test files
+flock01	syscalls/flock/flock01.c	shared exclusive and unlock operations on one owned file
+flock02	syscalls/flock/flock02.c	check invalid descriptor or lock operations and contention through two local opens
+flock03	syscalls/flock/flock03.c	private parent-child flock ordering on one owned temporary file
