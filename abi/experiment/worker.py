@@ -337,7 +337,47 @@ def read_output(stream, maximum, deadline):
     return bytes(output), "time"
 
 
+def reap_subject(proc, deadline):
+    # Wait for Popen's own child before using waitpid(-1). Otherwise Popen
+    # could lose the launcher status. Its orphaned descendants are now our
+    # children, not the timing guard's.
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=max(0, deadline - time.monotonic()))
+    children = Path(f"/proc/self/task/{os.getpid()}/children")
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            # No child left to wait for, including adopted zombies.
+            return
+        if pid:
+            continue
+        if time.monotonic() >= deadline:
+            raise WorkerError("sandbox descendants did not exit during cleanup")
+        # Inspect only our children and signal their stable identities.
+        # No other thread reaps these children, so they cannot be recycled
+        # between the proc snapshot and pidfd_open.
+        for entry in children.read_text(encoding="ascii").split():
+            try:
+                fd = os.pidfd_open(int(entry))
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                finally:
+                    os.close(fd)
+            except ProcessLookupError:
+                continue
+        # The kernel may adopt another generation after this snapshot.
+        time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+
+
 def run_subject(command, script, *, stdin=None, budget=ORDINARY_BUDGET):
+    # This is the inner trusted worker, with only one private subprocess
+    # tree at a time. Bubblewrap's descendants can outlive the launcher
+    # briefly while its PID namespace tears down. Keep them here until reaped.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "cannot establish sandbox child reaping")
     # The fixed wrapper writes readiness before the participant can run.
     # Bubblewrap errors before or after entry travel on a different stderr.
     script = f"printf '%s\\n' {SANDBOX_READY.decode().strip()}; exec 2>&1; " + script
@@ -345,7 +385,8 @@ def run_subject(command, script, *, stdin=None, budget=ORDINARY_BUDGET):
         proc = subprocess.Popen(command + ["--", ENTRY, "--noprofile", "--norc", "-c", script],
                                 stdin=stdin, stdout=subprocess.PIPE, stderr=diagnostics,
                                 preexec_fn=lambda: limit_child(budget.cpu_seconds))
-        deadline = time.monotonic() + budget.sandbox_seconds
+        started = time.monotonic()
+        deadline = started + budget.sandbox_seconds
         try:
             output, stopped = read_output(proc.stdout, OUTPUT + len(SANDBOX_READY), deadline)
             if stopped is None:
@@ -355,14 +396,9 @@ def run_subject(command, script, *, stdin=None, budget=ORDINARY_BUDGET):
                     stopped = "time"
         finally:
             proc.stdout.close()
-            if proc.poll() is None:
-                # PID namespace and --die-with-parent bound the private tree;
-                # the outer guard also checks for surviving descendants.
-                try:
-                    proc.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+            # No grace for active work after the subject deadline. The
+            # outer guard still owns the existing deadline and timing veto.
+            reap_subject(proc, min(started + budget.outer_seconds, time.monotonic() + 5))
         diagnostics.seek(0)
         details = diagnostics.read(4096)
         if details:
