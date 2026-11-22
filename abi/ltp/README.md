@@ -197,3 +197,18 @@ numbered-assertion readout from saved data, use
 `readout_reviewed.py MANIFEST LANE…` followed by `compare_reviewed.py` with
 `--readout observations-numbered.tsv`; it does not launch or overwrite a
 case. The preview `screen.tsv` review count is not an execution count.
+`combine_reviewed.py --profile nobody-v1 SCREEN --cohort LABEL COMPARISON …`
+joins guard-accepted, disjoint comparisons from that account profile,
+checks case-level uniqueness against the screen, and reports observed and
+unobserved cases separately. Do not mix root-profile or different target
+sets into this total.
+
+`combine_reviewed.py --matrix PROFILE_INPUTS.json` recounts the exact four
+accepted lanes per cohort with one profile per output, and carries each
+case's upstream source and original stdout/stderr/exit paths. Only the
+**coverage index**, generated from the full screen with
+`SCREEN --coverage ORDINARY.json OWNERSHIP_NOBODY.json OWNERSHIP_ROOT.json`,
+joins case identities across profiles. It does not merge outcomes. Held
+cases are not security exclusions or CONF; FreeBSD LTP was not run because
+no safe transport was confirmed, and the entire inotify input family
+remains excluded on that target.

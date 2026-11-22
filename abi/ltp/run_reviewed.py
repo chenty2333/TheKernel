@@ -12,6 +12,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_reviewed import REPO, fs, guarded, install, local, plan
+from compare_reviewed import early_kernel_config
 from tools.qemu_runner.boot_artifacts import (
     validate_linux_boot, validate_linux_esp_kernel, validate_thekernel_esp_kernel,
 )
@@ -204,15 +205,20 @@ def legacy_counts(raw, name, stderr):
                         rb' +([1-9][0-9]*)(?:-([1-9][0-9]*))? +'
                         rb'(TPASS|TFAIL|TBROK|TCONF|TWARN) *: +[^\r\n]+$', re.M)
     counts = dict.fromkeys(COUNTERS, 0)
-    seen = set()
-    for data in ((raw / f'{name}.stdout').read_bytes(), stderr):
-        for lo, hi, label in record.findall(data):
-            low, high = int(lo), int(hi or lo)
-            if high < low or high - low > 10000 or not seen.isdisjoint(range(low, high + 1)):
-                return {}
-            seen.update(range(low, high + 1))
-            counts[EVENT[label.decode()]] += high - low + 1
-    return counts if seen else {}
+    streams = [matches for data in ((raw / f'{name}.stdout').read_bytes(), stderr)
+               if (matches := record.findall(data))]
+    if len(streams) != 1:
+        return {}
+    expected = 1
+    for lo, hi, label in streams[0]:
+        low, high = int(lo), int(hi or lo)
+        # Legacy suites reset tst_count for a new mode (e.g. fcntl09
+        # write-lock then read-lock). Otherwise numbering is consecutive.
+        if low not in (1, expected) or high < low or high - low > 10000:
+            return {}
+        expected = high + 1
+        counts[EVENT[label.decode()]] += high - low + 1
+    return counts
 
 
 def outcome(raw, name, rc, duration, signalled):
@@ -225,6 +231,8 @@ def outcome(raw, name, rc, duration, signalled):
                 or duration >= 44 and rc in (124, 137, 143) and not m)
     if deadline:
         return 'TIMEOUT', counts, 'deadline or LTP timer'
+    if early_kernel_config(raw, name, rc):
+        return 'CONF', {**dict.fromkeys(COUNTERS, 0), 'skipped': 1}, 'explicit early kernel prerequisite'
     if not counts or (m and not re.search(
             rb'^\S+\.c:\d+: TINFO: LTP version: 20260529$', content, re.M)):
         return 'BROK', counts, 'no usable modern summary or legacy numbered assertions'

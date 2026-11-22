@@ -1,8 +1,11 @@
+import json
 import tempfile
 from pathlib import Path
 import unittest
 
 from screen import gather
+from combine_reviewed import check_profile, combine, LANES
+from compare_reviewed import ACCEPTED, OUTCOMES
 from run_reviewed import outcome
 
 
@@ -73,6 +76,57 @@ class Screen(unittest.TestCase):
             self.assertEqual(status, 'PASS')
             self.assertEqual(counts['passed'], 3)
             self.assertEqual(outcome(root, 'fd', 2, 1, False)[0], 'BROK')
+            stdout.write_text(''.join(f'fd    {n}  TPASS  :  asserted condition\n'
+                                      for n in (1, 2, 1, 2)))
+            self.assertEqual(outcome(root, 'fd', 0, 1, False)[1]['passed'], 4)
+            stdout.write_text(stdout.read_text() + 'fd    2  TPASS  :  repeated ordinal\n')
+            self.assertEqual(outcome(root, 'fd', 0, 1, False)[0], 'BROK')
+
+    def test_combination_rejects_case_overlap_even_with_different_labels(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            screen = root / 'screen.tsv'
+            screen.write_text('case_name\treview_state\nfd\tallowed\n' +
+                              ''.join(f'held{i}\thold_unreviewed\n' for i in range(1505)))
+            case = {'case_name': 'fd', **dict.fromkeys(LANES, 'PASS')}
+            counts = {**dict.fromkeys(OUTCOMES, 0), 'PASS': 1}
+            comparison = {'ltp_release': '20260529', 'suite': 'syscalls-reviewed',
+                          'planned': 1, 'cases': [case], 'comparison_denominator': 1,
+                          'all_invocations': {lane: {'counts': counts, 'reported_assertions': {'passed': 2},
+                                                     'without_usable_assertion_counts': 0} for lane in LANES}}
+            result = root / 'result.json'
+            result.write_text(json.dumps(comparison))
+            result.with_suffix('.accepted').write_text(ACCEPTED)
+            result.with_suffix('.exit').write_text('0\n')
+            combined = combine(screen, [('c', result)], 'nobody-v1')
+            self.assertEqual(combined['comparison_denominator'], 1)
+            self.assertEqual(combined['all_invocations']['linux']['reported_assertions']['passed'], 2)
+            with self.assertRaisesRegex(ValueError, 'duplicate or unreviewed'):
+                combine(screen, [('c', result), ('de', result)], 'nobody-v1')
+
+    def test_nobody_ownership_is_not_the_ordinary_profile(self):
+        ownership = {'profile': 'nobody', 'credentials': {
+            'uid': 65534, 'gid': 65534, 'supplementary': [65534]}}
+        self.assertEqual(check_profile(ownership, 'nobody-ownership-v1', archived_c=False),
+                         'recorded inputs.json')
+        with self.assertRaisesRegex(ValueError, 'nobody-v1 profile'):
+            check_profile(ownership, 'nobody-v1', archived_c=False)
+
+    def test_explicit_early_kernel_gate_not_silent_exit_is_conf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'fd.stdout').touch()
+            stderr = root / 'fd.stderr'
+            stderr.touch()
+            self.assertEqual(outcome(root, 'fd', 32, 1, False)[0], 'BROK')
+            stderr.write_text('tst_test.c:1080: TCONF: The test requires kernel 6.12 or newer\n')
+            status, counts, _ = outcome(root, 'fd', 32, 1, False)
+            self.assertEqual(status, 'CONF')
+            self.assertEqual(counts['skipped'], 1)
+            self.assertEqual(outcome(root, 'fd', 0, 1, False)[0], 'BROK')
+            stderr.write_text(stderr.read_text() + '\nSummary:\npassed   0\nfailed   0\nbroken   0\n'
+                                                   'skipped   1\nwarnings 0\n')
+            self.assertEqual(outcome(root, 'fd', 32, 1, False)[0], 'CONF')
 
 
 if __name__ == '__main__':

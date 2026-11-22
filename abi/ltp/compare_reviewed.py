@@ -5,6 +5,7 @@ from collections import Counter
 import csv
 import json
 from pathlib import Path
+import re
 
 OUTCOMES = ('PASS', 'FAIL', 'BROK', 'CONF', 'WARN', 'TIMEOUT', 'PARTIAL')
 COUNTERS = ('passed', 'failed', 'broken', 'skipped', 'warnings')
@@ -49,6 +50,18 @@ def counts(rows):
             'pass': values['PASS'], 'nonpass_including_timeout': values.total() - values['PASS'],
             'fail_including_timeout': values['FAIL'] + values['TIMEOUT'],
             'reported_assertions': dict(assertions), 'without_usable_assertion_counts': without_summary}
+
+
+def early_kernel_config(raw, name, rc):
+    """The pinned LTP version gate can emit TCONF before its version banner."""
+    if rc != 32:
+        return False
+    out = (raw / f'{name}.stdout').read_bytes()
+    err = (raw / f'{name}.stderr').read_bytes()
+    return not out.strip() and re.fullmatch(
+        rb'tst_test\.c:\d+: TCONF: The test requires kernel [0-9.]+ or newer\n'
+        rb'(?:\nSummary:\npassed +0\nfailed +0\nbroken +0\nskipped +1\nwarnings +0\n)?\s*',
+        err) is not None
 
 
 def main():
