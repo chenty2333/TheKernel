@@ -5,7 +5,9 @@ from prepare import blocked, check_source, selected
 
 class FenceTests(unittest.TestCase):
     def test_rejects_family_even_when_only_a_helper_uses_it(self):
-        self.assertTrue(blocked('inotify_init1:INVALID_FLAGS', ''))
+        for call in ("inotify_init", "inotify_init1", "inotify_add_watch", "inotify_rm_watch"):
+            self.assertTrue(blocked(f"{call}:ORDINARY", ""))
+            self.assertTrue(blocked("open:CASE", f"setup_{call}();"))
         self.assertTrue(blocked('open:BAD_NAME', 'int setup = inotify_init();'))
         self.assertTrue(blocked('open:BAD_NAME', 'syscall(SYS_inotify_init1, 0)'))
         self.assertFalse(blocked('open:BAD_NAME', 'syscall(SYS_open, path, 0, 0)'))

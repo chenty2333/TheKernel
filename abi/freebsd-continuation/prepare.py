@@ -15,8 +15,9 @@ from derive import fixture_blocks, generate_controls, program  # noqa: E402
 from compare import read_registry  # noqa: E402
 
 EXPECTED = 435
-FAMILY = re.compile(r'inotify', re.I)
-REASON = 'entire inotify family excluded before target execution; not an unsupported observation'
+EXCLUSIONS = json.loads(Path(__file__).with_name("exclusions.json").read_text(encoding="utf-8"))
+FAMILY = re.compile(re.escape(EXCLUSIONS["family"]), re.I)
+REASON = EXCLUSIONS["reason"]
 CALL = re.compile(r'\bsyscall\s*\(')
 # The pinned compiler headers lack SYS_cachestat; the frozen ordinary
 # cachestat blocks use its x86-64 Linux table number explicitly.
@@ -87,7 +88,7 @@ def build(work, round4):
     c = (prior / 'errno-standalone.c').read_text()
     blocks = fixture_blocks(c, registry)
     kept, exclude, retained = selected(blocks, registry['cases'])
-    if len(exclude) != 3 or any(not row['label'].startswith('inotify_init1:') for row in exclude):
+    if len(exclude) != 3 or {row['label'] for row in exclude} != {row['label'] for row in registry['cases'] if FAMILY.search(row['label'])}:
         raise ValueError('unexpected frozen exclusion membership; review before executing')
     controls = generate_controls((old / 'errno-controls.c').read_text())
     sources = {'cases': program(c.split('\nint main(void) {\n', 1)[0], retained), 'controls': controls}

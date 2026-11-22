@@ -1,0 +1,6 @@
+{
+  "target": "FreeBSD 15.1 Linuxulator",
+  "family": "inotify",
+  "scope": ["frozen-inputs", "fixture-prerequisites", "control-programs", "ltp", "transitive-runtime"],
+  "reason": "FreeBSD 尚未修复的内核问题"
+}

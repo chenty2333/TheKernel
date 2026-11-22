@@ -12,7 +12,7 @@ import tempfile
 import textwrap
 import time
 
-from prepare import EXPECTED, audit_binary
+from prepare import EXPECTED, FAMILY, audit_binary
 from read import CONTROL_LABELS, read_capture, read_registry, report
 from compare import attach_release_profile
 
@@ -56,11 +56,13 @@ def capture_disk(path, fs):
         local('mkfs.fat', '-F', '16', '-n', 'ROUND4CAP', path, stdout=subprocess.DEVNULL)
 
 
-def launch_both(prefix, *, bsd):
+def launch_both(prefix, *, bsd, linux_nobody=False):
     result = GUEST_MOUNT + '/results'
     lines = ['work=$(mktemp -d /tmp/round4-continuation.XXXXXXXX)', 'mkdir ' + result]
     if bsd:
         lines.extend(('chown nobody "$work"', 'printf "%s\\n" "$(id -u nobody)" >' + result + '/uid'))
+    elif linux_nobody:
+        lines.extend(('chown 65534:65534 "$work" ' + result, '/linux-identity >' + result + '/uid'))
     else:
         lines.extend(("uid=", "while read -r key real effective rest; do", "  case \"$key\" in Uid:) uid=$effective; break;; esac",
                       'done </proc/self/status', '[ -n "$uid" ]', 'printf "%s\\n" "$uid" >' + result + '/uid'))
@@ -69,6 +71,8 @@ def launch_both(prefix, *, bsd):
         command = f'{prefix}/{tool} {result}/{lane}'
         if bsd:
             command = f"/usr/bin/su -m nobody -c 'exec {command}'"
+        elif linux_nobody:
+            command = "/linux-identity " + command
         lines.extend(('status=0', command + f' </dev/null >{result}/{lane}.stdout 2>{result}/{lane}.stderr || status=$?',
                       f'printf "%s\\n" "$status" >{result}/{lane}.exit', 'sync'))
     lines.extend(('cd /', 'sync', f'printf "%s\\n" {COMPLETE} >{GUEST_MOUNT}/complete',
@@ -76,7 +80,7 @@ def launch_both(prefix, *, bsd):
     return '\n'.join(lines) + '\n'
 
 
-def linux_boot(round4, elf, current, tmp, cases):
+def linux_boot(round4, elf, current, tmp, cases, *, nobody=False):
     base = round4.parent / 'abi-work'
     kernel, esp, root = (tmp / name for name in ('kernel', 'boot.esp', 'rootfs.img'))
     for source, dest in zip(('linux.bzImage', 'linux.esp', 'rootfs.img'), (kernel, esp, root)):
@@ -89,8 +93,14 @@ set -eu
 [ "$(uname -r)" = 7.2.3 ]
 mkdir {GUEST_MOUNT}
 /bin/busybox mount -t ext4 -o sync /dev/vdb {GUEST_MOUNT}
-''' + launch_both('', bsd=False))
-    for source, guest in ((script, '/continuation-init'), *((elf / b, '/' + b) for b in BINARIES)):
+''' + launch_both('', bsd=False, linux_nobody=nobody))
+    files = [(script, '/continuation-init'), *((elf / b, '/' + b) for b in BINARIES)]
+    if nobody:
+        helper = tmp / 'linux-identity'
+        local('/usr/bin/cc', '-O2', '-Wall', '-Wextra', '-Werror', '-static',
+              Path(__file__).with_name('linux_identity.c'), '-o', helper)
+        files.append((helper, '/linux-identity'))
+    for source, guest in files:
         fs_cmd(root, '-w', '-R', f'write {source} {guest}')
         fs_cmd(root, '-w', '-R', f'set_inode_field {guest} mode 0100755')
     commands = current / 'commands'
@@ -250,7 +260,7 @@ def calibrated(current, cases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('round4', type=Path)
-    parser.add_argument('target', choices=('linux', 'freebsd'))
+    parser.add_argument('target', choices=('linux', 'linux-nobody', 'freebsd'))
     parser.add_argument('--after-native-mount-failure', action='store_true',
                         help='open a fresh slot only after the known pre-input native mount rejection')
     args = parser.parse_args()
@@ -268,7 +278,7 @@ def main():
     cases = read_registry(elf / 'registry.json')
     excluded = json.loads((elf / 'exclusions.json').read_text())['excluded']
     rejected = {row['label'] for row in excluded}
-    if len(original) != EXPECTED or len(rejected) != 3 or rejected != {k for k in original if k.startswith('inotify_init1:')} or (
+    if len(original) != EXPECTED or len(rejected) != 3 or rejected != {k for k in original if FAMILY.search(k)} or (
         dict((k, v) for k, v in original.items() if k not in rejected) != cases
     ) or tuple(cases) != tuple(k for k in original if k not in rejected):
         parser.error('retained and excluded labels do not exactly partition the frozen cohort')
@@ -290,10 +300,24 @@ def main():
         linux_cases, linux_controls = calibrated(linux, cases)
     current.mkdir(mode=0o700, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='images-', dir=current) as tmp:
-        if args.target == 'linux':
-            linux_boot(round4, elf, current, Path(tmp), cases)
+        if args.target in ('linux', 'linux-nobody'):
+            linux_boot(round4, elf, current, Path(tmp), cases, nobody=args.target == 'linux-nobody')
         else:
             freebsd_boot(round4, elf, current, Path(tmp))
+    if args.target == 'linux-nobody':
+        if (current / 'results/uid').read_text() != '65534\n':
+            raise RunnerError('Linux capture did not prove the requested uid')
+        original_rows, _ = calibrated(linux, cases)
+        actual, controls = parse(current, cases)
+        deviations = [dict(label=r.label, uid0=old.value, uid65534=r.value, kind=r.kind)
+                      for old, r in zip(original_rows, actual) if (r.kind, r.value) != (old.kind, old.value)]
+        summary = dict(retained=len(cases), effective_uid=65534,
+                       controls_pass=sum(r.kind == 'control-pass' for r in controls),
+                       numeric_pairs=sum(r.kind == 'observed' for r in actual),
+                       differences_from_root=deviations)
+        (current / 'identity-comparison.json').write_text(json.dumps(summary, indent=2) + '\n')
+        print(json.dumps(summary))
+        return
     if args.target == 'linux':
         calibrated(current, cases)
         (current / 'calibration.json').write_text(json.dumps({'frozen': EXPECTED, 'retained': len(cases),
