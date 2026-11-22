@@ -1,0 +1,20 @@
+case_name	source	reason
+dup07	syscalls/dup/dup07.c	duplicate one temporary regular-file descriptor in each mode and compare the two metadata readouts
+dup202	syscalls/dup2/dup202.c	duplicate one temporary regular-file descriptor to a fixture-owned number and compare mode before or after chmod
+dup203	syscalls/dup2/dup203.c	replace an open or closed fixture-owned destination and verify local file content and cleared close-on-exec
+dup206	syscalls/dup2/dup206.c	test same-descriptor no-op for one private regular file
+dup207	syscalls/dup2/dup207.c	check shared seek position across duplicate descriptors using a seven-byte temporary file
+fallocate01	syscalls/fallocate/fallocate01.c	allocate one additional block in two small private files with and without KEEP_SIZE and check size and a bounded write
+fallocate03	syscalls/fallocate/fallocate03.c	allocate one block at fixed positions in a small private sparse file with mode zero or KEEP_SIZE
+fcntl27	syscalls/fcntl/fcntl27.c	check ordinary refusal of a read lease on an own file opened for writing and close it
+fcntl29	syscalls/fcntl/fcntl29.c	duplicate one private file descriptor with close-on-exec and verify the bit
+fcntl40	syscalls/fcntl/fcntl40.c	query whether a private regular file was created on this open with read-only dev-null as a non-creation control
+fdatasync02	syscalls/fdatasync/fdatasync02.c	check ordinary invalid-fd and read-only dev-null rejection without external effects
+lseek07	syscalls/lseek/lseek07.c	seek then append or overwrite a few bytes in two private files and read back the exact contents
+lseek11	syscalls/lseek/lseek11.c	check ordinary SEEK_DATA and SEEK_HOLE behavior on a small private sparse file with filesystem-dependent configuration
+preadv201	syscalls/preadv2/preadv201.c	check fixed small vectored reads using explicit and current offsets and verify the resulting file position
+pwrite03	syscalls/pwrite/pwrite03.c	check that a zero-length positioned write to an owned private file succeeds without reading a buffer
+pwritev201	syscalls/pwritev2/pwritev201.c	check fixed small vectored writes using explicit and current offsets and verify content and file position
+read04	syscalls/read/read04.c	read a private short file and compare returned length and bytes
+sync_file_range01	syscalls/sync_file_range/sync_file_range01.c	ordinary argument rejection for absent fd, negative range and unknown flag on small private setup plus dev-null
+copy_file_range03	syscalls/copy_file_range/copy_file_range03.c	copy a short fixed string between two private regular files and read destination modification time in native and wrapper variants
