@@ -44,7 +44,7 @@ def exit_status(path, *, timeout=False):
     return value
 
 
-def freeze(root):
+def frozen_allocation(root):
     slots = read_json(root / "_assignment/slots.json").get("slots")
     require(isinstance(slots, list) and len(slots) == 10, "invalid frozen slot roster")
     allocation = {}
@@ -54,6 +54,12 @@ def freeze(root):
                 and row["id"] not in allocation and row["arm"] in ("A", "C"),
                 "invalid frozen slot entry")
         allocation[row["id"]] = row["arm"]
+    require(sum(arm == "A" for arm in allocation.values()) == 5, "expected five slots per arm")
+    return allocation
+
+
+def freeze(root):
+    allocation = frozen_allocation(root)
     primary = read_json(root / "_independent-primary/inventory.json")
     require(isinstance(primary, dict) and set(primary) == set(PRIMARY)
             and all(isinstance(primary[k], dict) and len(primary[k]) == n
@@ -300,6 +306,17 @@ def secondary_status(cases, directory, pair, oracle):
     return {"status": "valid"}
 
 
+def admitted_implementation(root, slot, task):
+    number, attempt = select_attempt(root, slot)
+    implementation_dir = attempt / "implementation"
+    implementation = read_json(implementation_dir / "summary.json")
+    require(implementation.get("run_id") == slot and implementation.get("participant_started") is True
+            and implementation.get("status") in ("completed", "action_limit", "wall_limit"),
+            "selected attempt is not an admitted implementation in this slot")
+    check_study_attempt(implementation, number, implementation_dir, task)
+    return number, attempt, implementation
+
+
 def validate(doc, root):
     """Return the selected physical raw directories, or fail before any statistics."""
     physical(root, directory=True)
@@ -321,13 +338,7 @@ def validate(doc, root):
     secondary = {}
     used_pairs = set()
     for slot, row in doc["runs"].items():
-        number, attempt = select_attempt(root, slot)
-        implementation_dir = attempt / "implementation"
-        implementation = read_json(implementation_dir / "summary.json")
-        require(implementation.get("run_id") == slot and implementation.get("participant_started") is True
-                and implementation.get("status") in ("completed", "action_limit", "wall_limit"),
-                "selected attempt is not an admitted implementation in this slot")
-        check_study_attempt(implementation, number, implementation_dir, task)
+        number, attempt, implementation = admitted_implementation(root, slot, task)
         require(isinstance(row, dict) and {"evaluation", "claim", "cases"} <= row.keys(),
                 "malformed submitted run")
         claim = row["claim"]

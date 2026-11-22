@@ -19,27 +19,31 @@ class EndpointTests(unittest.TestCase):
         self.oracle = {f"{i:03d}": "r:0" for i in range(128)}
         self.roster = {f"slot-{n}": "A" if n % 2 else "C" for n in range(10)}
         self.dirs = {s: self.root / s / "001/evaluation" for s in self.roster}
-        self.rows = {s: {"evaluation": "evaluated"} for s in self.roster}
         for s, path in self.dirs.items():
             where = path / "independent"
             where.mkdir(parents=True)
+            (path / "attempt.json").write_text('{"status":"unresolved"}')  # Primary unavailable.
             artifact = path.parent / "out"
             pair = dict(kernel=str(artifact / "kernel-x86_64"), esp=str(artifact / "kernel-x86_64-drive.esp"))
             for p in (where / "artifact-inputs.json", path / "build-inputs.json"):
                 p.write_text(json.dumps(pair))
 
-    def read(self, path, bank):
+    def read(self, path, bank, *, subject=None, linux=False):
         self.assertEqual(bank, self.bank)
         if path == self.root / "linux":
+            self.assertTrue(linux)
+            self.assertIsNone(subject)
             return dict(self.oracle)
         slot = path.parents[2].name
+        self.assertFalse(linux)
+        self.assertEqual(subject, (slot, "001"))
         values = dict(self.oracle)
         if self.roster[slot] == "C":
             values["004"] = "r:-22"
         return values
 
     def result(self, reader=None):
-        return compare(self.root, self.roster, self.rows, self.dirs, read_values=reader or self.read)
+        return compare(self.root, self.roster, self.dirs, read_values=reader or self.read)
 
     def test_equal_weight_per_subject(self):
         r = self.result()
@@ -49,8 +53,8 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(r["rank_sum"]["assignments"], 252)
 
     def test_missing_input_or_replaced_build_suppresses_only_this_endpoint(self):
-        def short(path, bank):
-            v = self.read(path, bank)
+        def short(path, bank, **binding):
+            v = self.read(path, bank, **binding)
             if path == self.dirs["slot-4"] / "independent":
                 v.pop("000")
             return v
@@ -65,7 +69,7 @@ class EndpointTests(unittest.TestCase):
         self.assertIsNone(self.result()["rank_sum"])
 
     def test_missing_reference_preserves_no_scores_and_unrun_is_never_zero(self):
-        self.rows["slot-0"]["evaluation"] = "candidate_failure"
+        (self.dirs["slot-0"] / "attempt.json").write_text('{"status":"candidate_failure"}')
         r = self.result()
         self.assertIsNone(r["rank_sum"])
         self.assertIsNone(r["arms"]["C"][0])

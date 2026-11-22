@@ -80,3 +80,10 @@ and report its own p-value and nominal p<0.05 test. Do not pool the two
 endpoints, use whichever p is smaller, or change the primary decision based on
 the second. The eight spec-derived holdouts never enter either comparison.
 Run the known-good and deleted-handler controls before enrolling any slot.
+
+Run `python3 -I -B abi/experiment/independent_endpoint.py` separately from
+the 18-item scorer. It shares the protected assignments and verifies the
+selected participant, model, prompt, limits and build, but does not accept a
+submitted aggregate or open any LTP/app/spec verdicts. Thus an unresolved
+18-item carrier cannot invalidate independently measured inputs, and a
+missing second-endpoint capture cannot block the 18-item decision.
