@@ -173,7 +173,7 @@ def launch(args):
             receipt = work / ".accepted"
             env = dict(os.environ, THEKERNEL_LOCAL_LANE="independent-" + secrets.token_hex(6),
                        TMPDIR=stage, PYTHONDONTWRITEBYTECODE="1")
-            command = [sys.executable, str(GUARD), "--wait", "--accept", str(receipt),
+            command = [sys.executable, str(GUARD), "--budget-seconds", "200", "--accept", str(receipt),
                        sys.executable, "-m", "abi.experiment.independent.run_guest",
                        str(args.bank), str(args.output), "--worker", stage]
             if args.linux:

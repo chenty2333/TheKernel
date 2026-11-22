@@ -87,3 +87,10 @@ selected participant, model, prompt, limits and build, but does not accept a
 submitted aggregate or open any LTP/app/spec verdicts. Thus an unresolved
 18-item carrier cannot invalidate independently measured inputs, and a
 missing second-endpoint capture cannot block the 18-item decision.
+
+The custodian starts each complete slot with `conduct_slot.py --ordinal N
+--attempt M` only after handoff and with two hours left before the 21:58 JST
+cleanup margin. No host-side queue is used. A single time guard covers model
+implementation, independent build and private judging; each accepted slot must
+carry the corresponding whole-run receipt with start/end on the same JST
+date and the same daytime slice. A partial run is never resumed next day.

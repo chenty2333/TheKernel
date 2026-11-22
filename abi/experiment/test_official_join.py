@@ -132,7 +132,7 @@ class OfficialJoinTests(unittest.TestCase):
 
     def test_missing_or_broken_linux_secondary_does_not_change_official_primary(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory) / "experiment"
             roster = {f"synthetic-{i}": "A" if i < 5 else "C" for i in range(10)}
             primary = {"ltp": {f"ltp-{i}": ["pipe2"] for i in range(11)},
                        "apps": {f"app-{i}": ["pipe2"] for i in range(7)}}
@@ -165,6 +165,14 @@ class OfficialJoinTests(unittest.TestCase):
             for slot, arm in roster.items():
                 self.save(root / slot / "evaluation/accepted-attempt.json", {"run_id": slot, "attempt": "001"})
                 attempt = root / slot / "attempts/001"
+                launch = root.parent / "continuation/implementation" / slot / "001/launch-001"
+                # Keep the entire synthetic study and its sibling continuation
+                # below this test's private root.
+                launch.mkdir(parents=True, exist_ok=True)
+                (launch / ".accepted").write_bytes(b"completed without a detected overlap\n")
+                (launch / "guard.exit").write_bytes(b"0\n")
+                self.save(attempt / "shift.json", {"run_id": slot, "attempt": "001", "raw": str(launch),
+                          "start": "2026-11-22T10:00:00+09:00", "end": "2026-11-22T11:00:00+09:00"})
                 self.save(attempt / "implementation/summary.json", {
                     "run_id": slot, "attempt": 1, "status": "completed", "participant_started": True,
                     "self_report": "synthetic complete", "handler_status": {"pipe2": "complete"},

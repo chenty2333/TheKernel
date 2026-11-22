@@ -494,7 +494,8 @@ def guarded(policy, config, action, body):
             str(SCRIPT), "--config", str(config), "--inner", action, "--scope", name]
     runtime = f"/run/user/{os.getuid()}"
     env = {**HOST_ENV, "HOME": pwd.getpwuid(os.getuid()).pw_dir, "THEKERNEL_STATE_DIR": str(policy.state),
-           "THEKERNEL_LOCAL_LANE": policy.lane, "XDG_RUNTIME_DIR": runtime,
+           "THEKERNEL_LOCAL_LANE": policy.lane, "THEKERNEL_JOB_SECONDS": str(ACTION_BUDGETS[action].outer_seconds),
+           "XDG_RUNTIME_DIR": runtime,
            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
     if action == "linux" and policy.broker is None:
         raise WorkerError("Linux guest feedback is not configured for this worker")

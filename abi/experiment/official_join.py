@@ -8,6 +8,7 @@ infrastructure attempts; no subsequent attempt can replace an accepted one.
 """
 
 import base64
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 from runpy import run_path
@@ -147,6 +148,23 @@ def input_pair(pair, slot, attempt):
     return pair
 
 
+def same_shift(root, slot, attempt, run):
+    if (run / "shift-rejection.json").exists():
+        raise ValueError("selected attempt was invalidated by the whole-shift timing guard")
+    row = read_json(run / "shift.json")
+    require(row.get("run_id") == slot and row.get("attempt") == attempt, "wrong shift receipt identity")
+    start, end = (datetime.fromisoformat(row[k]) for k in ("start", "end"))
+    require(start.utcoffset() == end.utcoffset() == timedelta(hours=9) and start.date() == end.date()
+            and 10 <= start.hour <= end.hour < 22 and start <= end
+            and end - start <= timedelta(hours=2, seconds=3), "participant spans a non-admitted shift")
+    evidence = physical(Path(row["raw"]), directory=True)
+    require(evidence.parent == root.parent / "continuation/implementation" / slot / attempt
+            and re.fullmatch(r"launch-[0-9]{3}", evidence.name)
+            and raw(evidence / ".accepted") == ACCEPTED and exit_status(evidence / "guard.exit") == b"0\n",
+            "missing whole-shift acceptance")
+    return row
+
+
 def select_attempt(root, slot):
     selection = read_json(root / slot / "evaluation/accepted-attempt.json")
     require(isinstance(selection, dict) and selection.keys() == {"run_id", "attempt"}
@@ -158,8 +176,16 @@ def select_attempt(root, slot):
             [f"{index:03d}" for index in range(1, int(selected) + 1)],
             "post-acceptance, skipped-number or missing attempt in frozen slot")
     for index in range(1, int(selected)):
-        earlier = roster / f"{index:03d}" / "evaluation/attempt.json"
-        disposition = read_json(earlier)
+        prior = roster / f"{index:03d}"
+        rejection = prior / "shift-rejection.json"
+        if rejection.exists():
+            rejected = read_json(rejection)
+            source = physical(Path(rejected["raw"]), directory=True)
+            require(source.parent == root.parent / "continuation/implementation" / slot / prior.name
+                    and exit_status(source / "guard.exit") == b"75\n"
+                    and not (source / ".accepted").exists(), "no genuine shift rejection")
+            continue
+        disposition = read_json(prior / "evaluation/attempt.json")
         require(isinstance(disposition, dict) and disposition.get("status") == "infrastructure_invalid"
                 and isinstance(disposition.get("reason"), str) and disposition["reason"].strip(),
                 "earlier attempt not objectively marked infrastructure-invalid")
@@ -315,6 +341,7 @@ def admitted_implementation(root, slot, task):
             and implementation.get("status") in ("completed", "action_limit", "wall_limit"),
             "selected attempt is not an admitted implementation in this slot")
     check_study_attempt(implementation, number, implementation_dir, task)
+    same_shift(root, slot, number, attempt)
     return number, attempt, implementation
 
 

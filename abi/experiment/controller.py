@@ -7,7 +7,7 @@ There is no shell or local-environment fallback in this client.
 
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -195,6 +195,7 @@ class Trial:
         self.turn_submitted = False
         self.effective_settings = None
         self.request_id = 0
+        self.private_account_query = None
         self.actions = 0
         self.usage = None
         self.message = None
@@ -208,6 +209,8 @@ class Trial:
     async def request(self, method, params):
         self.request_id += 1
         request_id = self.request_id
+        if method == "account/read":
+            self.private_account_query = request_id
         await self.send({"id": request_id, "method": method, "params": params})
         while True:
             reply = await self.read()
@@ -221,11 +224,17 @@ class Trial:
         line = await self.server.stdout.readline()
         if not line:
             raise ProtocolError("app-server disconnected")
-        self.protocol_log.write(line)
-        self.protocol_log.flush()
         doc = json.loads(line)
         if not isinstance(doc, dict):
             raise ProtocolError("non-object protocol message")
+        if self.private_account_query is not None and doc.get("id") == self.private_account_query:
+            # Authentication metadata is never an input to the model or the
+            # paper dataset. Record no raw account response, identity or error.
+            self.protocol_log.write(b'{"private_account_check":true}\n')
+            self.private_account_query = None
+        else:
+            self.protocol_log.write(line)
+        self.protocol_log.flush()
         return doc
 
     async def handle(self, row):
@@ -276,6 +285,9 @@ class Trial:
             "capabilities": {"experimentalApi": True},
         })
         await self.send({"method": "initialized"})
+        from inference.native_admission import account_kind
+        if account_kind(await self.request("account/read", {"refreshToken": False})) != "chatgpt":
+            raise ProtocolError("trial requires the already signed-in Codex account")
         # If it is not empty, refuse it rather than filtering only the tools
         # visible to this client. Managed config must also be checked at admission.
         mcp = await self.request("mcpServerStatus/list", {"limit": 1})
@@ -283,7 +295,7 @@ class Trial:
             raise ProtocolError("MCP servers are not allowed")
         started = await self.request("thread/start", {
             "ephemeral": True,
-            "cwd": str(self.cwd),
+            "cwd": "/neutral",
             "environments": [],
             "dynamicTools": [TOOL_SPEC],
             "approvalPolicy": "never",
@@ -328,30 +340,14 @@ class Trial:
 async def run(args, output):
     with (output / "prompt.txt").open("xb") as prompt:
         prompt.write(args.prompt_bytes)
-    with (output / "app-server.stdout").open("xb") as stdout, (output / "app-server.stderr").open("xb") as stderr:
+    with (output / "app-server.stdout").open("xb") as stdout, (output / "app-server.stderr").open("x", encoding="utf-8") as stderr:
         return await run_logged(args, output, stdout, stderr)
-
-
-async def spawn_server(args, stderr, *, prefix=()):
-    return await asyncio.create_subprocess_exec(
-        *prefix, str(args.codex), "app-server", "--listen", "stdio://", "--strict-config",
-        "-c", 'web_search="disabled"', "-c", f'model_reasoning_effort={json.dumps(args.effort)}',
-        "-c", "agents.enabled=false", "--enable", "skip_host_skill_discovery",
-        "--disable", "apps", "--disable", "plugins", "--disable", "remote_plugin",
-        "--disable", "goals", "--disable", "hooks", "--disable", "memories",
-        "--disable", "shell_tool", "--disable", "shell_snapshot", "--disable", "shell_snapshot_v2",
-        "--disable", "multi_agent_v2", "--disable", "view_image", "--disable", "image_generation",
-        "--disable", "skill_mcp_dependency_install", "--disable", "code_mode",
-        cwd=args.host_cwd,
-        env={**WORKER_ENV, "HOME": str(args.host_cwd), "CODEX_HOME": str(args.codex_home)},
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=stderr, limit=PROTOCOL_LIMIT, start_new_session=True,
-    )
 
 
 async def run_logged(args, output, stdout, stderr):
     start = time.monotonic()
     proc = trial = None
+    broker = AsyncExitStack()
     alarm = None
     reason = "admission_error"
     detail = None
@@ -359,7 +355,9 @@ async def run_logged(args, output, stdout, stderr):
         async with asyncio.timeout(WALL_SECONDS):
             check_timing()
             deadline = asyncio.get_running_loop().time() + WALL_SECONDS
-            proc = await spawn_server(args, stderr)
+            from inference.native_admission import isolated_app_server
+            proc = await broker.enter_async_context(isolated_app_server(
+                args.codex, args.catalog, args.codex_home, diagnostics=stderr))
             # Do not leave the inference process alive while a cancelled
             # worker is being reaped.
             alarm = asyncio.get_running_loop().call_at(deadline, kill, proc)
@@ -382,10 +380,17 @@ async def run_logged(args, output, stdout, stderr):
         elapsed = time.monotonic() - start
         if alarm is not None:
             alarm.cancel()
-        if proc is not None:
-            await stop(proc)
-            if proc.returncode is not None:
-                (output / "app-server.exit").write_text(f"{proc.returncode}\n", encoding="ascii")
+        try:
+            await broker.aclose()
+        except (ValueError, OSError, RuntimeError, TimeoutError, KeyError):
+            reason = "infrastructure_invalid" if trial and trial.turn_submitted else "admission_error"
+            detail = "sealed inference transport did not complete cleanly"
+        finally:
+            if proc is not None:
+                if proc.returncode is None:
+                    await stop(proc)
+                if proc.returncode is not None:
+                    (output / "app-server.exit").write_text(f"{proc.returncode}\n", encoding="ascii")
     if reason in ("completed", "action_limit", "wall_limit"):
         try:
             check_timing()
@@ -447,6 +452,14 @@ def frozen_slot_ids(root):
 
 
 def replaceable(previous):
+    rejection = previous / "shift-rejection.json"
+    if rejection.is_file() and rejection.resolve() == rejection:
+        slot = previous.parent.parent.name
+        root = previous.parent.parent.parent
+        evidence = Path(load_input(rejection)["raw"])
+        if (evidence.resolve(strict=True) == evidence and evidence.parent ==
+                root.parent / "continuation/implementation" / slot / previous.name):
+            return (evidence / "guard.exit").read_bytes() == b"75\n" and not (evidence / ".accepted").exists()
     marker = previous / "evaluation/attempt.json"
     if os.path.lexists(marker):
         if marker.resolve() != marker or not marker.is_file():
@@ -507,20 +520,26 @@ def main():
                    help="only after evaluator approval, host release and no-model admission")
     p.add_argument("--run-id", required=True, help="one opaque ID from the frozen allocation")
     p.add_argument("--attempt", required=True, type=int, help="next attempt number in the frozen slot (starts at 1)")
-    for name in ("codex", "codex-home", "host-cwd", "worker", "prompt"):
-        p.add_argument("--" + name, required=True, type=absolute)
+    p.add_argument("--prompt", required=True, type=absolute)
     p.add_argument("--model", required=True)
     p.add_argument("--effort", required=True, choices=("low", "medium", "high", "xhigh", "max"))
     p.add_argument("--tier", required=True)
     args = p.parse_args()
     if not args.allow_launch:
         p.error("launch is disabled; the worker and protocol must first be admitted")
+    if not os.environ.get("ROUND4_GUARD_PID"):
+        p.error("an implementation requires the outer study timing guard")
     if not ID.fullmatch(args.run_id):
         p.error("invalid run ID")
     try:
         check_timing()  # No attempt is allocated while busy.
         args.prompt_bytes = validate_request(RESULT_ROOT, args)
+        from subject_admission import configure
+        configure(RESULT_ROOT, args)
         with reserve_attempt(RESULT_ROOT, args) as output:
+            args.host_cwd.parent.mkdir(mode=0o700, parents=True)
+            for path in (args.host_cwd, args.codex_home):
+                path.mkdir(mode=0o700)
             return asyncio.run(run(args, output))
     except TimingError as error:
         p.exit(75, f"controller deferred before starting participant: {error}\n")
