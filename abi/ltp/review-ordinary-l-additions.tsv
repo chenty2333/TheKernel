@@ -1,0 +1,12 @@
+case_name	source	reason
+mq_notify01	syscalls/mq_notify/mq_notify01.c	Two process-named exclusive POSIX queues; one send and single-notification delivery per positive variant under the outer 45s deadline; safe root-directory descriptor controls, queue drains and unlinks; no source privilege requirement
+msgctl01	syscalls/ipc/msgctl/msgctl01.c	One exclusive scratch-key queue; IPC_STAT initial metadata and owner fields with one cleanup removal
+msgctl02	syscalls/ipc/msgctl/msgctl02.c	Owner decreases one private empty queue's byte limit by one, verifies it, restores the original limit and removes the queue
+msgctl03	syscalls/ipc/msgctl/msgctl03.c	One IPC_PRIVATE queue; remove it and check IPC_STAT of the removed queue ID
+msgget01	syscalls/ipc/msgget/msgget01.c	One fresh scratch-key queue, one small message round trip and normal owner IPC_RMID
+msgrcv01	syscalls/ipc/msgrcv/msgrcv01.c	One exclusive scratch-key queue and one sequential receive; checks payload, empty state, receiver and time metadata; removes the queue
+msgrcv07	syscalls/ipc/msgrcv/msgrcv07.c	At most two small messages in one exclusive queue per variant; type selection, truncation and optional non-destructive peek; per-variant and fallback cleanup
+msgsnd01	syscalls/ipc/msgsnd/msgsnd01.c	One exclusive scratch-key queue and one ordinary send; checks queue depth, sender PID and time, drains then removes the queue
+semctl07	syscalls/ipc/semctl/semctl07.c	One IPC_PRIVATE semaphore, basic owner metadata, SETVAL/GETVAL/GETPID and zero waiter counters without children; removes the set
+semop01	syscalls/ipc/semop/semop01.c	One exclusive scratch-key set and four immediate operations; checks and resets values, removes the set; no contender, resource limit changes or deadline stress
+shmctl08	syscalls/ipc/shmctl/shmctl08.c	One IPC_PRIVATE 2-KiB segment; owner-only IPC_SET/STAT changes mode and ctime and restores mode before removing the segment

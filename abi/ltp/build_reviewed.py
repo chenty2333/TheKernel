@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from screen import PLAIN, RELEASE
 
 REPO = Path(__file__).resolve().parents[2]
+SYSV_IPC_LEAVES = frozenset({'msgctl', 'msgget', 'msgrcv', 'msgsnd', 'semctl', 'semop', 'shmctl'})
 sys.path.insert(0, str(REPO))
 from tools.qemu_runner.boot_artifacts import validate_linux_boot, validate_linux_esp_kernel
 from tools.qemu_runner.kernel_benchmark import SHELL_MARKER
@@ -64,16 +65,20 @@ def plan(frozen, review):
         cmd = row['command']
         declared = reviews[row['name']]
         source = Path(declared['source'])
-        fields = (row['name'], cmd, *row['arguments'], *source.parts)
-        if (len(source.parts) != 3
-                or (source.parts[0] != 'syscalls'
-                    and source.parts != ('ipc', 'pipeio', 'pipeio.c'))
+        parts = source.parts
+        fields = (row['name'], cmd, *row['arguments'], *parts)
+        direct = len(parts) == 3 and (parts[0] == 'syscalls' or parts == ('ipc', 'pipeio', 'pipeio.c'))
+        # LTP 20260529 nests the SysV leaves under syscalls/ipc. These
+        # reviewed invocations are direct, no-argument, numbered family tests.
+        sysv = (len(parts) == 4 and parts[:2] == ('syscalls', 'ipc') and parts[2] in SYSV_IPC_LEAVES
+                and re.fullmatch(parts[2] + r'[0-9]+', cmd) and row['name'] == cmd and not row['arguments'])
+        if (not (direct or sysv) or source.as_posix() != declared['source']
                 or not all(PLAIN.fullmatch(field) for field in fields)
                 or not all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', field)
-                           for field in (row['name'], cmd, source.parts[1]))
+                           for field in (row['name'], cmd, parts[-2]))
                 or source.name != cmd + '.c'):
             raise ValueError('only explicit reviewed leaf C test targets are supported')
-        row['leaf'] = '/'.join(source.parts[:2])
+        row['leaf'] = '/'.join(parts[:-1])
     return expected
 
 
