@@ -1,5 +1,6 @@
 """Amalgamate immutable v1 and reviewed ordinary v2 cases; never write v1."""
 import argparse
+import csv
 from itertools import chain
 import json
 from pathlib import Path
@@ -54,22 +55,40 @@ def expand(contracts, families):
             labels.add(label)
             flags = []
             fields = set(re.findall(r"\bv2\.(\w+)", ", ".join(args) + ", " + exprs))
-            if fields & {"fd","ro","dfd","file","missing","dir","nondir","dest","linkpath","emptydir"}: flags.append("V2_PATH")
+            if fields & {"fd","ro","wo","dfd","file","missing","dir","nondir","dest","linkpath","emptydir"}: flags.append("V2_PATH")
             if "pipefd" in fields: flags.append("V2_PIPE")
             if "sock" in fields: flags.append("V2_SOCK")
             if "channel" in fields:
                 flags.append("V2_CHANNEL")
                 if call.get("datagram") == "seeded": flags.append("V2_SEED")
+            flags.extend(flag for field,flag in {
+                "epfd":"V2_EPOLL","eventfd":"V2_EVENT","timerfd":"V2_TFD",
+                "wo":"V2_WO","msgid":"V2_MSG","semid":"V2_SEM","shmid":"V2_SHM",
+                "page":"V2_PAGE","timerid":"V2_TIMER","limit":"V2_RLIMIT"
+            }.items() if field in fields)
+            if call.get("message") == "seeded": flags.append("V2_MSG_SEED")
+            if {"mq","mqro","mqwo","mqname"} & fields:
+                flags.append("V2_MQ")
+                if call.get("mq") == "seeded": flags.append("V2_MQ_SEED")
             number = call.get("number", "SYS_" + name)
+            cleanup = {
+                None: "",
+                "new-sem": "if (result >= 0 && semctl((int)result,0,IPC_RMID)) return 2;",
+                "new-shm": "if (result >= 0 && shmctl((int)result,IPC_RMID,NULL)) return 2;",
+            }[call.get("cleanup")]
             bodies.append((label, f'''    struct v2_resources v2 = {{0}};
-    if (v2_prepare(&v2, {" | ".join(flags) or "0"})) {{ perror("prepare v2"); return 2; }}
+    if (v2_prepare(&v2, {" | ".join(flags) or "0"})) {{
+        perror("prepare v2"); (void)v2_release_ipc(&v2); return setup_failure("{label}");
+    }}
     errno = 0;
     long result = syscall({number}, {exprs});
     int saved = result == -1 ? errno : 0;
+    {cleanup}
     if (v2_cleanup(&v2)) {{ perror("cleanup v2"); return 2; }}
     return printf("ERRNO_OBS %s rc=%ld errno=%d\\n", "{label}", result, saved) < 0;'''))
             records.append({"label": label, "expected_errno": oracle.LINUX_ERRNO[rows[0]["errno"]]})
             provenance.append({"label": label, "checks": ids,
+                               "resource_flags": flags,
                                "source": [r["source"] for r in rows],
                                "report_at": [r.get("report_at", r["source"]) for r in rows]})
     return bodies, records, provenance
@@ -83,8 +102,11 @@ def generate(frozen, out):
             base_src.encode() != (frozen / "errno-standalone.c").read_bytes() or
             base_registry != json.loads((frozen / "registry.json").read_text())):
         raise ValueError("v1 input or registry differs; cannot splice baseline")
-    from families import paths, scalars, fds
-    additional, records, provenance = expand(contracts, [paths.CALLS, fds.CALLS, scalars.CALLS])
+    from families import (paths, scalars, fds, io_objects, query_objects, ipc_objects,
+                          mapping_args, queue_args, file_misc, public_args)
+    additional, records, provenance = expand(contracts, [
+        f.CALLS for f in (paths,fds,scalars,io_objects,query_objects,ipc_objects,
+                          mapping_args,queue_args,file_misc,public_args)])
     functions = derive.fixture_blocks(base_src, base_registry) + additional
     source = [base_src.split(derive.MAIN, 1)[0], (HERE / "runtime.h").read_text()]
     source.extend(f"static int run_{i}(void) {{\n{body}\n    return 0;\n}}" for i, (_, body) in enumerate(functions))
@@ -95,6 +117,32 @@ def generate(frozen, out):
     (out / "errno-standalone.c").write_text("\n".join(source))
     (out / "registry.json").write_text(json.dumps({"cases": base_registry["cases"] + records}, indent=2)+"\n")
     (out / "bindings.json").write_text(json.dumps(provenance, indent=2)+"\n")
+    prereq_file = HERE.parent / "diagnostic/prerequisites/fixtures.tsv"
+    with prereq_file.open() as f:
+        previous = list(csv.DictReader(f, delimiter="\t"))
+    if [r["label"] for r in previous] != [r["label"] for r in base_registry["cases"]]:
+        raise ValueError("original prerequisite labels do not match embedded input order")
+    with (out/"prerequisites.tsv").open("x") as f:
+        f.write(prereq_file.read_text())
+        for row in provenance:
+            # V2_PATH uses a private regular file and fchdir; the positive
+            # pwrite64 control includes regular-file and pipe construction.
+            # None of these recipes fills the descriptor table.
+            flags=set(row["resource_flags"])
+            req = []
+            if {"V2_PATH","V2_PIPE"} & flags: req.append("pwrite64")
+            if "V2_PATH" in flags: req.append("fchdir")
+            f.write("{}\t{}\t{}\n".format(row["label"],"+".join(sorted(flags)) or "none",
+                                            ",".join(req) or "none"))
+    control = oracle.generate_controls()
+    # Keep each nominal check's exact source. An unsupported construction in
+    # one child cannot prevent or contaminate the following three observations.
+    prefix, _, original = control.partition(derive.MAIN)
+    entries = [m.groups() for line in original.splitlines() if (m := derive.CTL_LINE.fullmatch(line))]
+    if tuple(name for name,_ in entries) != derive.CONTROL_LABELS:
+        raise ValueError("original four control bindings changed")
+    table = "\n".join(f'    {{"{name}", {check}}},' for name,check in entries)
+    (out/"errno-controls.c").write_text(prefix + "\n" + (HERE/"controls.h").read_text().replace("/* TABLE */",table))
     print(f"baseline: 435; additions: {len(provenance)}; new single conditions: "
           f"{sum(len(r['checks']) == 1 for r in provenance)}; distinct syscalls, combined: "
           f"{len({label.split(':')[0] for label,_ in functions})}")

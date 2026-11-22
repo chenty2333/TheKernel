@@ -6,7 +6,6 @@ accept receipt next to 'probe' only after the guarded command has returned.
 import argparse
 from pathlib import Path
 import os
-import shutil
 import subprocess
 import sys
 from generate import generate, HERE
@@ -28,13 +27,14 @@ def main():
     out.mkdir(parents=True,exist_ok=False)
     freeze=out/"freeze"
     generate(args.v1,freeze)
-    shutil.copyfile(args.controls,freeze/"errno-controls")
-    with (out/"compile.stdout").open("xb") as so,(out/"compile.stderr").open("xb") as se:
-        rc=subprocess.run(["gcc","-specs="+str(args.musl_specs.resolve()),"-Wall","-Wextra","-Werror",
-                           "-std=c11","-O2","-static",str(freeze/"errno-standalone.c"),"-o",str(freeze/"probe")],
-                          stdout=so,stderr=se).returncode
-    (out/"compile.exit").write_text(f"{rc}\n")
-    if rc: return rc
+    for log,src,exe in (("compile","errno-standalone.c","probe"),
+                        ("compile-controls","errno-controls.c","errno-controls")):
+        with (out/(log+".stdout")).open("xb") as so,(out/(log+".stderr")).open("xb") as se:
+            rc=subprocess.run(["gcc","-specs="+str(args.musl_specs.resolve()),"-Wall","-Wextra","-Werror",
+                               "-std=c11","-O2","-static",str(freeze/src),"-o",str(freeze/exe)],
+                              stdout=so,stderr=se).returncode
+        (out/(log+".exit")).write_text(f"{rc}\n")
+        if rc: return rc
     for f in freeze.iterdir(): f.chmod(0o500 if f.name in ("probe","errno-controls") else 0o400)
     (out/"source-commit").write_bytes(subprocess.check_output(["git","-C",HERE,"rev-parse","HEAD"]))
     return 0

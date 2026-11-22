@@ -27,3 +27,13 @@ reference expectation differs, archive the first register and captures, use
 the source-backed calibrate.py --triage ledger, then create a new revision.
 Do not run this composite ELF on FreeBSD: it embeds baseline calls on that
 target's exclusion list.
+
+For the object-backed extension, every nominal eventfd/epoll, private queue,
+and one-page mapping is constructed before issuing the measured syscall.
+Message operations never wait. IPC objects are private to the guest and
+removed after the case, including optional creation on an unexpected success.
+The same four prior control functions are compiled with a fork-per-control
+supervisor; a negative control is still a failure, but cannot suppress the
+remaining observations. The generated prerequisites.tsv records per-input
+control dependencies **before** calibration. It does not retroactively
+qualify the first revision's results.
