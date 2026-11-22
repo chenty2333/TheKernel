@@ -116,12 +116,10 @@ def admission(directory=None, *, found=None, owned_root=None):
     own = descendants(found, owned_root) if owned_root is not None else frozenset()
     legacy = conflict(found, own)
     # The OS side can provision the directory while discovery is in flight.
-    # Don't stop for an unrelated VM after handover to the marker.
-    if legacy is not None:
-        provisioned, reason = timing_owner(directory)
-        if provisioned:
-            return reason
-    return legacy
+    # Recheck even after a clear scan: a new timing window, as well as a
+    # newly irrelevant legacy conflict, takes precedence over that snapshot.
+    provisioned, reason = timing_owner(directory)
+    return reason if provisioned else legacy
 
 
 def refuse_if_busy():
@@ -135,58 +133,60 @@ def interrupted(*_):
 
 
 def reap_exited_descendants():
-    """Collect terminated adopted children after Popen has reaped the leader."""
+    """Reap adopted children and return whether none remain waitable."""
     while True:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
-            return
+            return True
         if pid == 0:
-            return
+            return False
 
 
-def stop_private(child, initial):
+def signal_private(found, sig):
     # Descendants, including a QEMU with its own session, are ours by
     # ancestry. Use pidfds and start-time checks; never signal other guests.
-    owned = []
-    for pid in descendants(initial, os.getpid()) - {os.getpid()}:
-        if pid not in initial:
+    root = os.getpid()
+    for pid in descendants(found, root) - {root}:
+        if pid not in found:
             continue
         try:
             fd = os.pidfd_open(pid)
-            if processes_fast(pid) == initial[pid][2]:
-                owned.append(fd)
-            else:
-                os.close(fd)
         except ProcessLookupError:
             continue
-    try:
-        for fd in owned:
-            try:
-                signal.pidfd_send_signal(fd, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
         try:
-            child.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+            if processes_fast(pid) == found[pid][2]:
+                signal.pidfd_send_signal(fd, sig)
+        except ProcessLookupError:
             pass
-        for fd in owned:
-            try:
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        child.wait()
-        # All recorded pids were signalled. Wait for adoption/exit of children
-        # already being killed, not for arbitrary live workloads.
-        end = time.monotonic() + 1
-        while True:
-            reap_exited_descendants()
-            if descendants(processes(), os.getpid()) == {os.getpid()} or time.monotonic() >= end:
-                break
-            time.sleep(.01)
-    finally:
-        for fd in owned:
+        finally:
             os.close(fd)
+
+
+def stop_private(child, initial, *, graceful=True):
+    root = os.getpid()
+    if graceful and admission(owned_root=root) is None:
+        signal_private(initial, signal.SIGTERM)
+        end = time.monotonic() + 5
+        while child.poll() is None and time.monotonic() < end:
+            # A timing owner can appear during an unrelated shutdown as well.
+            # Once active, do not spend the rest of the TERM grace on our work.
+            if admission(owned_root=root) is not None:
+                break
+            time.sleep(POLL_INTERVAL)
+    else:
+        signal_private(initial, signal.SIGKILL)
+
+    while True:
+        # Popen must reap its own leader before waitpid(-1) is used for
+        # adopted children. Re-snapshot and kill late descendants: a TERM
+        # handler can fork after the first snapshot, and adoption can race it.
+        no_waitable = child.poll() is not None and reap_exited_descendants()
+        remaining = processes()
+        if no_waitable and descendants(remaining, root) == {root}:
+            return
+        signal_private(remaining, signal.SIGKILL)
+        time.sleep(POLL_INTERVAL)
 
 
 def processes_fast(pid):
@@ -253,17 +253,17 @@ def main(state_dir=None):
                 why = admission(owned_root=os.getpid())
                 if why or _INTERRUPTED:
                     print(f'discard run: {why or "guard interrupted"}', file=sys.stderr, flush=True)
-                    stop_private(child, processes())
+                    stop_private(child, processes(), graceful=why is None)
                     return 75
                 time.sleep(max(0, POLL_INTERVAL - (time.monotonic() - started)))
-            reap_exited_descendants()
+            no_waitable = reap_exited_descendants()
             remaining = processes()
-            if descendants(remaining, os.getpid()) != {os.getpid()}:
+            if not no_waitable or descendants(remaining, os.getpid()) != {os.getpid()}:
                 # Reparenting/exit may race the snapshot. A zombie does not
                 # run; still refuse an actually surviving private process.
-                reap_exited_descendants()
+                no_waitable = reap_exited_descendants()
                 remaining = processes()
-            if descendants(remaining, os.getpid()) != {os.getpid()}:
+            if not no_waitable or descendants(remaining, os.getpid()) != {os.getpid()}:
                 print('discard run: command left private descendants', file=sys.stderr, flush=True)
                 stop_private(child, remaining)
                 return 75
@@ -277,7 +277,8 @@ def main(state_dir=None):
             return child.returncode
         finally:
             remaining = processes()
-            if child.poll() is None or descendants(remaining, os.getpid()) != {os.getpid()}:
+            if (child.poll() is None or not reap_exited_descendants()
+                    or descendants(remaining, os.getpid()) != {os.getpid()}):
                 stop_private(child, remaining)
 
 

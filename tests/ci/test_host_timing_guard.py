@@ -36,6 +36,69 @@ class HostTimingTests(TestCase):
             old.assert_called_once()
             self.assertLessEqual(guard.POLL_INTERVAL, .2)
 
+    def test_handover_checks_new_live_marker_even_after_a_clear_scan(self):
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp) / 'host-timing'
+
+            def clear_legacy_scan(*_):
+                d.mkdir()
+                (d / 'os12.pid').write_text(f'{os.getpid()}\nopened_at=now\n')
+                return None
+
+            with mock.patch.object(guard, 'conflict', side_effect=clear_legacy_scan):
+                self.assertEqual(guard.admission(d, found={}), f'OS12 timed window pid={os.getpid()}')
+
+    def test_cleanup_signals_a_child_adopted_after_the_first_snapshot(self):
+        child_code = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+def on_term(*_):
+    late = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    Path(sys.argv[2]).write_text(str(late.pid))
+    os._exit(0)
+signal.signal(signal.SIGTERM, on_term)
+Path(sys.argv[1]).touch()
+time.sleep(30)
+"""
+        supervisor_code = """
+import ctypes, os, signal, subprocess, sys, time
+from pathlib import Path
+from tools.dev import host_timing_guard as guard
+ready, late = map(Path, sys.argv[2:])
+assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
+child = subprocess.Popen([sys.executable, "-c", sys.argv[1], str(ready), str(late)])
+try:
+    deadline = time.monotonic() + 3
+    while not ready.exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert ready.exists(), "private child did not install TERM handler"
+    guard.stop_private(child, guard.processes())
+    assert late.is_file(), "TERM handler did not create the late child"
+    assert not guard.live_pid(int(late.read_text())), "late adopted child survived cleanup"
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    if late.is_file():
+        try:
+            # This supervisor is the subreaper and owns the unreaped pid.
+            pid = int(late.read_text())
+            if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+"""
+        with TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, '-c', supervisor_code, child_code,
+                 str(Path(tmp) / 'ready'), str(Path(tmp) / 'adopted')],
+                capture_output=True, text=True, timeout=10,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_marker_opening_stops_private_tree_and_invalidates_run(self):
         # The real host marker is never touched. The outer test launcher
         # continues to obey the actual OS timing window.
@@ -44,9 +107,12 @@ class HostTimingTests(TestCase):
             timing = root / '.cache/host-timing'
             timing.mkdir(parents=True)
             ready = root / 'ready'
+            terminated = root / 'term-handler-ran'
             receipt = root / 'scratch/round4/.accepted'
             program = (
-                'import os,sys,time,subprocess; from pathlib import Path; '
+                'import os,sys,time,signal,subprocess; from pathlib import Path\n'
+                'def on_term(*_):\n Path(sys.argv[2]).touch(); sys.exit(0)\n'
+                'signal.signal(signal.SIGTERM,on_term); '
                 'c=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],start_new_session=True); '
                 'Path(sys.argv[1]).write_text(f"{os.getpid()} {c.pid}"); time.sleep(30)'
             )
@@ -54,7 +120,7 @@ class HostTimingTests(TestCase):
                 [sys.executable, '-c',
                  'import sys;from pathlib import Path;from tools.dev import host_timing_guard as g;'
                  'g.TIMING_DIRECTORY=Path(sys.argv.pop(1));sys.exit(g.main())',
-                 str(timing), '--accept', str(receipt), sys.executable, '-c', program, str(ready)],
+                 str(timing), '--accept', str(receipt), sys.executable, '-c', program, str(ready), str(terminated)],
                 env={**os.environ, 'HOME': str(root), 'THEKERNEL_STATE_DIR': str(root / 'scratch')},
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
@@ -69,6 +135,7 @@ class HostTimingTests(TestCase):
                 marker.write_text(str(os.getpid()))
                 _, err = proc.communicate(timeout=5)
                 self.assertEqual(proc.returncode, 75, err)
+                self.assertFalse(terminated.exists(), 'timing owners must not wait for a TERM handler')
                 self.assertFalse(receipt.exists())
                 self.assertTrue(marker.exists())
                 self.assertFalse(any(guard.live_pid(pid) for pid in pids))
