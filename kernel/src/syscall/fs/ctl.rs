@@ -947,7 +947,7 @@ pub fn sys_chdir<M: UserMemory + ?Sized>(
     memory: &mut UserMemoryContext<'_, M>,
     path: *const c_char,
 ) -> AxResult<isize> {
-    let path = load_user_path(memory, path)?;
+    let path = load_filename(memory, path, false)?;
     debug!("sys_chdir <= path: {path:?}");
 
     let curr = current();
@@ -2018,19 +2018,20 @@ fn update_times<M: UserMemory + ?Sized>(
     memory: &mut UserMemoryContext<'_, M>,
     dirfd: i32,
     path: *const c_char,
-    atime: Option<Timestamp>,
-    mtime: Option<Timestamp>,
+    atime: AxResult<Option<Timestamp>>,
+    mtime: AxResult<Option<Timestamp>>,
     atime_intent: TimeUpdate,
     mtime_intent: TimeUpdate,
     flags: u32,
 ) -> AxResult<()> {
-    let path = path
-        .nullable()
-        .map(|path| load_user_path(memory, path))
-        .transpose()?;
-    if atime_intent == TimeUpdate::Omit && mtime_intent == TimeUpdate::Omit {
-        return Ok(());
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(AxError::InvalidInput);
     }
+    let path = match path.nullable() {
+        Some(path) => Some(load_filename(memory, path, flags & AT_EMPTY_PATH != 0)?),
+        None if dirfd != AT_FDCWD && flags & AT_EMPTY_PATH != 0 => None,
+        None => return Err(AxError::BadAddress),
+    };
     // A NULL pathname with a descriptor names the object that descriptor
     // refers to.  Linux reaches that case through `do_utimes_fd()`, which
     // resolves the description with `CLASS(fd, f)` (fs/utimes.c:108-117);
@@ -2047,7 +2048,13 @@ fn update_times<M: UserMemory + ?Sized>(
     // cannot change the owner between the timestamp permission check and the
     // metadata update.
     let _metadata_writer = mounts::namespace_operation();
-    match resolve_at_with_security(dirfd, path.as_deref(), flags, &security)? {
+    let target = resolve_at_with_security(dirfd, path.as_deref(), flags, &security)?;
+    // Linux fs/utimes.c validates nanoseconds in vfs_utimes(), after the
+    // pathname or descriptor is resolved but before mount-write admission.
+    // Legacy timeval frontends already checked their microseconds on import.
+    let atime = atime?;
+    let mtime = mtime?;
+    match target {
         crate::file::ResolveAtResult::File(loc) => {
             // Linux's mount-write admission precedes notify_change's DAC and
             // setattr path, so a read-only mount wins over EPERM/EACCES.
@@ -2162,8 +2169,8 @@ pub fn sys_utime<M: UserMemory + ?Sized>(
         memory,
         AT_FDCWD,
         path,
-        Some(atime),
-        Some(mtime),
+        Ok(Some(atime)),
+        Ok(Some(mtime)),
         intent,
         intent,
         0,
@@ -2197,8 +2204,8 @@ pub fn sys_utimes<M: UserMemory + ?Sized>(
         memory,
         AT_FDCWD,
         path,
-        Some(atime),
-        Some(mtime),
+        Ok(Some(atime)),
+        Ok(Some(mtime)),
         intent,
         intent,
         0,
@@ -2251,14 +2258,14 @@ pub fn sys_futimesat<M: UserMemory + ?Sized>(
             memory,
             dirfd,
             path,
-            atime,
-            mtime,
+            Ok(atime),
+            Ok(mtime),
             intent,
             intent,
             AT_EMPTY_PATH,
         )?;
     } else {
-        update_times(memory, dirfd, path, atime, mtime, intent, intent, 0)?;
+        update_times(memory, dirfd, path, Ok(atime), Ok(mtime), intent, intent, 0)?;
     }
     Ok(0)
 }
@@ -2291,21 +2298,21 @@ pub fn sys_utimensat<M: UserMemory + ?Sized>(
         let (atime, atime_intent) = utime_to_timestamp(&atime);
         let (mtime, mtime_intent) = utime_to_timestamp(&mtime);
         (
-            atime.transpose()?,
-            mtime.transpose()?,
+            atime.transpose(),
+            mtime.transpose(),
             atime_intent,
             mtime_intent,
         )
     } else {
         let time = wall_time();
         (
-            Some(time.into()),
-            Some(time.into()),
+            Ok(Some(time.into())),
+            Ok(Some(time.into())),
             TimeUpdate::Now,
             TimeUpdate::Now,
         )
     };
-    if path.is_null() {
+    if path.is_null() && dirfd != AT_FDCWD {
         if flags != 0 {
             return Err(AxError::InvalidInput);
         }
@@ -2778,6 +2785,116 @@ mod tests {
 
     use super::*;
     use crate::task::DacCredentialView;
+
+    #[test]
+    fn chdir_rejects_empty_name_at_filename_import() {
+        let mut provider = SysfsMemory::new(vec![0; 64]);
+        let mut memory = UserMemoryContext::new(&mut provider);
+        assert_eq!(
+            sys_chdir(&mut memory, 1 as *const c_char),
+            Err(AxError::NotFound)
+        );
+    }
+
+    #[test]
+    fn utimensat_filename_errors_precede_invalid_nanoseconds() {
+        // Nonzero addresses keep the actual syscall's nullable-pointer path
+        // distinct from the empty string imported from the memory provider.
+        let path_address = 256;
+        for long_name in [false, true] {
+            let mut bytes = vec![0; path_address + PATH_MAX as usize + 1];
+            bytes[64..72].copy_from_slice(&0_i64.to_ne_bytes());
+            bytes[72..80].copy_from_slice(&1_000_000_000_i64.to_ne_bytes());
+            if long_name {
+                bytes[path_address..path_address + PATH_MAX as usize].fill(b'x');
+            }
+            let mut provider = SysfsMemory::new(bytes);
+            let mut memory = UserMemoryContext::new(&mut provider);
+            assert_eq!(
+                sys_utimensat(
+                    &mut memory,
+                    AT_FDCWD,
+                    path_address as *const c_char,
+                    64 as *const [timespec; 2],
+                    0
+                ),
+                Err(if long_name {
+                    AxError::NameTooLong
+                } else {
+                    AxError::NotFound
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn utimensat_keeps_copy_omit_flags_and_null_path_ordering() {
+        let mut bytes = vec![0; 128];
+        bytes[72..80].copy_from_slice(&(UTIME_OMIT as i64).to_ne_bytes());
+        bytes[88..96].copy_from_slice(&(UTIME_OMIT as i64).to_ne_bytes());
+        let mut provider = SysfsMemory::new(bytes);
+        let mut memory = UserMemoryContext::new(&mut provider);
+        assert_eq!(
+            sys_utimensat(
+                &mut memory,
+                -1,
+                core::ptr::null(),
+                64 as *const [timespec; 2],
+                u32::MAX
+            ),
+            Ok(0)
+        );
+
+        let mut provider = NoUserMemory;
+        let mut memory = UserMemoryContext::new(&mut provider);
+        // Copy-in is first, even with unsupported flags and a bad pathname.
+        assert_eq!(
+            sys_utimensat(
+                &mut memory,
+                -1,
+                core::ptr::null(),
+                64 as *const [timespec; 2],
+                u32::MAX
+            ),
+            Err(AxError::BadAddress)
+        );
+        let mut bytes = vec![0; 128];
+        bytes[72..80].copy_from_slice(&1_000_000_000_i64.to_ne_bytes());
+        let mut provider = SysfsMemory::new(bytes);
+        let mut memory = UserMemoryContext::new(&mut provider);
+        assert_eq!(
+            sys_utimensat(
+                &mut memory,
+                AT_FDCWD,
+                core::ptr::null(),
+                64 as *const [timespec; 2],
+                1 << 31
+            ),
+            Err(AxError::InvalidInput)
+        );
+        for flags in [0, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW] {
+            assert_eq!(
+                sys_utimensat(
+                    &mut memory,
+                    AT_FDCWD,
+                    core::ptr::null(),
+                    64 as *const [timespec; 2],
+                    flags
+                ),
+                Err(AxError::BadAddress)
+            );
+        }
+        assert_eq!(
+            sys_utimensat(
+                &mut memory,
+                -1,
+                core::ptr::null(),
+                64 as *const [timespec; 2],
+                AT_EMPTY_PATH
+            ),
+            Err(AxError::InvalidInput)
+        );
+    }
 
     #[test]
     fn legacy_futimesat_rejects_invalid_microseconds_before_conversion() {
