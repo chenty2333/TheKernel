@@ -12,8 +12,8 @@ _BAD_TIME = "&(struct timespec){.tv_sec = 0, .tv_nsec = 1000000000L}"
 
 CALLS = {
     "read": {
-        # Read at most one counter-sized value. The eventfd is empty and
-        # already nonblocking; neither variant can wait for a producer.
+        # The short-size fixture starts with count one; the empty fixture
+        # starts with count zero. Both descriptions are nonblocking.
         "args": ["v2.fd", "v2.buf", "8"],
         "rules": {
             "missing_fd": _BAD_FD,
@@ -21,7 +21,7 @@ CALLS = {
             # epoll is opened RDWR but has no read interface.
             "data_capability": {0: "v2.epfd"},
             "directory_provider": {0: "v2.dfd"},
-            "eventfd_size": {0: "v2.eventfd", 2: "7"},
+            "eventfd_size": {0: "v2.ready_eventfd", 2: "7"},
             "eventfd_empty": {0: "v2.eventfd"},
         },
         # Each behavior depends on the selected fd; none of these is an

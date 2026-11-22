@@ -62,9 +62,9 @@ def expand(contracts, families):
                 flags.append("V2_CHANNEL")
                 if call.get("datagram") == "seeded": flags.append("V2_SEED")
             flags.extend(flag for field,flag in {
-                "epfd":"V2_EPOLL","eventfd":"V2_EVENT","timerfd":"V2_TFD",
+                "epfd":"V2_EPOLL","eventfd":"V2_EVENT","ready_eventfd":"V2_READY_EVENT","timerfd":"V2_TFD",
                 "wo":"V2_WO","msgid":"V2_MSG","semid":"V2_SEM","shmid":"V2_SHM",
-                "page":"V2_PAGE","timerid":"V2_TIMER","limit":"V2_RLIMIT"
+                "page":"V2_PAGE","timerid":"V2_TIMER","limit":"V2_RLIMIT","second_pipe":"V2_SECOND_PIPE"
             }.items() if field in fields)
             if call.get("message") == "seeded": flags.append("V2_MSG_SEED")
             if {"mq","mqro","mqwo","mqname"} & fields:
@@ -130,7 +130,7 @@ def generate(frozen, out):
             # None of these recipes fills the descriptor table.
             flags=set(row["resource_flags"])
             req = []
-            if {"V2_PATH","V2_PIPE"} & flags: req.append("pwrite64")
+            if {"V2_PATH","V2_PIPE","V2_SECOND_PIPE"} & flags: req.append("pwrite64")
             if "V2_PATH" in flags: req.append("fchdir")
             f.write("{}\t{}\t{}\n".format(row["label"],"+".join(sorted(flags)) or "none",
                                             ",".join(req) or "none"))

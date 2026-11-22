@@ -22,7 +22,7 @@ for _name, _pipe in (("pread64", "v2.pipefd[0]"), ("pwrite64", "v2.pipefd[1]")):
                   ("negative_offset", "positioned_capability")],
     }
 
-for _name, _wrong_mode in (("readv", "v2.pipefd[1]"), ("writev", "v2.ro")):
+for _name, _wrong_mode in (("readv", "v2.wo"), ("writev", "v2.ro")):
     CALLS[_name] = {
         "args": ["v2.fd", _IOV, "1"],
         "rules": {"missing_fd": _BAD_FD, "access_mode": {0: _wrong_mode}, "iov_count": _BAD_COUNT},
@@ -104,7 +104,7 @@ CALLS.update({
     },
     "sendfile": {
         # No byte transfer even if a target fails to reject this combination.
-        "args": ["v2.fd", "v2.ro", _OFFSET, "0"],
+        "args": ["v2.second_pipe[1]", "v2.ro", _OFFSET, "0"],
         "rules": {"input_positioned": {1: "v2.pipefd[0]"}, "output_fd": _BAD_FD,
                   "input_fd": {1: "v2.closed"}, "negative_position": {2: "&(long long){-1}"}},
         "pairs": [("input_positioned", "output_fd"), ("input_fd", "negative_position"),

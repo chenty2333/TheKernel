@@ -19,13 +19,13 @@
 enum { V2_PATH = 1, V2_PIPE = 2, V2_SOCK = 4, V2_CHANNEL = 8, V2_SEED = 16,
        V2_EPOLL = 32, V2_EVENT = 64, V2_TFD = 128, V2_MSG = 256,
        V2_SEM = 512, V2_SHM = 1024, V2_MSG_SEED = 2048, V2_TIMER = 4096,
-       V2_WO = 8192, V2_PAGE = 16384, V2_MQ = 32768, V2_MQ_SEED = 65536, V2_RLIMIT = 131072 };
+       V2_WO = 8192, V2_PAGE = 16384, V2_MQ = 32768, V2_MQ_SEED = 65536, V2_RLIMIT = 131072, V2_READY_EVENT = 262144, V2_SECOND_PIPE = 524288 };
 struct v2_resources {
     char dir[PATH_MAX], file[PATH_MAX], missing[PATH_MAX], nondir[PATH_MAX];
     char longpath[PATH_MAX+1], dest[PATH_MAX], linkpath[PATH_MAX], emptydir[PATH_MAX];
     _Alignas(max_align_t) unsigned char buf[8192];
-    int fd, ro, dfd, pipefd[2], closed, sock, channel;
-    int wo, epfd, eventfd, timerfd, timerid, msgid, semid, shmid;
+    int fd, ro, dfd, pipefd[2], second_pipe[2], closed, sock, channel;
+    int wo, epfd, eventfd, ready_eventfd, timerfd, timerid, msgid, semid, shmid;
     unsigned char *page;
     int mq, mqro, mqwo, mq_owned;
     struct rlimit limit;
@@ -56,6 +56,7 @@ static int v2_prepare(struct v2_resources *v, int need) {
         if ((need & V2_WO) && (v->wo = open(v->file, O_WRONLY | O_CLOEXEC)) < 0) return -1;
     }
     if ((need & V2_PIPE) && pipe2(v->pipefd, O_NONBLOCK | O_CLOEXEC)) return -1;
+    if ((need & V2_SECOND_PIPE) && pipe2(v->second_pipe, O_NONBLOCK | O_CLOEXEC)) return -1;
     if (need & V2_SOCK) {
         v->sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (v->sock < 0) return -1;
@@ -68,6 +69,7 @@ static int v2_prepare(struct v2_resources *v, int need) {
     }
     if ((need & V2_EPOLL) && (v->epfd = epoll_create1(EPOLL_CLOEXEC)) < 0) return -1;
     if ((need & V2_EVENT) && (v->eventfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) return -1;
+    if ((need & V2_READY_EVENT) && (v->ready_eventfd = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) return -1;
     if ((need & V2_TFD) && (v->timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)) < 0) return -1;
     if (need & V2_TIMER) {
         struct sigevent ev = {.sigev_notify = SIGEV_NONE};
