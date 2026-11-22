@@ -18,11 +18,13 @@ import subprocess
 import sys
 import tempfile
 
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))  # Work in the sealed controller's Python -I mode.
+
 from app_judge import ACCEPTED, linux_capture_path, revalidate as revalidate_app
 from independent.recordio import read_values
 from official_join import accepted, check_case_shape, guard_apps, guard_ltp, guard_spec, input_pair, read_spec_oracle
 
-HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 RESULTS = Path.home() / "Documents/TheKernel/abi-results/round4"
 STATE = Path.home() / ".cache/thekernel-targets/refactor-engineering"
@@ -303,8 +305,9 @@ def main():
     os.umask(0o077)
     if not (Path.home() / ".cache/host-timing").is_dir():
         parser.error("Live host timing directory is not provisioned")
-    if os.environ.get("ROUND4_GUARD_PID"):
-        parser.error("Do not nest this coordinator inside a timing guard; each guest owns one")
+    # The complete participant has an outer daytime watchdog. Each private
+    # guest still has its own guard and receipt; call() does not pass down an
+    # outer guard identity or reuse its lane.
     study = RESULTS / "experiment"
     root = RESULTS / "continuation/evaluator" if args.dry_run else study
     try:

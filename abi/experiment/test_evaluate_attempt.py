@@ -14,6 +14,14 @@ INVENTORY = {"ltp": {"ltp-case": ["pipe2"]}, "apps": {"app-case": ["readlinkat"]
 PRIMARY = {"ltp": {"ltp-case": "differ"}, "apps": {"app-case": "unresolved"}}
 
 
+class IsolatedCliTests(unittest.TestCase):
+    def test_exact_study_interpreter_can_load_evaluator(self):
+        import subprocess, sys
+        from pathlib import Path
+        subprocess.run([sys.executable, "-IB", str(Path(__file__).with_name("evaluate_attempt.py")), "--help"],
+                       stdout=subprocess.DEVNULL, check=True)
+
+
 class EvaluateAttemptTests(unittest.TestCase):
     def test_only_opaque_slot_and_positive_version(self):
         self.assertEqual(attempt_path(Path("/blind"), "slot-f57", "003"),
