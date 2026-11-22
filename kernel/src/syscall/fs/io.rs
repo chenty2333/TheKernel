@@ -6918,18 +6918,36 @@ fn do_send_preserving_current_positions(
     }
 }
 
-fn validate_sendfile_source(fd: c_int) -> AxResult<(FileHandle<File>, OfdIoStatus)> {
-    let file_like = get_file_like(fd)?;
-    // sendfile's input contract is narrower than ordinary positioned I/O:
-    // directories and other non-regular sources report EINVAL, not pread's
-    // EISDIR/ESPIPE split.
-    if FileLikeKind::from_file_like(file_like.as_ref()) != FileLikeKind::Regular {
+fn sendfile_input_len(
+    source: &FileHandle<dyn FileLike>,
+    status: OfdIoStatus,
+    explicit_offset: Option<u64>,
+    len: usize,
+) -> AxResult<usize> {
+    source.check_io_status(status)?;
+    // Unlike pread, sendfile validates the immutable read mode before
+    // checking FMODE_PREAD for an explicit offset.
+    if let Some(modes) = source.io_capabilities(status.raw()) {
+        if !modes.read {
+            return Err(AxError::BadFileDescriptor);
+        }
+        if explicit_offset.is_some() && !modes.pread {
+            return Err(LinuxError::ESPIPE.into());
+        }
+    }
+
+    // On ordinary signed-offset files, rw_verify_area checks the original
+    // count and explicit offset before the destination fd is looked up.
+    if len as u64 > MAX_FILE_OFFSET
+        || explicit_offset.is_some_and(|offset| {
+            offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > MAX_FILE_OFFSET)
+        })
+    {
         return Err(AxError::InvalidInput);
     }
-    let file = file_like.downcast::<File>()?;
-    file.inner().access(FileFlags::READ)?;
-    let status = file.io_status_snapshot();
-    Ok((file, status))
+    Ok(len.min(crate::mm::MAX_RW_COUNT))
 }
 
 fn check_sendfile_destination_status(status_flags: u32) -> AxResult<()> {
@@ -6944,6 +6962,13 @@ fn validate_sendfile_destination(
     file_like: &FileHandle<dyn FileLike>,
     status: OfdIoStatus,
 ) -> AxResult<()> {
+    if file_like
+        .io_capabilities(status.raw())
+        .is_some_and(|modes| !modes.write)
+    {
+        return Err(AxError::BadFileDescriptor);
+    }
+
     // The operation keeps this immutable OFD snapshot through validation and
     // every transfer chunk; a concurrent F_SETFL only affects later calls.
     if let Some(pipe) = file_like.downcast_ref::<Pipe>() {
@@ -7101,18 +7126,25 @@ pub fn sys_sendfile(
 
     let mut committed_offset = explicit_offset;
     let result = (|| {
-        if explicit_offset.is_some_and(|value| value > MAX_FILE_OFFSET) {
-            return Err(AxError::InvalidInput);
-        }
-
-        let (src_file, src_status) = validate_sendfile_source(in_fd)?;
+        let source = get_file_like(in_fd)?;
+        let src_status = source.io_status_snapshot();
+        let len = sendfile_input_len(&source, src_status, explicit_offset, len)?;
         let dst = get_file_like(out_fd)?;
-        let source_location = src_file.inner().location().clone();
         let destination_location = dst
             .downcast_ref::<File>()
             .map(|file| file.inner().location().clone());
         dst.with_write_credentials(|status| {
             validate_sendfile_destination(&dst, status)?;
+
+            // Keep the existing regular-source transfer backend restriction
+            // after fd/mode/offset admission, rather than using it to preempt
+            // Linux's earlier EBADF or ESPIPE.
+            if FileLikeKind::from_file_like(source.as_ref()) != FileLikeKind::Regular {
+                return Err(AxError::InvalidInput);
+            }
+            let src_file = source.downcast::<File>()?;
+            src_file.inner().access(FileFlags::READ)?;
+            let source_location = src_file.inner().location().clone();
             let mut src = if let Some(explicit_offset) = explicit_offset {
                 SendFile::Offset {
                     status: src_status,

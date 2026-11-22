@@ -1001,6 +1001,49 @@ fn privilege_cleanup_failure_rejects_before_truncate_side_effects() {
 }
 
 #[test]
+fn sendfile_validates_read_mode_before_positioned_capability_and_geometry() {
+    let _context = crate::test_support::scheduler_test_context();
+    let (reader, writer) = Pipe::try_new().unwrap();
+    let reader = FileHandle::<dyn FileLike>::from_description_for_test(
+        FileDescription::new(Arc::new(reader)).unwrap(),
+    );
+    let writer = FileHandle::<dyn FileLike>::from_description_for_test(
+        FileDescription::new(Arc::new(writer)).unwrap(),
+    );
+    let negative_offset = Some(u64::MAX);
+    assert_eq!(
+        sendfile_input_len(&writer, writer.io_status_snapshot(), negative_offset, 0),
+        Err(AxError::BadFileDescriptor)
+    );
+    assert_eq!(
+        sendfile_input_len(&reader, reader.io_status_snapshot(), negative_offset, 0),
+        Err(LinuxError::ESPIPE.into())
+    );
+
+    let fs = IoContractFs::new(NodeFlags::NON_CACHEABLE, 0);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let file = File::new(options.open_loc(fs.location()).unwrap().into_file().unwrap());
+    let regular = FileHandle::<dyn FileLike>::from_description_for_test(
+        FileDescription::new(Arc::new(file)).unwrap(),
+    );
+    let status = regular.io_status_snapshot();
+    assert_eq!(
+        sendfile_input_len(&regular, status, negative_offset, 0),
+        Err(AxError::InvalidInput)
+    );
+    assert_eq!(
+        sendfile_input_len(&regular, status, Some(MAX_FILE_OFFSET), 1),
+        Err(AxError::InvalidInput)
+    );
+    assert_eq!(sendfile_input_len(&regular, status, Some(0), 1), Ok(1));
+    assert_eq!(
+        sendfile_input_len(&regular, status, Some(0), crate::mm::MAX_RW_COUNT + 1),
+        Ok(crate::mm::MAX_RW_COUNT)
+    );
+}
+
+#[test]
 fn sendfile_destination_rejects_authoritative_ofd_append_status() {
     assert!(check_sendfile_destination_status(0).is_ok());
     assert_eq!(
