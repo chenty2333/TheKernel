@@ -1,0 +1,61 @@
+import base64
+from datetime import datetime
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import replay
+
+
+class HistoryTests(unittest.TestCase):
+    def test_first_parent_week_with_carry_and_jst_boundary(self):
+        # First row crosses into the JST Monday although it is still Sunday
+        # UTC. The two earlier rows share a week; the first one on the
+        # chain is selected, not whichever has a newer timestamp.
+        rows = [f"{label} {int(datetime.fromisoformat(iso).timestamp())}" for label, iso in (
+            ("c", "2026-11-15T15:00:00+00:00"),
+            ("b", "2026-11-02T10:00:00+00:00"),
+            ("a", "2026-11-02T11:00:00+00:00"),
+        )]
+        self.assertEqual(
+            [(row[0], row[2], row[4]) for row in replay.weekly_rows(rows)],
+            [("2026-11-02", "b", "selected"), ("2026-11-09", "b", "carried"),
+             ("2026-11-16", "c", "selected")],
+        )
+
+    def test_guest_capture_preserves_all_four_raw_streams(self):
+        with TemporaryDirectory() as temp:
+            output = Path(temp)
+            console = output / "console.log"
+            lines = [b"boot and shell greeting"]
+            for lane in (b"CONTROL", b"FIXTURE"):
+                for key in (b"STDOUT", b"STDERR"):
+                    token = b"ROUND4_" + lane + b"_" + key
+                    lines += [token + b"_BEGIN", base64.b64encode(lane + key + b"\r\n"), token + b"_END"]
+                lines += [b"ROUND4_" + lane + b"_EXIT=0"]
+            console.write_bytes(b"\r\n".join(lines))
+            replay.read_frames(console, output)
+            self.assertEqual((output / "controls.stderr").read_bytes(), b"CONTROLSTDERR\r\n")
+            self.assertEqual((output / "stdout").read_bytes(), b"FIXTURESTDOUT\r\n")
+            self.assertFalse(replay.controls_passed(output))
+
+    def test_exit_before_capture_is_rejected(self):
+        with TemporaryDirectory() as temp:
+            output = Path(temp)
+            console = output / "console.log"
+            console.write_bytes(b"ROUND4_CONTROL_EXIT=0\n"
+                                b"ROUND4_CONTROL_STDOUT_BEGIN\nROUND4_CONTROL_STDOUT_END\n"
+                                b"ROUND4_CONTROL_STDERR_BEGIN\nROUND4_CONTROL_STDERR_END\n")
+            with self.assertRaisesRegex(ValueError, "CONTROL exit"):
+                replay.read_frames(console, output)
+
+    def test_offline_resolution_is_not_a_product_compile_error(self):
+        self.assertTrue(replay.offline_miss("attempting to make an HTTP request, but --offline"))
+        self.assertTrue(replay.offline_miss("you're using offline mode (--offline)"))
+        self.assertFalse(replay.offline_miss("error: could not compile kernel due to previous error"))
+
+
+if __name__ == "__main__":
+    unittest.main()

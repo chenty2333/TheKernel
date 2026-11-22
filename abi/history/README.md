@@ -1,0 +1,84 @@
+# Weekly x86-64 errno replay
+
+The cohort is fixed at first-parent tip `296040a3` (2026-11-22 JST). Weeks are
+Monday 00:00 to the following Monday 00:00, JST. Commits are bucketed by their
+committer timestamp, and the last node on the **first-parent chain** within
+each occupied week is selected. An empty week carries the preceding revision
+and its result; it is not counted as another run. March 30 through November
+22 contains 26 selected and eight carried rows, including the final week only
+up to the pinned tip. Build results do not affect selection.
+
+This is one finite, separately Linux-calibrated set, not a general Linux ABI
+compatibility score. Every guest runs the same already calibrated 435-case
+static x86-64 probe and four companion construction controls, without a
+filter or dynamic regeneration. Read the reference registry, captures and
+acceptance receipt from `calibration/extended-435-linux`; the probe and
+controls are the accepted binaries in the round4 cache. The ext image is
+reflinked per attempt, and the frozen programs are added only to that private
+copy. The guest records separate stdout, stderr and exit status for both
+programs. The host validates that the ESP contains the selected build's ELF,
+uses Q35/UEFI KVM at 1 GiB and four CPUs, and requires orderly guest shutdown.
+
+## Running the selected history
+
+From the branch worktree:
+
+```sh
+python3 -I -B abi/history/replay.py --select
+python3 -I -B abi/history/replay.py
+python3 -I -B abi/history/replay.py --retry-discarded
+python3 -I -B abi/history/replay.py --report
+```
+
+Run one orchestrator at a time. With positional revisions, only the locked
+selections are accepted; the default visits all selected weeks from newest to
+oldest. Use `--limit N` only to limit how many **pending** entries are started,
+not to redefine the cohort. Each actual build and boot is a separately
+guarded `--wait` action with the `history-replay` lane and its own acceptance
+path. A return of 75 invalidates that attempt even if some expected output
+exists. `--retry-discarded` starts one new detached checkout, product cache,
+rootfs copy and raw output directory for each last discarded attempt. It
+does not resume or overwrite the earlier attempt.
+
+Each revision uses its native build entry point: explicit drive-rootfs
+product CLI where present, the August 24 CLI's implicit separate drive, or
+the original Q35 shell Make target. The version's locked dependencies are
+resolved offline from the installed local Cargo source cache; compiled targets
+are never shared. Dated Rust channels are not changed. The two older floating
+`nightly` declarations use `nightly-2026-08-23`, the first dated nightly pinned
+by the next selected revision, not a trial-and-error compiler choice.
+The comparable Q35/UEFI shell recipe first appears in `a97b4058` (Aug. 16).
+An earlier historical Makefile without that x86-64 profile has no comparable
+run here; this is not evidence about what it could run on a different platform.
+No historical source is patched to make it build or pass.
+
+Detached worktrees reside under `~/Worktrees/TheKernel/abi-history/`, and
+disposable per-attempt products, Cargo targets, receipts and disks under the
+branch's `round4/history-replay/` cache. The runner refuses to start an
+attempt below 20 GiB free. Only review/clean your own regenerable per-attempt
+build cache, after its guarded processes are done; neither original reference
+inputs nor other branch/lane caches are replay outputs.
+
+## Reading results
+
+The selection table and new raw records are under:
+
+```text
+~/Documents/TheKernel/abi-results/round4/continuation/history/
+```
+
+Each actual attempted revision has separate build and boot streams, process
+exit statuses, and the gate's receipts on successful phases. When a guest
+starts, its console and command stream are also retained. Boot failure and
+guest capture failure are distinct; failed construction controls and invalid
+whole-probe observations are never compared. Build tooling/profile absence,
+an unavailable offline dependency, a compiler/build failure, a timing discard,
+and an unattempted week are also different statuses.
+
+Only accepted, complete captures with passing controls can contribute
+numeric matches or disagreements. A returned ENOSYS in such a case is
+normally a calibrated difference, not a skip; this replay supplies no
+historical unsupported-profile waivers. Leave cells blank for unscored
+attempts. Carried rows display the status of their same revision, not another
+measurement. A complete observation or an independently resolved chronology
+does not prove the cause or source location of a disagreement.
