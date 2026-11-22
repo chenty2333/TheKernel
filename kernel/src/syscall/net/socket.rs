@@ -542,17 +542,16 @@ const IPPROTO_MAX: u32 = 263;
 ///
 /// 1. `if (protocol < 0 || protocol >= IPPROTO_MAX) return -EINVAL;`
 /// 2. `list_empty(&inetsw[type])` is what leaves `err = -ESOCKTNOSUPPORT`;
-/// 3. the wildcard lookup over `inetsw[type]` — a zero protocol selects the
-///    list head's own protocol, and the `SOCK_RAW` list head is the
-///    `IPPROTO_IP` wildcard entry, so every protocol below `IPPROTO_MAX`
-///    matches it;
+/// 3. the wildcard lookup over `inetsw[type]` — a zero request can select an
+///    explicit default protocol, but cannot match the lone raw wildcard
+///    entry (`net/ipv4/af_inet.c:279-296,1190-1194`);
 /// 4. `if (sock->type == SOCK_RAW && !kern && !ns_capable(net->user_ns,
 ///    CAP_NET_RAW)) return -EPERM;`.
 ///
 /// TheKernel implements one transport per type, so a request that Linux would
 /// satisfy from a table entry TheKernel has no provider for (ICMP or UDPLITE
 /// datagrams, for example) still reports `EPROTONOSUPPORT` here.
-fn validate_inet_create(capability_granted: bool, ty: u32, proto: u32) -> AxResult<()> {
+fn validate_inet_create(ty: u32, proto: u32, cap_net_raw: impl FnOnce() -> bool) -> AxResult<()> {
     if proto >= IPPROTO_MAX {
         return Err(AxError::InvalidInput);
     }
@@ -562,9 +561,13 @@ fn validate_inet_create(capability_granted: bool, ty: u32, proto: u32) -> AxResu
         SOCK_DCCP => proto == 0 || proto == IPPROTO_DCCP as u32,
         SOCK_SEQPACKET => proto == 0 || proto == IPPROTO_SCTP as u32,
         SOCK_RAW => {
-            // The wildcard `inetsw[SOCK_RAW]` entry admits every in-range
-            // protocol, so only the capability can refuse this type.
-            if !capability_granted {
+            // inet_create and inet6_create use IPPROTO_IP (zero) as a
+            // wildcard. A wildcard request cannot select the only RAW
+            // entry, which is also wildcard: there is no default protocol.
+            if proto == 0 {
+                return Err(LinuxError::EPROTONOSUPPORT.into());
+            }
+            if !cap_net_raw() {
                 return Err(LinuxError::EPERM.into());
             }
             return Ok(());
@@ -674,11 +677,9 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> AxResult<isize> {
     };
 
     if matches!(domain, AF_INET | AF_INET6) {
-        validate_inet_create(
-            ns_capable(actor, net_ns.owner_user_ns(), CAP_NET_RAW),
-            ty,
-            proto,
-        )?;
+        validate_inet_create(ty, proto, || {
+            ns_capable(actor, net_ns.owner_user_ns(), CAP_NET_RAW)
+        })?;
     }
 
     let socket = match (domain, ty) {
@@ -1572,11 +1573,9 @@ pub fn sys_socketpair(
     // creation errno always outranks the generic unsupported-operation answer
     // that `sock_no_socketpair` supplies.
     if matches!(domain, AF_INET | AF_INET6) {
-        validate_inet_create(
-            ns_capable(actor, snapshot.net_namespace().owner_user_ns(), CAP_NET_RAW),
-            ty,
-            proto,
-        )?;
+        validate_inet_create(ty, proto, || {
+            ns_capable(actor, snapshot.net_namespace().owner_user_ns(), CAP_NET_RAW)
+        })?;
         // `inet_stream_ops`, `inet_dgram_ops`, `inet_dccp_ops` and
         // `inet_sctp_ops` all route `.socketpair` to `sock_no_socketpair`.
         return Err(AxError::from(LinuxError::EOPNOTSUPP));
@@ -1853,14 +1852,14 @@ mod tests {
         // whose table is empty and for a raw socket without CAP_NET_RAW.
         for ty in [SOCK_STREAM, SOCK_RAW, tk_linux_net::SOCK_RDM, 0] {
             assert_eq!(
-                validate_inet_create(false, ty, IPPROTO_MAX),
+                validate_inet_create(ty, IPPROTO_MAX, || false),
                 Err(AxError::InvalidInput)
             );
         }
         // Empty `inetsw[type]`: zero and `tk_linux_net::SOCK_RDM` have no table.
         for ty in [0, tk_linux_net::SOCK_RDM] {
             assert_eq!(
-                validate_inet_create(true, ty, 0),
+                validate_inet_create(ty, 0, || true),
                 Err(LinuxError::ESOCKTNOSUPPORT.into())
             );
         }
@@ -1872,7 +1871,7 @@ mod tests {
             (SOCK_SEQPACKET, IPPROTO_TCP as u32),
         ] {
             assert_eq!(
-                validate_inet_create(true, ty, proto),
+                validate_inet_create(ty, proto, || true),
                 Err(LinuxError::EPROTONOSUPPORT.into())
             );
         }
@@ -1882,12 +1881,12 @@ mod tests {
         // or above the bound.
         for proto in [256, IPPROTO_MPTCP_BOUNDARY] {
             assert_eq!(
-                validate_inet_create(true, SOCK_STREAM, proto),
+                validate_inet_create(SOCK_STREAM, proto, || true),
                 Err(LinuxError::EPROTONOSUPPORT.into())
             );
         }
         assert_eq!(
-            validate_inet_create(true, SOCK_STREAM, IPPROTO_MAX),
+            validate_inet_create(SOCK_STREAM, IPPROTO_MAX, || true),
             Err(AxError::InvalidInput)
         );
         // Admitted pairings, including the zero-protocol wildcard.
@@ -1901,17 +1900,24 @@ mod tests {
             (SOCK_SEQPACKET, 0),
             (SOCK_SEQPACKET, IPPROTO_SCTP as u32),
         ] {
-            assert!(validate_inet_create(false, ty, proto).is_ok());
+            assert!(validate_inet_create(ty, proto, || false).is_ok());
         }
-        // The `inetsw[SOCK_RAW]` wildcard entry matches every in-range
-        // protocol, so only the capability can refuse the type.
-        for proto in [0, IPPROTO_TCP as u32, 255] {
+        // Explicit protocols still reach the existing CAP_NET_RAW gate.
+        for proto in [IPPROTO_TCP as u32, 255] {
             assert_eq!(
-                validate_inet_create(false, SOCK_RAW, proto),
+                validate_inet_create(SOCK_RAW, proto, || false),
                 Err(LinuxError::EPERM.into())
             );
-            assert!(validate_inet_create(true, SOCK_RAW, proto).is_ok());
+            assert!(validate_inet_create(SOCK_RAW, proto, || true).is_ok());
         }
+    }
+
+    #[test]
+    fn inet_raw_without_an_explicit_protocol_is_unsupported() {
+        assert_eq!(
+            validate_inet_create(SOCK_RAW, 0, || panic!("protocol must be matched first")),
+            Err(LinuxError::EPROTONOSUPPORT.into())
+        );
     }
 
     #[test]
