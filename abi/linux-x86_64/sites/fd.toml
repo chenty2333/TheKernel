@@ -229,8 +229,8 @@ sites = [
 
 [[audit]]
 contract = "linux-inotify_init"
-boundary = "Native inotify_init, from fsnotify group and overflow-event allocation through per-UID hierarchical instance charge, fd reservation and publication. Legacy flags are zero. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory."
-providers = ["fsnotify group and event allocation", "ucounts allocation and hierarchy", "VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+boundary = "Native inotify_init supplies flags zero. The group, overflow event and hierarchical instance charge precede FD_ADD, which reserves a descriptor before constructing the pseudo-file. Group destruction unwinds failed publication without another errno. The built-in ops have no module owner and the boot-created singleton inode is a non-directory; no secure inode, pathname/open hook, NULL file result, or post-install errno is reached."
+providers = ["fs/notify/inotify/inotify_user.c:do_inotify_init and inotify_new_group", "fs/notify/group.c:fsnotify_alloc_group", "kernel/ucount.c:alloc_ucounts and inc_ucount", "include/linux/file.h:FD_ADD", "fs/file.c:alloc_fd and expand_files", "fs/anon_inodes.c:anon_inode_getfd and boot singleton", "fs/file_table.c:alloc_file_pseudo and alloc_empty_file", "security/security.c:composite file blob; configured SELinux/Landlock file_alloc_security hooks return zero"]
 status = "complete"
 sites = [
     { at = "fs/notify/group.c:121", checks = ["group_allocation"] },
@@ -252,8 +252,8 @@ sites = [
 
 [[audit]]
 contract = "linux-inotify_init1"
-boundary = "Native inotify_init1, from fsnotify group and overflow-event allocation through per-UID hierarchical instance charge, fd reservation and publication. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory."
-providers = ["fsnotify group and event allocation", "ucounts allocation and hierarchy", "VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+boundary = "Native inotify_init1 admits IN_CLOEXEC and IN_NONBLOCK before taking the same configured group, charge and publication path as inotify_init. CLOEXEC is applied to the reserved descriptor and NONBLOCK to the pseudo-file. The configured MEMCG=n group accounting stub returns NULL as data, not as an error. Fixed built-in ops and the boot singleton do not add a module, secure inode, pathname/open hook, or post-install errno."
+providers = ["fs/notify/inotify/inotify_user.c:do_inotify_init and inotify_new_group", "fs/notify/group.c:fsnotify_alloc_group", "kernel/ucount.c:alloc_ucounts and inc_ucount", "include/linux/file.h:FD_ADD", "fs/file.c:alloc_fd and expand_files", "fs/anon_inodes.c:anon_inode_getfd and boot singleton", "fs/file_table.c:alloc_file_pseudo and alloc_empty_file", "security/security.c:composite file blob; configured SELinux/Landlock file_alloc_security hooks return zero"]
 status = "complete"
 sites = [
     { at = "fs/notify/inotify/inotify_user.c:704", checks = ["flags"] },
@@ -287,8 +287,8 @@ sites = [
 
 [[audit]]
 contract = "linux-epoll_create"
-boundary = "Native epoll_create through eventpoll allocation, fd reservation and pseudo-file publication. Legacy flags are zero. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory."
-providers = ["eventpoll allocation", "VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+boundary = "Native epoll_create checks the legacy positive size and supplies zero flags. It allocates an empty eventpoll, then FD_PREPARE reserves a descriptor before evaluating anon_inode_getfile; freeing the object on failure and assigning ep->file before publication do not add an errno. This call does not insert watches. The non-directory boot singleton and built-in ops bypass module and secure-inode branches; pseudo-file setup has no pathname/open hook and never returns a bare NULL."
+providers = ["fs/eventpoll.c:epoll_create, do_epoll_create and ep_alloc", "include/linux/file.h:FD_PREPARE and fd_publish", "fs/file.c:alloc_fd and expand_files", "fs/anon_inodes.c:anon_inode_getfile and boot singleton", "fs/file_table.c:alloc_file_pseudo and alloc_empty_file", "security/security.c:composite file blob; configured SELinux/Landlock file_alloc_security hooks return zero"]
 status = "complete"
 sites = [
     { at = "fs/eventpoll.c:2530", checks = ["legacy_size"] },
@@ -308,8 +308,8 @@ sites = [
 
 [[audit]]
 contract = "linux-epoll_create1"
-boundary = "Native epoll_create1 through eventpoll allocation, fd reservation and pseudo-file publication. Fixed built-in file operations have no owner, the shared anon inode is available after boot and is not a directory."
-providers = ["eventpoll allocation", "VFS fdtable", "shared anonymous inode and pseudo-file allocation", "composite LSM file blob; compiled file_alloc_security hooks (SELinux and Landlock) return success"]
+boundary = "Native epoll_create1 checks EPOLL_CLOEXEC before any allocation, then allocates an empty eventpoll, reserves a descriptor and evaluates the pseudo-file expression in that order. Descriptor capacity waits/retries are internal and fd_publish has no errno from fd_install. The non-directory boot singleton and built-in ops bypass module and secure-inode branches; pseudo-file setup has no pathname/open hook and never returns a bare NULL."
+providers = ["fs/eventpoll.c:epoll_create1, do_epoll_create and ep_alloc", "include/linux/file.h:FD_PREPARE and fd_publish", "fs/file.c:alloc_fd, expand_files and fd_install", "fs/anon_inodes.c:anon_inode_getfile and boot singleton", "fs/file_table.c:alloc_file_pseudo and alloc_empty_file", "security/security.c:composite file blob; configured SELinux/Landlock file_alloc_security hooks return zero"]
 status = "complete"
 sites = [
     { at = "fs/eventpoll.c:2500", checks = ["unknown_flags"] },

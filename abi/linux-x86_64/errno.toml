@@ -3260,18 +3260,18 @@ checks = [
 id = "linux-epoll_create"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/eventpoll.c:2528-2534"
 checks = [
-    { id = "legacy_size", errno = "EINVAL", arg = "size", when = "legacy epoll_create size is not positive", source = "fs/eventpoll.c:2528-2533", fixture = "nonpositive_epoll_size" },
-    { id = "eventpoll_alloc", errno = "ENOMEM", arg = "eventpoll", when = "internal eventpoll allocation fails before any descriptor reservation", source = "fs/eventpoll.c:1435-1441", report_at = "fs/eventpoll.c:2505-2507" },
-    { id = "fd_limit", errno = "EMFILE", arg = "files", when = "eventpoll allocation succeeded but no descriptor is available below RLIMIT_NOFILE", source = "fs/file.c:590-594", report_at = "fs/eventpoll.c:2512-2517", fixture = "full_table" },
+    { id = "legacy_size", errno = "EINVAL", arg = "size", when = "native int size is nonpositive; a positive size is otherwise ignored and the common creator receives zero flags", source = "fs/eventpoll.c:2528-2533", fixture = "nonpositive_epoll_size" },
+    { id = "eventpoll_alloc", errno = "ENOMEM", arg = "eventpoll", when = "allocation of the empty eventpoll object fails before descriptor reservation; watch accounting has not run", source = "fs/eventpoll.c:1435-1441", report_at = "fs/eventpoll.c:2505-2507" },
+    { id = "fd_limit", errno = "EMFILE", arg = "files", when = "after eventpoll allocation the first available descriptor is at or above the caller's soft RLIMIT_NOFILE; pseudo-file creation is not evaluated", source = "fs/file.c:590-594", report_at = "fs/eventpoll.c:2512-2517", fixture = "full_table" },
     { id = "fd_growth_limit", errno = "EMFILE", arg = "files", when = "table growth needs a descriptor at or above sysctl_nr_open", source = "fs/file.c:309-311", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "fd_growth_capacity", errno = "EMFILE", arg = "files", when = "rounding down sysctl_nr_open caps the resized table below the slots requested", source = "fs/file.c:188-197", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "fd_array_size", errno = "EMFILE", arg = "files", when = "rounded or capped table would need more than INT_MAX bytes for the descriptor pointer array", source = "fs/file.c:200-213", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "fd_table_allocation", errno = "ENOMEM", arg = "files", when = "cannot allocate the table object, descriptor pointer array or bitmaps", source = "fs/file.c:215-242", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "dentry_allocation", errno = "ENOMEM", arg = "resources", when = "after fd reservation, pseudo-dentry allocation fails", source = "fs/file_table.c:407-409", report_at = "fs/eventpoll.c:2512-2517" },
-    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after fd reservation, both file counts reach file-max and CAP_SYS_ADMIN does not bypass the limit", source = "fs/file_table.c:252-282", report_at = "fs/eventpoll.c:2512-2517" },
+    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after fd reservation and pseudo-dentry allocation, approximate and exact global file counts reach file-max without the initial-user-namespace CAP_SYS_ADMIN bypass; no file object is allocated", source = "fs/file_table.c:252-282", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "file_allocation", errno = "ENOMEM", arg = "resources", when = "after fd reservation, file slab allocation fails after file-max admission", source = "fs/file_table.c:262-264", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "file_lsm_blob", errno = "ENOMEM", arg = "resources", when = "after fd reservation, configured composite LSM file blob allocation fails after the file slab succeeds", source = "security/security.c:164-174", report_at = "fs/eventpoll.c:2512-2517" },
 ]
@@ -3280,18 +3280,18 @@ checks = [
 id = "linux-epoll_create1"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/eventpoll.c:2523-2526"
 checks = [
-    { id = "unknown_flags", errno = "EINVAL", arg = "flags", when = "creation flags contain a bit outside EPOLL_CLOEXEC", source = "fs/eventpoll.c:2498-2501", mask = 0x80000, mask_test = "outside", fixture = "invalid_fd_flags" },
-    { id = "eventpoll_alloc", errno = "ENOMEM", arg = "eventpoll", when = "internal eventpoll allocation fails before any descriptor reservation", source = "fs/eventpoll.c:1435-1441", report_at = "fs/eventpoll.c:2505-2507" },
-    { id = "fd_limit", errno = "EMFILE", arg = "files", when = "eventpoll allocation succeeded but no descriptor is available below RLIMIT_NOFILE", source = "fs/file.c:590-594", report_at = "fs/eventpoll.c:2512-2517", fixture = "full_table" },
+    { id = "unknown_flags", errno = "EINVAL", arg = "flags", when = "native int flags contain any bit outside EPOLL_CLOEXEC, including NONBLOCK, before allocating the eventpoll object or reserving a descriptor", source = "fs/eventpoll.c:2498-2501", mask = 0x80000, mask_test = "outside", fixture = "invalid_fd_flags" },
+    { id = "eventpoll_alloc", errno = "ENOMEM", arg = "eventpoll", when = "allocation of the empty eventpoll object fails before descriptor reservation; watch accounting has not run", source = "fs/eventpoll.c:1435-1441", report_at = "fs/eventpoll.c:2505-2507" },
+    { id = "fd_limit", errno = "EMFILE", arg = "files", when = "after eventpoll allocation the first available descriptor is at or above the caller's soft RLIMIT_NOFILE; pseudo-file creation is not evaluated", source = "fs/file.c:590-594", report_at = "fs/eventpoll.c:2512-2517", fixture = "full_table" },
     { id = "fd_growth_limit", errno = "EMFILE", arg = "files", when = "table growth needs a descriptor at or above sysctl_nr_open", source = "fs/file.c:309-311", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "fd_growth_capacity", errno = "EMFILE", arg = "files", when = "rounding down sysctl_nr_open caps the resized table below the slots requested", source = "fs/file.c:188-197", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "fd_array_size", errno = "EMFILE", arg = "files", when = "rounded or capped table would need more than INT_MAX bytes for the descriptor pointer array", source = "fs/file.c:200-213", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "fd_table_allocation", errno = "ENOMEM", arg = "files", when = "cannot allocate the table object, descriptor pointer array or bitmaps", source = "fs/file.c:215-242", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "dentry_allocation", errno = "ENOMEM", arg = "resources", when = "after fd reservation, pseudo-dentry allocation fails", source = "fs/file_table.c:407-409", report_at = "fs/eventpoll.c:2512-2517" },
-    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after fd reservation, both file counts reach file-max and CAP_SYS_ADMIN does not bypass the limit", source = "fs/file_table.c:252-282", report_at = "fs/eventpoll.c:2512-2517" },
+    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after fd reservation and pseudo-dentry allocation, approximate and exact global file counts reach file-max without the initial-user-namespace CAP_SYS_ADMIN bypass; no file object is allocated", source = "fs/file_table.c:252-282", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "file_allocation", errno = "ENOMEM", arg = "resources", when = "after fd reservation, file slab allocation fails after file-max admission", source = "fs/file_table.c:262-264", report_at = "fs/eventpoll.c:2512-2517" },
     { id = "file_lsm_blob", errno = "ENOMEM", arg = "resources", when = "after fd reservation, configured composite LSM file blob allocation fails after the file slab succeeds", source = "security/security.c:164-174", report_at = "fs/eventpoll.c:2512-2517" },
 ]
@@ -5243,20 +5243,20 @@ checks = [
 id = "linux-inotify_init"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/notify/inotify/inotify_user.c:725-728"
 checks = [
     { id = "group_allocation", errno = "ENOMEM", arg = "group", when = "fsnotify group allocation fails before allocating the overflow event", source = "fs/notify/group.c:114-122", report_at = "fs/notify/inotify/inotify_user.c:659-662" },
     { id = "overflow_event", errno = "ENOMEM", arg = "group", when = "could not allocate group overflow event", source = "fs/notify/inotify/inotify_user.c:664-667" },
-    { id = "ucount_allocation", errno = "EMFILE", arg = "credentials", when = "no matching ucounts record is available and allocating one fails; inotify reports a failed charge as EMFILE", source = "kernel/ucount.c:157-168", report_at = "fs/notify/inotify/inotify_user.c:681-687" },
-    { id = "instances", errno = "EMFILE", arg = "credentials", when = "increasing the current user namespace and effective UID instance count would exceed its or an ancestor namespace limit", source = "kernel/ucount.c:202-209", report_at = "fs/notify/inotify/inotify_user.c:681-687" },
-    { id = "descriptor_limit", errno = "EMFILE", arg = "files", when = "no free fd for group after successful instance charge", source = "fs/file.c:590-594", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
+    { id = "ucount_allocation", errno = "EMFILE", arg = "credentials", when = "no reusable ucounts record for the current user namespace and effective UID and allocating one fails; group is destroyed and the failed charge is reported as EMFILE, before descriptor reservation", source = "kernel/ucount.c:157-168", report_at = "fs/notify/inotify/inotify_user.c:681-687" },
+    { id = "instances", errno = "EMFILE", arg = "credentials", when = "the current namespace and effective UID's inotify instance charge is refused because an own or ancestor count is already at or above its ceiling; earlier increments roll back before the failed charge is reported", source = "kernel/ucount.c:202-209", report_at = "fs/notify/inotify/inotify_user.c:681-687" },
+    { id = "descriptor_limit", errno = "EMFILE", arg = "files", when = "after successful instance charge, the first available descriptor is at or above the caller's soft RLIMIT_NOFILE; no pseudo-file is evaluated", source = "fs/file.c:590-594", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "fd_growth_limit", errno = "EMFILE", arg = "files", when = "table growth needs a descriptor at or above sysctl_nr_open", source = "fs/file.c:309-311", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "fd_growth_capacity", errno = "EMFILE", arg = "files", when = "rounding down sysctl_nr_open caps the resized table below the slots requested", source = "fs/file.c:188-197", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "fd_array_size", errno = "EMFILE", arg = "files", when = "rounded or capped table would need more than INT_MAX bytes for the descriptor pointer array", source = "fs/file.c:200-213", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "fd_table_allocation", errno = "ENOMEM", arg = "files", when = "cannot allocate the table object, descriptor pointer array or bitmaps", source = "fs/file.c:215-242", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "dentry_allocation", errno = "ENOMEM", arg = "resources", when = "after group charge and fd reservation, pseudo-dentry allocation fails", source = "fs/file_table.c:407-409", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
-    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after group charge and fd reservation, both file counts reach file-max and CAP_SYS_ADMIN does not bypass the limit", source = "fs/file_table.c:252-282", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
+    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after group charge, fd reservation and pseudo-dentry allocation, approximate and exact global file counts reach file-max without the initial-user-namespace CAP_SYS_ADMIN bypass; no file object is allocated", source = "fs/file_table.c:252-282", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "file_allocation", errno = "ENOMEM", arg = "resources", when = "after group charge and fd reservation, file slab allocation fails after file-max admission", source = "fs/file_table.c:262-264", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "file_lsm_blob", errno = "ENOMEM", arg = "resources", when = "after group charge and fd reservation, configured composite LSM file blob allocation fails after the file slab succeeds", source = "security/security.c:164-174", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
 ]
@@ -5304,21 +5304,21 @@ checks = [
 id = "linux-inotify_init1"
 
 [contract.errno_model]
-scope = "entry_subset"
+scope = "all_reported"
 source = "fs/notify/inotify/inotify_user.c:720-723"
 checks = [
-    { id = "flags", errno = "EINVAL", arg = "flags", when = "bits outside IN_CLOEXEC and IN_NONBLOCK", source = "fs/notify/inotify/inotify_user.c:704-705", mask = 526336, mask_test = "outside", fixture = "invalid_fd_flags" },
+    { id = "flags", errno = "EINVAL", arg = "flags", when = "native int flags contain any bit outside IN_CLOEXEC and IN_NONBLOCK, before preparing a group or reserving a descriptor", source = "fs/notify/inotify/inotify_user.c:704-705", mask = 526336, mask_test = "outside", fixture = "invalid_fd_flags" },
     { id = "group_allocation", errno = "ENOMEM", arg = "group", when = "fsnotify group allocation fails before allocating the overflow event", source = "fs/notify/group.c:114-122", report_at = "fs/notify/inotify/inotify_user.c:659-662" },
     { id = "overflow_event", errno = "ENOMEM", arg = "group", when = "could not allocate group overflow event", source = "fs/notify/inotify/inotify_user.c:664-667" },
-    { id = "ucount_allocation", errno = "EMFILE", arg = "credentials", when = "no matching ucounts record is available and allocating one fails; inotify reports a failed charge as EMFILE", source = "kernel/ucount.c:157-168", report_at = "fs/notify/inotify/inotify_user.c:681-687" },
-    { id = "instances", errno = "EMFILE", arg = "credentials", when = "increasing the current user namespace and effective UID instance count would exceed its or an ancestor namespace limit", source = "kernel/ucount.c:202-209", report_at = "fs/notify/inotify/inotify_user.c:681-687" },
-    { id = "descriptor_limit", errno = "EMFILE", arg = "files", when = "no free fd for group after successful instance charge", source = "fs/file.c:590-594", report_at = "fs/notify/inotify/inotify_user.c:712-717", fixture = "full_table" },
+    { id = "ucount_allocation", errno = "EMFILE", arg = "credentials", when = "no reusable ucounts record for the current user namespace and effective UID and allocating one fails; group is destroyed and the failed charge is reported as EMFILE, before descriptor reservation", source = "kernel/ucount.c:157-168", report_at = "fs/notify/inotify/inotify_user.c:681-687" },
+    { id = "instances", errno = "EMFILE", arg = "credentials", when = "the current namespace and effective UID's inotify instance charge is refused because an own or ancestor count is already at or above its ceiling; earlier increments roll back before the failed charge is reported", source = "kernel/ucount.c:202-209", report_at = "fs/notify/inotify/inotify_user.c:681-687" },
+    { id = "descriptor_limit", errno = "EMFILE", arg = "files", when = "after successful instance charge, the first available descriptor is at or above the caller's soft RLIMIT_NOFILE; no pseudo-file is evaluated", source = "fs/file.c:590-594", report_at = "fs/notify/inotify/inotify_user.c:712-717", fixture = "full_table" },
     { id = "fd_growth_limit", errno = "EMFILE", arg = "files", when = "table growth needs a descriptor at or above sysctl_nr_open", source = "fs/file.c:309-311", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "fd_growth_capacity", errno = "EMFILE", arg = "files", when = "rounding down sysctl_nr_open caps the resized table below the slots requested", source = "fs/file.c:188-197", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "fd_array_size", errno = "EMFILE", arg = "files", when = "rounded or capped table would need more than INT_MAX bytes for the descriptor pointer array", source = "fs/file.c:200-213", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "fd_table_allocation", errno = "ENOMEM", arg = "files", when = "cannot allocate the table object, descriptor pointer array or bitmaps", source = "fs/file.c:215-242", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "dentry_allocation", errno = "ENOMEM", arg = "resources", when = "after group charge and fd reservation, pseudo-dentry allocation fails", source = "fs/file_table.c:407-409", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
-    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after group charge and fd reservation, both file counts reach file-max and CAP_SYS_ADMIN does not bypass the limit", source = "fs/file_table.c:252-282", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
+    { id = "system_file_limit", errno = "ENFILE", arg = "resources", when = "after group charge, fd reservation and pseudo-dentry allocation, approximate and exact global file counts reach file-max without the initial-user-namespace CAP_SYS_ADMIN bypass; no file object is allocated", source = "fs/file_table.c:252-282", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "file_allocation", errno = "ENOMEM", arg = "resources", when = "after group charge and fd reservation, file slab allocation fails after file-max admission", source = "fs/file_table.c:262-264", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
     { id = "file_lsm_blob", errno = "ENOMEM", arg = "resources", when = "after group charge and fd reservation, configured composite LSM file blob allocation fails after the file slab succeeds", source = "security/security.c:164-174", report_at = "fs/notify/inotify/inotify_user.c:712-717" },
 ]
