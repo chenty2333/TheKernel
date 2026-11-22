@@ -1,0 +1,11 @@
+case_name	source	reason
+mmap01	syscalls/mmap/mmap01.c	One scratch file shorter than one page and one shared page; check zero-filled tail and that three tail bytes do not extend the file after MS_SYNC; one child reads the file after synchronization, without concurrent writers
+mmap02	syscalls/mmap/mmap02.c	One read-only shared mapping of a one-page scratch file; compare bytes against the initialized source buffer and unmap
+mmap04	syscalls/mmap/mmap04.c	Two private-to-process reserved pages per variant; replace only the second with anonymous protection and sharing flags, read their representation in self maps, never execute or access either page, and unmap
+mmap06	syscalls/mmap/mmap06.c	One scratch file opened write-only; check documented access, zero-length and mapping-type errors with at most one page per attempt; unmap unexpected successes
+mmap08	syscalls/mmap/mmap08.c	Ordinary closed descriptor and stock zero length; check EBADF precedence, without passing any userspace pointer to access
+mmap17	syscalls/mmap/mmap17.c	Two short scratch files; check only a MAP_FIXED_NOREPLACE collision with the process's existing mapping; no thread contender
+mmap20	syscalls/mmap/mmap20.c	One 1-KiB scratch file and a documented EOPNOTSUPP check for an unknown flag with MAP_SHARED_VALIDATE; no chosen virtual address
+mprotect01	syscalls/mprotect/mprotect01.c	Bounded missing and unaligned inputs and a one-page read-only shared zero-device mapping; only check documented ENOMEM, EINVAL and EACCES; no memory access after a rejected request
+msync01	syscalls/msync/msync01.c	One temporary file and one shared mapped page; check MS_ASYNC return and logical file visibility of 256 bytes, then ordinary unmap; no persistence or timing claim
+sysconf01	syscalls/sysconf/sysconf01.c	Read-only libc configuration queries, including page size and invalid-key EINVAL; retain standard unsupported-option subresults
