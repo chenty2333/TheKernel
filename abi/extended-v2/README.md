@@ -46,3 +46,10 @@ counter, a read-mode check must not accidentally depend on pipe emptiness,
 and a positioned sendfile input must not hide an independent non-seekable
 input to regular-output limitation. These positive counterfactuals do not add
 syscalls, condition IDs, or priority observations to the study denominator.
+
+After both reference identities pass, `corpus_coverage.py FREEZE NEW_DIRECTORY`
+joins the frozen observations to every source-model contract. Its denominator
+is *modeled conditions*, not Linux source return sites. The table distinguishes
+unimplemented input recipes from reviewed construction limits and result
+encodings, and never credits two observations to the same condition tuple.
+Use the exact model used to create the freeze (`--spec` if needed).
