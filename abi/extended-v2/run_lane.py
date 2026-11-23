@@ -166,6 +166,8 @@ def artifact_pair(ref, product):
     if (not product.is_absolute() or product.resolve(strict=True) != product
             or not product.is_relative_to(STATE)):
         raise ValueError("expected the physical frozen product pair under the private cache")
+    if validate_file(product.parent / "build.accepted").read_bytes() != ACCEPTED:
+        raise ValueError("product build did not receive timing-guard acceptance")
     return tuple(validate_file(product / name) for name in ("kernel-x86_64", "kernel-x86_64-drive.esp"))
 
 

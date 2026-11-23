@@ -18,9 +18,10 @@ Generate into a new directory, against the accepted frozen v1 build:
 
     python3 generate.py /path/to/frozen-v1 /new/revision/freeze
 
-Compile the generated standalone C for native x86-64 with the same static
-musl toolchain, take the separate original four-control executable, and freeze
-those inputs **before** the first guest observation. Preserve Linux root and
+Compile both the generated standalone C and the separate four-control program
+for native x86-64 with the same static musl toolchain. The control functions
+come from the accepted baseline; the supervisor runs them independently.
+Freeze those inputs **before** the first guest observation. Preserve Linux root and
 65534 separately. Never substitute host libc/kernel results. Setup errors,
 abnormal exits and absent markers are not observed errno values. If any
 reference expectation differs, archive the first register and captures, use

@@ -8,7 +8,15 @@ from pathlib import Path
 import os
 import subprocess
 import sys
-from generate import generate, HERE
+from generate import generate, HERE, oracle
+
+
+def verify_control_source(binary):
+    """Check the original control source, not just the existence of its build."""
+    if (binary.is_symlink() or not binary.is_file()
+            or (binary.parent/".accepted").read_bytes() != b"completed without a detected overlap\n"
+            or (binary.parent/"errno-controls.c").read_bytes() != oracle.generate_controls().encode()):
+        raise ValueError("control functions differ from the accepted original build")
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -22,8 +30,19 @@ def main():
     out=args.revision.resolve()
     if out.parent != Path.home() / "Documents/TheKernel/abi-results/extended-v2":
         parser.error("specify a fresh named revision in the permanent results directory")
-    if not (args.controls.parent/".accepted").is_file():
-        parser.error("missing original control build acceptance")
+    try:
+        verify_control_source(args.controls)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    repo = HERE.parent.parent
+    revision = subprocess.check_output(["git","-C",repo,"rev-parse","HEAD"]).decode().strip()
+    inputs = ["abi/extended-v2", "abi/linux-x86_64", "abi/diagnostic"]
+    def verify_inputs():
+        if (subprocess.run(["git","-C",repo,"diff","--quiet",revision,"--",*inputs]).returncode
+                or subprocess.check_output(["git","-C",repo,"ls-files","--others","--exclude-standard",
+                                            "--",*inputs])):
+            raise ValueError("commit the frozen generator and models before collecting")
+    verify_inputs()
     out.mkdir(parents=True,exist_ok=False)
     freeze=out/"freeze"
     generate(args.v1,freeze)
@@ -36,7 +55,8 @@ def main():
         (out/(log+".exit")).write_text(f"{rc}\n")
         if rc: return rc
     for f in freeze.iterdir(): f.chmod(0o500 if f.name in ("probe","errno-controls") else 0o400)
-    (out/"source-commit").write_bytes(subprocess.check_output(["git","-C",HERE,"rev-parse","HEAD"]))
+    verify_inputs()
+    (out/"source-commit").write_text(revision+"\n")
     return 0
 if __name__=="__main__":
     sys.exit(main())

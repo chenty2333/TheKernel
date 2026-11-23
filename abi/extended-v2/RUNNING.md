@@ -51,3 +51,10 @@ Only after the evaluator approves the Linux calibration, invoke
 `--product /absolute/private/cache/directory` containing the selected
 `kernel-x86_64` and `kernel-x86_64-drive.esp`. The runner captures and validates
 raw TheKernel output; it does not score it against unadjudicated Linux rows.
+
+For a product lane, the 1 GiB shell ELF/ESP pair lives in its own product
+directory; its parent must contain the actual successful build's
+`build.accepted` receipt. The standalone guest programs, registry,
+prerequisite manifest and ordinary numeric comparison do not need this
+project's boot tools or a product checkout. Host-specific launch adapters
+verify the pinned guest, its identity and the input transport separately.
