@@ -1,5 +1,32 @@
 # Asterinas v0.19.0: r03 follow-up to the errno triage
 
+## Current readout (November 23)
+
+The [final 188-row index](ordinary-differences.tsv) links each numeric
+difference to both original output lines, the r03 setup, and its source
+review. **11 rows are single-condition differences, 74 are pure precedence
+differences, and 72 have independently verified missing native dispatch.**
+The other 31 are not attributed to any of those three categories: six have
+an explicit mixed-condition disposition; 25 are ungraded. These are input
+counts, not counts of independent bugs. The dispatch result is a separate
+source readout, not a retroactive change to the preregistered profile.
+
+The query and file reviews cover [vector I/O, mmap and clocks](vector-mmap-timer.md),
+[ordinary socket errors](negative-socket-errors.md), and
+[file I/O and affinity](file-and-query-order.md). A separate
+[exact flag-only witness](stat-selector.md) supplies two companions missing
+from the original exact-input evidence. Those four supplemental observations
+do **not** enlarge the 1,036-input denominator. For newer adjudications,
+see the single-condition evidence in the index's `source_review` document;
+`matched_single_labels` preserves the original r02 field where available.
+
+Across the whole r03 capture: **755 agree, 188 differ, 93 were unavailable
+at setup.** Of the 188 differences, 116 are not explained by missing native
+dispatch. The descriptor-table control still failed, so strict all-controls
+conformance did not pass. No draft was sent upstream.
+
+## Initial transfer assessment (November 22, before the follow-ups)
+
 This addendum compares the existing r03 captures with [r02][r02], not
 another run or a new conformance decision. The frozen registry, controls
 source, and the raw observation, diagnostic, identity, and control streams
