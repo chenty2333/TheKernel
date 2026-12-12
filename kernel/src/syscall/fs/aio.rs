@@ -166,7 +166,8 @@ struct AioRequest {
     /// `CANCEL_PENDING` holds a normal completion until provider `cancel`
     /// reports whether it actually withdrew the request.  Losing cancellation
     /// restores that held result to the normal CQ route; winning cancellation
-    /// discards it and leaves `io_cancel` as the sole ECANCELED reporter.
+    /// discards it. A published cancellation also records CANCEL_WON for
+    /// a submitter that may still be trying to start its worker.
     completion_owner: core::sync::atomic::AtomicU8,
     pending_provider_result: Mutex<Option<i64>>,
     /// `IOCB_CMD_POLL` (`fs/aio.c:1823-1837`).  It decides only what a
@@ -411,13 +412,37 @@ impl RetainedRequest for AioRequest {
 fn publish_terminal(context: &AioContext, request: &Arc<AioRequest>, proposed: Terminal) {
     // Claim the operation and move its slot to the CQ under the same lock.
     // Eventfd callbacks and readiness wakes must run after unlocking.
-    if !context.state.lock().complete(request, proposed) {
-        return;
+    {
+        let mut state = context.state.lock();
+        if !state.complete(request, proposed) {
+            return;
+        }
+        // SubmissionFailed can post an event only when cancellation won.
+        // Record acceptance before releasing the registry lock: io_cancel
+        // can remove this request and userspace can consume its event and
+        // reuse the iocb address before the submitter sees a spawn error.
+        if matches!(proposed, Terminal::Cancelled | Terminal::SubmissionFailed) {
+            request
+                .completion_owner
+                .store(COMPLETION_CANCEL_WON, Ordering::Release);
+        }
     }
     if let Some(event) = &request.resfd {
         let _ = event.signal(1);
     }
     context.waiters.wake();
+}
+
+/// A failed io_submit_one must not have a completion (Linux fs/aio.c).
+/// Count the request if io_cancel or this rollback posted its event. A
+/// cooperative cancellation from context teardown alone does not qualify.
+fn submission_failed(context: &AioContext, request: &Arc<AioRequest>, error: AxError) -> AxResult {
+    publish_terminal(context, request, Terminal::SubmissionFailed);
+    if request.completion_owner.load(Ordering::Acquire) == COMPLETION_CANCEL_WON {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 fn finish_retained_request(context: &AioContext, request: &Arc<AioRequest>, result: i64) {
@@ -678,8 +703,7 @@ fn submit_poll_request(
         move || run_poll_request(worker_context, worker_request, file, interest),
         name,
     ) {
-        publish_terminal(context, &request, Terminal::SubmissionFailed);
-        return Err(error);
+        return submission_failed(context, &request, error);
     }
     Ok(())
 }
@@ -772,8 +796,7 @@ fn submit_classic_request(
     let start_worker = match queue_result {
         Ok(start_worker) => start_worker,
         Err(error) => {
-            publish_terminal(context, &request, Terminal::SubmissionFailed);
-            return Err(error);
+            return submission_failed(context, &request, error);
         }
     };
     if start_worker {
@@ -789,8 +812,7 @@ fn submit_classic_request(
                 }
                 engine.workers_reserved = engine.workers_reserved.saturating_sub(1);
             }
-            publish_terminal(context, &request, Terminal::SubmissionFailed);
-            return Err(error);
+            return submission_failed(context, &request, error);
         }
     }
     {
@@ -800,7 +822,8 @@ fn submit_classic_request(
             .iter_mut()
             .find(|work| Arc::ptr_eq(&work.request, &request))
         else {
-            return Err(AxError::InvalidInput);
+            drop(engine);
+            return submission_failed(context, &request, AxError::InvalidInput);
         };
         work.published = true;
     }
@@ -1084,6 +1107,19 @@ fn close_detached_context(context: &AioContext) {
     retire_retained_requests(context, retired);
 }
 
+fn submit_prefix(count: usize, mut submit_one: impl FnMut(usize) -> AxResult) -> AxResult<isize> {
+    for index in 0..count {
+        if let Err(error) = submit_one(index) {
+            return if index == 0 {
+                Err(error)
+            } else {
+                Ok(index as isize)
+            };
+        }
+    }
+    Ok(count as isize)
+}
+
 pub fn sys_io_submit<M: UserMemory + ?Sized>(
     capability: UserMemoryCapability,
     memory: &mut UserMemoryContext<'_, M>,
@@ -1101,7 +1137,7 @@ pub fn sys_io_submit<M: UserMemory + ?Sized>(
     }
     let mut batch = reserve_submission_slots(&context, nr as usize)?;
     let count = batch.remaining();
-    let mut submit_one = |index| -> AxResult {
+    let result = submit_prefix(count, |index| {
         let ptr = read_iocb_ptr(memory, iocbpp, index)?;
         if ptr.is_null() {
             return Err(AxError::BadAddress);
@@ -1133,19 +1169,7 @@ pub fn sys_io_submit<M: UserMemory + ?Sized>(
             ioprio,
         )?;
         submit_classic_request(&context, &mut batch, ptr, &iocb, resfd, operation)
-    };
-
-    let mut result = Ok(count as isize);
-    for index in 0..count {
-        if let Err(error) = submit_one(index) {
-            result = if index == 0 {
-                Err(error)
-            } else {
-                Ok(index as isize)
-            };
-            break;
-        }
-    }
+    });
     context.state.lock().finish_submit(batch);
     context.waiters.wake();
     result
@@ -1505,26 +1529,49 @@ mod tests {
 
     #[test]
     fn failed_spawn_claim_honors_a_racing_io_cancel() {
-        for cancelled in [false, true] {
+        for cancel_posts_first in [false, true] {
             let context = context(1);
             let request = retain_request(&context, false);
-            if cancelled {
-                assert!(request.operation.request_cancel());
+            assert!(request.operation.request_cancel());
+            if cancel_posts_first {
+                finish_cancelled_request(&context, &request);
             }
-            publish_terminal(&context, &request, Terminal::SubmissionFailed);
-            if cancelled {
+            let result = submit_prefix(3, |index| match index {
+                0 => Ok(()),
+                1 => submission_failed(&context, &request, AxError::NoMemory),
+                _ => Err(AxError::BadAddress),
+            });
+            assert_eq!(result, Ok(2));
+            if !cancel_posts_first {
                 finish_cancelled_request(&context, &request);
             }
             assert!(!request.operation.request_cancel());
             let mut state = context.state.lock();
             assert!(state.lookup(request.iocb).is_none());
-            assert_eq!(state.ready(), usize::from(cancelled));
+            assert_eq!(state.ready(), 1);
             state
                 .copy_events(1, |_, event| {
                     assert_eq!(event.result, -i64::from(LinuxError::ECANCELED.code()));
                     Ok::<_, ()>(())
                 })
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_spawn_without_published_cancellation_is_not_accepted() {
+        for destroyed in [false, true] {
+            let context = context(1);
+            let request = retain_request(&context, true);
+            if destroyed {
+                let retired = context.state.lock().close().unwrap();
+                retired.cancel(|_| {});
+            }
+            let result = submit_prefix(1, |_| {
+                submission_failed(&context, &request, AxError::NoMemory)
+            });
+            assert_eq!(result, Err(AxError::NoMemory));
+            assert_eq!(context.state.lock().ready(), 0);
         }
     }
 
