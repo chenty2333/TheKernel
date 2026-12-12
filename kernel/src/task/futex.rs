@@ -443,6 +443,11 @@ impl PiWaiter {
 /// needs: who owns the futex (`pi_state->owner`), and the scheduling state
 /// that must be restored when the last PI waiter goes away.
 pub struct PiState {
+    // Serialize an in-flight scheduler boost with transfer of its
+    // restoration record. Lock order: boost_update -> queue gate -> inner.
+    // Neither scheduler callbacks nor task lookup run under gate or inner.
+    // Wake callbacks run only after all three are released.
+    boost_update: Mutex<()>,
     inner: SpinNoIrq<PiStateInner>,
 }
 
@@ -469,6 +474,7 @@ impl Default for PiState {
 impl PiState {
     fn new() -> Self {
         Self {
+            boost_update: Mutex::new(()),
             inner: SpinNoIrq::new(PiStateInner::default()),
         }
     }
@@ -487,19 +493,23 @@ impl PiState {
     pub fn attach(&self, owner_tid: u32) {
         let mut inner = self.inner.lock();
         if inner.owner_tid != owner_tid {
-            // A different task owns the futex now, so the boost recorded for
-            // the previous owner says nothing about this one.
-            inner.base = None;
-            inner.boosted = None;
+            *inner = PiStateInner {
+                owner_tid,
+                ..Default::default()
+            };
         }
-        inner.owner_tid = owner_tid;
-        inner.owner = None;
     }
 
-    /// Linux `pi_state_update_owner()`/`put_pi_state()`: the futex has no
-    /// owner any more.
-    pub fn detach(&self) {
-        self.attach(0);
+    /// Move the old task and its boost together. The detached record no
+    /// longer consults the live owner, even if another unlock overtakes it.
+    fn transfer(&self, owner_tid: u32) -> PiStateInner {
+        core::mem::replace(
+            &mut *self.inner.lock(),
+            PiStateInner {
+                owner_tid,
+                ..Default::default()
+            },
+        )
     }
 
     /// Live owner task, if the TID names one of our threads.
@@ -511,7 +521,7 @@ impl PiState {
     /// `owner_tid` is the TID the user word holds, which is rendered in the
     /// caller's PID namespace, so the kernel-wide identity is resolved through
     /// `find_get_task_by_vpid()`'s namespace translation first.
-    pub fn resolve_owner(&self) -> Option<AxTaskRef> {
+    fn resolve_owner(&self) -> Option<AxTaskRef> {
         let (tid, cached) = {
             let inner = self.inner.lock();
             (
@@ -527,40 +537,39 @@ impl PiState {
         }
         let global_tid = current().as_thread().pid_ns().resolve_visible_pid(tid)?;
         let task = crate::task::get_visible_task(global_tid).ok()?;
-        self.inner.lock().owner = Some(Arc::downgrade(&task));
+        let mut inner = self.inner.lock();
+        if inner.owner_tid != tid {
+            return None;
+        }
+        inner.owner = Some(Arc::downgrade(&task));
         Some(task)
     }
+}
 
-    /// Records the pre-boost scheduling state of the owner once.
-    fn remember_base(&self, current: SchedState) {
-        let mut inner = self.inner.lock();
-        if inner.base.is_none() {
-            inner.base = Some(current);
-        }
+impl PiStateInner {
+    fn names_task(&self, task: &AxTaskRef) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|cached| cached.as_ptr() == Arc::as_ptr(task))
     }
 
-    fn boosted(&self) -> Option<SchedState> {
-        self.inner.lock().boosted
-    }
-
-    fn set_boosted(&self, state: Option<SchedState>) {
-        self.inner.lock().boosted = state;
-    }
-
-    /// The state to restore when this PI state stops boosting, if the owner is
-    /// still running the boost this PI state installed.
-    pub fn deboost_target(&self, current: SchedState) -> Option<SchedState> {
-        let mut inner = self.inner.lock();
-        let boosted = inner.boosted.take()?;
-        if boosted == current {
-            inner.base.take()
-        } else {
-            // The owner's own `sched_setscheduler`, or a stronger boost from a
-            // second PI futex, replaced this state. Leaving it alone can only
-            // over-prioritise, never invert.
-            inner.base = None;
-            None
-        }
+    /// Never resolve a retired TID a second time. Only the exact task that
+    /// received the boost can own its restoration.
+    fn deboost(self) {
+        let (Some(owner), Some(base), Some(boosted)) = (self.owner, self.base, self.boosted) else {
+            return;
+        };
+        let Some(task) = owner.upgrade() else {
+            return;
+        };
+        // Test and restore atomically with respect to sched_setscheduler.
+        let _ = axtask::update_sched_state_versioned_with_spawn_reset(&task, |old| {
+            if old.state == boosted {
+                Ok((base, old.reset_on_spawn))
+            } else {
+                Err(())
+            }
+        });
     }
 }
 
@@ -572,29 +581,48 @@ impl PiState {
 /// separate priority list. A missing or already-exited owner is not an error:
 /// the user word remains authoritative for the protocol.
 pub fn pi_boost_owner(pi_state: &PiState, waiter: &PiWaiter) {
+    // Task lookup may take registry locks. Do not hold a queue gate or
+    // the boost serializer over it. An intervening transfer clears the
+    // cached task; in that case this waiter must not boost a stale owner.
     let Some(owner) = pi_state.resolve_owner() else {
         return;
     };
-    let current = axtask::sched_state(&owner);
-    let Some(target) = pi_boost(current, waiter.sched) else {
-        return;
+    let _update = pi_state.boost_update.lock();
+    let (prior_base, prior_boost) = {
+        let inner = pi_state.inner.lock();
+        if inner.owner_tid == waiter.tid || !inner.names_task(&owner) {
+            return;
+        }
+        (inner.base, inner.boosted)
     };
-    pi_state.remember_base(current);
-    if axtask::set_sched_state(&owner, target).is_ok() {
-        pi_state.set_boosted(Some(target));
-    }
-}
-
-/// Restores the owner's own scheduling state once this PI state stops
-/// boosting it (`rt_mutex_adjust_prio_chain()`'s deboost).
-pub fn pi_deboost_owner(pi_state: &PiState) {
-    let Some(owner) = pi_state.resolve_owner() else {
-        pi_state.detach();
-        return;
-    };
-    let current = axtask::sched_state(&owner);
-    if let Some(base) = pi_state.deboost_target(current) {
-        let _ = axtask::set_sched_state(&owner, base);
+    let mut base = None;
+    let result = axtask::update_sched_state_versioned_with_spawn_reset(&owner, |old| {
+        let target = pi_boost(old.state, waiter.sched).ok_or(())?;
+        base = Some(old.state);
+        Ok::<_, ()>((target, old.reset_on_spawn))
+    });
+    if let Ok(Ok(committed)) = result {
+        let base = if prior_boost == base {
+            prior_base
+        } else {
+            base
+        };
+        let mut inner = pi_state.inner.lock();
+        if inner.names_task(&owner) {
+            inner.base = base;
+            inner.boosted = Some(committed.state);
+        } else {
+            // A changed user word can cause a new attachment even without
+            // a normal unlock. Do not charge the new owner for this boost.
+            drop(inner);
+            PiStateInner {
+                owner: Some(Arc::downgrade(&owner)),
+                base,
+                boosted: Some(committed.state),
+                ..Default::default()
+            }
+            .deboost();
+        }
     }
 }
 
@@ -1319,18 +1347,16 @@ impl WaitQueue {
     /// `Some(tid)` when a waiter must be promoted and `None` when the futex
     /// becomes unowned; returning `false` means the word changed under us
     /// (`wake_futex_pi()`'s retry) and nothing is claimed. The candidate
-    /// waiter's entry lock is held across the call, so a concurrent
-    /// cancellation — which publishes cancellation under that same lock — cannot
-    /// make the publication name a waiter that has already left.
-    pub fn pi_unlock<P>(&self, mut publish: P) -> PiUnlockOutcome
+    /// waiter's entry lock is held from the liveness check through the CAS,
+    /// owner transfer and terminal transition, excluding cancellation.
+    fn pi_unlock<P>(&self, state: &PiState, mut publish: P) -> PiUnlockOutcome
     where
         P: FnMut(Option<u32>) -> bool,
     {
         let mut pending_wakers = WakeBatch::default();
-        // No node is retired on this path: the promoted waiter is woken and the
-        // rest stay queued.
-        let retired = DeferredWaiters::default();
+        let mut retired = None;
         let mut outcome = PiUnlockOutcome::Aborted;
+        let update = state.boost_update.lock();
         {
             let _gate = self.gate.lock();
             let mut queue = self.queue.lock();
@@ -1338,6 +1364,7 @@ impl WaitQueue {
                 match Self::pi_top_locked(&queue) {
                     None => {
                         if publish(None) {
+                            retired = Some(state.transfer(0));
                             outcome = PiUnlockOutcome::Cleared;
                         }
                         break;
@@ -1356,6 +1383,7 @@ impl WaitQueue {
                         if !publish(Some(pi.tid)) {
                             break;
                         }
+                        retired = Some(state.transfer(pi.tid));
                         entry.state.handoff_pi();
                         drop(entry);
                         let initial_len = queue.len;
@@ -1375,8 +1403,12 @@ impl WaitQueue {
                 }
             }
         }
+        // Neither the scheduler nor a reentrant waker runs under a gate.
+        if let Some(owner) = retired {
+            owner.deboost();
+        }
+        drop(update);
         pending_wakers.finish();
-        retired.finish();
         outcome
     }
 
@@ -2017,13 +2049,38 @@ impl FutexEntry {
 
     /// Returns this futex's PI state, creating it on first use.
     pub fn pi_state(&self) -> Arc<PiState> {
+        if let Some(state) = self.pi.lock().as_ref() {
+            return state.clone();
+        }
+        // Creation and retirement of a speculative loser stay out of the
+        // IRQ-disabled slot lock.
+        let candidate = Arc::new(PiState::new());
         let mut slot = self.pi.lock();
-        slot.get_or_insert_with(|| Arc::new(PiState::new())).clone()
+        slot.get_or_insert_with(|| candidate.clone()).clone()
     }
 
-    /// Returns this futex's PI state only if a PI operation ever created one.
-    pub fn existing_pi_state(&self) -> Option<Arc<PiState>> {
-        self.pi.lock().clone()
+    /// Pin the same state through publication and wake delivery. A new
+    /// locker cannot install a second slot between lookup and gate entry.
+    pub fn pi_unlock(&self, publish: impl FnMut(Option<u32>) -> bool) -> PiUnlockOutcome {
+        let state = self.pi_state();
+        self.wq.pi_unlock(&state, publish)
+    }
+
+    /// Recovery after a failed owner lookup happens outside the original
+    /// registration. Serialize its CAS and attachment with normal unlock.
+    pub fn pi_takeover(
+        &self,
+        tid: u32,
+        publish: impl FnOnce() -> WaitConditionResult<bool>,
+    ) -> WaitConditionResult<bool> {
+        let state = self.pi_state();
+        let _update = state.boost_update.lock();
+        let _gate = self.wq.gate.lock();
+        let applied = publish()?;
+        if applied {
+            state.attach(tid);
+        }
+        Ok(applied)
     }
 
     /// True once a PI operation has made this futex a priority-inheritance
@@ -2033,16 +2090,10 @@ impl FutexEntry {
         self.pi.lock().is_some()
     }
 
-    /// Drops the PI state once the futex has no owner and no PI waiter left,
-    /// releasing the boost the owner may still be carrying.
+    /// Drop only an unowned slot with no PI waiters or in-flight users.
+    /// A caller can pin a slot before entering the queue gate. Retiring it
+    /// while such a reference exists would split publication across states.
     pub fn release_pi_state_if_idle(&self) {
-        // The idle check and the slot take are one linearization point under
-        // the wait-queue gate: `FUTEX_LOCK_PI` publishes its waiter under the
-        // same gate, so a lock that queues a waiter either is observed here
-        // (the futex is not idle) or finds the slot empty afterwards and
-        // creates a fresh PI state to boost through. The deboost itself
-        // resolves the owner task, which takes locks a run-queue or registry
-        // owner may hold, so it runs after the gate is released.
         let state = {
             let _gate = self.wq.gate.lock();
             let queue = self.wq.queue.lock();
@@ -2050,15 +2101,15 @@ impl FutexEntry {
             let Some(state) = slot.as_ref() else {
                 return;
             };
-            if state.owner_tid() != 0 || WaitQueue::pi_top_locked(&queue).is_some() {
+            if Arc::strong_count(state) != 1
+                || state.owner_tid() != 0
+                || WaitQueue::pi_top_locked(&queue).is_some()
+            {
                 return;
             }
             slot.take()
         };
-        if let Some(state) = state {
-            pi_deboost_owner(&state);
-            state.detach();
-        }
+        drop(state);
     }
 }
 
@@ -2961,7 +3012,7 @@ mod pi_tests {
             let src = Arc::new(FutexEntry::new());
             let dst = Arc::new(FutexEntry::new());
             let mut registration = add_pi_waiter(&src, 42, fifo(1));
-            let _target_state = dst.pi_state();
+            drop(dst.pi_state());
             assert_eq!(
                 src.wq.pi_requeue(&dst.wq, target_owner(&dst), 1, 0, |tid| {
                     assert_eq!(tid, 42);
@@ -2973,7 +3024,7 @@ mod pi_tests {
             assert_eq!(dst.wq.pi_top_tid(), Some(42));
             if handoff {
                 assert_eq!(
-                    dst.wq.pi_unlock(|tid| tid == Some(42)),
+                    dst.pi_unlock(|tid| tid == Some(42)),
                     PiUnlockOutcome::HandedOff(42)
                 );
             }
@@ -3224,7 +3275,7 @@ mod pi_tests {
                 |_| {
                     if handoff {
                         assert_eq!(
-                            entry.wq.pi_unlock(|next| next == Some(42)),
+                            entry.pi_unlock(|next| next == Some(42)),
                             PiUnlockOutcome::HandedOff(42)
                         );
                     }
@@ -3243,12 +3294,71 @@ mod pi_tests {
     }
 
     #[test]
+    fn pi_transfer_detaches_only_the_old_owners_boost_and_pins_the_slot() {
+        ensure_scheduler();
+        let entry = Arc::new(FutexEntry::new());
+        let state = entry.pi_state();
+        entry.release_pi_state_if_idle();
+        assert!(Arc::ptr_eq(&state, &entry.pi_state()));
+        state.attach(7);
+        {
+            let mut old = state.inner.lock();
+            old.base = Some(fair(5));
+            old.boosted = Some(fifo(2));
+        }
+        let retired = state.transfer(42);
+        assert_eq!(retired.owner_tid, 7);
+        assert_eq!(retired.base, Some(fair(5)));
+        assert_eq!(retired.boosted, Some(fifo(2)));
+        let live = state.inner.lock();
+        assert_eq!(live.owner_tid, 42);
+        assert_eq!(live.base, None);
+        assert_eq!(live.boosted, None);
+    }
+
+    #[test]
+    fn pi_waker_can_unlock_again_without_the_original_unlock_reattaching_it() {
+        use alloc::task::Wake;
+        use core::task::Waker;
+
+        struct UnlockAgain(Arc<FutexEntry>);
+        impl Wake for UnlockAgain {
+            fn wake(self: Arc<Self>) {
+                let state = self.0.pi_state();
+                assert_eq!(state.owner_tid(), 42);
+                assert!(self.0.wq.gate.try_lock().is_some());
+                assert!(state.boost_update.try_lock().is_some());
+                assert_eq!(
+                    self.0.pi_unlock(|next| next.is_none()),
+                    PiUnlockOutcome::Cleared
+                );
+            }
+        }
+
+        let entry = Arc::new(FutexEntry::new());
+        let registration = add_pi_waiter(&entry, 42, fifo(1));
+        let state = entry.pi_state();
+        state.attach(7);
+        let waiter = registration.waiter.as_ref().unwrap();
+        let waker = Waker::from(Arc::new(UnlockAgain(entry.clone())));
+        let (ready, retired) = waiter.lock().state.register_waker(waker);
+        assert!(!ready && retired.is_none());
+        assert_eq!(entry.pi_unlock(|_| false), PiUnlockOutcome::Aborted);
+        assert_eq!(state.owner_tid(), 7);
+        assert_eq!(
+            entry.pi_unlock(|next| next == Some(42)),
+            PiUnlockOutcome::HandedOff(42)
+        );
+        assert_eq!(state.owner_tid(), 0);
+    }
+
+    #[test]
     fn pi_unlock_publishes_the_top_waiter_before_waking_it() {
         let entry = Arc::new(FutexEntry::new());
         let _low = add_pi_waiter(&entry, 21, fair(0));
         let _high = add_pi_waiter(&entry, 22, fifo(3));
         let mut published = Vec::new();
-        let outcome = entry.wq.pi_unlock(|next| {
+        let outcome = entry.pi_unlock(|next| {
             published.push(next);
             // Refuse the handoff: nothing may be claimed or woken.
             false
@@ -3263,7 +3373,7 @@ mod pi_tests {
     fn pi_unlock_without_waiters_publishes_the_unowned_word() {
         let entry = Arc::new(FutexEntry::new());
         let mut published = Vec::new();
-        let outcome = entry.wq.pi_unlock(|next| {
+        let outcome = entry.pi_unlock(|next| {
             published.push(next);
             true
         });
@@ -3299,7 +3409,7 @@ mod pi_tests {
         state.attach(7);
         let mut published = vec![];
         assert_eq!(
-            entry.wq.pi_unlock(|top| {
+            entry.pi_unlock(|top| {
                 published.push(top);
                 true
             }),

@@ -23,8 +23,7 @@ use crate::{
         AlarmClock, AsThread, FutexHandle, FutexKey, FutexWaitRestart, PiRequeueOutcome,
         PiRequeueTarget, PiUnlockOutcome, PiWaiter, PtraceAccessMode, RestartBlock, Thread,
         WaitConditionError, WaitConditionResult, check_current_thread_ptrace_image_access,
-        futex_table_for, get_visible_task, pi_boost_owner, pi_deboost_owner,
-        wait_on_any_futex_if_atomic,
+        futex_table_for, get_visible_task, pi_boost_owner, wait_on_any_futex_if_atomic,
     },
     time::TimeValueLike,
 };
@@ -1296,7 +1295,6 @@ fn do_futex_lock_pi(
                 // word already names us after a lost race.
                 let observed = fault_read_u32(caller, address)?;
                 if PiWord::decode(observed).tid == tid {
-                    pi_state.attach(tid);
                     return Ok(0);
                 }
                 if let Some(deadline) = deadline
@@ -1331,18 +1329,17 @@ fn do_futex_lock_pi(
                             owner_died: true,
                         }
                         .encode();
-                        match futex_cas_at(
-                            address,
-                            namespace,
-                            expected_key.as_ref(),
-                            observed,
-                            new_value,
-                            &caller_aspace,
-                        ) {
-                            Ok(true) => {
-                                pi_state.attach(tid);
-                                return Ok(0);
-                            }
+                        match futex.pi_takeover(tid, || {
+                            futex_cas_at(
+                                address,
+                                namespace,
+                                expected_key.as_ref(),
+                                observed,
+                                new_value,
+                                &caller_aspace,
+                            )
+                        }) {
+                            Ok(true) => return Ok(0),
                             Ok(false) => continue,
                             Err(WaitConditionError::Retry) => {
                                 fault_in_user_writeable(caller, address)?;
@@ -1406,7 +1403,6 @@ fn do_futex_unlock_pi(
         let expected_key = key.shared_key().cloned();
         let table = futex_table_for(&key);
         let futex = table.get_or_insert_owned(&key);
-        let pi_state = futex.existing_pi_state();
 
         let mut failure: Option<AxError> = None;
         // `__futex_unlock_pi()` reads the word with `futex_get_value_locked()`
@@ -1462,23 +1458,9 @@ fn do_futex_unlock_pi(
             }
         };
 
-        match futex.wq.pi_unlock(publish) {
-            PiUnlockOutcome::HandedOff(next_owner) => {
-                if let Some(pi_state) = pi_state {
-                    // `wake_futex_pi()` drops the unlocking task's boost before
-                    // the promoted waiter runs, then records the new owner.
-                    pi_deboost_owner(&pi_state);
-                    pi_state.attach(next_owner);
-                }
-                return Ok(0);
-            }
+        match futex.pi_unlock(publish) {
+            PiUnlockOutcome::HandedOff(_) => return Ok(0),
             PiUnlockOutcome::Cleared => {
-                if let Some(pi_state) = pi_state {
-                    // Nobody is left to inherit the boost, so the owner's own
-                    // scheduling state is restored.
-                    pi_deboost_owner(&pi_state);
-                    pi_state.detach();
-                }
                 futex.release_pi_state_if_idle();
                 return Ok(0);
             }
@@ -1562,7 +1544,7 @@ fn do_futex_wait_requeue_pi(
         let (target_key, target_namespace) = futex_key_from(target, private, &caller_aspace);
         let target_expected = target_key.shared_key().cloned();
         let target_table = futex_table_for(&target_key);
-        let target_futex = target_table.get_or_insert_owned(&target_key);
+        let _target_futex = target_table.get_or_insert_owned(&target_key);
         // `futex_wait_setup()`'s `futex_match(&q->key, key2)` rejection
         // (`kernel/futex/waitwake.c:681-685`): raw addresses are not enough for
         // shared futexes, because one page can be mapped at two addresses, and
@@ -1574,8 +1556,8 @@ fn do_futex_wait_requeue_pi(
         if pi_requeue_keys_match(&source_key, &target_key) {
             return Err(AxError::InvalidInput);
         }
-        let target_pi_state = target_futex.pi_state();
-        target_pi_state.attach(target_word.tid);
+        // The pre-loop target read is only a deadlock check. CMP_REQUEUE_PI
+        // publishes the actual owner under both gates.
 
         let outcome = source_futex.wq.wait_pi(
             source_futex.waiter_owner(),
@@ -1608,7 +1590,6 @@ fn do_futex_wait_requeue_pi(
             Ok(true) => {
                 let observed = fault_read_u32(caller, target)?;
                 if PiWord::decode(observed).tid == tid {
-                    target_pi_state.attach(tid);
                     return Ok(0);
                 }
                 if let Some(deadline) = deadline
