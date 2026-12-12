@@ -3,9 +3,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use axerrno::{AxError, AxResult, LinuxError};
-use tk_linux_fd::{
-    OfdId, ScmCustody, ScmEndpointRegistration, ScmRights, ScmRightsError, ScmRightsGraph,
-};
+use tk_linux_fd::{ScmEndpointRegistration, ScmRights, ScmRightsError, ScmRightsGraph};
 
 use super::{FileDescription, ScmDescriptorCustody};
 
@@ -17,26 +15,6 @@ static RIGHTS_GRAPH: ScmRightsGraph<ScmDescriptorCustody> =
 
 pub(crate) type KernelScmRights = ScmRights<'static, ScmDescriptorCustody>;
 type UnixEndpointOwner = ScmEndpointRegistration<'static, ScmDescriptorCustody>;
-
-impl ScmCustody for ScmDescriptorCustody {
-    type Description = FileDescription;
-
-    fn description(&self) -> &Arc<FileDescription> {
-        ScmDescriptorCustody::description(self)
-    }
-
-    fn identity(description: &FileDescription) -> OfdId {
-        description.id().linux_id()
-    }
-
-    fn has_live_descriptor(description: &FileDescription) -> bool {
-        description.has_live_descriptor_references()
-    }
-
-    fn duplicate(&self) -> Self {
-        self.description().acquire_scm_custody()
-    }
-}
 
 pub(crate) fn map_scm_rights_error(error: ScmRightsError) -> AxError {
     match error {
@@ -147,23 +125,24 @@ mod tests {
         let _scheduler = crate::test_support::scheduler_test_context();
         let graph = ScmRightsGraph::new(4);
         let owner = description();
-        let target = description();
+        let table = crate::file::FdTable::new().unwrap();
+        let target = FileDescription::new(Arc::new(TestFile)).unwrap();
         let id = target.id();
+        table.add_at_least(target, 0, 1, false).unwrap();
         graph.register_endpoint(1, &owner).unwrap();
         let rights = graph
-            .admit(alloc::vec![target.acquire_scm_custody()])
+            .admit(alloc::vec![table.get_description_for_scm(0).unwrap()])
             .unwrap();
         graph.bind_messages(1, [&rights]).unwrap();
 
-        target.descriptor_closed();
-        drop(target);
+        drop(table.close(0).unwrap());
         graph.collect();
         let peek = rights.try_peek().unwrap();
         peek.with_custodies(|fds| {
             let imported = fds[0].description();
             assert_eq!(imported.id(), id);
             imported.begin_descriptor_publication().unwrap().commit();
-            assert!(imported.has_live_descriptor_references());
+            assert_eq!(imported.descriptor_reference_count(), 1);
             imported.descriptor_closed();
         });
         drop(peek);

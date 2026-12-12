@@ -522,6 +522,10 @@ type CloseSource = PollSet<DESCRIPTION_CLOSE_WAITER_SLOTS>;
 impl DescriptorOwner for FileDescription {
     type Source = CloseSource;
 
+    fn ofd_id(&self) -> OfdId {
+        self.id().linux_id()
+    }
+
     fn lock_lifetime(
         &self,
     ) -> impl core::ops::DerefMut<Target = DescriptorLifetime<CloseSource>> + '_ {
@@ -541,24 +545,7 @@ impl DescriptorOwner for FileDescription {
     }
 }
 
-/// One queued SCM_RIGHTS authority for an OFD. Unlike an arbitrary retained
-/// `Arc<FileDescription>` (epoll, VMA, async work), this promises that a new
-/// descriptor may be installed later and therefore postpones `pre_close`.
-pub(crate) struct ScmDescriptorCustody {
-    description: Arc<FileDescription>,
-}
-
-impl ScmDescriptorCustody {
-    pub(crate) fn description(&self) -> &Arc<FileDescription> {
-        &self.description
-    }
-}
-
-impl Drop for ScmDescriptorCustody {
-    fn drop(&mut self) {
-        DescriptorLifetime::release_custody(self.description.as_ref());
-    }
-}
+pub(crate) type ScmDescriptorCustody = tk_linux_fd::DescriptorCustody<FileDescription>;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum DescriptorCloseRegistrationError {
@@ -1749,24 +1736,6 @@ impl FileDescription {
     pub(crate) fn descriptor_closed(&self) {
         if !DescriptorLifetime::close(self) {
             error!("descriptor close observed an unaccounted OFD reference");
-        }
-    }
-
-    /// Whether an fd table still roots this exact OFD. SCM_RIGHTS cycle
-    /// collection uses this explicit count rather than mistaking a transient
-    /// close-path Arc for a userspace-visible descriptor root.
-    pub(crate) fn has_live_descriptor_references(&self) -> bool {
-        self.descriptor_lifetime.lock().references() != 0
-    }
-
-    /// Captures republishable SCM_RIGHTS custody while the caller still holds
-    /// an fd-table reference. The returned guard owns the exact OFD and keeps
-    /// last-descriptor close from running `pre_close` until the queued right
-    /// is delivered, discarded, or swept.
-    pub(crate) fn acquire_scm_custody(self: &Arc<Self>) -> ScmDescriptorCustody {
-        self.descriptor_lifetime.lock().acquire_custody();
-        ScmDescriptorCustody {
-            description: Arc::clone(self),
         }
     }
 

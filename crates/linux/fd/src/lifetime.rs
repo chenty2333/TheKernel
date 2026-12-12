@@ -4,11 +4,15 @@
 use alloc::sync::Arc;
 use core::ops::DerefMut;
 
+use crate::{OfdId, ScmCustody};
+
 /// IRQ discipline and external effects supplied by the OFD implementation.
 /// All callbacks other than locking run outside the lifetime lock.
 pub trait DescriptorOwner {
     /// Shared terminal notification source.
     type Source;
+    /// Identity used by the queued-rights graph, independent of fd reuse.
+    fn ofd_id(&self) -> OfdId;
     /// Locks the same per-OFD state for every alias.
     fn lock_lifetime(&self) -> impl DerefMut<Target = DescriptorLifetime<Self::Source>> + '_;
     /// Settle provider state if the current context can block.
@@ -55,18 +59,6 @@ impl<S> DescriptorLifetime<S> {
     /// Admissions not yet committed or refunded.
     pub fn pending(&self) -> usize {
         self.pending
-    }
-
-    /// Capture a queued right under the source table lock, or duplicate one
-    /// while retaining the original right (MSG_PEEK). Each owns an OFD Arc.
-    pub fn acquire_custody(&mut self) {
-        debug_assert!(self.references != 0 || self.custodies != 0);
-        self.custodies += 1;
-    }
-
-    /// Release a transferred right after delivery, discard or cycle collection.
-    pub fn release_custody<D: DescriptorOwner<Source = S>>(owner: &D) {
-        Self::release(owner, Charge::Custody);
     }
 
     /// Release one table root. An unaccounted close poisons future admission
@@ -150,6 +142,70 @@ enum Charge {
     Custody,
 }
 
+/// One queued right. Only a table lookup can create the initial custody;
+/// MSG_PEEK clones an existing right even after all sender fds have closed.
+/// An arbitrary retained Arc cannot start a new custody.
+#[must_use = "dropping the right relinquishes its publication authority"]
+pub struct DescriptorCustody<D: DescriptorOwner> {
+    owner: Arc<D>,
+}
+
+impl<D: DescriptorOwner> DescriptorCustody<D> {
+    /// The caller holds the source table read lock through this transition.
+    pub(crate) fn from_live_descriptor(owner: &Arc<D>) -> Option<Self> {
+        let mut state = owner.lock_lifetime();
+        if state.phase != Phase::Published || state.references == 0 {
+            return None;
+        }
+        // Each charge owns one Arc, so Arc's reference limit also bounds
+        // the custody count. Release the charge before dropping that Arc.
+        let right = Self {
+            owner: owner.clone(),
+        };
+        state.custodies += 1;
+        Some(right)
+    }
+
+    /// Borrow the exact OFD while retaining its publication authority.
+    pub fn description(&self) -> &Arc<D> {
+        &self.owner
+    }
+}
+
+impl<D: DescriptorOwner> Clone for DescriptorCustody<D> {
+    fn clone(&self) -> Self {
+        let owner = self.owner.clone();
+        owner.lock_lifetime().custodies += 1;
+        Self { owner }
+    }
+}
+
+impl<D: DescriptorOwner> Drop for DescriptorCustody<D> {
+    fn drop(&mut self) {
+        DescriptorLifetime::release(self.owner.as_ref(), Charge::Custody);
+    }
+}
+
+impl<D: DescriptorOwner> ScmCustody for DescriptorCustody<D> {
+    type Description = D;
+
+    fn description(&self) -> &Arc<D> {
+        &self.owner
+    }
+
+    fn identity(description: &D) -> OfdId {
+        description.ofd_id()
+    }
+
+    fn has_live_descriptor(description: &D) -> bool {
+        description.lock_lifetime().references() != 0
+    }
+
+    fn duplicate(&self) -> Self {
+        self.clone()
+    }
+}
+
 /// Failure to admit one more descriptor publication.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PublicationError {
@@ -218,6 +274,9 @@ mod tests {
         struct Owner(Mutex<DescriptorLifetime<()>>);
         impl DescriptorOwner for Owner {
             type Source = ();
+            fn ofd_id(&self) -> OfdId {
+                unreachable!()
+            }
             fn lock_lifetime(&self) -> impl DerefMut<Target = DescriptorLifetime<()>> + '_ {
                 self.0.lock()
             }

@@ -95,11 +95,11 @@ fixed and may evolve during 0.x after profiling.
 
 With `alloc`, `ScmRightsGraph` owns the messages, bounded in-flight
 descriptor charge, endpoint registration and owner-to-target reachability.
-A kernel supplies real OFD custody through `ScmCustody`, keeps receive
-endpoint keys tied to the corresponding transport, and maps admission
-errors to its ABI. Usercopy, socket byte limits, and FD publication remain
-in the kernel adapters. MSG_PEEK admits independent pending custody; it does
-not consume the original message. Accept changes the endpoint's owner
+The table issues a `DescriptorCustody` while a read lock proves a live fd.
+The token owns one OFD reference and releases its charge on drop. MSG_PEEK
+clones the token without looking up the original number or consuming the
+message. The kernel binds endpoint keys to transports, handles usercopy
+and socket byte limits, and maps admission errors to its ABI. Accept changes the endpoint's owner
 without relocating its queued references.
 
 The collector sees pending messages and external OFD references as roots.

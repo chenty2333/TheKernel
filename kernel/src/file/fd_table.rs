@@ -39,7 +39,6 @@ impl FdLifecycle for KernelFdResources {
     type Closed = FileDescriptor;
     type Detached = super::dnotify::DetachedMark;
     type TableCleanup = Box<super::dnotify::TableCleanupWork>;
-    type Custody = ScmDescriptorCustody;
     type File = Arc<dyn FileLike>;
     type Error = AxError;
 
@@ -84,9 +83,6 @@ impl FdLifecycle for KernelFdResources {
     }
     fn closed_description(closed: &FileDescriptor) -> &Arc<FileDescription> {
         &closed.description
-    }
-    fn acquire_custody(description: &Arc<FileDescription>) -> ScmDescriptorCustody {
-        description.acquire_scm_custody()
     }
     fn prepare_table_cleanup(table: FdTableId) -> AxResult<Self::TableCleanup> {
         super::dnotify::TableCleanupWork::try_new(table)

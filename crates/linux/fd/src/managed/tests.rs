@@ -21,6 +21,10 @@ type Publication = DescriptorPublication<Description>;
 impl DescriptorOwner for Description {
     type Source = AtomicUsize;
 
+    fn ofd_id(&self) -> crate::OfdId {
+        crate::OfdId::new(self.id as u64).unwrap()
+    }
+
     fn lock_lifetime(
         &self,
     ) -> impl core::ops::DerefMut<Target = DescriptorLifetime<Self::Source>> + '_ {
@@ -66,7 +70,6 @@ impl FdLifecycle for Resources {
     type Closed = Arc<Description>;
     type Detached = ();
     type TableCleanup = ();
-    type Custody = Arc<Description>;
     type File = Arc<Description>;
     type Error = FdTableError;
     fn map_error(error: FdTableError) -> FdTableError {
@@ -113,9 +116,6 @@ impl FdLifecycle for Resources {
     }
     fn closed_description(closed: &Arc<Description>) -> &Arc<Description> {
         closed
-    }
-    fn acquire_custody(description: &Arc<Description>) -> Arc<Description> {
-        Arc::clone(description)
     }
     fn prepare_table_cleanup(_: FdTableId) -> Result<(), FdTableError> {
         Ok(())
@@ -352,17 +352,55 @@ fn rights_and_peek_outlive_sender_but_not_last_custody() {
     let table = Arc::new(Table::new().unwrap());
     let d = Description::new(&table, 1);
     table.add_at_least(d.clone(), 0, 1, false).unwrap();
-    d.lock_lifetime().acquire_custody();
+    let graph = crate::ScmRightsGraph::new(2);
+    let right = graph
+        .admit(alloc::vec![table.get_description_for_scm(0).unwrap()])
+        .unwrap();
     drop(table.close(0).unwrap());
-    d.lock_lifetime().acquire_custody();
+    let peek = right.try_peek().unwrap();
     assert_eq!(d.references(), 0);
-    table.add_at_least(d.clone(), 1, 2, false).unwrap();
-    DescriptorLifetime::release_custody(d.as_ref());
+    peek.with_custodies(|rights| {
+        table
+            .add_at_least(rights[0].description().clone(), 1, 2, false)
+            .unwrap();
+    });
+    drop(peek);
     drop(table.close(1).unwrap());
     assert_eq!(d.retirements.load(Ordering::SeqCst), 0);
-    DescriptorLifetime::release_custody(d.as_ref());
+    drop(right);
     assert_eq!(d.retirements.load(Ordering::SeqCst), 1);
     assert!(Publication::begin(&d).is_err());
+}
+
+#[test]
+fn custody_is_bound_to_the_original_ofd_across_fd_reuse() {
+    let table = Arc::new(Table::new().unwrap());
+    let first = Description::new(&table, 1);
+    let second = Description::new(&table, 2);
+    let pending = table
+        .reserve(0, 1, false)
+        .unwrap()
+        .prepare_publication(first.clone())
+        .unwrap();
+    assert!(table.get_description_for_scm(0).is_err());
+    pending.commit();
+    let old = table.get_description_for_scm(0).unwrap();
+    drop(table.close(0).unwrap());
+    assert!(table.get_description_for_scm(0).is_err());
+    table.add_at_least(second.clone(), 0, 1, false).unwrap();
+    let new = table.get_description_for_scm(0).unwrap();
+    drop(table.close(0).unwrap());
+    assert!(Arc::ptr_eq(old.description(), &first));
+    assert!(Arc::ptr_eq(new.description(), &second));
+    assert_eq!(
+        (Arc::strong_count(&first), Arc::strong_count(&second)),
+        (2, 2)
+    );
+    drop(old);
+    assert_eq!(first.retirements.load(Ordering::SeqCst), 1);
+    assert_eq!(second.retirements.load(Ordering::SeqCst), 0);
+    drop(new);
+    assert_eq!(second.retirements.load(Ordering::SeqCst), 1);
 }
 
 #[test]

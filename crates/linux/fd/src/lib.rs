@@ -69,7 +69,9 @@ pub use epoll::{
 #[cfg(feature = "alloc")]
 pub use graph::{EpollGraph, EpollGraphLimits, GraphEdgeToken, GraphError, GraphNodeToken};
 #[cfg(feature = "alloc")]
-pub use lifetime::{DescriptorLifetime, DescriptorOwner, DescriptorPublication, PublicationError};
+pub use lifetime::{
+    DescriptorCustody, DescriptorLifetime, DescriptorOwner, DescriptorPublication, PublicationError,
+};
 #[cfg(feature = "alloc")]
 pub use scm_rights::{
     ScmCustody, ScmEndpointRegistration, ScmRights, ScmRightsError, ScmRightsGraph,

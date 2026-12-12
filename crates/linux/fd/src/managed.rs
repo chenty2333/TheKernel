@@ -12,8 +12,8 @@ use core::{
 use spin::{Mutex, RwLock};
 
 use crate::{
-    CloseBatch as LinuxCloseBatch, DescriptorFlags, FdNumber, FdTable as LinuxFdTable,
-    FdTableError, FdTableId, PreparedCloseOnExec as LinuxPreparedCloseOnExec,
+    CloseBatch as LinuxCloseBatch, DescriptorCustody, DescriptorFlags, DescriptorOwner, FdNumber,
+    FdTable as LinuxFdTable, FdTableError, FdTableId, PreparedCloseOnExec as LinuxPreparedCloseOnExec,
     PreparedPublication as LinuxPreparedPublication, ReservationToken,
 };
 
@@ -25,7 +25,7 @@ use crate::{
 /// All publication commits and close notifications must be infallible.
 pub trait FdLifecycle {
     /// Shared open file description.
-    type Description;
+    type Description: DescriptorOwner;
     /// Stable OFD identity, independent of a recycled descriptor number.
     type DescriptionId: Copy + Eq;
     /// Fallible admission refunded by Drop unless committed.
@@ -36,8 +36,6 @@ pub trait FdLifecycle {
     type Detached;
     /// Preallocated final table cleanup owner.
     type TableCleanup;
-    /// Queued SCM_RIGHTS publication authority.
-    type Custody;
     /// File resource used to construct a new OFD.
     type File;
     /// Host error type.
@@ -67,8 +65,6 @@ pub trait FdLifecycle {
     fn closed(description: Arc<Self::Description>) -> Self::Closed;
     /// Borrows the OFD retained by a returned closed-descriptor owner.
     fn closed_description(closed: &Self::Closed) -> &Arc<Self::Description>;
-    /// Acquires queued-right custody while a live table root is locked.
-    fn acquire_custody(description: &Arc<Self::Description>) -> Self::Custody;
     /// Admits final table cleanup storage outside the table lock.
     fn prepare_table_cleanup(table: FdTableId) -> Result<Self::TableCleanup, Self::Error>;
     /// Publishes final cleanup without allocating or blocking.
@@ -542,14 +538,15 @@ impl<B: FdLifecycle, const N: usize> ManagedFdTable<B, N> {
     /// Takes queued-SCM custody while the source fd-table read lock still
     /// proves a live descriptor root. A concurrent close therefore cannot run
     /// `pre_close` in the gap between SCM fd lookup and queue publication.
-    pub fn get_description_for_scm(&self, fd: c_int) -> Result<B::Custody, B::Error> {
+    pub fn get_description_for_scm(
+        &self,
+        fd: c_int,
+    ) -> Result<DescriptorCustody<B::Description>, B::Error> {
         let fd = fd_number::<B>(fd)?;
         let entries = self.entries.read();
-        let description = entries
-            .get(fd)
-            .map(|entry| Arc::clone(entry.description()))
-            .map_err(B::map_error)?;
-        Ok(B::acquire_custody(&description))
+        let entry = entries.get(fd).map_err(B::map_error)?;
+        DescriptorCustody::from_live_descriptor(entry.description())
+            .ok_or_else(|| B::map_error(FdTableError::BadDescriptor))
     }
 
     /// Publishes one file-like object into this exact files table.
