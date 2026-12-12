@@ -425,24 +425,31 @@ pub struct MountSetattrRequest {
     pub idmap_replace: bool,
 }
 
-#[derive(Clone, Debug)]
-struct MountTopologyState {
-    generation: u64,
-    next_peer_group: u64,
-    mounts: Vec<Mount>,
+impl tk_linux_mount::MountNode for Mount {
+    type Root = Arc<Mountpoint>;
+
+    fn links(&self) -> (u64, Option<u64>) {
+        (self.id, self.parent)
+    }
+
+    fn retain_root(&self) -> Option<Self::Root> {
+        self.mountpoint.upgrade()
+    }
 }
 
-/// Copy-on-write, namespace-local mount topology ledger.
-///
-/// It has no global fallback: callers retain an `Arc<MountTopology>` in their
-/// `MountNamespace`.  Existing global mount state remains a temporary owner
-/// only until the NamespaceProxy binding slice migrates its call sites.
+fn map_tree_error(error: tk_linux_mount::MountError) -> AxError {
+    use tk_linux_mount::MountError;
+    match error {
+        MountError::GenerationExhausted => AxError::OutOfRange,
+        MountError::RootRequired => AxError::NotFound,
+        _ => AxError::InvalidInput,
+    }
+}
+
+/// Namespace-owned ledger and VFS root. Snapshots carry only weak handles.
 pub struct MountTopology {
     namespace_id: u64,
-    // Own the namespace root physically. Child mounts are retained by the
-    // VFS tree below it; record snapshots intentionally carry weak handles.
-    root_mount: BlockingMutex<Arc<Mountpoint>>,
-    state: BlockingMutex<MountTopologyState>,
+    state: BlockingMutex<tk_linux_mount::MountTree<Mount>>,
 }
 
 #[derive(Clone, Debug)]
@@ -454,9 +461,7 @@ pub struct MountTopologySnapshot {
 
 pub struct PreparedMountTopologyMutation {
     topology: Arc<MountTopology>,
-    expected_generation: u64,
-    next_root_mount: Arc<Mountpoint>,
-    next: MountTopologyState,
+    prepared: tk_linux_mount::PreparedMountTree<Mount>,
 }
 
 /// Provider registrations for a topology clone are deliberately separate
@@ -595,23 +600,11 @@ impl MountTopology {
     }
 
     pub fn try_new(namespace_id: u64, mounts: Vec<Mount>) -> AxResult<Arc<Self>> {
-        if namespace_id == 0 {
-            return Err(AxError::InvalidInput);
-        }
-        validate_topology_mounts(&mounts)?;
-        let root_mount = mounts
-            .iter()
-            .find(|mount| mount.parent.is_none())
-            .ok_or(AxError::InvalidInput)?
-            .mountpoint()?;
+        let namespace = tk_linux_mount::NamespaceId::new(namespace_id).map_err(map_tree_error)?;
+        let state = tk_linux_mount::MountTree::new(namespace, mounts).map_err(map_tree_error)?;
         Arc::try_new(Self {
             namespace_id,
-            root_mount: BlockingMutex::new(root_mount),
-            state: BlockingMutex::new(MountTopologyState {
-                generation: 1,
-                next_peer_group: 1,
-                mounts,
-            }),
+            state: BlockingMutex::new(state),
         })
         .map_err(|_| AxError::NoMemory)
     }
@@ -624,12 +617,12 @@ impl MountTopology {
         let state = self.state.lock();
         let mut mounts = Vec::new();
         mounts
-            .try_reserve_exact(state.mounts.len())
+            .try_reserve_exact(state.mounts().len())
             .map_err(|_| AxError::NoMemory)?;
-        mounts.extend(state.mounts.iter().cloned());
+        mounts.extend(state.mounts().iter().cloned());
         Ok(MountTopologySnapshot {
             namespace_id: self.namespace_id,
-            generation: state.generation,
+            generation: state.generation().get(),
             mounts,
         })
     }
@@ -640,7 +633,7 @@ impl MountTopology {
     pub fn idmap_for_mount(&self, mount_id: u64) -> AxResult<Option<Arc<MountIdmap>>> {
         let state = self.state.lock();
         state
-            .mounts
+            .mounts()
             .iter()
             .find(|mount| mount.id == mount_id)
             .map(|mount| mount.idmap.clone())
@@ -651,7 +644,7 @@ impl MountTopology {
     /// `init_mount_tree()` (`fs/namespace.c`:6180-6230) this is the nullfs
     /// mount, not the mutable rootfs a task is rooted in.
     pub fn root_location(&self) -> AxResult<Location> {
-        Ok(self.root_mount.lock().root_location())
+        Ok(self.state.lock().root().root_location())
     }
 
     /// The mount a task rooted in this namespace sees at `"/"`.
@@ -951,9 +944,6 @@ impl MountTopology {
         records.try_reserve(added.len()).map_err(|_| AxError::NoMemory)?;
         register_live_superblock_tree(&added)?;
         records.extend(added);
-        let mut publication = topology.prepare_replace_records_with_detached_propagation_and_idmaps(
-            &records, propagation, idmaps,
-        )?;
         let mut covered = self.root_location()?;
         let mut inherited_lock = false;
         while let Some(child) = covered.mounted_child() {
@@ -964,26 +954,32 @@ impl MountTopology {
         if different_owner {
             slave_peers.try_reserve(propagation.len()).map_err(|_| AxError::NoMemory)?;
         }
-        for mount in &mut publication.next.mounts {
-            if different_owner {
-                lock_mount_attributes(mount.mountpoint()?.as_ref(), mount.flags)?;
-            }
-            if mount.parent.is_none() {
-                continue;
-            }
-            mount.locked = different_owner || (mount.id == root.mount_id() && inherited_lock);
-            // Receive from the old group, never send mutations back into it.
-            if different_owner && let Some(peer) = mount.peer_group {
-                let slave = if let Some(slave) = slave_peers.get(&peer.id) {
-                    *slave
-                } else {
-                    let slave = PeerGroup {
-                        id: next_propagation_peer_id()?, master: Some(peer.id),
+        let publication = topology.prepare_replace_records_inner(&records, idmaps, false, |mounts| {
+            apply_detached_propagation(mounts, propagation)?;
+            for mount in mounts {
+                if mount.parent.is_none() {
+                    continue;
+                }
+                mount.locked = different_owner || (mount.id == root.mount_id() && inherited_lock);
+                // Receive from the old group, never send mutations back into it.
+                if different_owner && let Some(peer) = mount.peer_group {
+                    let slave = if let Some(slave) = slave_peers.get(&peer.id) {
+                        *slave
+                    } else {
+                        let slave = PeerGroup {
+                            id: next_propagation_peer_id()?, master: Some(peer.id),
+                        };
+                        slave_peers.insert(peer.id, slave);
+                        slave
                     };
-                    slave_peers.insert(peer.id, slave);
-                    slave
-                };
-                mount.peer_group = Some(slave);
+                    mount.peer_group = Some(slave);
+                }
+            }
+            Ok(())
+        })?;
+        if different_owner {
+            for mount in publication.prepared.mounts() {
+                lock_mount_attributes(mount.mountpoint()?.as_ref(), mount.flags)?;
             }
         }
         root.attach_to(&target)?;
@@ -997,7 +993,7 @@ impl MountTopology {
     }
 
     pub(crate) fn finalize_namespace_placement_locks(&self) {
-        for mount in &self.state.lock().mounts {
+        for mount in self.state.lock().mounts() {
             if mount.locked && let Some(mountpoint) = mount.mountpoint.upgrade() {
                 mountpoint.lock_placement();
             }
@@ -1008,9 +1004,9 @@ impl MountTopology {
         let state = self.state.lock();
         let mut records = Vec::new();
         records
-            .try_reserve_exact(state.mounts.len())
+            .try_reserve_exact(state.mounts().len())
             .map_err(|_| AxError::NoMemory)?;
-        for mount in &state.mounts {
+        for mount in state.mounts() {
             records.push(mount.try_record()?);
         }
         Ok(records)
@@ -1032,7 +1028,7 @@ impl MountTopology {
         records: &[MountRecord],
         idmaps: &HashMap<u64, Arc<MountIdmap>>,
     ) -> AxResult<PreparedMountTopologyMutation> {
-        self.prepare_replace_records_inner(records, idmaps, false)
+        self.prepare_replace_records_inner(records, idmaps, false, |_| Ok(()))
     }
 
     /// Prepares a remount publication. Unlike structural record replacement,
@@ -1042,7 +1038,7 @@ impl MountTopology {
         self: &Arc<Self>,
         records: &[MountRecord],
     ) -> AxResult<PreparedMountTopologyMutation> {
-        self.prepare_replace_records_inner(records, &HashMap::new(), true)
+        self.prepare_replace_records_inner(records, &HashMap::new(), true, |_| Ok(()))
     }
 
     fn prepare_replace_records_inner(
@@ -1050,6 +1046,7 @@ impl MountTopology {
         records: &[MountRecord],
         idmaps: &HashMap<u64, Arc<MountIdmap>>,
         adopt_record_flags: bool,
+        edit: impl FnOnce(&mut [Mount]) -> AxResult<()>,
     ) -> AxResult<PreparedMountTopologyMutation> {
         let state = self.state.lock();
         let mut mounts = Vec::new();
@@ -1059,7 +1056,7 @@ impl MountTopology {
         let mut installed_idmaps = 0usize;
         for record in records {
             let previous = state
-                .mounts
+                .mounts()
                 .iter()
                 .find(|mount| mount.id == record.mount_id);
             let mut mount = Mount::try_from_record(record, previous)?;
@@ -1080,26 +1077,18 @@ impl MountTopology {
         if installed_idmaps != idmaps.len() {
             return Err(AxError::NotFound);
         }
-        validate_topology_mounts(&mounts)?;
-        let next_root_mount = mounts
-            .iter()
-            .find(|mount| mount.parent.is_none())
-            .ok_or(AxError::InvalidInput)?
-            .mountpoint()?;
-        let next = MountTopologyState {
-            generation: state
-                .generation
-                .checked_add(1)
-                .filter(|generation| *generation != 0)
-                .ok_or(AxError::OutOfRange)?,
-            next_peer_group: state.next_peer_group,
-            mounts,
-        };
+        edit(&mut mounts)?;
+        self.prepare_tree(&state, mounts)
+    }
+
+    fn prepare_tree(
+        self: &Arc<Self>,
+        state: &tk_linux_mount::MountTree<Mount>,
+        mounts: Vec<Mount>,
+    ) -> AxResult<PreparedMountTopologyMutation> {
         Ok(PreparedMountTopologyMutation {
             topology: self.clone(),
-            expected_generation: state.generation,
-            next_root_mount,
-            next,
+            prepared: state.prepare(mounts).map_err(map_tree_error)?,
         })
     }
 
@@ -1122,43 +1111,17 @@ impl MountTopology {
         peers: &[(u64, PeerGroup)],
         idmaps: &HashMap<u64, Arc<MountIdmap>>,
     ) -> AxResult<PreparedMountTopologyMutation> {
-        let mut prepared = self.prepare_replace_records_with_idmaps(records, idmaps)?;
-        for (mount_id, peer) in peers {
-            let mount = prepared
-                .next
-                .mounts
-                .iter_mut()
-                .find(|mount| mount.id == *mount_id)
-                .ok_or(AxError::NotFound)?;
-            mount.peer_group = Some(*peer);
-            mount.unbindable = false;
-        }
-        validate_topology_mounts(&prepared.next.mounts)?;
-        Ok(prepared)
-    }
-
-    pub(crate) fn prepare_replace_records_with_detached_propagation_and_idmaps(
-        self: &Arc<Self>,
-        records: &[MountRecord],
-        propagation: &[DetachedMountPropagation],
-        idmaps: &HashMap<u64, Arc<MountIdmap>>,
-    ) -> AxResult<PreparedMountTopologyMutation> {
-        let mut prepared = self.prepare_replace_records_with_idmaps(records, idmaps)?;
-        for state in propagation {
-            if state.peer_group.is_some() && state.unbindable {
-                return Err(AxError::InvalidInput);
+        self.prepare_replace_records_inner(records, idmaps, false, |mounts| {
+            for (mount_id, peer) in peers {
+                let mount = mounts
+                    .iter_mut()
+                    .find(|mount| mount.id == *mount_id)
+                    .ok_or(AxError::NotFound)?;
+                mount.peer_group = Some(*peer);
+                mount.unbindable = false;
             }
-            let mount = prepared
-                .next
-                .mounts
-                .iter_mut()
-                .find(|mount| mount.id == state.mount_id)
-                .ok_or(AxError::NotFound)?;
-            mount.peer_group = state.peer_group;
-            mount.unbindable = state.unbindable;
-        }
-        validate_topology_mounts(&prepared.next.mounts)?;
-        Ok(prepared)
+            Ok(())
+        })
     }
 
     /// Imports structural VFS changes made by the legacy mountpoint layer
@@ -1191,8 +1154,8 @@ impl MountTopology {
         request: MountSetattrRequest,
     ) -> AxResult<PreparedMountTopologyMutation> {
         let state = self.state.lock();
-        let mut next = state.clone();
-        let selected = selected_mount_indices(&next.mounts, root_mount_id, recursive)?;
+        let mut next = state.mounts().to_vec();
+        let selected = selected_mount_indices(&next, root_mount_id, recursive)?;
         if selected.is_empty() {
             return Err(AxError::NotFound);
         }
@@ -1200,7 +1163,7 @@ impl MountTopology {
         // First calculate all state, including peer IDs, in the private copy.
         // No live record changes until commit can atomically replace it.
         for index in &selected {
-            let mount = &mut next.mounts[*index];
+            let mount = &mut next[*index];
             mount.flags = tk_linux_mount::apply_mount_attr_flags(
                 mount.flags,
                 request.attr_set,
@@ -1219,18 +1182,7 @@ impl MountTopology {
             }
         }
         apply_propagation_change(&mut next, &selected, request.propagation)?;
-        validate_topology_mounts(&next.mounts)?;
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .filter(|generation| *generation != 0)
-            .ok_or(AxError::OutOfRange)?;
-        Ok(PreparedMountTopologyMutation {
-            topology: self.clone(),
-            expected_generation: state.generation,
-            next_root_mount: self.root_mount.lock().clone(),
-            next,
-        })
+        self.prepare_tree(&state, next)
     }
 
     /// Implements move_mount(MOVE_MOUNT_SET_GROUP).  This is deliberately a
@@ -1243,12 +1195,12 @@ impl MountTopology {
     ) -> AxResult<PreparedMountTopologyMutation> {
         let state = self.state.lock();
         let from = state
-            .mounts
+            .mounts()
             .iter()
             .find(|mount| mount.id == from_mount_id)
             .ok_or(AxError::NotFound)?;
         let to = state
-            .mounts
+            .mounts()
             .iter()
             .find(|mount| mount.id == to_mount_id)
             .ok_or(AxError::NotFound)?;
@@ -1267,26 +1219,14 @@ impl MountTopology {
         }
         let group = from.peer_group.ok_or(AxError::InvalidInput)?;
 
-        let mut next = state.clone();
+        let mut next = state.mounts().to_vec();
         let target = next
-            .mounts
             .iter_mut()
             .find(|mount| mount.id == to_mount_id)
             .ok_or(AxError::NotFound)?;
         target.peer_group = Some(group);
         target.unbindable = false;
-        validate_topology_mounts(&next.mounts)?;
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .filter(|generation| *generation != 0)
-            .ok_or(AxError::OutOfRange)?;
-        Ok(PreparedMountTopologyMutation {
-            topology: self.clone(),
-            expected_generation: state.generation,
-            next_root_mount: self.root_mount.lock().clone(),
-            next,
-        })
+        self.prepare_tree(&state, next)
     }
 }
 
@@ -1310,7 +1250,10 @@ impl PreparedMountTopologyMutation {
     /// it changes any VFS tree, then publishes these already-built ledgers in
     /// stable namespace-id order.
     fn validate_epoch(&self) -> AxResult<()> {
-        (self.topology.state.lock().generation == self.expected_generation)
+        self.topology
+            .state
+            .lock()
+            .is_current(&self.prepared)
             .then_some(())
             .ok_or(AxError::WouldBlock)
     }
@@ -1318,16 +1261,14 @@ impl PreparedMountTopologyMutation {
     /// The preceding batch epoch validation plus `namespace_operation()` make
     /// this replacement non-fallible: no other mount mutation can interleave.
     fn commit_validated(self) {
-        let mut state = self.topology.state.lock();
-        debug_assert_eq!(state.generation, self.expected_generation);
-        *state = self.next;
-        *self.topology.root_mount.lock() = self.next_root_mount;
+        self.commit().expect("validated mount namespace epoch");
     }
 
     pub fn commit(self) -> AxResult<()> {
-        self.validate_epoch()?;
-        self.commit_validated();
-        Ok(())
+        // The replaced root (or a rejected candidate) can own the final VFS
+        // reference. Drop it only after releasing the namespace lock.
+        let result = self.topology.state.lock().commit(self.prepared);
+        result.map(drop).map_err(|_| AxError::WouldBlock)
     }
 }
 
@@ -1356,40 +1297,20 @@ fn map_topology_uapi_error(error: tk_linux_mount::UapiError) -> AxError {
     }
 }
 
-fn validate_topology_mounts(mounts: &[Mount]) -> AxResult<()> {
-    let roots = mounts.iter().filter(|mount| mount.parent.is_none()).count();
-    if roots != 1 || mounts.iter().any(|mount| mount.id == 0) {
-        return Err(AxError::InvalidInput);
-    }
-    for (index, mount) in mounts.iter().enumerate() {
-        if mounts[..index]
-            .iter()
-            .any(|candidate| candidate.id == mount.id)
-        {
+fn apply_detached_propagation(
+    mounts: &mut [Mount],
+    propagation: &[DetachedMountPropagation],
+) -> AxResult<()> {
+    for state in propagation {
+        if state.peer_group.is_some() && state.unbindable {
             return Err(AxError::InvalidInput);
         }
-        if mount.parent == Some(mount.id)
-            || mount
-                .parent
-                .is_some_and(|parent| !mounts.iter().any(|candidate| candidate.id == parent))
-        {
-            return Err(AxError::InvalidInput);
-        }
-        let mut cursor = mount.parent;
-        for _ in 0..mounts.len() {
-            let Some(parent) = cursor else { break };
-            let parent = mounts
-                .iter()
-                .find(|candidate| candidate.id == parent)
-                .ok_or(AxError::InvalidInput)?;
-            if parent.id == mount.id {
-                return Err(AxError::InvalidInput);
-            }
-            cursor = parent.parent;
-        }
-        if cursor.is_some() {
-            return Err(AxError::InvalidInput);
-        }
+        let mount = mounts
+            .iter_mut()
+            .find(|mount| mount.id == state.mount_id)
+            .ok_or(AxError::NotFound)?;
+        mount.peer_group = state.peer_group;
+        mount.unbindable = state.unbindable;
     }
     Ok(())
 }
@@ -1420,7 +1341,7 @@ fn selected_mount_indices(mounts: &[Mount], root: u64, recursive: bool) -> AxRes
 }
 
 fn apply_propagation_change(
-    state: &mut MountTopologyState,
+    mounts: &mut [Mount],
     selected: &[usize],
     propagation: u64,
 ) -> AxResult<()> {
@@ -1436,23 +1357,23 @@ fn apply_propagation_change(
         return Err(AxError::InvalidInput);
     }
     for index in selected {
-        let parent_peer = state.mounts[*index]
+        let parent_peer = mounts[*index]
             .parent
-            .and_then(|parent| state.mounts.iter().find(|mount| mount.id == parent))
+            .and_then(|parent| mounts.iter().find(|mount| mount.id == parent))
             .and_then(|parent| parent.peer_group.map(|peer| peer.id));
         match propagation as u32 {
             MS_PRIVATE => {
-                let mount = &mut state.mounts[*index];
+                let mount = &mut mounts[*index];
                 mount.peer_group = None;
                 mount.unbindable = false;
             }
             MS_UNBINDABLE => {
-                let mount = &mut state.mounts[*index];
+                let mount = &mut mounts[*index];
                 mount.peer_group = None;
                 mount.unbindable = true;
             }
             MS_SHARED => {
-                let peer_group = if state.mounts[*index].peer_group.is_none() {
+                let peer_group = if mounts[*index].peer_group.is_none() {
                     // Peer identities cross namespace boundaries during
                     // attach/move/unmount propagation.  A per-topology
                     // counter made independently-created groups collide at
@@ -1464,7 +1385,7 @@ fn apply_propagation_change(
                 } else {
                     None
                 };
-                let mount = &mut state.mounts[*index];
+                let mount = &mut mounts[*index];
                 if let Some(peer_group) = peer_group {
                     mount.peer_group = Some(peer_group);
                 } else if let Some(peer_group) = mount.peer_group.as_mut() {
@@ -1478,7 +1399,7 @@ fn apply_propagation_change(
             MS_SLAVE => {
                 // A private (or unbindable) mount has no propagation peer
                 // or master to detach from. Linux leaves it unchanged.
-                if state.mounts[*index].peer_group.is_none() {
+                if mounts[*index].peer_group.is_none() {
                     continue;
                 }
                 let master = parent_peer.ok_or(AxError::InvalidInput)?;
@@ -1487,7 +1408,7 @@ fn apply_propagation_change(
                 // fresh group; recursive conversion subsequently creates a
                 // graph of explicit slave groups rather than aliases.
                 let id = next_propagation_peer_id()?;
-                let mount = &mut state.mounts[*index];
+                let mount = &mut mounts[*index];
                 mount.peer_group = Some(PeerGroup {
                     id,
                     master: Some(master),
@@ -1625,14 +1546,12 @@ pub fn syscall_established_authority() -> tk_linux_mount::MountAuthority {
     }
 }
 
-fn plan_mount_mutation(
+fn validate_mount_mutation(
     records: &[MountRecord],
     authority: tk_linux_mount::MountAuthority,
     operation: tk_linux_mount::MountOperation,
-) -> AxResult<tk_linux_mount::MountPlan> {
-    use tk_linux_mount::{
-        MountFlags, MountId, NamespaceGeneration, NamespaceId, TopologyEntry, TopologySnapshot,
-    };
+) -> AxResult<()> {
+    use tk_linux_mount::{MountFlags, MountId, TopologyEntry, TopologySnapshot};
 
     let mut entries = Vec::new();
     entries
@@ -1650,24 +1569,12 @@ fn plan_mount_mutation(
             detachable: true,
         });
     }
-    // The pure ABI planner still validates the requested graph, but current
-    // generation/namespace authority belongs to MountTopology's private
-    // transaction state, not a process-global counter.
-    let generation = NamespaceGeneration::from_raw(1).map_err(|_| AxError::Io)?;
-    let snapshot = TopologySnapshot {
-        namespace: NamespaceId::new(1).map_err(|_| AxError::Io)?,
-        generation,
-        entries: &entries,
-    };
-    tk_linux_mount::plan_mount(snapshot, authority, operation).map_err(|_| AxError::Io)
-}
-
-fn commit_mount_mutation(_plan: tk_linux_mount::MountPlan) -> AxResult<()> {
-    // The following `publish_current_records` / PreparedMountTopologyMutation
-    // is the sole compare-and-publish point.  Keeping an independent global
-    // generation here would make one namespace's change spuriously conflict
-    // with another's.
-    Ok(())
+    tk_linux_mount::validate_mount_operation(
+        TopologySnapshot { entries: &entries },
+        authority,
+        operation,
+    )
+    .map_err(|_| AxError::Io)
 }
 
 /// Compare the fs_struct root with the namespace's visible overmount, not
@@ -1984,11 +1891,9 @@ fn prepare_current_record_publication_with_detached_propagation_and_idmaps(
 ) -> AxResult<Option<PreparedMountTopologyMutation>> {
     if let Some(topology) = current_mount_topology() {
         return topology
-            .prepare_replace_records_with_detached_propagation_and_idmaps(
-                records,
-                propagation,
-                idmaps,
-            )
+            .prepare_replace_records_inner(records, idmaps, false, |mounts| {
+                apply_detached_propagation(mounts, propagation)
+            })
             .map(Some);
     }
     if !idmaps.is_empty() || !propagation.is_empty() {
@@ -2945,7 +2850,7 @@ fn attach_tree_and_record_kind(
                 .map_err(|_| AxError::Io)?,
         },
     };
-    let plan = plan_mount_mutation(&records, syscall_established_authority(), operation)?;
+    validate_mount_mutation(&records, syscall_established_authority(), operation)?;
     // Register every child before publication. Recursive bind children may
     // refer to different superblocks and remain live through detached-tree or
     // lazy-unmount references after their namespace records disappear.
@@ -2959,13 +2864,11 @@ fn attach_tree_and_record_kind(
         propagation,
     )?;
     root.attach_to(target)?;
-    let publication_result = commit_mount_mutation(plan).and_then(|_| {
-        if let Some(publication) = publication {
-            publication.commit()
-        } else {
-            publish_current_records(&records)
-        }
-    });
+    let publication_result = if let Some(publication) = publication {
+        publication.commit()
+    } else {
+        publish_current_records(&records)
+    };
     if let Err(error) = publication_result {
         // `attach_to` is the only irreversible-looking step here; the new
         // tree is still private to this operation, so detach it before
@@ -3353,7 +3256,7 @@ pub fn remount_with_data(
     }
     let mut remount_metadata = state.metadata.lock().try_clone()?;
     remount_metadata.data = try_string(&data)?;
-    let plan = plan_mount_mutation(
+    validate_mount_mutation(
         &records,
         syscall_established_authority(),
         tk_linux_mount::MountOperation::Remount {
@@ -3375,7 +3278,6 @@ pub fn remount_with_data(
     // extension stores below are infallible, so no observer can see a partial
     // flags/data transition after publication succeeds.
     let visibility = RemountVisibilityGuard::begin(&state)?;
-    commit_mount_mutation(plan)?;
     publication.commit()?;
     *state.metadata.lock() = remount_metadata;
     state.flags.store(flags, Ordering::Release);
@@ -3416,7 +3318,7 @@ pub fn try_update_flags_for_mounts(
         .find(|(index, ..)| records[*index].mount_id == root_mount_id)
         .map(|(_, _, flags)| *flags)
         .ok_or(AxError::Io)?;
-    let plan = plan_mount_mutation(
+    validate_mount_mutation(
         &records,
         syscall_established_authority(),
         tk_linux_mount::MountOperation::Setattr {
@@ -3429,7 +3331,6 @@ pub fn try_update_flags_for_mounts(
         records[index].flags = flags;
         records[index].expire_epoch = None;
     }
-    commit_mount_mutation(plan)?;
     Ok(true)
 }
 
@@ -3538,7 +3439,7 @@ pub fn move_tree_and_records(old: &Location, target: &Location) -> AxResult<()> 
     if updates.len() != subtree.len() {
         return Err(AxError::Io);
     }
-    let plan = plan_mount_mutation(
+    validate_mount_mutation(
         &records,
         syscall_established_authority(),
         tk_linux_mount::MountOperation::Move {
@@ -3564,8 +3465,7 @@ pub fn move_tree_and_records(old: &Location, target: &Location) -> AxResult<()> 
             record.parent_id = new_parent_id;
         }
     }
-    if let Err(error) = commit_mount_mutation(plan).and_then(|_| publish_current_records(&records))
-    {
+    if let Err(error) = publish_current_records(&records) {
         // Both locations remain pinned by this syscall. Restore the physical
         // tree before returning if namespace-ledger publication lost its race.
         let _ = target.move_mount_to(old);
@@ -3928,7 +3828,7 @@ pub fn pivot_root_and_records(
         };
         updates.push((record_index, target, parent_id));
     }
-    let plan = plan_mount_mutation(
+    validate_mount_mutation(
         &records,
         authority,
         tk_linux_mount::MountOperation::PivotRoot {
@@ -3947,21 +3847,22 @@ pub fn pivot_root_and_records(
         }
         record.expire_epoch = None;
     }
-    commit_mount_mutation(plan)?;
-    let mut publication = prepare_current_record_publication(&records)?;
-    if root_mount.is_placement_locked()
-        && let Some(prepared) = publication.as_mut()
-    {
-        // Mirror the VFS pivot-only transfer in the same prepared ledger.
-        // Attribute floors stay with their mounts; only placement custody
-        // moves from the old visible root to the new visible root.
-        let old = prepared.next.mounts.iter_mut().find(|m| m.id == root_mount.mount_id())
-            .ok_or(AxError::Io)?;
-        old.locked = false;
-        let new = prepared.next.mounts.iter_mut().find(|m| m.id == new_mount.mount_id())
-            .ok_or(AxError::Io)?;
-        new.locked = true;
-    }
+    let publication = if let Some(topology) = current_mount_topology() {
+        Some(topology.prepare_replace_records_inner(&records, &HashMap::new(), false, |mounts| {
+            if root_mount.is_placement_locked() {
+                // Only placement custody moves; attribute floors stay put.
+                let old = mounts.iter_mut().find(|m| m.id == root_mount.mount_id())
+                    .ok_or(AxError::Io)?;
+                old.locked = false;
+                let new = mounts.iter_mut().find(|m| m.id == new_mount.mount_id())
+                    .ok_or(AxError::Io)?;
+                new.locked = true;
+            }
+            Ok(())
+        })?)
+    } else {
+        None
+    };
     if let Some(publication) = &publication {
         publication.validate_epoch()?;
     }
@@ -4171,7 +4072,7 @@ impl PreparedUnmountPropagation {
                 // Preserve the ABI planner's structural admission for every
                 // affected namespace before any VFS participant is marked
                 // unmounting.
-                let _plan = plan_mount_mutation(
+                validate_mount_mutation(
                     &records,
                     syscall_established_authority(),
                     tk_linux_mount::MountOperation::Unmount {
@@ -5025,6 +4926,9 @@ mod tests {
         records[0].flags = MS_RDONLY | MS_NOEXEC;
         records[0].data = "size=64M".to_string();
         let publication = topology.prepare_remount_records(&records).unwrap();
+        let stale = topology
+            .prepare_replace_records(&topology.try_records().unwrap())
+            .unwrap();
         let state = mount_state(&mountpoint).unwrap();
         let mut remount_metadata = initial_metadata;
         remount_metadata.data = "size=64M".to_string();
@@ -5034,6 +4938,7 @@ mod tests {
         state.flags.store(MS_RDONLY | MS_NOEXEC, Ordering::Release);
         visibility.commit();
 
+        assert_eq!(stale.commit(), Err(AxError::WouldBlock));
         let published = topology.try_records().unwrap();
         assert_eq!(published[0].flags, MS_RDONLY | MS_NOEXEC);
         assert_eq!(published[0].data, "size=64M");

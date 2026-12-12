@@ -1,12 +1,17 @@
 //! Bounded mount namespace topology and transactional mutation plans.
 //!
-//! Only opaque identities and immutable snapshots are represented here; no
-//! filesystem object, storage implementation, or lock is owned by this crate.
+//! Owns namespace generations, mount records and retained root handles.
+//! The embedding supplies the lock, VFS operations and concrete record type.
 #![no_std]
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
+extern crate alloc;
+
 use core::num::NonZeroU64;
+
+mod tree;
+pub use tree::{MountNode, MountTree, PreparedMountTree};
 
 /// Linux mount UAPI validation failures.  The syscall owner maps these to
 /// Linux errno after user-memory copying and object lookup have completed.
@@ -814,8 +819,6 @@ pub struct TopologyEntry {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TopologySnapshot<'a> {
-    pub namespace: NamespaceId,
-    pub generation: NamespaceGeneration,
     pub entries: &'a [TopologyEntry],
 }
 impl<'a> TopologySnapshot<'a> {
@@ -823,39 +826,9 @@ impl<'a> TopologySnapshot<'a> {
         self.entries.iter().copied().find(|entry| entry.mount == id)
     }
     pub fn validate(&self) -> Result<(), MountError> {
-        let mut roots = 0;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if entry.parent.is_none() {
-                roots += 1;
-            }
-            if let Some(parent) = entry.parent {
-                if parent == entry.mount || self.find(parent).is_none() {
-                    return Err(MountError::InvalidTopology);
-                }
-            }
-            if self.entries[..index]
-                .iter()
-                .any(|other| other.mount == entry.mount)
-            {
-                return Err(MountError::InvalidTopology);
-            }
-        }
-        if roots == 1 {
-            for entry in self.entries {
-                let mut cursor = Some(*entry);
-                let mut hops = 0;
-                while let Some(current) = cursor {
-                    hops += 1;
-                    if hops > self.entries.len() {
-                        return Err(MountError::TopologyCycle);
-                    }
-                    cursor = current.parent.and_then(|parent| self.find(parent));
-                }
-            }
-            Ok(())
-        } else {
-            Err(MountError::InvalidTopology)
-        }
+        tree::validate_links(self.entries, |entry| {
+            (entry.mount.get(), entry.parent.map(MountId::get))
+        }).map(|_| ())
     }
     fn descendant_of(&self, child: MountId, ancestor: MountId) -> bool {
         let mut cursor = self.find(child);
@@ -884,18 +857,13 @@ pub enum MountOperation {
     PivotRoot { new_root: MountId, put_old: MountId },
     Unmount { mount: MountId, lazy: bool },
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MountPlan {
-    pub namespace: NamespaceId,
-    pub expected: NamespaceGeneration,
-    pub next: NamespaceGeneration,
-    pub operation: MountOperation,
-}
-pub fn plan_mount(
+/// Operation admission only. MountTree::prepare and commit own the actual
+/// generation check; a borrowed graph is not publication authority.
+pub fn validate_mount_operation(
     snapshot: TopologySnapshot<'_>,
     authority: MountAuthority,
     operation: MountOperation,
-) -> Result<MountPlan, MountError> {
+) -> Result<(), MountError> {
     snapshot.validate()?;
     if !authority.administer {
         return Err(MountError::PermissionDenied);
@@ -950,15 +918,7 @@ pub fn plan_mount(
             }
         }
     }
-    Ok(MountPlan {
-        namespace: snapshot.namespace,
-        expected: snapshot.generation,
-        next: snapshot.generation.next()?,
-        operation,
-    })
-}
-pub fn plan_is_current(plan: MountPlan, snapshot: TopologySnapshot<'_>) -> bool {
-    plan.namespace == snapshot.namespace && plan.expected == snapshot.generation
+    Ok(())
 }
 
 #[cfg(test)]
@@ -968,11 +928,7 @@ mod tests {
         MountId::new(value).unwrap()
     }
     fn snapshot<'a>(entries: &'a [TopologyEntry]) -> TopologySnapshot<'a> {
-        TopologySnapshot {
-            namespace: NamespaceId::new(1).unwrap(),
-            generation: NamespaceGeneration::initial(),
-            entries,
-        }
+        TopologySnapshot { entries }
     }
     fn topology() -> [TopologyEntry; 2] {
         [
@@ -994,7 +950,7 @@ mod tests {
     fn cycles_are_rejected() {
         let entries = topology();
         assert_eq!(
-            plan_mount(
+            validate_mount_operation(
                 snapshot(&entries),
                 MountAuthority {
                     administer: true,
@@ -1009,35 +965,10 @@ mod tests {
         );
     }
     #[test]
-    fn plan_lifecycle_is_generation_guarded() {
-        let entries = topology();
-        let before = snapshot(&entries);
-        let plan = plan_mount(
-            before,
-            MountAuthority {
-                administer: true,
-                ..MountAuthority::default()
-            },
-            MountOperation::Remount {
-                mount: id(2),
-                flags: MountFlags::RDONLY,
-            },
-        )
-        .unwrap();
-        assert!(plan_is_current(plan, before));
-        assert!(!plan_is_current(
-            plan,
-            TopologySnapshot {
-                generation: before.generation.next().unwrap(),
-                ..before
-            }
-        ));
-    }
-    #[test]
     fn lazy_unmount_needs_authority() {
         let entries = topology();
         assert_eq!(
-            plan_mount(
+            validate_mount_operation(
                 snapshot(&entries),
                 MountAuthority {
                     administer: true,
@@ -1051,7 +982,7 @@ mod tests {
             Err(MountError::Busy)
         );
         assert!(
-            plan_mount(
+            validate_mount_operation(
                 snapshot(&entries),
                 MountAuthority {
                     administer: true,
