@@ -1,12 +1,15 @@
-//! Pure Linux socket ABI decoding and admission planning.
+//! Linux socket ABI, admission planning and netlink port ownership.
 //!
-//! This crate never owns sockets, file descriptors, namespaces, or transport.
+//! The kernel supplies namespace identity, synchronization and transport.
 #![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 use core::mem::{align_of, size_of};
 
 mod msg;
+mod ports;
 
 pub use msg::{
     BatchDeadline, MSG_BATCH, MSG_CMSG_CLOEXEC, MSG_CMSG_COMPAT, MSG_CONFIRM, MSG_CTRUNC,
@@ -18,6 +21,7 @@ pub use msg::{
     receive_wait_target, remaining_timeout, sock_rcvlowat, strip_internal_sendmsg_flags,
     waitall_continues,
 };
+pub use ports::{NetlinkPort, NetlinkPortError, NetlinkPortRequest, NetlinkPortTable};
 
 pub const AF_UNSPEC: u16 = 0;
 pub const AF_UNIX: u16 = 1;

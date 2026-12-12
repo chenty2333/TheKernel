@@ -8,7 +8,8 @@ use alloc::{
 };
 use core::{
     mem::size_of,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+    num::NonZeroU32,
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     task::Context,
 };
 
@@ -31,7 +32,8 @@ use spin::{Lazy, Mutex, MutexGuard};
 #[cfg(test)]
 use tk_linux_net::NETLINK_MAX_MESSAGE_BYTES;
 use tk_linux_net::{
-    NL_CFG_F_NONROOT_RECV, NL_CFG_F_NONROOT_SEND, NetlinkQueueAdmission, NetlinkWriteAdmission,
+    NL_CFG_F_NONROOT_RECV, NL_CFG_F_NONROOT_SEND, NetlinkPort, NetlinkPortError,
+    NetlinkPortRequest, NetlinkPortTable, NetlinkQueueAdmission, NetlinkWriteAdmission,
     SYSCTL_RMEM_DEFAULT, SYSCTL_RMEM_MAX, SYSCTL_WMEM_DEFAULT, SYSCTL_WMEM_MAX,
     admit_kernel_netlink_message, admit_netlink_queue, admit_netlink_write, netlink_allowed,
     netlink_group_bind_permitted, netlink_protocol_group_capacity,
@@ -345,7 +347,7 @@ struct LinkEntry {
 
 #[derive(Default)]
 struct NetlinkState {
-    port_id: u32,
+    port: Option<NetlinkPort>,
     /// `nlk->groups[0]`: the multicast subscription word.  Linux keeps it as
     /// an `unsigned long` and `netlink_update_socket_mc` assigns any bit below
     /// `nlk->ngroups`, so `RTNLGRP_MAX`'s groups 33..39 live in the high half
@@ -354,7 +356,6 @@ struct NetlinkState {
     groups: u64,
     option_flags: u32,
     passcred: bool,
-    bound: bool,
     /// `sk->sk_state == NETLINK_CONNECTED`: `netlink_connect()` sets it when a
     /// peer is installed and clears it for `AF_UNSPEC`
     /// (`net/netlink/af_netlink.c:1083-1100`).  It is deliberately separate
@@ -597,7 +598,7 @@ impl<'a> NetlinkWritePermit<'a> {
             | Self::Netfilter { state, .. }
             | Self::Audit { state, .. }
             | Self::Uevent { state, .. }
-            | Self::SockDiag { state, .. } => state.port_id,
+            | Self::SockDiag { state, .. } => state.port.as_ref().map_or(0, NetlinkPort::id),
         }
     }
 
@@ -841,12 +842,12 @@ static AUDIT_SOCKETS: Lazy<Mutex<Vec<Weak<NetlinkSocket>>>> = Lazy::new(|| Mutex
 // reference forms no ownership cycle.
 static INIT_NETWORK_NAMESPACE: Lazy<Mutex<Option<Arc<NetworkNamespace>>>> =
     Lazy::new(|| Mutex::new(None));
-static NETLINK_PORTS: Lazy<Mutex<Vec<NetlinkPortBinding>>> = Lazy::new(|| Mutex::new(Vec::new()));
+static NETLINK_PORTS: Lazy<Mutex<NetlinkPortTable<NetworkNamespace>>> =
+    Lazy::new(|| Mutex::new(NetlinkPortTable::default()));
 static SOCK_DIAG_REGISTRATIONS: Lazy<Mutex<Vec<Weak<SocketDiagRegistration>>>> =
     Lazy::new(|| Mutex::new(Vec::new()));
 static KOBJECT_UEVENT_SEQNUM: AtomicU64 = AtomicU64::new(0);
 static KOBJECT_UEVENT_SEND_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-static NETLINK_NEXT_PORT_ID: AtomicU32 = AtomicU32::new(1);
 mod audit;
 mod diag;
 mod link_stats;
@@ -862,12 +863,6 @@ pub(crate) use nft::*;
 pub(crate) use wiremsg::*;
 pub(crate) use unix_observations::*;
 
-struct NetlinkPortBinding {
-    net_ns: Weak<NetworkNamespace>,
-    protocol: u32,
-    port_id: u32,
-    socket_inode: u64,
-}
 impl NetlinkSocket {
     /// Audit control and read-log access are global Linux authorities.  A
     /// capability granted by a nested user namespace must never authorize
@@ -974,7 +969,10 @@ impl NetlinkSocket {
     }
 
     pub fn bind(&self, port_id: u32, groups: u32, authority: NetlinkOptionAuthority) -> AxResult {
-        self.bind_port_id(port_id, groups, port_id == 0, authority)
+        let request = NonZeroU32::new(port_id)
+            .map(NetlinkPortRequest::Explicit)
+            .unwrap_or(NetlinkPortRequest::Automatic(0));
+        self.bind_port_id(request, groups, authority)
     }
 
     /// Linux treats `nl_pid = 0` as an automatic port-ID request.  Prefer the
@@ -985,7 +983,11 @@ impl NetlinkSocket {
         groups: u32,
         authority: NetlinkOptionAuthority,
     ) -> AxResult {
-        self.bind_port_id(preferred_port_id, groups, true, authority)
+        self.bind_port_id(
+            NetlinkPortRequest::Automatic(preferred_port_id),
+            groups,
+            authority,
+        )
     }
 
     /// `nlk->netlink_bind(net, group)` for one multicast group, the hook
@@ -1036,9 +1038,8 @@ impl NetlinkSocket {
     /// 4. an unbound socket inserts (or autobinds) its port ID.
     fn bind_port_id(
         &self,
-        preferred_port_id: u32,
+        request: NetlinkPortRequest,
         groups: u32,
-        automatic: bool,
         authority: NetlinkOptionAuthority,
     ) -> AxResult {
         let mut groups = u64::from(groups);
@@ -1057,7 +1058,11 @@ impl NetlinkSocket {
             }
         }
         let mut state = self.state.lock();
-        if state.bound && (automatic || state.port_id != preferred_port_id) {
+        if state
+            .port
+            .as_ref()
+            .is_some_and(|port| !port.accepts_rebind(request))
+        {
             // `if (nladdr->nl_pid != nlk->portid) return -EINVAL;` runs before
             // the per-group hooks, so a mismatched port ID outranks them.  An
             // automatic request spells `nl_pid == 0`, which never equals a
@@ -1078,7 +1083,7 @@ impl NetlinkSocket {
         // comparison and before the insertion, so a rejected group leaves a
         // fresh socket unbound.
         self.check_group_bind_mask(groups, authority)?;
-        if state.bound {
+        if state.port.is_some() {
             // `netlink_bind` still reaches the group update when `bound`, so a
             // repeated bind to the same port ID changes only the mask.
             // `nlk->groups[0] = (nlk->groups[0] & ~0xffffffffUL) | groups;`
@@ -1089,10 +1094,8 @@ impl NetlinkSocket {
             }
             return Ok(());
         }
-        let port_id = reserve_netlink_port(self, preferred_port_id, automatic)?;
-        state.port_id = port_id;
+        state.port = Some(self.reserve_port(request, false)?);
         state.groups = groups;
-        state.bound = true;
         Ok(())
     }
 
@@ -1530,7 +1533,7 @@ impl NetlinkSocket {
             nl_pid: if peer {
                 state.peer_port_id
             } else {
-                state.port_id
+                state.port.as_ref().map_or(0, NetlinkPort::id)
             },
             nl_groups: if peer {
                 state.peer_groups
@@ -2222,13 +2225,13 @@ impl NetlinkSocket {
         } else {
             self.state.lock()
         };
-        if state.bound {
-            return Ok(state.port_id);
+        if let Some(port) = &state.port {
+            return Ok(port.id());
         }
-        let port_id = reserve_netlink_port_with_mode(self, preferred_port_id, true, nowait)?;
-        state.port_id = port_id;
+        let port = self.reserve_port(NetlinkPortRequest::Automatic(preferred_port_id), nowait)?;
+        let port_id = port.id();
+        state.port = Some(port);
         state.groups = 0;
-        state.bound = true;
         Ok(port_id)
     }
 
@@ -3533,71 +3536,26 @@ impl NetlinkSocket {
     /// socket has no port ID to be addressed by, so it can never be the
     /// `nl_pid` that `do_one_broadcast()` excludes from a group delivery.
     fn bound_port_id(&self) -> Option<u32> {
-        let state = self.state.lock();
-        state.bound.then_some(state.port_id)
+        self.state.lock().port.as_ref().map(NetlinkPort::id)
     }
-}
 
-fn reserve_netlink_port(
-    socket: &NetlinkSocket,
-    preferred_port_id: u32,
-    automatic: bool,
-) -> AxResult<u32> {
-    reserve_netlink_port_with_mode(socket, preferred_port_id, automatic, false)
-}
-
-fn reserve_netlink_port_with_mode(
-    socket: &NetlinkSocket,
-    preferred_port_id: u32,
-    automatic: bool,
-    nowait: bool,
-) -> AxResult<u32> {
-    let mut ports = if nowait {
-        NETLINK_PORTS.try_lock().ok_or(AxError::WouldBlock)?
-    } else {
-        NETLINK_PORTS.lock()
-    };
-    ports.retain(|binding| binding.net_ns.strong_count() != 0);
-    let net_ns = Arc::downgrade(&socket.net_ns);
-    let in_use = |port_id| {
-        ports.iter().any(|binding| {
-            binding.protocol == socket.protocol
-                && binding.port_id == port_id
-                && Weak::ptr_eq(&binding.net_ns, &net_ns)
-        })
-    };
-    let port_id = if automatic && (preferred_port_id == 0 || in_use(preferred_port_id)) {
-        let mut candidate = NETLINK_NEXT_PORT_ID.fetch_add(1, Ordering::Relaxed);
-        let mut attempts = 0;
-        loop {
-            if candidate != 0 && !in_use(candidate) {
-                break candidate;
-            }
-            attempts += 1;
-            if attempts == u32::MAX {
-                return Err(LinuxError::EADDRINUSE.into());
-            }
-            candidate = NETLINK_NEXT_PORT_ID.fetch_add(1, Ordering::Relaxed);
-        }
-    } else {
-        if in_use(preferred_port_id) {
-            return Err(LinuxError::EADDRINUSE.into());
-        }
-        preferred_port_id
-    };
-    ports.try_reserve(1).map_err(|_| AxError::NoMemory)?;
-    ports.push(NetlinkPortBinding {
-        net_ns,
-        protocol: socket.protocol,
-        port_id,
-        socket_inode: socket.inode.inode(),
-    });
-    Ok(port_id)
+    fn reserve_port(&self, request: NetlinkPortRequest, nowait: bool) -> AxResult<NetlinkPort> {
+        let mut ports = if nowait {
+            NETLINK_PORTS.try_lock().ok_or(AxError::WouldBlock)?
+        } else {
+            NETLINK_PORTS.lock()
+        };
+        ports
+            .reserve(&self.net_ns, self.protocol, self.inode.inode(), request)
+            .map_err(|error| match error {
+                NetlinkPortError::AddressInUse => AxError::from(LinuxError::EADDRINUSE),
+                NetlinkPortError::NoMemory => AxError::NoMemory,
+            })
+    }
 }
 
 impl Drop for NetlinkSocket {
     fn drop(&mut self) {
-        let inode = self.inode.inode();
         if self.protocol == NETLINK_KOBJECT_UEVENT {
             // Never leave a dead weak entry for the next sender to scan.  This
             // lock is also taken by broadcast, but Drop does not acquire any
@@ -3642,9 +3600,9 @@ impl Drop for NetlinkSocket {
                 sockets.shrink_to(retained.max(16));
             }
         }
-        NETLINK_PORTS
-            .lock()
-            .retain(|binding| binding.socket_inode != inode);
+        if let Some(port) = self.state.get_mut().port.take() {
+            NETLINK_PORTS.lock().release(port);
+        }
     }
 }
 
@@ -4372,7 +4330,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(sender.state.lock().port_id, 1234);
+        assert_eq!(sender.bound_port_id().unwrap(), 1234);
 
         let child = owner
             .try_fork(Kuid::INITIAL_ROOT, Kgid::INITIAL_ROOT, false)
@@ -4637,7 +4595,7 @@ mod tests {
         second
             .bind_auto(42, 1, NetlinkOptionAuthority::testing())
             .unwrap();
-        assert_ne!(second.state.lock().port_id, 42);
+        assert_ne!(second.bound_port_id().unwrap(), 42);
         drop(first);
 
         let replacement = NetlinkSocket::try_new(NETLINK_KOBJECT_UEVENT, SOCK_RAW, net_ns).unwrap();
@@ -4753,10 +4711,17 @@ mod tests {
         route_collision
             .bind_auto(77, 0, NetlinkOptionAuthority::testing())
             .unwrap();
-        assert_ne!(route_collision.state.lock().port_id, 77);
+        assert_ne!(route_collision.bound_port_id().unwrap(), 77);
 
+        let retained = route.clone();
         drop(route);
         let replacement = NetlinkSocket::try_new(NETLINK_ROUTE, SOCK_RAW, net_ns).unwrap();
+        assert_eq!(
+            replacement.bind(77, 0, NetlinkOptionAuthority::testing()),
+            Err(LinuxError::EADDRINUSE.into())
+        );
+        assert_eq!(replacement.bound_port_id(), None);
+        drop(retained);
         replacement
             .bind(77, 0, NetlinkOptionAuthority::testing())
             .unwrap();

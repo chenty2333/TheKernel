@@ -500,8 +500,7 @@ pub(crate) fn find_netlink_peer(
         } else {
             socket.state.lock()
         };
-        let matches = state.bound
-            && state.port_id == port_id
+        let matches = state.port.as_ref().map(NetlinkPort::id) == Some(port_id)
             && core::ptr::eq(socket.net_ns.as_ref(), net_ns);
         drop(state);
         if matches {
