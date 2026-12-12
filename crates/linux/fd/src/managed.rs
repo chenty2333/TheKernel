@@ -56,7 +56,8 @@ pub trait FdLifecycle {
     ) -> Result<Self::Publication, Self::Error>;
     /// Converts one admitted reference into a visible descriptor reference.
     fn commit_publication(publication: Self::Publication);
-    /// Commits pending open-resource ownership before visibility.
+    /// Commits pending open-resource ownership before visibility. Must be
+    /// idempotent: an install can also publish another alias of an open OFD.
     fn mark_open_committed(description: &Arc<Self::Description>);
     /// Releases exactly one accounted descriptor reference.
     fn descriptor_closed(description: &Arc<Self::Description>);
@@ -495,9 +496,7 @@ impl<B: FdLifecycle, const N: usize> ManagedFdTable<B, N> {
             }
         };
         B::commit_publication(publication);
-        if matches!(target, InstallTarget::Lowest { .. }) {
-            B::mark_open_committed(description);
-        }
+        B::mark_open_committed(description);
         let cleanup = if let Some(removed) = removed {
             let (description, _) = removed.into_parts();
             InstallCleanup::Displaced {

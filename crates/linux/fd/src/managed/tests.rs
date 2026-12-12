@@ -445,3 +445,26 @@ fn exact_injection_is_visible_before_displaced_listener_retires() {
     assert_eq!(listener.flushes(), 1);
     assert_eq!(listener.retirements.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn exact_install_commits_a_fresh_open_only_on_success() {
+    let table = Arc::new(Table::new().unwrap());
+    let description = Description::new(&table, 1);
+    let target = InstallTarget::Exact(FdNumber::new(3));
+    let reservation = table.reserve(3, 4, false).unwrap();
+    let (result, cleanup) = table.install_description(&description, target, false);
+    assert_eq!(result, Err(FdTableError::Busy));
+    drop(cleanup);
+    assert!(!description.opened.load(Ordering::SeqCst));
+    assert_eq!((description.pending(), description.references()), (0, 0));
+
+    drop(reservation);
+    let (result, cleanup) = table.install_description(&description, target, false);
+    assert_eq!(result, Ok(3));
+    assert!(description.opened.load(Ordering::SeqCst));
+    assert_eq!((description.pending(), description.references()), (0, 1));
+    assert!(Arc::ptr_eq(&table.get_description(3).unwrap(), &description));
+    drop(cleanup);
+    drop(table.close(3).unwrap());
+    assert_eq!(description.retirements.load(Ordering::SeqCst), 1);
+}
