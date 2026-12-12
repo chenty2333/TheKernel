@@ -20,6 +20,8 @@ pub const IOCB_FLAG_RESFD: u32 = 1;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AioError {
     InvalidEntries,
+    WrongContext,
+    NoMemory,
     InvalidOpcode,
     InvalidFlags,
     InvalidPriority,

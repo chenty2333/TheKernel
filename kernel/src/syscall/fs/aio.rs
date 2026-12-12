@@ -1044,8 +1044,11 @@ pub fn sys_io_setup<M: UserMemory + ?Sized>(
     if owner == 0 {
         return Err(AxError::InvalidInput);
     }
-    let state =
-        ContextState::new(&CLASSIC_AIO_BUDGET, nr_events).map_err(|_| LinuxError::EAGAIN)?;
+    let state = ContextState::new(&CLASSIC_AIO_BUDGET, nr_events).map_err(|error| match error {
+        AioError::NoMemory => AxError::NoMemory,
+        AioError::Limit => LinuxError::EAGAIN.into(),
+        _ => AxError::InvalidInput,
+    })?;
     let context = Arc::new(AioContext {
         owner,
         state: Mutex::new(state),
@@ -1170,7 +1173,11 @@ pub fn sys_io_submit<M: UserMemory + ?Sized>(
         )?;
         submit_classic_request(&context, &mut batch, ptr, &iocb, resfd, operation)
     });
-    context.state.lock().finish_submit(batch);
+    context
+        .state
+        .lock()
+        .finish_submit(batch)
+        .map_err(|_| AxError::BadState)?;
     context.waiters.wake();
     result
 }
@@ -1490,7 +1497,7 @@ mod tests {
         let mut batch = reserve_submission_slots(context, 1).unwrap();
         let mut state = context.state.lock();
         state.register(&mut batch, &request).unwrap();
-        state.finish_submit(batch);
+        state.finish_submit(batch).unwrap();
         request
     }
 
@@ -1603,7 +1610,7 @@ mod tests {
         );
         let retired = context.state.lock().close().unwrap();
         retired.cancel(|_| unreachable!());
-        context.state.lock().finish_submit(batch);
+        context.state.lock().finish_submit(batch).unwrap();
         assert_eq!(
             reserve_submission_slots(&context, 1).unwrap_err(),
             AxError::InvalidInput

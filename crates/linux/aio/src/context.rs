@@ -5,8 +5,13 @@ use alloc::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     sync::Arc,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{AioError, IoEvent, cancelled_completion, event_budget::EventBudget};
+
+// Independent of the reusable userspace context ID and of the address of a
+// movable ContextState. Old submissions must never bind to a new context.
+static NEXT_CONTEXT: AtomicU64 = AtomicU64::new(1);
 
 /// Outcome of the operation's atomic terminal claim, including a cooperative
 /// cancellation that raced worker completion.
@@ -46,6 +51,7 @@ impl Drop for Charge<'_> {
 #[must_use = "return unused slots to the originating context with finish_submit"]
 #[derive(Debug)]
 pub struct Submission {
+    context: u64,
     remaining: usize,
 }
 
@@ -59,6 +65,7 @@ impl Submission {
 /// registered requests, and unread events. No second in-flight count shadows
 /// the request map.
 pub struct ContextState<'a, R> {
+    id: u64,
     charge: Option<Charge<'a>>,
     reserved: usize,
     requests: BTreeMap<u64, Arc<R>>,
@@ -71,11 +78,23 @@ impl<'a, R: RetainedRequest> ContextState<'a, R> {
             return Err(AioError::InvalidEntries);
         }
         budget.try_reserve(capacity)?;
+        let charge = Charge { budget, capacity };
+        let id = NEXT_CONTEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| AioError::Limit)?;
+        // Each registered request already owns a completion credit. Back
+        // every credit before publication so completion never grows the CQ
+        // after taking the irreversible terminal claim.
+        let mut events = VecDeque::new();
+        events
+            .try_reserve_exact(capacity)
+            .map_err(|_| AioError::NoMemory)?;
         Ok(Self {
-            charge: Some(Charge { budget, capacity }),
+            id,
+            charge: Some(charge),
             reserved: 0,
             requests: BTreeMap::new(),
-            events: VecDeque::new(),
+            events,
         })
     }
 
@@ -91,14 +110,25 @@ impl<'a, R: RetainedRequest> ContextState<'a, R> {
         }
         let remaining = requested.min(available);
         self.reserved += remaining;
-        Ok(Submission { remaining })
+        Ok(Submission {
+            context: self.id,
+            remaining,
+        })
     }
 
-    pub fn finish_submit(&mut self, batch: Submission) {
+    /// Return a mismatched batch intact so its owner can still refund it.
+    pub fn finish_submit(&mut self, batch: Submission) -> Result<(), Submission> {
+        if batch.context != self.id {
+            return Err(batch);
+        }
         self.reserved -= batch.remaining;
+        Ok(())
     }
 
     pub fn register(&mut self, batch: &mut Submission, request: &Arc<R>) -> Result<(), AioError> {
+        if batch.context != self.id {
+            return Err(AioError::WrongContext);
+        }
         if !self.accepting() || batch.remaining == 0 {
             return Err(AioError::Busy);
         }
@@ -179,8 +209,8 @@ impl<'a, R: RetainedRequest> ContextState<'a, R> {
     /// their unused slots, but cannot register, issue, or publish any more.
     pub fn close(&mut self) -> Option<Retired<'a, R>> {
         let charge = self.charge.take()?;
-        self.events.clear();
         Some(Retired {
+            _events: core::mem::take(&mut self.events),
             _charge: charge,
             requests: core::mem::take(&mut self.requests),
         })
@@ -191,6 +221,9 @@ impl<'a, R: RetainedRequest> ContextState<'a, R> {
 /// can keep their own references without pinning the context's budget.
 #[must_use = "cancel detached requests outside the context and registry locks"]
 pub struct Retired<'a, R> {
+    // Free the CQ outside the lock, before returning its budget charge,
+    // even if a late worker keeps the detached context alive.
+    _events: VecDeque<IoEvent>,
     _charge: Charge<'a>,
     requests: BTreeMap<u64, Arc<R>>,
 }
@@ -264,6 +297,45 @@ mod tests {
     }
 
     #[test]
+    fn batches_are_bound_to_their_context_even_after_a_move() {
+        let budget = EventBudget::new(4);
+        let mut first = ContextState::new(&budget, 2).unwrap();
+        let mut second = ContextState::new(&budget, 2).unwrap();
+        let mut batch = first.reserve(2).unwrap();
+        let other = second.reserve(1).unwrap();
+        core::mem::swap(&mut first, &mut second);
+        let request = Request::new(1, false);
+        assert_eq!(
+            first.register(&mut batch, &request),
+            Err(AioError::WrongContext)
+        );
+        assert!(first.lookup(1).is_none());
+        let mut batch = first.finish_submit(batch).unwrap_err();
+        assert_eq!(batch.remaining(), 2);
+        let spare = first.reserve(2).unwrap();
+        assert_eq!(spare.remaining(), 1);
+        first.finish_submit(spare).unwrap();
+        first.finish_submit(other).unwrap();
+        assert_eq!(second.reserve(1).unwrap_err(), AioError::Limit);
+        second.register(&mut batch, &request).unwrap();
+        second.finish_submit(batch).unwrap();
+        assert!(second.complete(&request, Terminal::Completed(1)));
+        let spare = second.reserve(2).unwrap();
+        assert_eq!(spare.remaining(), 1);
+        second.finish_submit(spare).unwrap();
+    }
+
+    #[test]
+    fn failed_cq_allocation_refunds_the_budget() {
+        let budget = EventBudget::new(usize::MAX);
+        assert!(matches!(
+            ContextState::<Request>::new(&budget, usize::MAX),
+            Err(AioError::NoMemory)
+        ));
+        assert_eq!(budget.occupied(), 0);
+    }
+
+    #[test]
     fn failed_spawn_publishes_only_if_cancellation_already_won() {
         for poll in [false, true] {
             for cancelled in [false, true] {
@@ -281,7 +353,7 @@ mod tests {
                     state.complete(&request, Terminal::SubmissionFailed),
                     cancelled
                 );
-                state.finish_submit(batch);
+                state.finish_submit(batch).unwrap();
                 assert!(!state.complete(&request, Terminal::Cancelled));
                 assert!(state.lookup(1).is_none());
                 if cancelled {
@@ -295,7 +367,7 @@ mod tests {
                     Ok(usize::from(cancelled))
                 );
                 let next = state.reserve(1).unwrap();
-                state.finish_submit(next);
+                state.finish_submit(next).unwrap();
             }
         }
     }
@@ -313,13 +385,13 @@ mod tests {
         assert!(state.complete(&request, Terminal::Completed(32)));
         assert!(!state.complete(&request, Terminal::Cancelled));
         assert!(!state.complete(&request, Terminal::SubmissionFailed));
-        state.finish_submit(first);
+        state.finish_submit(first).unwrap();
         // One unread CQE, one concurrent reservation and one unused slot.
         let third = state.reserve(3).unwrap();
         assert_eq!(third.remaining(), 1);
         assert_eq!(state.reserve(1).unwrap_err(), AioError::Limit);
-        state.finish_submit(second);
-        state.finish_submit(third);
+        state.finish_submit(second).unwrap();
+        state.finish_submit(third).unwrap();
         assert_eq!(
             state.copy_events(1, |_, event| {
                 assert_eq!(
@@ -351,7 +423,7 @@ mod tests {
         );
         assert!(!state.complete(&old, Terminal::SubmissionFailed));
         state.register(&mut batch, &replacement).unwrap();
-        state.finish_submit(batch);
+        state.finish_submit(batch).unwrap();
         assert!(!state.begin_issue(&old));
         assert!(!state.complete(&old, Terminal::Completed(3)));
         assert!(!state.complete(&old, Terminal::SubmissionFailed));
@@ -372,12 +444,15 @@ mod tests {
         let budget = EventBudget::new(3);
         let mut state = ContextState::new(&budget, 3).unwrap();
         let mut batch = state.reserve(3).unwrap();
+        let capacity = state.events.capacity();
+        assert!(capacity >= 3);
         for object in 1..=3 {
             let request = Request::new(object, false);
             state.register(&mut batch, &request).unwrap();
             assert!(state.complete(&request, Terminal::Completed(object as i64)));
         }
-        state.finish_submit(batch);
+        state.finish_submit(batch).unwrap();
+        assert_eq!(state.events.capacity(), capacity);
         assert_eq!(state.copy_events(3, |_, _| Err(42)), Err(42));
         assert_eq!(state.reserve(1).unwrap_err(), AioError::Limit);
         assert_eq!(
@@ -386,7 +461,7 @@ mod tests {
         );
         let batch = state.reserve(3).unwrap();
         assert_eq!(batch.remaining(), 1);
-        state.finish_submit(batch);
+        state.finish_submit(batch).unwrap();
         assert_eq!(
             state.copy_events(5, |i, event| {
                 assert_eq!(event.object, 2 + i as u64);
@@ -409,10 +484,11 @@ mod tests {
         assert!(state.complete(&done, Terminal::Completed(0)));
         let retired = state.close().unwrap();
         assert!(state.close().is_none());
+        assert_eq!(state.events.capacity(), 0);
         assert_eq!(state.ready(), 0);
         assert_eq!(state.reserve(1).unwrap_err(), AioError::Busy);
         assert_eq!(state.register(&mut batch, &done), Err(AioError::Busy));
-        state.finish_submit(batch);
+        state.finish_submit(batch).unwrap();
         assert!(!state.begin_issue(&live));
         assert!(!state.complete(&live, Terminal::Completed(1)));
         retired.cancel(|request| {
