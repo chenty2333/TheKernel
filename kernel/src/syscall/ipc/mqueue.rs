@@ -17,7 +17,7 @@ use axfs_ng_vfs::{FsNameBuf, FsPathBuf};
 use axhal::time::wall_time;
 use axpoll::{IoEvents, PollSet, Pollable};
 #[cfg(not(test))]
-pub(super) use axsync::Mutex;
+use axsync::Mutex;
 use axtask::{WaitError, WaitQueue, current};
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::general::{
@@ -29,7 +29,7 @@ use linux_raw_sys::general::{
 // tests below exercise the same queue/registry critical sections with a spin
 // mutex; blocking/wakeup behavior remains covered only by kernel/guest tests.
 #[cfg(test)]
-pub(super) use spin::Mutex;
+use spin::Mutex;
 use tk_linux_ipc::{
     MqAttributeError, MqLimits, MqNameError, MqUnlinkError, MqUnlinkRequest, authorize_mq_unlink,
     mqueue::{Message, Names, Queue, Sent},
@@ -41,7 +41,7 @@ use tk_linux_usercopy::{
     vm_write_slice,
 };
 
-use super::{IpcNamespace, MqCharge};
+use super::{IpcCharge, IpcNamespace};
 use crate::{
     file::{
         File, FileHandle, FileLike, Kstat, NetlinkSocket, PseudoInode, add_file_like_with_flags,
@@ -200,7 +200,7 @@ pub(crate) struct PosixMqueue {
     mode: __kernel_mode_t,
     uid: u32,
     gid: u32,
-    state: Queue<MqSender, MqNotifier, MqCharge>,
+    state: Queue<MqSender, MqNotifier, IpcCharge>,
     /// `info->e_wait_q[RECV]`: tasks sleeping in `mq_timedreceive`. Linux
     /// registers a waiter only while `msg_tree` is empty, so the queue never
     /// holds messages and waiting receivers at the same time.
@@ -408,7 +408,7 @@ impl PosixMqueue {
         gid: u32,
         attr: MqAttr,
         ipc_ns: &Arc<IpcNamespace>,
-        charge: MqCharge,
+        charge: IpcCharge,
     ) -> AxResult<Self> {
         let state = Queue::try_new(attr.mq_maxmsg as usize, attr.mq_msgsize as usize, charge)
             .map_err(|_| AxError::NoMemory)?;

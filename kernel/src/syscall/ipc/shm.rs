@@ -7,8 +7,6 @@ use core::{
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axhal::paging::{MappingFlags, PageSize};
-#[cfg(any(not(test), target_os = "none"))]
-pub(super) use axsync::Mutex;
 use axtask::current;
 use hashbrown::HashMap;
 use linux_raw_sys::{
@@ -16,8 +14,6 @@ use linux_raw_sys::{
     general::*,
 };
 use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
-#[cfg(all(test, not(target_os = "none")))]
-pub(super) use spin::Mutex;
 use tk_linux_ipc::{
     IpcId, ipcid_compose, ipcid_to_idx, shm_creation_plan, shm_supports_huge_page_hint,
     sysv_shm::{PublishError, ShmSegments},
@@ -27,8 +23,8 @@ use tk_linux_usercopy::{UserMemory, UserMemoryContext, VmMutPtr, VmPtr};
 
 use super::{
     IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, IpcAccess,
-    IpcAccessContext, IpcNamespace, IpcPerm, SHM_DEST, SHM_INFO, SHM_LOCK, SHM_LOCKED, SHM_STAT,
-    SHM_STAT_ANY, SHM_UNLOCK, SHMMIN, ShmLockCharge,
+    IpcAccessContext, IpcCharge, IpcMutex as Mutex, IpcNamespace, IpcPerm, SHM_DEST, SHM_INFO,
+    SHM_LOCK, SHM_LOCKED, SHM_STAT, SHM_STAT_ANY, SHM_UNLOCK, SHMMIN,
 };
 use crate::{
     mm::{
@@ -390,7 +386,7 @@ pub struct ShmInner {
     /// c type struct, used in shm_ctl
     pub shmid_ds: ShmidDs,
     /// Retains the namespace-local RLIMIT_MEMLOCK charge while SHM_LOCK is set.
-    lock_charge: Option<ShmLockCharge>,
+    lock_charge: Option<IpcCharge>,
     /// `SHM_NORESERVE` was requested for this segment.
     ///
     /// Linux records the flag in the segment's VMA flags so that its swap
@@ -3219,6 +3215,40 @@ mod tests {
         install_segment(&mut manager, inner.clone());
         drop(manager);
         namespace
+    }
+
+    #[test]
+    fn locked_segment_and_mqueue_charge_independent_resources_without_pinning_namespace() {
+        let inner = test_segment(1, SHMID, 1);
+        let namespace = namespace_fixture(&inner);
+        let user = crate::task::Kuid::INITIAL_ROOT;
+        let page = PAGE_SIZE_4K;
+        let limit = page as u64;
+        let lock = namespace.try_charge_shm_lock(user, page, limit).unwrap();
+        let queue = namespace.try_charge_mqueue(user, page, limit).unwrap();
+        assert_eq!(
+            namespace.try_charge_shm_lock(user, 1, limit).err(),
+            Some(AxError::from(LinuxError::ENOMEM))
+        );
+        assert_eq!(
+            namespace.try_charge_mqueue(user, 1, limit).err(),
+            Some(AxError::from(LinuxError::EMFILE))
+        );
+        drop(queue);
+        drop(namespace.try_charge_mqueue(user, page, limit).unwrap());
+        assert!(namespace.try_charge_shm_lock(user, 1, limit).is_err());
+        drop(lock);
+        {
+            let mut state = inner.lock();
+            state.lock_charge = Some(namespace.try_charge_shm_lock(user, page, limit).unwrap());
+            state.set_locked(true);
+        }
+        let weak_ns = Arc::downgrade(&namespace);
+        let weak_segment = Arc::downgrade(&inner);
+        drop(inner);
+        drop(namespace);
+        assert!(weak_ns.upgrade().is_none());
+        assert!(weak_segment.upgrade().is_none());
     }
 
     fn attachment_records(namespace: &IpcNamespace, pid: Pid) -> Vec<ShmAttachmentRecord> {

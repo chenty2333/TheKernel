@@ -1,12 +1,15 @@
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axsync::Mutex;
+// Shared-memory and charge tests exercise object lifetimes without a scheduler.
+#[cfg(any(not(test), target_os = "none"))]
+use axsync::Mutex as IpcMutex;
 use axtask::current;
+#[cfg(all(test, not(target_os = "none")))]
+use spin::Mutex as IpcMutex;
 use tk_linux_process_adapter::Pid;
-
-use self::shm::Mutex as ShmMutex;
 
 mod mqueue;
 mod msg;
@@ -17,7 +20,10 @@ use linux_raw_sys::{
     ctypes::{c_ulong, c_ushort},
     general::{CAP_IPC_OWNER, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, *},
 };
-use tk_linux_ipc::{IpcId, IpcIdTable};
+use tk_linux_ipc::{
+    IpcId, IpcIdTable,
+    accounting::{ChargeError, UserLedger},
+};
 use tk_linux_process::NamespaceKind;
 
 pub use self::{mqueue::*, msg::*, sem::*, shm::*};
@@ -62,12 +68,12 @@ pub(crate) struct IpcNamespace {
     owner_user_ns: Arc<UserNamespace>,
     msg: Mutex<MsgManager>,
     sem: Mutex<SemManager>,
-    shm: ShmMutex<ShmManager>,
-    shm_transaction: ShmMutex<()>,
+    shm: IpcMutex<ShmManager>,
+    shm_transaction: IpcMutex<()>,
     mqueue: Mutex<MqManager>,
     mqueue_notifications: Mutex<MqNotificationRegistry>,
-    shm_locked_bytes: Mutex<BTreeMap<Kuid, usize>>,
-    mq_accounted_bytes: Arc<mqueue::Mutex<BTreeMap<Kuid, usize>>>,
+    shm_locked_bytes: Arc<IpcMutex<UserLedger>>,
+    mq_accounted_bytes: Arc<IpcMutex<UserLedger>>,
     sem_next_id: AtomicI32,
     shm_next_id: AtomicI32,
     /// Linux `ns->sem_ctls`: `{ semmsl, semmns, semopm, semmni }`, the SysV
@@ -106,12 +112,13 @@ impl IpcNamespace {
             owner_user_ns,
             msg: Mutex::new(MsgManager::new()),
             sem: Mutex::new(SemManager::new()),
-            shm: ShmMutex::new(ShmManager::new()),
-            shm_transaction: ShmMutex::new(()),
+            shm: IpcMutex::new(ShmManager::new()),
+            shm_transaction: IpcMutex::new(()),
             mqueue: Mutex::new(MqManager::new()),
             mqueue_notifications: Mutex::new(MqNotificationRegistry::new()),
-            shm_locked_bytes: Mutex::new(BTreeMap::new()),
-            mq_accounted_bytes: Arc::try_new(mqueue::Mutex::new(BTreeMap::new()))
+            shm_locked_bytes: Arc::try_new(IpcMutex::new(UserLedger::default()))
+                .map_err(|_| AxError::NoMemory)?,
+            mq_accounted_bytes: Arc::try_new(IpcMutex::new(UserLedger::default()))
                 .map_err(|_| AxError::NoMemory)?,
             sem_next_id: AtomicI32::new(-1),
             shm_next_id: AtomicI32::new(-1),
@@ -149,10 +156,10 @@ impl IpcNamespace {
     pub(crate) fn sem_manager(&self) -> &Mutex<SemManager> {
         &self.sem
     }
-    pub(crate) fn shm_manager(&self) -> &ShmMutex<ShmManager> {
+    pub(crate) fn shm_manager(&self) -> &IpcMutex<ShmManager> {
         &self.shm
     }
-    pub(crate) fn shm_transaction(&self) -> &ShmMutex<()> {
+    pub(crate) fn shm_transaction(&self) -> &IpcMutex<()> {
         &self.shm_transaction
     }
     pub(crate) fn mqueue_manager(&self) -> &Mutex<MqManager> {
@@ -248,96 +255,68 @@ impl IpcNamespace {
     /// Charges an SHM_LOCK pin to the caller's real user.  The returned token
     /// is retained by the segment while it is locked and releases exactly the
     /// charged bytes on SHM_UNLOCK, IPC_RMID finalization, or namespace drop.
-    pub(crate) fn try_charge_shm_lock(
-        self: &Arc<Self>,
-        user: Kuid,
-        bytes: usize,
-        limit: u64,
-    ) -> AxResult<ShmLockCharge> {
-        let mut charges = self.shm_locked_bytes.lock();
-        let current = charges.get(&user).copied().unwrap_or(0);
-        let next = current.checked_add(bytes).ok_or(AxError::NoMemory)?;
-        if limit != linux_raw_sys::general::RLIM_INFINITY as i64 as u64
-            && u64::try_from(next).map_err(|_| AxError::NoMemory)? > limit
-        {
-            return Err(AxError::from(LinuxError::ENOMEM));
-        }
-        charges.insert(user, next);
-        Ok(ShmLockCharge {
-            namespace: self.clone(),
+    fn try_charge_shm_lock(&self, user: Kuid, bytes: usize, limit: u64) -> AxResult<IpcCharge> {
+        IpcCharge::reserve(
+            &self.shm_locked_bytes,
             user,
             bytes,
-        })
+            limit,
+            LinuxError::ENOMEM,
+        )
     }
 
-    fn release_shm_lock_charge(&self, user: Kuid, bytes: usize) {
-        let mut charges = self.shm_locked_bytes.lock();
-        let Some(current) = charges.get_mut(&user) else {
-            return;
-        };
-        *current = current.saturating_sub(bytes);
-        if *current == 0 {
-            charges.remove(&user);
-        }
+    /// Reserve RLIMIT_MSGQUEUE capacity until the final queue reference dies.
+    fn try_charge_mqueue(&self, user: Kuid, bytes: usize, limit: u64) -> AxResult<IpcCharge> {
+        IpcCharge::reserve(
+            &self.mq_accounted_bytes,
+            user,
+            bytes,
+            limit,
+            LinuxError::EMFILE,
+        )
     }
+}
 
-    /// Reserves POSIX mqueue capacity against the caller's `RLIMIT_MSGQUEUE`.
-    /// The charge token belongs to the queue, rather than an open descriptor,
-    /// so unlink does not release it until the final file reference vanishes.
-    pub(crate) fn try_charge_mqueue(
-        &self,
+/// Retain only the resource ledger. A reference to the namespace here would
+/// form a cycle through its published segments or named queues.
+struct IpcCharge {
+    ledger: Arc<IpcMutex<UserLedger>>,
+    uid: u32,
+    bytes: u64,
+}
+
+impl IpcCharge {
+    fn reserve(
+        ledger: &Arc<IpcMutex<UserLedger>>,
         user: Kuid,
         bytes: usize,
         limit: u64,
-    ) -> AxResult<MqCharge> {
-        let mut charges = self.mq_accounted_bytes.lock();
-        let current = charges.get(&user).copied().unwrap_or(0);
-        let next = current.checked_add(bytes).ok_or(AxError::NoMemory)?;
-        if limit != linux_raw_sys::general::RLIM_INFINITY as i64 as u64
-            && u64::try_from(next).map_err(|_| AxError::NoMemory)? > limit
-        {
-            return Err(AxError::from(LinuxError::EMFILE));
-        }
-        charges.insert(user, next);
-        Ok(MqCharge {
-            account: self.mq_accounted_bytes.clone(),
-            user,
+        limit_error: LinuxError,
+    ) -> AxResult<Self> {
+        let uid = user.into_raw();
+        let bytes = bytes as u64;
+        ledger
+            .lock()
+            .try_charge(uid, bytes, limit)
+            .map_err(|error| match error {
+                ChargeError::Limit => AxError::from(limit_error),
+                ChargeError::Overflow | ChargeError::NoMemory => AxError::NoMemory,
+            })?;
+        Ok(Self {
+            ledger: ledger.clone(),
+            uid,
             bytes,
         })
     }
 }
 
-/// RAII ownership for a real `SHM_LOCK` memlock charge.
-pub(crate) struct ShmLockCharge {
-    namespace: Arc<IpcNamespace>,
-    user: Kuid,
-    bytes: usize,
-}
-
-impl Drop for ShmLockCharge {
+impl Drop for IpcCharge {
     fn drop(&mut self) {
-        self.namespace
-            .release_shm_lock_charge(self.user, self.bytes);
-    }
-}
-
-/// RAII ownership for one namespace-local POSIX mqueue resource charge.
-/// Retain only the ledger, not the namespace which also owns named queues.
-pub(crate) struct MqCharge {
-    account: Arc<mqueue::Mutex<BTreeMap<Kuid, usize>>>,
-    user: Kuid,
-    bytes: usize,
-}
-
-impl Drop for MqCharge {
-    fn drop(&mut self) {
-        let mut charges = self.account.lock();
-        let Some(current) = charges.get_mut(&self.user) else {
-            return;
-        };
-        *current = current.saturating_sub(self.bytes);
-        if *current == 0 {
-            charges.remove(&self.user);
+        if self.ledger.lock().refund(self.uid, self.bytes).is_err() {
+            error!(
+                "IPC charge underflow for UID {} refunding {} bytes",
+                self.uid, self.bytes
+            );
         }
     }
 }

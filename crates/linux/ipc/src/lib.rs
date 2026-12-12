@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod accounting;
 pub mod mqueue;
 pub mod sysv_msg;
 pub mod sysv_sem;

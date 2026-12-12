@@ -46,5 +46,9 @@ INFO statistics. Failed construction publishes neither an ID charge nor a key.
 The adapter supplies its existing namespace limits and consumes the one-shot
 requested-ID sysctl; these have not moved into the semaphore registry.
 
+`accounting::UserLedger` tracks charged bytes by real UID. SHM_LOCK and
+mqueues each use a separate ledger per IPC namespace; a live reservation
+keeps only its ledger alive, avoiding a cycle back to the namespace.
+
 `sysv_shm` retains its shared-memory registry-policy scope. No scheduler, task,
 VFS or MM dependency is introduced into IPC.
