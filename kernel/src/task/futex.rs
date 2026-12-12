@@ -1215,10 +1215,10 @@ impl WaitQueue {
     /// sleeps. That is where the PI boost is applied: the owner must already be
     /// reachable through the queue, but neither the scheduler update nor the
     /// owner task lookup may run under the futex gate, because both take locks
-    /// a run-queue or registry owner may hold. Returning `Err` abandons the
-    /// wait: the registration is cancelled and the error is propagated, which
-    /// is how `attach_to_pi_owner()`'s `-ESRCH`/`-EAGAIN` are surfaced without
-    /// ever sleeping on a futex whose owner cannot hand it over.
+    /// a run-queue or registry owner may hold. A failed owner lookup cancels
+    /// the wait unless an unlock already published a handoff. In that case
+    /// the caller must check the new user word, not report the old owner's
+    /// lookup error.
     pub fn wait_pi<C, A>(
         &self,
         owner: WaiterOwner,
@@ -1248,10 +1248,10 @@ impl WaitQueue {
             }
         };
         if let Err(error) = on_queued(&published) {
-            let _ = registration.resolve_terminal();
+            let (result, requeued) = resolve_single_wait(&mut registration, Err(error));
             return PiWaitOutcome {
-                result: Err(WaitConditionError::Fault(error)),
-                requeued: false,
+                result: result.map_err(WaitConditionError::Fault),
+                requeued,
             };
         }
         let (result, requeued) = self.block_registered(&mut registration, timeout);
@@ -3209,6 +3209,37 @@ mod pi_tests {
         assert_eq!(entry.wq.pi_top_tid(), Some(11));
         drop(low);
         assert_eq!(entry.wq.pi_top_tid(), None);
+    }
+
+    #[test]
+    fn pi_handoff_wins_over_a_late_owner_lookup_error() {
+        ensure_scheduler();
+        for handoff in [true, false] {
+            let entry = Arc::new(FutexEntry::new());
+            let outcome = entry.wq.wait_pi(
+                target_owner(&entry),
+                u32::MAX,
+                None,
+                || Ok(Some(PiWaiter::new(42, fifo(1)))),
+                |_| {
+                    if handoff {
+                        assert_eq!(
+                            entry.wq.pi_unlock(|next| next == Some(42)),
+                            PiUnlockOutcome::HandedOff(42)
+                        );
+                    }
+                    Err(AxError::WouldBlock)
+                },
+            );
+            let expected = if handoff {
+                Ok(true)
+            } else {
+                Err(WaitConditionError::Fault(AxError::WouldBlock))
+            };
+            assert_eq!(outcome.result, expected);
+            assert!(!outcome.requeued);
+            assert!(entry.wq.is_empty());
+        }
     }
 
     #[test]
