@@ -374,9 +374,10 @@ impl Mount {
         Ok(Self {
             id,
             parent,
-            superblock: previous
-                .map(|mount| mount.superblock.clone())
-                .unwrap_or(LinuxSuperblock::try_new(record.dev, &record.fs_type)?),
+            superblock: match previous {
+                Some(mount) => mount.superblock.clone(),
+                None => LinuxSuperblock::try_new(record.dev, &record.fs_type)?,
+            },
             mountpoint: record.mountpoint.clone(),
             mount_id_old: record.mount_id_old,
             root: try_path(&record.root)?,
@@ -1077,18 +1078,20 @@ impl MountTopology {
         if installed_idmaps != idmaps.len() {
             return Err(AxError::NotFound);
         }
+        let revision = state.revision();
+        drop(state);
         edit(&mut mounts)?;
-        self.prepare_tree(&state, mounts)
+        self.prepare_tree(revision, mounts)
     }
 
     fn prepare_tree(
         self: &Arc<Self>,
-        state: &tk_linux_mount::MountTree<Mount>,
+        revision: tk_linux_mount::MountRevision,
         mounts: Vec<Mount>,
     ) -> AxResult<PreparedMountTopologyMutation> {
         Ok(PreparedMountTopologyMutation {
             topology: self.clone(),
-            prepared: state.prepare(mounts).map_err(map_tree_error)?,
+            prepared: revision.prepare(mounts).map_err(map_tree_error)?,
         })
     }
 
@@ -1154,7 +1157,9 @@ impl MountTopology {
         request: MountSetattrRequest,
     ) -> AxResult<PreparedMountTopologyMutation> {
         let state = self.state.lock();
+        let revision = state.revision();
         let mut next = state.mounts().to_vec();
+        drop(state);
         let selected = selected_mount_indices(&next, root_mount_id, recursive)?;
         if selected.is_empty() {
             return Err(AxError::NotFound);
@@ -1182,7 +1187,7 @@ impl MountTopology {
             }
         }
         apply_propagation_change(&mut next, &selected, request.propagation)?;
-        self.prepare_tree(&state, next)
+        self.prepare_tree(revision, next)
     }
 
     /// Implements move_mount(MOVE_MOUNT_SET_GROUP).  This is deliberately a
@@ -1219,14 +1224,16 @@ impl MountTopology {
         }
         let group = from.peer_group.ok_or(AxError::InvalidInput)?;
 
+        let revision = state.revision();
         let mut next = state.mounts().to_vec();
+        drop(state);
         let target = next
             .iter_mut()
             .find(|mount| mount.id == to_mount_id)
             .ok_or(AxError::NotFound)?;
         target.peer_group = Some(group);
         target.unbindable = false;
-        self.prepare_tree(&state, next)
+        self.prepare_tree(revision, next)
     }
 }
 

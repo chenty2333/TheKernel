@@ -11,7 +11,7 @@ extern crate alloc;
 use core::num::NonZeroU64;
 
 mod tree;
-pub use tree::{MountNode, MountTree, PreparedMountTree};
+pub use tree::{MountNode, MountRevision, MountTree, PreparedMountTree};
 
 /// Linux mount UAPI validation failures.  The syscall owner maps these to
 /// Linux errno after user-memory copying and object lookup have completed.

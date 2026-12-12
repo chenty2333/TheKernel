@@ -21,6 +21,25 @@ pub struct MountTree<M: MountNode> {
     root: M::Root,
 }
 
+/// A snapshot of publication authority, not a reference to a VFS object.
+/// Preparation does not imply the revision is still current at commit.
+#[derive(Clone, Copy)]
+pub struct MountRevision {
+    namespace: NamespaceId,
+    generation: NamespaceGeneration,
+}
+
+impl MountRevision {
+    pub fn prepare<M: MountNode>(self, mounts: Vec<M>) -> Result<PreparedMountTree<M>, MountError> {
+        let mut next = MountTree::new(self.namespace, mounts)?;
+        next.generation = self.generation.next()?;
+        Ok(PreparedMountTree {
+            expected: self.generation,
+            next,
+        })
+    }
+}
+
 /// A fully validated replacement. Dropping it aborts without touching the
 /// published generation or its root.
 #[must_use]
@@ -61,13 +80,13 @@ impl<M: MountNode> MountTree<M> {
         &self.mounts
     }
 
-    pub fn prepare(&self, mounts: Vec<M>) -> Result<PreparedMountTree<M>, MountError> {
-        let mut next = Self::new(self.namespace, mounts)?;
-        next.generation = self.generation.next()?;
-        Ok(PreparedMountTree {
-            expected: self.generation,
-            next,
-        })
+    /// Capture while copying the records. The namespace lock can be
+    /// released before validating the private replacement.
+    pub fn revision(&self) -> MountRevision {
+        MountRevision {
+            namespace: self.namespace,
+            generation: self.generation,
+        }
     }
 
     pub fn is_current(&self, prepared: &PreparedMountTree<M>) -> bool {
@@ -91,20 +110,29 @@ pub(super) fn validate_links<M>(
     links: impl Fn(&M) -> (u64, Option<u64>),
 ) -> Result<&M, MountError> {
     let mut root = None;
+    let mut parent_first = true;
     for (index, mount) in mounts.iter().enumerate() {
         let (id, parent) = links(mount);
         if id == 0 || mounts[..index].iter().any(|m| links(m).0 == id) {
             return Err(MountError::InvalidTopology);
         }
         if let Some(parent) = parent {
-            if parent == id || !mounts.iter().any(|m| links(m).0 == parent) {
+            let position = mounts.iter().position(|m| links(m).0 == parent);
+            let Some(position) = position.filter(|&p| p != index) else {
                 return Err(MountError::InvalidTopology);
-            }
+            };
+            parent_first &= position < index;
         } else if root.replace(mount).is_some() {
             return Err(MountError::InvalidTopology);
         }
     }
     let root = root.ok_or(MountError::InvalidTopology)?;
+    // When every link points backwards, the index strictly decreases at
+    // each hop. No cycle is possible. Avoid walking every ancestor chain
+    // again on ordinary parent-first snapshots.
+    if parent_first {
+        return Ok(root);
+    }
     for mount in mounts {
         let mut cursor = links(mount).1;
         for _ in 0..mounts.len() {
@@ -158,6 +186,7 @@ mod tests {
         let old = Arc::downgrade(tree.root());
         let replacement = Arc::new(2);
         let next = tree
+            .revision()
             .prepare(vec![
                 Node(1, Some(2), old.clone()),
                 Node(2, None, Arc::downgrade(&replacement)),
@@ -181,14 +210,22 @@ mod tests {
         let mut other = tree(12);
         let candidate = Arc::new(3);
         let weak = Arc::downgrade(&candidate);
-        let receipt = first.prepare(vec![Node(3, None, weak.clone())]).unwrap();
+        let captured = first.revision();
+        let receipt = captured.prepare(vec![Node(3, None, weak.clone())]).unwrap();
         drop(candidate);
         let receipt = other.commit(receipt).err().unwrap();
         assert_eq!(other.generation().get(), 1);
         let winner = first
+            .revision()
             .prepare(vec![Node(1, None, Arc::downgrade(first.root()))])
             .unwrap();
         assert!(first.commit(winner).is_ok());
+        // A writer can commit while an editor is still working on a
+        // private snapshot. Late validation cannot refresh its authority.
+        let late = captured
+            .prepare(vec![Node(1, None, Arc::downgrade(first.root()))])
+            .unwrap();
+        assert!(first.commit(late).is_err());
         assert!(!first.is_current(&receipt));
         assert!(first.commit(receipt).is_err());
         assert!(weak.upgrade().is_none());
@@ -208,27 +245,31 @@ mod tests {
             vec![root(), Node(0, Some(1), Weak::new())],
         ] {
             assert_eq!(
-                tree.prepare(invalid).err(),
+                tree.revision().prepare(invalid).err(),
                 Some(MountError::InvalidTopology)
             );
         }
         assert_eq!(
-            tree.prepare(vec![
-                root(),
-                Node(2, Some(3), Weak::new()),
-                Node(3, Some(2), Weak::new())
-            ])
-            .err(),
+            tree.revision()
+                .prepare(vec![
+                    root(),
+                    Node(2, Some(3), Weak::new()),
+                    Node(3, Some(2), Weak::new())
+                ])
+                .err(),
             Some(MountError::TopologyCycle)
         );
         assert_eq!(
-            tree.prepare(vec![Node(2, None, Weak::new())]).err(),
+            tree.revision()
+                .prepare(vec![Node(2, None, Weak::new())])
+                .err(),
             Some(MountError::RootRequired)
         );
         assert_eq!(tree.generation().get(), 1);
         tree.generation = NamespaceGeneration::from_raw(u64::MAX).unwrap();
         assert_eq!(
-            tree.prepare(vec![Node(1, None, Arc::downgrade(tree.root()))])
+            tree.revision()
+                .prepare(vec![Node(1, None, Arc::downgrade(tree.root()))])
                 .err(),
             Some(MountError::GenerationExhausted)
         );
