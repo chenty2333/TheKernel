@@ -206,7 +206,13 @@ fn concurrent_check_signals() {
         .check_signals_with_fp_snapshot(&mut memory, &mut uctx, None, full_xsave_snapshot)
         .unwrap();
     assert_eq!(delivered.info.signo(), Signo::SIGTERM);
-    assert_eq!(delivered.os_action, SignalOSAction::Handler);
+    assert_eq!(
+        delivered.os_action,
+        SignalOSAction::Handler {
+            restorer: 0,
+            restartable: false
+        }
+    );
     assert!(thr.signal_blocked(Signo::SIGTERM));
 
     thread::spawn({
@@ -285,7 +291,13 @@ fn reset_hand_completion_cannot_overwrite_a_concurrent_replacement() {
     .unwrap();
     release_tx.send(()).unwrap();
 
-    assert_eq!(delivery.join().unwrap().os_action, SignalOSAction::Handler);
+    assert_eq!(
+        delivery.join().unwrap().os_action,
+        SignalOSAction::Handler {
+            restorer: 0,
+            restartable: false
+        }
+    );
     assert!(matches!(
         proc.action(signo).disposition,
         SignalDisposition::Handler(0x5000)
@@ -338,7 +350,13 @@ fn cancellation_waits_for_an_already_started_delivery() {
     ));
 
     release_tx.send(()).unwrap();
-    assert_eq!(delivery.join().unwrap().os_action, SignalOSAction::Handler);
+    assert_eq!(
+        delivery.join().unwrap().os_action,
+        SignalOSAction::Handler {
+            restorer: 0,
+            restartable: false
+        }
+    );
     assert!(cancelled_rx.recv_timeout(Duration::from_secs(1)).unwrap());
     cancellation.join().unwrap();
     assert!(!thr.is_registered());
@@ -683,5 +701,153 @@ fn registration_commit_linearizes_with_ignored_action_flush() {
         assert!(!signal.pending().has(Signo::SIGRTMIN));
         assert_eq!(user.queued(), 0);
         assert_eq!(global.queued(), 0);
+    }
+}
+
+#[test]
+fn wait_preflight_preserves_the_exact_record_until_handler_commit() {
+    use tk_linux_signal::api::{SignalDeliveryPreflight, SignalWaitObservation};
+
+    let (proc, thr) = new_test_env();
+    let signo = Signo::SIGRTMIN;
+    let user = SignalQueueAccount::try_new(2).unwrap();
+    let global = SignalQueueAccount::try_new(2).unwrap();
+    proc.try_replace_action(
+        signo,
+        SignalAction {
+            disposition: SignalDisposition::Handler(0x4000),
+            flags: SignalActionFlags::RESETHAND | SignalActionFlags::RESTART,
+            restorer: Some(0x5000),
+            ..SignalAction::default()
+        },
+    )
+    .unwrap();
+    for code in [10, 11] {
+        thr.try_send_signal_with(SignalInfo::new_user(signo, code, 1, 0), |info| {
+            PreparedSignal::try_accounted(info, &user, 2, &global)
+        })
+        .unwrap();
+    }
+    let mut provider = memory_provider();
+    let mut memory = UserMemoryContext::new(&mut provider);
+    let mut context = UserContext::new(0x1000, initial_sp(), 0);
+    let result = thr.observe_signal_wait(
+        &mut memory,
+        &mut context,
+        &SignalSet::default(),
+        SignalSet::default(),
+        |context, info, _| {
+            assert_eq!(info.code(), 10);
+            context.set_ip(0x2000);
+            SignalDeliveryPreflight::Retry
+        },
+        || panic!("a rejected handler cannot capture XSAVE"),
+    );
+    assert!(matches!(result, SignalWaitObservation::Retry));
+    assert_eq!(context.ip(), 0x1000);
+    assert_eq!((user.queued(), global.queued()), (2, 2));
+    assert!(!thr.signal_blocked(signo));
+    let delivered = thr
+        .check_signals_with_fp_snapshot(&mut memory, &mut context, None, full_xsave_snapshot)
+        .unwrap();
+    assert_eq!(delivered.info.code(), 10);
+    assert_eq!(
+        delivered.os_action,
+        SignalOSAction::Handler {
+            restorer: 0x5000,
+            restartable: true
+        }
+    );
+    assert!(matches!(
+        proc.action(signo).disposition,
+        SignalDisposition::Default
+    ));
+    assert_eq!((user.queued(), global.queued()), (1, 1));
+    assert_eq!(
+        thr.dequeue_signal(&!SignalSet::default()).unwrap().code(),
+        11
+    );
+    assert_eq!((user.queued(), global.queued()), (0, 0));
+}
+
+#[test]
+fn replaced_and_fatal_preflight_consume_without_resetting_the_handler() {
+    use tk_linux_signal::api::{SignalDeliveryPreflight as Gate, SignalDeliveryResult as Outcome};
+
+    let (proc, thr) = new_test_env();
+    let signo = Signo::SIGUSR1;
+    proc.try_replace_action(
+        signo,
+        SignalAction {
+            disposition: SignalDisposition::Handler(0x4000),
+            flags: SignalActionFlags::RESETHAND,
+            ..SignalAction::default()
+        },
+    )
+    .unwrap();
+    let mut provider = memory_provider();
+    let mut memory = UserMemoryContext::new(&mut provider);
+    let mut context = UserContext::new(0x1000, initial_sp(), 0);
+    for gate in [Gate::Replaced, Gate::Fatal] {
+        let _ = proc.send_unqueued_signal(SignalInfo::new_kernel(signo));
+        let outcome = thr.check_signals(
+            &mut memory,
+            &mut context,
+            None,
+            |context, _, _| {
+                context.set_ip(0x2000);
+                gate
+            },
+            || panic!("rejected preflight must not capture XSAVE"),
+        );
+        assert!(matches!(
+            (gate, outcome),
+            (Gate::Replaced, Outcome::Replaced) | (Gate::Fatal, Outcome::Fatal)
+        ));
+        assert_eq!(context.ip(), 0x1000);
+        assert!(!thr.pending().has(signo));
+        assert!(!thr.signal_blocked(signo));
+        assert!(matches!(
+            proc.action(signo).disposition,
+            SignalDisposition::Handler(0x4000)
+        ));
+    }
+}
+
+#[test]
+fn failed_frame_does_not_commit_handler_effects() {
+    let (proc, thr) = new_test_env();
+    let signo = Signo::SIGUSR1;
+    proc.try_replace_action(
+        signo,
+        SignalAction {
+            disposition: SignalDisposition::Handler(0x4000),
+            flags: SignalActionFlags::RESETHAND | SignalActionFlags::RESTART,
+            ..SignalAction::default()
+        },
+    )
+    .unwrap();
+    let mut provider = memory_provider();
+    let mut memory = UserMemoryContext::new(&mut provider);
+    // First fail the snapshot, then provide one but use an unmapped stack.
+    for sp in [initial_sp(), 0x100_0000] {
+        let mut context = UserContext::new(0x1000, sp, 0);
+        assert!(thr.send_unqueued_signal(SignalInfo::new_kernel(signo)));
+        let delivered = thr
+            .check_signals_with_fp_snapshot(&mut memory, &mut context, None, || {
+                if sp == 0x100_0000 {
+                    full_xsave_snapshot()
+                } else {
+                    Err(SignalFrameLayoutError::XsaveUnavailable)
+                }
+            })
+            .unwrap();
+        assert_eq!(delivered.os_action, SignalOSAction::CoreDump);
+        assert_eq!((context.ip(), context.sp()), (0x1000, sp));
+        assert!(!thr.signal_blocked(signo));
+        assert!(matches!(
+            proc.action(signo).disposition,
+            SignalDisposition::Handler(0x4000)
+        ));
     }
 }

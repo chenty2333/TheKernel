@@ -241,19 +241,6 @@ pub enum ThreadSignalPrepareError {
     NotRegistered,
 }
 
-/// Failure returned by a fallible signal pre-handler hook.
-///
-/// The hook runs after the effective userspace handler disposition has been
-/// selected and before the signal frame is snapshotted or copied to userspace.
-/// Keeping the hook error behind a signal-owned type lets callers distinguish a
-/// rejected pre-handler from the existing signal actions, which continue to
-/// report copyout and invalid-layout failures as `SignalOSAction::CoreDump`.
-#[derive(Debug, PartialEq, Eq)]
-pub enum SignalPreHandlerError<E> {
-    /// The pre-handler rejected delivery.
-    Hook(E),
-}
-
 /// Result of the kernel's pre-delivery rseq gate.
 ///
 /// The callback runs after a signal has been selected and its effective
@@ -297,41 +284,6 @@ impl From<AllocError> for ThreadRegistrationError {
 pub struct DeliveredSignal {
     pub info: SignalInfo,
     pub os_action: SignalOSAction,
-    pub restartable_handler: bool,
-    /// The restorer selected from the immutable sigaction/default-restorer
-    /// snapshot while the frame was prepared.  This is present only for a
-    /// userspace handler and must not be reconstructed by rereading the
-    /// published user frame.
-    pub handler_restorer: Option<usize>,
-}
-
-#[derive(Clone, Copy)]
-struct SignalDeliveryAction {
-    os_action: SignalOSAction,
-    handler_restorer: Option<usize>,
-}
-
-impl SignalDeliveryAction {
-    const fn ordinary(os_action: SignalOSAction) -> Self {
-        Self {
-            os_action,
-            handler_restorer: None,
-        }
-    }
-
-    const fn handler(restorer: usize) -> Self {
-        Self {
-            os_action: SignalOSAction::Handler,
-            handler_restorer: Some(restorer),
-        }
-    }
-}
-
-fn no_signal_pre_handler<M: UserMemory + ?Sized>(
-    _memory: &mut UserMemoryContext<'_, M>,
-    _uctx: &mut UserContext,
-) -> Result<(), core::convert::Infallible> {
-    Ok(())
 }
 
 /// One linearized observation made by a synchronous signal wait.
@@ -824,110 +776,40 @@ impl ThreadSignalManager {
         &self.proc
     }
 
-    /// Handles a signal with a fallible pre-handler hook.
-    ///
-    /// The hook is called exactly once only for an effective userspace
-    /// [`SignalDisposition::Handler`] action. It receives the same explicit
-    /// userspace memory context and mutable machine context used for frame
-    /// publication. Its changes to the machine context become the snapshot
-    /// stored in the signal frame when it succeeds.
-    ///
-    /// A hook error leaves the machine context unchanged, writes no signal
-    /// frame or restorer, and is returned as [`SignalPreHandlerError::Hook`].
-    pub fn handle_signal_with_pre_handler<M, E>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        restore_blocked: SignalSet,
-        sig: &SignalInfo,
-        action: &SignalAction,
-        pre_handler: impl FnMut(&mut UserMemoryContext<'_, M>, &mut UserContext) -> Result<(), E>,
-    ) -> Result<Option<SignalOSAction>, SignalPreHandlerError<E>>
-    where
-        M: UserMemory + ?Sized,
-    {
-        self.handle_signal_with_pre_handler_and_fp_snapshot(
-            memory,
-            uctx,
-            restore_blocked,
-            sig,
-            action,
-            pre_handler,
-            || panic!("embedding kernel must provide a full XSAVE snapshot"),
-        )
-        .map(|outcome| outcome.map(|outcome| outcome.os_action))
-    }
-
-    /// Handles a signal with a caller-provided complete XSAVE snapshot.
-    ///
-    /// The callback is called only after the selected action is a userspace
-    /// handler and the checked frame layout succeeds. It returns an owned
-    /// image or a pre-publication failure; CPU save instructions and any
-    /// architecture validation stay in the embedding root.
+    // Only the delivery owner can publish a frame. The effective action
+    // and the record passed to preflight come from the same selection.
     #[allow(clippy::too_many_arguments)]
-    pub fn handle_signal_with_fp_snapshot<M, E>(
+    fn deliver_selected<M: UserMemory + ?Sized>(
         &self,
         memory: &mut UserMemoryContext<'_, M>,
         uctx: &mut UserContext,
         restore_blocked: SignalSet,
         sig: &SignalInfo,
         action: &SignalAction,
-        pre_handler: impl FnMut(&mut UserMemoryContext<'_, M>, &mut UserContext) -> Result<(), E>,
+        pre_delivery: impl FnOnce(
+            &mut UserContext,
+            &SignalInfo,
+            &SignalAction,
+        ) -> SignalDeliveryPreflight,
         snapshot: impl FnOnce() -> Result<SignalFpState, SignalFrameLayoutError>,
-    ) -> Result<Option<SignalOSAction>, SignalPreHandlerError<E>>
-    where
-        M: UserMemory + ?Sized,
-    {
-        self.handle_signal_with_pre_handler_and_fp_snapshot(
-            memory,
-            uctx,
-            restore_blocked,
-            sig,
-            action,
-            pre_handler,
-            snapshot,
-        )
-        .map(|outcome| outcome.map(|outcome| outcome.os_action))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn handle_signal_with_pre_handler_and_fp_snapshot<M, E>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        restore_blocked: SignalSet,
-        sig: &SignalInfo,
-        action: &SignalAction,
-        mut pre_handler: impl FnMut(&mut UserMemoryContext<'_, M>, &mut UserContext) -> Result<(), E>,
-        snapshot: impl FnOnce() -> Result<SignalFpState, SignalFrameLayoutError>,
-    ) -> Result<Option<SignalDeliveryAction>, SignalPreHandlerError<E>>
-    where
-        M: UserMemory + ?Sized,
-    {
+    ) -> Result<Option<SignalOSAction>, SignalDeliveryPreflight> {
         let signo = sig.signo();
         debug!("Handle signal: {signo:?}");
         match action.disposition {
             SignalDisposition::Default => match signo.default_action() {
-                DefaultSignalAction::Terminate => Ok(Some(SignalDeliveryAction::ordinary(
-                    SignalOSAction::Terminate,
-                ))),
-                DefaultSignalAction::CoreDump => Ok(Some(SignalDeliveryAction::ordinary(
-                    SignalOSAction::CoreDump,
-                ))),
-                DefaultSignalAction::Stop => {
-                    Ok(Some(SignalDeliveryAction::ordinary(SignalOSAction::Stop)))
-                }
+                DefaultSignalAction::Terminate => Ok(Some(SignalOSAction::Terminate)),
+                DefaultSignalAction::CoreDump => Ok(Some(SignalOSAction::CoreDump)),
+                DefaultSignalAction::Stop => Ok(Some(SignalOSAction::Stop)),
                 DefaultSignalAction::Ignore => Ok(None),
-                DefaultSignalAction::Continue => Ok(Some(SignalDeliveryAction::ordinary(
-                    SignalOSAction::Continue,
-                ))),
+                DefaultSignalAction::Continue => Ok(Some(SignalOSAction::Continue)),
             },
             SignalDisposition::Ignore => Ok(None),
             SignalDisposition::Handler(handler) => {
-                let pre_handler_context = *uctx;
-                if let Err(error) = pre_handler(memory, uctx) {
-                    *uctx = pre_handler_context;
-                    return Err(SignalPreHandlerError::Hook(error));
+                let interrupted = *uctx;
+                let preflight = pre_delivery(uctx, sig, action);
+                if preflight != SignalDeliveryPreflight::Proceed {
+                    *uctx = interrupted;
+                    return Err(preflight);
                 }
 
                 let interrupted_sp = uctx.sp();
@@ -944,7 +826,7 @@ impl ThreadSignalManager {
                     SignalFrameStack::Normal
                 };
                 let restorer = action.restorer.unwrap_or(self.proc.default_restorer);
-                let prepared = match super::frame::prepare_signal_frame_with_fpstate_snapshot(
+                let Ok(prepared) = super::frame::prepare_signal_frame_with_fpstate_snapshot(
                     uctx,
                     restore_blocked,
                     stack,
@@ -953,26 +835,14 @@ impl ThreadSignalManager {
                     handler,
                     restorer,
                     snapshot,
-                ) {
-                    Ok(prepared) => prepared,
-                    Err(_) => {
-                        *uctx = pre_handler_context;
-                        return Ok(Some(SignalDeliveryAction::ordinary(
-                            SignalOSAction::CoreDump,
-                        )));
-                    }
+                ) else {
+                    return Ok(Some(SignalOSAction::CoreDump));
                 };
                 // The data-plane token consumes itself on publication.  A
                 // failed frame/restorer copy therefore cannot install the
                 // handler context or update the manager mask.
-                let published = match prepared.publish(memory) {
-                    Ok(published) => published,
-                    Err(_) => {
-                        *uctx = pre_handler_context;
-                        return Ok(Some(SignalDeliveryAction::ordinary(
-                            SignalOSAction::CoreDump,
-                        )));
-                    }
+                let Ok(published) = prepared.publish(memory) else {
+                    return Ok(Some(SignalOSAction::CoreDump));
                 };
                 published.install(uctx);
                 // Linux sas_ss_reset(): while an AUTODISARM handler runs,
@@ -993,219 +863,16 @@ impl ThreadSignalManager {
                     *blocked |= add_blocked;
                 }
                 self.notify_pending();
-                Ok(Some(SignalDeliveryAction::handler(restorer)))
-            }
-        }
-    }
-
-    /// Handles a signal without a pre-handler.
-    ///
-    /// This is the infallible compatibility wrapper for consumers that do not
-    /// need a delivery seam. The wrapper supplies a no-op hook, so its
-    /// behavior and signature remain unchanged.
-    pub fn handle_signal<M: UserMemory + ?Sized>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        restore_blocked: SignalSet,
-        sig: &SignalInfo,
-        action: &SignalAction,
-    ) -> Option<SignalOSAction> {
-        match self.handle_signal_with_pre_handler(
-            memory,
-            uctx,
-            restore_blocked,
-            sig,
-            action,
-            no_signal_pre_handler::<M>,
-        ) {
-            Ok(action) => action,
-            Err(error) => match error {},
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn handle_signal_with_pre_delivery_and_fp_snapshot<M: UserMemory + ?Sized>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        restore_blocked: SignalSet,
-        sig: &SignalInfo,
-        action: &SignalAction,
-        pre_delivery: &mut impl FnMut(
-            &mut UserContext,
-            &SignalInfo,
-            &SignalAction,
-        ) -> SignalDeliveryPreflight,
-        snapshot: &mut impl FnMut() -> Result<SignalFpState, SignalFrameLayoutError>,
-    ) -> Result<Option<SignalDeliveryAction>, SignalDeliveryPreflight> {
-        let saved_uctx = *uctx;
-        if matches!(action.disposition, SignalDisposition::Handler(_)) {
-            match pre_delivery(uctx, sig, action) {
-                SignalDeliveryPreflight::Proceed => {}
-                SignalDeliveryPreflight::Retry => {
-                    *uctx = saved_uctx;
-                    return Err(SignalDeliveryPreflight::Retry);
-                }
-                SignalDeliveryPreflight::Fault => {
-                    *uctx = saved_uctx;
-                    return Err(SignalDeliveryPreflight::Fault);
-                }
-                SignalDeliveryPreflight::Replaced => {
-                    *uctx = saved_uctx;
-                    return Err(SignalDeliveryPreflight::Replaced);
-                }
-                SignalDeliveryPreflight::Fatal => {
-                    *uctx = saved_uctx;
-                    return Err(SignalDeliveryPreflight::Fatal);
-                }
-            }
-        }
-
-        match self.handle_signal_with_pre_handler_and_fp_snapshot(
-            memory,
-            uctx,
-            restore_blocked,
-            sig,
-            action,
-            no_signal_pre_handler::<M>,
-            &mut *snapshot,
-        ) {
-            Ok(result) => Ok(result),
-            Err(error) => match error {},
-        }
-    }
-
-    #[cold]
-    fn check_signals_slow<M, E>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        restore_blocked: Option<SignalSet>,
-        excluded: SignalSet,
-        pre_handler: &mut impl FnMut(&mut UserMemoryContext<'_, M>, &mut UserContext) -> Result<(), E>,
-    ) -> Result<Option<DeliveredSignal>, SignalPreHandlerError<E>>
-    where
-        M: UserMemory + ?Sized,
-    {
-        let mut snapshot = || -> Result<SignalFpState, SignalFrameLayoutError> {
-            panic!("embedding kernel must provide a full XSAVE snapshot")
-        };
-        self.check_signals_slow_with_fp_snapshot(
-            memory,
-            uctx,
-            restore_blocked,
-            excluded,
-            pre_handler,
-            &mut snapshot,
-        )
-    }
-
-    #[cold]
-    fn check_signals_slow_with_fp_snapshot<M, E>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        restore_blocked: Option<SignalSet>,
-        excluded: SignalSet,
-        pre_handler: &mut impl FnMut(&mut UserMemoryContext<'_, M>, &mut UserContext) -> Result<(), E>,
-        snapshot: &mut impl FnMut() -> Result<SignalFpState, SignalFrameLayoutError>,
-    ) -> Result<Option<DeliveredSignal>, SignalPreHandlerError<E>>
-    where
-        M: UserMemory + ?Sized,
-    {
-        let blocked = self.blocked.lock();
-        let mask = !*blocked & !excluded;
-        let restore_blocked =
-            self.resolve_temporary_restore_mask(restore_blocked.unwrap_or_else(|| *blocked));
-        drop(blocked);
-
-        loop {
-            let (queued, action, reset_claim) = {
-                let Some(queued) = self
-                    .dequeue_thread_signal_owned(&mask)
-                    .or_else(|| self.proc.dequeue_signal_owned(&mask))
-                else {
-                    return Ok(None);
-                };
-                let (action, reset_claim) = self.proc.claim_delivery(queued.signo());
-                (queued, action, reset_claim)
-            };
-            let sig = queued.into_info();
-            let restartable = matches!(action.disposition, SignalDisposition::Handler(_))
-                && action.flags.contains(SignalActionFlags::RESTART);
-
-            let os_action = match self.handle_signal_with_pre_handler_and_fp_snapshot(
-                memory,
-                uctx,
-                restore_blocked,
-                &sig,
-                &action,
-                &mut *pre_handler,
-                &mut *snapshot,
-            ) {
-                Ok(os_action) => os_action,
-                Err(error) => {
-                    if let Some(reset_claim) = reset_claim {
-                        self.proc.finish_delivery(reset_claim, false);
-                    }
-                    return Err(error);
-                }
-            };
-            if let Some(reset_claim) = reset_claim {
-                self.proc.finish_delivery(
-                    reset_claim,
-                    matches!(
-                        os_action,
-                        Some(SignalDeliveryAction {
-                            os_action: SignalOSAction::Handler,
-                            ..
-                        })
-                    ),
-                );
-            }
-
-            if let Some(outcome) = os_action {
-                break Ok(Some(DeliveredSignal {
-                    info: sig,
-                    os_action: outcome.os_action,
-                    restartable_handler: restartable
-                        && outcome.os_action == SignalOSAction::Handler,
-                    handler_restorer: outcome.handler_restorer,
-                }));
+                Ok(Some(SignalOSAction::Handler {
+                    restorer,
+                    restartable: action.flags.contains(SignalActionFlags::RESTART),
+                }))
             }
         }
     }
 
     #[cold]
-    fn check_signals_slow_with_pre_delivery<M: UserMemory + ?Sized>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        restore_blocked: Option<SignalSet>,
-        excluded: SignalSet,
-        pre_delivery: &mut impl FnMut(
-            &mut UserContext,
-            &SignalInfo,
-            &SignalAction,
-        ) -> SignalDeliveryPreflight,
-    ) -> SignalDeliveryResult {
-        let mut snapshot = || -> Result<SignalFpState, SignalFrameLayoutError> {
-            panic!("embedding kernel must provide a full XSAVE snapshot")
-        };
-        self.check_signals_slow_with_pre_delivery_and_fp_snapshot(
-            memory,
-            uctx,
-            restore_blocked,
-            excluded,
-            pre_delivery,
-            &mut snapshot,
-        )
-    }
-
-    #[cold]
-    #[allow(clippy::too_many_arguments)]
-    fn check_signals_slow_with_pre_delivery_and_fp_snapshot<M: UserMemory + ?Sized>(
+    fn deliver_pending<M: UserMemory + ?Sized>(
         &self,
         memory: &mut UserMemoryContext<'_, M>,
         uctx: &mut UserContext,
@@ -1228,10 +895,14 @@ impl ThreadSignalManager {
             let Some(selected) = self.dequeue_signal_for_delivery(&mask) else {
                 return SignalDeliveryResult::None;
             };
-            let sig = selected
-                .info()
-                .cloned()
-                .unwrap_or_else(|| SignalInfo::new_user(selected.signo(), 0, 0, 0));
+            let synthesized;
+            let sig = match selected.info() {
+                Some(info) => info,
+                None => {
+                    synthesized = SignalInfo::new_user(selected.signo(), 0, 0, 0);
+                    &synthesized
+                }
+            };
 
             // Claim one-shot actions while the action table is locked, then
             // release it before any frame preparation/copyout.
@@ -1250,54 +921,39 @@ impl ThreadSignalManager {
                 self.take_signal_delivery_bypass(sig.signo());
             }
 
-            let restartable = matches!(action.disposition, SignalDisposition::Handler(_))
-                && action.flags.contains(SignalActionFlags::RESTART);
-            let saved_uctx = *uctx;
-            let result = self.handle_signal_with_pre_delivery_and_fp_snapshot(
+            let result = self.deliver_selected(
                 memory,
                 uctx,
                 restore_blocked,
-                &sig,
+                sig,
                 &action,
-                pre_delivery,
+                &mut *pre_delivery,
                 &mut *snapshot,
             );
 
             self.selected_generation.store(0, Ordering::Release);
             self.selected_signo.store(0, Ordering::Release);
 
-            let reset_committed = matches!(
-                &result,
-                Ok(Some(SignalDeliveryAction {
-                    os_action: SignalOSAction::Handler,
-                    ..
-                }))
-            );
             if let Some(reset_claim) = reset_claim {
-                self.proc.finish_delivery(reset_claim, reset_committed);
+                self.proc.finish_delivery(
+                    reset_claim,
+                    matches!(result, Ok(Some(SignalOSAction::Handler { .. }))),
+                );
             }
 
             match result {
-                Ok(Some(outcome)) => {
+                Ok(Some(os_action)) => {
                     return SignalDeliveryResult::Delivered(DeliveredSignal {
                         info: selected.into_info(),
-                        os_action: outcome.os_action,
-                        restartable_handler: restartable
-                            && outcome.os_action == SignalOSAction::Handler,
-                        handler_restorer: outcome.handler_restorer,
+                        os_action,
                     });
                 }
                 Ok(None) => {
                     // Ignored signals are consumed and the scan continues.
                 }
                 Err(preflight) => {
-                    // The callback may have changed the machine context
-                    // before rejecting the operation. Restore it, roll back
-                    // SA_RESETHAND. Retry/Fault retain the exact record in its
-                    // original queue. Replaced/Fatal deliberately consume it:
-                    // the caller has either published an origin-bound
-                    // replacement or is about to fail closed.
-                    *uctx = saved_uctx;
+                    // Context and any one-shot claim have been restored.
+                    // Only Retry/Fault retain the exact original record.
                     return match preflight {
                         SignalDeliveryPreflight::Retry => {
                             selected.requeue(self);
@@ -1316,35 +972,11 @@ impl ThreadSignalManager {
         }
     }
 
-    /// Checks pending signals and handle them.
-    ///
-    /// Returns the signal number and the action the OS should take, if any.
-    pub fn check_signals<M: UserMemory + ?Sized>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        restore_blocked: Option<SignalSet>,
-    ) -> Option<DeliveredSignal> {
-        let mut pre_delivery = |_: &mut UserContext, _: &SignalInfo, _: &SignalAction| {
-            SignalDeliveryPreflight::Proceed
-        };
-        match self.check_signals_with_pre_delivery(memory, uctx, restore_blocked, &mut pre_delivery)
-        {
-            SignalDeliveryResult::Delivered(delivered) => Some(delivered),
-            SignalDeliveryResult::None
-            | SignalDeliveryResult::Retry
-            | SignalDeliveryResult::Fault
-            | SignalDeliveryResult::Replaced
-            | SignalDeliveryResult::Fatal => None,
-        }
-    }
-
     /// Checks pending signals while obtaining each delivered handler's
     /// complete XSAVE snapshot from the caller.
     ///
-    /// This is the data-plane seam for an embedding root that owns CPU save
-    /// instructions. The returned [`DeliveredSignal`] is otherwise identical
-    /// to [`Self::check_signals`].
+    /// Equivalent to [`Self::check_signals`] with an unconditional
+    /// [`SignalDeliveryPreflight::Proceed`].
     pub fn check_signals_with_fp_snapshot<M: UserMemory + ?Sized>(
         &self,
         memory: &mut UserMemoryContext<'_, M>,
@@ -1352,14 +984,11 @@ impl ThreadSignalManager {
         restore_blocked: Option<SignalSet>,
         snapshot: impl FnMut() -> Result<SignalFpState, SignalFrameLayoutError>,
     ) -> Option<DeliveredSignal> {
-        let mut pre_delivery = |_: &mut UserContext, _: &SignalInfo, _: &SignalAction| {
-            SignalDeliveryPreflight::Proceed
-        };
-        match self.check_signals_with_pre_delivery_and_fp_snapshot(
+        match self.check_signals(
             memory,
             uctx,
             restore_blocked,
-            &mut pre_delivery,
+            |_, _, _| SignalDeliveryPreflight::Proceed,
             snapshot,
         ) {
             SignalDeliveryResult::Delivered(delivered) => Some(delivered),
@@ -1371,96 +1000,15 @@ impl ThreadSignalManager {
         }
     }
 
-    /// Checks pending signals with a fallible pre-handler hook.
-    ///
-    /// The hook is called once at most, only after a deliverable signal's
-    /// effective disposition has been resolved to a userspace handler and
-    /// before [`crate::api::frame::prepare_signal_frame`] snapshots the interrupted context. Signals
-    /// that are blocked, ignored, or handled by a default action never invoke
-    /// it.
-    ///
-    /// If the hook fails, no frame or restorer is written, the in-flight
-    /// `SA_RESETHAND` claim is aborted, and the hook error is returned in a
-    /// typed [`SignalPreHandlerError`].
-    pub fn check_signals_with_pre_handler<M, E>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        restore_blocked: Option<SignalSet>,
-        mut pre_handler: impl FnMut(&mut UserMemoryContext<'_, M>, &mut UserContext) -> Result<(), E>,
-    ) -> Result<Option<DeliveredSignal>, SignalPreHandlerError<E>>
-    where
-        M: UserMemory + ?Sized,
-    {
-        let delivery = self.delivery.lock();
-        if !self.is_registered() {
-            return Ok(None);
-        }
-        // Fast path
-        if !self.possibly_has_signal.load(Ordering::Acquire)
-            && !self.proc.possibly_has_signal.load(Ordering::Acquire)
-        {
-            return Ok(None);
-        }
-        let delivered = self.check_signals_slow(
-            memory,
-            uctx,
-            restore_blocked,
-            SignalSet::default(),
-            &mut pre_handler,
-        );
-        drop(delivery);
-        delivered
-    }
-
     /// Checks pending signals through the kernel's pre-delivery rseq gate.
     /// Retry/Fault retain the selected record in its original queue and roll
     /// back any in-flight `SA_RESETHAND` claim. Replaced/Fatal consume the
     /// selected record, allowing the embedding kernel to deliver an exact
     /// replacement or fail closed.
-    pub fn check_signals_with_pre_delivery<M: UserMemory + ?Sized>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        restore_blocked: Option<SignalSet>,
-        mut pre_delivery: impl FnMut(
-            &mut UserContext,
-            &SignalInfo,
-            &SignalAction,
-        ) -> SignalDeliveryPreflight,
-    ) -> SignalDeliveryResult {
-        let delivery = self.delivery.lock();
-        if !self.is_registered() {
-            drop(delivery);
-            return SignalDeliveryResult::None;
-        }
-        if !self.possibly_has_signal.load(Ordering::Acquire)
-            && !self.proc.possibly_has_signal.load(Ordering::Acquire)
-        {
-            drop(delivery);
-            return SignalDeliveryResult::None;
-        }
-        let result = self.check_signals_slow_with_pre_delivery(
-            memory,
-            uctx,
-            restore_blocked,
-            SignalSet::default(),
-            &mut pre_delivery,
-        );
-        drop(delivery);
-        result
-    }
-
-    /// Checks pending signals through the pre-delivery gate and supplies a
-    /// caller-owned full XSAVE snapshot for a signal that reaches the
-    /// handler publication path.
     ///
-    /// The snapshot callback is called only for a userspace handler after the
-    /// pre-delivery callback returns [`SignalDeliveryPreflight::Proceed`] and
-    /// checked frame layout succeeds. Default/ignored signals, rejected
-    /// preflight outcomes, and copy/layout failures never invoke it.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check_signals_with_pre_delivery_and_fp_snapshot<M: UserMemory + ?Sized>(
+    /// Only a userspace handler that passes preflight calls `snapshot`.
+    /// Its full XSAVE extent determines the frame layout before copyout.
+    pub fn check_signals<M: UserMemory + ?Sized>(
         &self,
         memory: &mut UserMemoryContext<'_, M>,
         uctx: &mut UserContext,
@@ -1477,13 +1025,11 @@ impl ThreadSignalManager {
             drop(delivery);
             return SignalDeliveryResult::None;
         }
-        if !self.possibly_has_signal.load(Ordering::Acquire)
-            && !self.proc.possibly_has_signal.load(Ordering::Acquire)
-        {
+        if !self.may_have_pending_signals() {
             drop(delivery);
             return SignalDeliveryResult::None;
         }
-        let result = self.check_signals_slow_with_pre_delivery_and_fp_snapshot(
+        let result = self.deliver_pending(
             memory,
             uctx,
             restore_blocked,
@@ -1531,9 +1077,7 @@ impl ThreadSignalManager {
         // otherwise tiny dequeue-to-delivery race window.
         after_waited_scan();
 
-        if !self.possibly_has_signal.load(Ordering::Acquire)
-            && !self.proc.possibly_has_signal.load(Ordering::Acquire)
-        {
+        if !self.may_have_pending_signals() {
             drop(delivery);
             return SignalWaitObservation::None;
         }
@@ -1542,7 +1086,7 @@ impl ThreadSignalManager {
         // excluded from asynchronous delivery. Publication requests an
         // embedding wake, so the caller observes it as `Accepted` on the next
         // pass; it can never be consumed into a handler frame in this gap.
-        let delivered = self.check_signals_slow_with_pre_delivery_and_fp_snapshot(
+        let delivered = self.deliver_pending(
             memory,
             uctx,
             Some(restore_blocked),
@@ -1571,63 +1115,10 @@ impl ThreadSignalManager {
     /// if they arrive after the selected dequeue. Producers therefore remain
     /// non-blocking while the next observation retains selected-signal
     /// priority and owns the exact queued record.
+    ///
+    /// Only an asynchronous handler can invoke the preflight and XSAVE
+    /// callbacks. Waited signals are accepted without building a frame.
     pub fn observe_signal_wait<M: UserMemory + ?Sized>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        waited: &SignalSet,
-        restore_blocked: SignalSet,
-    ) -> SignalWaitObservation {
-        let mut pre_delivery = |_: &mut UserContext, _: &SignalInfo, _: &SignalAction| {
-            SignalDeliveryPreflight::Proceed
-        };
-        let mut snapshot = || -> Result<SignalFpState, SignalFrameLayoutError> {
-            panic!("embedding kernel must provide a full XSAVE snapshot")
-        };
-        self.observe_signal_wait_inner(
-            memory,
-            uctx,
-            waited,
-            restore_blocked,
-            || {},
-            &mut pre_delivery,
-            &mut snapshot,
-        )
-    }
-
-    /// Observes a synchronous wait while routing asynchronous signals through
-    /// the kernel's pre-delivery callback. Signals in `waited` remain
-    /// synchronous and are returned as `Accepted` without a frame or callback.
-    pub fn observe_signal_wait_with_pre_delivery<M: UserMemory + ?Sized>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        waited: &SignalSet,
-        restore_blocked: SignalSet,
-        pre_delivery: impl FnMut(
-            &mut UserContext,
-            &SignalInfo,
-            &SignalAction,
-        ) -> SignalDeliveryPreflight,
-    ) -> SignalWaitObservation {
-        let mut snapshot = || -> Result<SignalFpState, SignalFrameLayoutError> {
-            panic!("embedding kernel must provide a full XSAVE snapshot")
-        };
-        self.observe_signal_wait_with_pre_delivery_and_fp_snapshot(
-            memory,
-            uctx,
-            waited,
-            restore_blocked,
-            pre_delivery,
-            &mut snapshot,
-        )
-    }
-
-    /// Observes a synchronous wait while routing asynchronous delivery
-    /// through both the pre-delivery gate and the caller's FP snapshot seam.
-    /// Waited signals remain synchronous and never invoke `snapshot`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn observe_signal_wait_with_pre_delivery_and_fp_snapshot<M: UserMemory + ?Sized>(
         &self,
         memory: &mut UserMemoryContext<'_, M>,
         uctx: &mut UserContext,
@@ -1646,32 +1137,6 @@ impl ThreadSignalManager {
             waited,
             restore_blocked,
             || {},
-            &mut pre_delivery,
-            &mut snapshot,
-        )
-    }
-
-    #[cfg(test)]
-    fn observe_signal_wait_with_hook<M: UserMemory + ?Sized>(
-        &self,
-        memory: &mut UserMemoryContext<'_, M>,
-        uctx: &mut UserContext,
-        waited: &SignalSet,
-        restore_blocked: SignalSet,
-        after_waited_scan: impl FnOnce(),
-    ) -> SignalWaitObservation {
-        let mut pre_delivery = |_: &mut UserContext, _: &SignalInfo, _: &SignalAction| {
-            SignalDeliveryPreflight::Proceed
-        };
-        let mut snapshot = || -> Result<SignalFpState, SignalFrameLayoutError> {
-            panic!("embedding kernel must provide a full XSAVE snapshot")
-        };
-        self.observe_signal_wait_inner(
-            memory,
-            uctx,
-            waited,
-            restore_blocked,
-            after_waited_scan,
             &mut pre_delivery,
             &mut snapshot,
         )
@@ -2242,7 +1707,7 @@ mod signal_wait_tests {
                 let mut provider = NoUserAccess;
                 let mut memory = UserMemoryContext::new(&mut provider);
                 let mut context = UserContext::new(0, 0, 0);
-                let result = thread.check_signals_with_pre_delivery(
+                let result = thread.check_signals(
                     &mut memory,
                     &mut context,
                     None,
@@ -2258,6 +1723,7 @@ mod signal_wait_tests {
                             SignalDeliveryPreflight::Retry
                         }
                     },
+                    || panic!("rejected preflight must not capture XSAVE"),
                 );
                 assert!(matches!(
                     result,
@@ -2279,7 +1745,7 @@ mod signal_wait_tests {
         let mut context = UserContext::new(0, 0, 0);
         let sender = Arc::clone(&thread);
 
-        let first = thread.observe_signal_wait_with_hook(
+        let first = thread.observe_signal_wait_inner(
             &mut memory,
             &mut context,
             &waited,
@@ -2289,12 +1755,20 @@ mod signal_wait_tests {
                     sender.send_unqueued_signal(SignalInfo::new_user(Signo::SIGUSR1, 1, 1, 0,))
                 );
             },
+            &mut |_, _, _| panic!("a synchronous signal cannot invoke preflight"),
+            &mut || panic!("a synchronous signal cannot build a frame"),
         );
         assert!(matches!(first, SignalWaitObservation::None));
         assert!(thread.pending().has(Signo::SIGUSR1));
 
-        let second =
-            thread.observe_signal_wait(&mut memory, &mut context, &waited, SignalSet::default());
+        let second = thread.observe_signal_wait(
+            &mut memory,
+            &mut context,
+            &waited,
+            SignalSet::default(),
+            |_, _, _| panic!("waited and default signals skip preflight"),
+            || panic!("waited and default signals have no frame"),
+        );
         assert!(matches!(
             second,
             SignalWaitObservation::Accepted(info) if info.signo() == Signo::SIGUSR1
@@ -2314,15 +1788,27 @@ mod signal_wait_tests {
         let mut memory = UserMemoryContext::new(&mut provider);
         let mut context = UserContext::new(0, 0, 0);
 
-        let selected =
-            thread.observe_signal_wait(&mut memory, &mut context, &waited, SignalSet::default());
+        let selected = thread.observe_signal_wait(
+            &mut memory,
+            &mut context,
+            &waited,
+            SignalSet::default(),
+            |_, _, _| panic!("waited and default signals skip preflight"),
+            || panic!("waited and default signals have no frame"),
+        );
         assert!(matches!(
             selected,
             SignalWaitObservation::Accepted(info) if info.signo() == Signo::SIGUSR1
         ));
 
-        let delivered =
-            thread.observe_signal_wait(&mut memory, &mut context, &waited, SignalSet::default());
+        let delivered = thread.observe_signal_wait(
+            &mut memory,
+            &mut context,
+            &waited,
+            SignalSet::default(),
+            |_, _, _| panic!("waited and default signals skip preflight"),
+            || panic!("waited and default signals have no frame"),
+        );
         assert!(matches!(
             delivered,
             SignalWaitObservation::Delivered(signal)

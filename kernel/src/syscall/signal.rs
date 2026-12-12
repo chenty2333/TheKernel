@@ -4,7 +4,7 @@ use core::future::pending;
 use axerrno::{AxError, AxResult, LinuxError};
 use axhal::{
     time::{TimeValue, wall_time},
-    uspace::{UserContext, UserReturnHookAction},
+    uspace::UserContext,
 };
 use axtask::{
     AxTaskRef, current,
@@ -20,8 +20,8 @@ use tk_linux_signal::{
     RawSignalAction, SignalAction, SignalInfo, SignalSet, SignalStack, SignalStackRestoreError,
     Signo,
     api::{
-        SignalDeliveryPreflight, SignalFpState, SignalFrameLayoutError, SignalWaitObservation,
-        ThreadSignalManager, copyin_and_prepare_restore_at_rsp, copyin_xsave_plan_for_rt_sigreturn,
+        SignalFpState, SignalFrameLayoutError, SignalWaitObservation, ThreadSignalManager,
+        copyin_and_prepare_restore_at_rsp, copyin_xsave_plan_for_rt_sigreturn,
     },
     arch::XsaveState64,
 };
@@ -38,8 +38,9 @@ use crate::{
         check_current_zombie_signal_access, check_signals_with_retry, complete_signal_delivery,
         force_rseq_fault_signal_current_thread, force_signal_current_thread,
         generate_signal_for_exited_leader, get_process_data, get_process_group,
-        get_process_including_zombie, get_visible_task, process_domain, process_error,
-        send_authorized_signal_thread_inner, send_queued_signal_to_process_data_with_credential,
+        get_process_including_zombie, get_visible_task, preflight_signal_handler, process_domain,
+        process_error, send_authorized_signal_thread_inner,
+        send_queued_signal_to_process_data_with_credential,
         send_signal_to_process_data_with_credential, signal_context_from_kernel,
         terminate_rseq_fault_current_thread, with_proc_state_hint,
     },
@@ -1795,72 +1796,31 @@ pub fn sys_rt_sigtimedwait<M: UserMemory + ?Sized>(
                         let mut provider = AddressSpaceUserMemory::new(aspace.clone());
                         let mut memory = UserMemoryContext::new(&mut provider);
                         let mut signal_uctx = signal_context_from_kernel(uctx);
-                        let observation = signal
-                            .observe_signal_wait_with_pre_delivery_and_fp_snapshot(
-                                &mut memory,
-                                &mut signal_uctx,
-                                &set,
-                                mask.old_blocked(),
-                                |signal_uctx, sig, _| {
-                                    apply_signal_context(uctx, signal_uctx);
-                                    // Resolve the current image immediately before
-                                    // this pre-delivery operation. The handle and
-                                    // UserContext passed to rseq are then the same
-                                    // pair for the complete nofault gate.
-                                    if thr.signal.take_signal_delivery_bypass(sig.signo()) {
-                                        return SignalDeliveryPreflight::Proceed;
-                                    }
-                                    #[cfg(target_arch = "x86_64")]
-                                    if !crate::task::preflight_cet_signal_delivery(thr, &aspace) {
-                                        return SignalDeliveryPreflight::Fatal;
-                                    }
-                                    let outcome = match thr.pre_signal_rseq_delivery(uctx, &aspace)
-                                    {
-                                        UserReturnHookAction::EnterUser => {
-                                            SignalDeliveryPreflight::Proceed
-                                        }
-                                        UserReturnHookAction::Retry => {
-                                            SignalDeliveryPreflight::Retry
-                                        }
-                                        UserReturnHookAction::Fault => {
-                                            if force_rseq_fault_signal_current_thread() {
-                                                SignalDeliveryPreflight::Replaced
-                                            } else {
-                                                SignalDeliveryPreflight::Fatal
-                                            }
-                                        }
-                                    };
-                                    *signal_uctx = signal_context_from_kernel(uctx);
-                                    outcome
-                                },
-                                snapshot_signal_fpstate,
-                            );
+                        let observation = signal.observe_signal_wait(
+                            &mut memory,
+                            &mut signal_uctx,
+                            &set,
+                            mask.old_blocked(),
+                            |signal_uctx, sig, _| {
+                                preflight_signal_handler(
+                                    thr,
+                                    uctx,
+                                    signal_uctx,
+                                    sig.signo(),
+                                    &aspace,
+                                )
+                            },
+                            snapshot_signal_fpstate,
+                        );
                         apply_signal_context(uctx, &signal_uctx);
                         match observation {
                             SignalWaitObservation::Accepted(sig) => SignalWaitStep::Accepted(sig),
                             SignalWaitObservation::Delivered(delivered) => {
-                                #[cfg(target_arch = "x86_64")]
-                                if matches!(
-                                    delivered.os_action,
-                                    tk_linux_signal::SignalOSAction::Handler
-                                ) && let Err(error) = crate::task::publish_cet_signal_frame(
-                                    thr,
-                                    delivered
-                                        .handler_restorer
-                                        .expect("handler delivery retains its captured restorer"),
-                                ) {
-                                    // CET capacity and mapping ownership were
-                                    // preflighted before the generic frame was
-                                    // copied.  Treat a later shadow-stack
-                                    // failure as fatal instead of exposing a
-                                    // half-published handler transition.
-                                    warn!("rt_sigtimedwait CET publication failed: {error:?}");
-                                    *uctx = saved_uctx;
-                                    terminate_rseq_fault_current_thread();
-                                    return SignalWaitStep::Fatal;
+                                if complete_signal_delivery(thr, uctx, &saved_uctx, delivered) {
+                                    SignalWaitStep::Delivered
+                                } else {
+                                    SignalWaitStep::Fatal
                                 }
-                                complete_signal_delivery(thr, uctx, delivered);
-                                SignalWaitStep::Delivered
                             }
                             SignalWaitObservation::Retry => {
                                 *uctx = saved_uctx;

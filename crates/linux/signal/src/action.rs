@@ -37,9 +37,14 @@ pub enum SignalOSAction {
     Stop,
     /// Continue the process if stopped.
     Continue,
-    /// A signal handler is pushed into the signal stack. The OS doesn't need to
-    /// do anything.
-    Handler,
+    /// The userspace frame is installed. Both values belong to the action
+    /// snapshot used for that frame, not a later disposition or usercopy.
+    Handler {
+        /// Restorer chosen from the action or the process default.
+        restorer: usize,
+        /// Whether the published handler requested SA_RESTART.
+        restartable: bool,
+    },
 }
 
 bitflags! {

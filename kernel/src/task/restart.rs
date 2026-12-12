@@ -370,23 +370,19 @@ impl RestartTracker {
         true
     }
 
-    fn finish_signal_delivery(&mut self, os_action: SignalOSAction, restartable_handler: bool) {
-        match os_action {
-            SignalOSAction::Handler => {
-                self.signal_handler_depth += 1;
-                if let Some(state) = self.restart_states.last_mut()
-                    && state.decision == RestartDecision::Pending
-                {
-                    state.decision = state.class.decide_for_handler(restartable_handler);
+    fn finish_signal_delivery(&mut self, action: SignalOSAction) {
+        if matches!(action, SignalOSAction::Handler { .. }) {
+            self.signal_handler_depth += 1;
+        }
+        if let Some(state) = self.restart_states.last_mut()
+            && state.decision == RestartDecision::Pending
+        {
+            state.decision = match action {
+                SignalOSAction::Handler { restartable, .. } => {
+                    state.class.decide_for_handler(restartable)
                 }
-            }
-            _ => {
-                if let Some(state) = self.restart_states.last_mut()
-                    && state.decision == RestartDecision::Pending
-                {
-                    state.decision = state.class.decide_for_non_handler();
-                }
-            }
+                _ => state.class.decide_for_non_handler(),
+            };
         }
     }
 
@@ -532,14 +528,8 @@ impl Thread {
         self.restart.lock().begin_restart_syscall(uctx)
     }
 
-    pub(crate) fn finish_signal_delivery(
-        &self,
-        os_action: SignalOSAction,
-        restartable_handler: bool,
-    ) {
-        self.restart
-            .lock()
-            .finish_signal_delivery(os_action, restartable_handler);
+    pub(crate) fn finish_signal_delivery(&self, action: SignalOSAction) {
+        self.restart.lock().finish_signal_delivery(action);
     }
 
     pub(crate) fn complete_sigreturn(&self, uctx: &mut UserContext) {
@@ -563,6 +553,13 @@ mod tests {
 
     use super::*;
 
+    fn handler(restartable: bool) -> SignalOSAction {
+        SignalOSAction::Handler {
+            restorer: 0x5000,
+            restartable,
+        }
+    }
+
     fn make_uctx(arg0: usize, sysno: usize, ip: usize) -> UserContext {
         let mut uctx = UserContext::new(ip, VirtAddr::from_usize(0x8000), arg0);
         uctx.set_sysno(sysno);
@@ -583,7 +580,7 @@ mod tests {
         assert!(tracker.current_restart.is_none());
 
         let entry = tracker.enter_syscall(&frame, false, Some(RestartClass::Sys));
-        tracker.finish_signal_delivery(SignalOSAction::Handler, false);
+        tracker.finish_signal_delivery(handler(false));
         assert!(!tracker.finish_syscall(entry));
         assert!(tracker.current_restart.is_none());
 
@@ -602,7 +599,7 @@ mod tests {
         let mut context = make_uctx(0x11, 0x77, 0x1000);
         tracker.enter_syscall(&context, false, Some(RestartClass::Sys));
         assert!(tracker.request_syscall_restart());
-        tracker.finish_signal_delivery(SignalOSAction::Continue, false);
+        tracker.finish_signal_delivery(SignalOSAction::Continue);
         let mut regs = [0; super::super::registers::NUM_GREGS];
         super::super::registers::fill_gregs(&context, 0x77, &mut regs);
         regs[14] = 0x99;
@@ -621,7 +618,7 @@ mod tests {
         let outer = make_uctx(0x11, 0x77, 0x1000);
         tracker.enter_syscall(&outer, false, Some(RestartClass::Sys));
         assert!(tracker.request_syscall_restart());
-        tracker.finish_signal_delivery(SignalOSAction::Handler, true);
+        tracker.finish_signal_delivery(handler(true));
         let inner = make_uctx(0x22, 0x88, 0x4000);
         tracker.enter_syscall(&inner, true, Some(RestartClass::Sys));
         assert!(tracker.request_syscall_restart());
@@ -680,7 +677,7 @@ mod tests {
 
         tracker.enter_syscall(&outer, false, Some(RestartClass::Sys));
         tracker.request_syscall_restart();
-        tracker.finish_signal_delivery(SignalOSAction::Handler, true);
+        tracker.finish_signal_delivery(handler(true));
         assert!(tracker.in_signal_handler());
         assert_eq!(tracker.restart_states.len(), 1);
 
@@ -706,7 +703,7 @@ mod tests {
 
         tracker.enter_syscall(&outer, false, Some(RestartClass::Sys));
         tracker.request_syscall_restart();
-        tracker.finish_signal_delivery(SignalOSAction::Handler, false);
+        tracker.finish_signal_delivery(handler(false));
 
         let mut restored = outer;
         restored.set_retval((-4isize) as usize);
@@ -756,7 +753,7 @@ mod tests {
 
         tracker.enter_syscall(&outer, false, Some(RestartClass::Sys));
         tracker.request_syscall_restart();
-        tracker.finish_signal_delivery(SignalOSAction::Continue, false);
+        tracker.finish_signal_delivery(SignalOSAction::Continue);
 
         let mut resumed = outer;
         tracker.finish_signal_resume(&mut resumed);
@@ -784,7 +781,7 @@ mod tests {
         tracker.enter_syscall(&outer, false, Some(RestartClass::Sys));
         tracker.install_restart_block(block);
         tracker.request_syscall_restart();
-        tracker.finish_signal_delivery(SignalOSAction::Handler, true);
+        tracker.finish_signal_delivery(handler(true));
 
         let mut restored = outer;
         tracker.complete_sigreturn(&mut restored);
@@ -865,7 +862,7 @@ mod tests {
         let restart = make_uctx(0, Sysno::restart_syscall as usize, 0x2000);
         assert_eq!(tracker.begin_restart_syscall(&restart), Some(block));
         tracker.request_syscall_restart();
-        tracker.finish_signal_delivery(SignalOSAction::Continue, false);
+        tracker.finish_signal_delivery(SignalOSAction::Continue);
 
         let mut resumed = restart;
         tracker.finish_signal_resume(&mut resumed);
@@ -884,7 +881,7 @@ mod tests {
             let interrupted = make_uctx(depth, Sysno::read as usize, 0x2000 + depth * 8);
             tracker.enter_syscall(&interrupted, true, Some(RestartClass::Sys));
             assert!(tracker.request_syscall_restart());
-            tracker.finish_signal_delivery(SignalOSAction::Handler, true);
+            tracker.finish_signal_delivery(handler(true));
         }
 
         assert_eq!(tracker.restart_states.len(), MAX_RESTART_DEPTH);
@@ -893,7 +890,7 @@ mod tests {
         let overflow = make_uctx(0xfeed, Sysno::read as usize, 0x8000);
         tracker.enter_syscall(&overflow, true, Some(RestartClass::Sys));
         assert!(!tracker.request_syscall_restart());
-        tracker.finish_signal_delivery(SignalOSAction::Handler, true);
+        tracker.finish_signal_delivery(handler(true));
 
         let mut returned = overflow;
         returned.set_retval((-4isize) as usize);
