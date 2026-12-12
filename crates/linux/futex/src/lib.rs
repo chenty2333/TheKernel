@@ -1,6 +1,10 @@
-//! Pure futex ABI decoding. Queueing, user-memory faults, and restart state are external.
+//! Linux futex ABI, word transitions, and waiter ownership.
+//! Queue links, locking, scheduler actions and user memory are external.
 #![no_std]
 #![forbid(unsafe_code)]
+
+mod waiter;
+pub use waiter::{WaitTerminalOwnership, WaiterState, WakeAction, WakeScan, resolve_waitv};
 
 // ---------------------------------------------------------------------------
 // Legacy `sys_futex` opcode space (include/uapi/linux/futex.h, Linux v7.2.3).

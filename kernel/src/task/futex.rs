@@ -10,7 +10,7 @@ use core::{
     ops::Deref,
     pin::Pin,
     ptr::NonNull,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -19,6 +19,7 @@ use axsync::Mutex;
 use axtask::{AxTaskRef, SchedClass, SchedState, WeakAxTaskRef, current, future::block_on};
 use hashbrown::HashMap;
 use kspin::SpinNoIrq;
+use tk_linux_futex::{WaitTerminalOwnership, WaiterState, WakeAction, WakeScan, resolve_waitv};
 
 use crate::{
     mm::{AddrSpace, FutexBackingId, FutexBackingIdentity, FutexWordOffset, SharedFutexKey},
@@ -143,7 +144,7 @@ impl DeferredWaiters {
             // IRQ-disabled section and could be the task's last reference.
             let (task, owner) = {
                 let waiter = waiter.lock();
-                (waiter.task.clone(), waiter.owner.clone())
+                (waiter.task.clone(), waiter.state.owner().clone())
             };
             clear_waiter_proc_state(&task);
             drop(waiter);
@@ -189,10 +190,10 @@ impl WakeBatch {
             }
             let (task, owner) = {
                 let waiter = waiter.lock();
-                (waiter.task.clone(), waiter.owner.clone())
+                (waiter.task.clone(), waiter.state.owner().clone())
             };
             clear_waiter_proc_state(&task);
-            let waker = waiter.lock().waker.take();
+            let waker = waiter.lock().state.take_waker();
             if let Some(waker) = waker {
                 waker.wake();
             }
@@ -235,11 +236,6 @@ impl From<WaitConditionError> for AxError {
         }
     }
 }
-
-/// Destination queue, remaining requeue budget, and the owner token that will
-/// own moved waiters. The token is borrowed so its weak references are dropped
-/// only after the queue gates have been released.
-type RequeueTarget<'a> = (&'a mut WaiterQueue, usize, &'a WaiterOwner);
 
 /// Wait queue used by futex.
 #[derive(Default)]
@@ -603,35 +599,18 @@ pub fn pi_deboost_owner(pi_state: &PiState) {
 }
 
 struct WaiterEntry {
-    bitset: u32,
-    awakened: bool,
-    cancelled: bool,
-    owner: WaiterOwner,
+    state: WaiterState<WaiterOwner, PiWaiter>,
     task: WeakAxTaskRef,
-    waker: Option<Waker>,
     next: Option<WaiterPtr>,
-    /// Priority-inheritance payload. `Some` only for a waiter queued by
-    /// `FUTEX_LOCK_PI`/`FUTEX_WAIT_REQUEUE_PI`; it carries the `rt_mutex_waiter`
-    /// half of Linux's `struct futex_q` (`kernel/futex/pi.c`).
-    pi: Option<PiWaiter>,
-    /// Linux `futex_q::requeue_state == Q_REQUEUE_PI_DONE`: a
-    /// `FUTEX_CMP_REQUEUE_PI` moved this waiter from the source queue onto the
-    /// target's queue, so it now blocks on the target's rt_mutex. Set and read
-    /// under this entry's lock, which is the same lock `pi_requeue()` holds
-    /// while it moves the node.
-    requeued_pi: bool,
 }
 
 impl WaiterEntry {
-    /// Whether this waiter carries priority-inheritance state, which makes it
-    /// ineligible for a non-PI wake or requeue.
-    ///
-    /// Linux tests `this->pi_state || this->rt_waiter` (`kernel/futex/requeue.c`
-    /// and `kernel/futex/waitwake.c`); this kernel's single-level reduction of
-    /// `struct futex_pi_state` stores both in [`WaiterEntry::pi`], exactly as
-    /// [`WaitQueue::pi_top_locked`] does for the plain wake path.
-    fn is_pi(&self) -> bool {
-        self.pi.is_some()
+    fn new(owner: WaiterOwner, bitset: u32, task: WeakAxTaskRef) -> Self {
+        Self {
+            state: WaiterState::new(owner, bitset),
+            task,
+            next: None,
+        }
     }
 }
 
@@ -709,38 +688,15 @@ impl WaiterQueue {
         self.len == 0
     }
 
-    /// Borrows the head waiter without unlinking it.
-    ///
-    /// The PI rejection of `futex_requeue()` stops the scan *before* the
-    /// offending waiter is woken or requeued, so the waiter must be inspected
-    /// while it is still in place.
-    fn peek_front(&self) -> Option<WaiterRef> {
+    /// Inspect the still-linked head. A PI rejection must leave it in
+    /// place, while a successful move freezes the new cancellation owner
+    /// before either queue gate can be released.
+    fn visit_front(&self, scan: &mut WakeScan, target: Option<&WaiterOwner>) -> Option<WakeAction> {
         let ptr = self.head?;
-        // SAFETY: the queue owns a strong reference for every linked node, so
-        // one more count cannot outlive the allocation.
-        unsafe { Arc::increment_strong_count(ptr.as_ptr()) };
-        // SAFETY: the count incremented above is owned by the returned `Arc`.
-        Some(unsafe { Arc::from_raw(ptr.as_ptr()) })
-    }
-
-    /// Whether the waiter at the head would stop a non-PI wake/requeue scan.
-    ///
-    /// kernel/futex/requeue.c:606-609:
-    ///     if ((requeue_pi && !this->rt_waiter) ||
-    ///         (!requeue_pi && this->rt_waiter) ||
-    ///         this->pi_state) {
-    ///             ret = -EINVAL;
-    ///             break;
-    ///     }
-    /// Only a waiter which matches this queue's key, is still live, and would
-    /// still be inside the wake+requeue budget is examined, mirroring the
-    /// `futex_match()`/`task_count` guards of the same loop.
-    fn front_rejects_pi(&self, mask: u32) -> bool {
-        let Some(waiter) = self.peek_front() else {
-            return false;
-        };
-        let waiter = waiter.lock();
-        !waiter.cancelled && (waiter.bitset & mask) != 0 && waiter.is_pi()
+        // SAFETY: the queue lock protects the link and the node retains
+        // the queue's strong reference throughout the visit.
+        let mut waiter = unsafe { ptr.as_ref() }.lock();
+        Some(scan.visit(&mut waiter.state, target))
     }
 
     /// Whether the first live waiter of this queue is *not* a
@@ -766,8 +722,8 @@ impl WaiterQueue {
             let node = unsafe { ptr.as_ref() };
             let waiter = node.lock();
             cursor = waiter.next;
-            if !waiter.cancelled {
-                return !waiter.is_pi();
+            if waiter.state.is_waiting() {
+                return waiter.state.pi().is_none();
             }
         }
         false
@@ -793,12 +749,6 @@ impl Unpin for WaitFuture<'_> {}
 
 struct WaitRegistration {
     waiter: Option<Arc<SpinNoIrq<WaiterEntry>>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaitTerminalOwnership {
-    Woken,
-    Cancelled,
 }
 
 impl WaitRegistration {
@@ -836,85 +786,38 @@ struct WaitAnyFuture<'a> {
 
 impl Unpin for WaitAnyFuture<'_> {}
 
+/// Clone and retire wakers outside the IRQ-disabled waiter lock, including
+/// the unused candidate when a wake raced this poll.
+fn poll_waiter(waiter: &Waiter, cx: &Context<'_>) -> bool {
+    let candidate = cx.waker().clone();
+    let (awakened, retired) = waiter.lock().state.register_waker(candidate);
+    drop(retired);
+    awakened
+}
+
 impl Future for WaitFuture<'_> {
     type Output = AxResult<bool>;
 
-    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Waker cloning may retain executor/task state and is not IRQ-safe.
-        // Prepare the candidate before entering the waiter SpinNoIrq lock;
-        // the lock only decides whether ownership is published.
-        let mut candidate = Some(cx.waker().clone());
-        let (awakened, retired_waker) = {
-            let mut waiter = self.waiter.lock();
-            if waiter.awakened {
-                (true, None)
-            } else if waiter
-                .waker
-                .as_ref()
-                .is_none_or(|registered| !registered.will_wake(cx.waker()))
-            {
-                (
-                    false,
-                    waiter
-                        .waker
-                        .replace(candidate.take().expect("prepared futex waker")),
-                )
-            } else {
-                (false, None)
-            }
-        };
-        // Both the replaced waker and an unused candidate may carry the last
-        // reference to arbitrary executor state. Retire them after leaving the
-        // IRQ-disabled waiter lock.
-        drop(retired_waker);
-        drop(candidate);
-        if awakened {
-            return Poll::Ready(Ok(true));
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if poll_waiter(self.waiter, cx) {
+            Poll::Ready(Ok(true))
+        } else {
+            Poll::Pending
         }
-        Poll::Pending
     }
 }
 
 impl Future for WaitAnyFuture<'_> {
     type Output = AxResult<usize>;
 
-    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        for (index, waiter) in self.waiters.iter().enumerate() {
-            let Some(waiter) = waiter.waiter.as_ref() else {
-                continue;
-            };
-            // Prepare the clone before taking the IRQ-safe waiter lock. The
-            // lock must only compare or publish this already-owned candidate.
-            let mut candidate = Some(cx.waker().clone());
-            let (awakened, retired_waker) = {
-                let mut waiter = waiter.lock();
-                if waiter.awakened {
-                    (true, None)
-                } else if waiter
-                    .waker
-                    .as_ref()
-                    .is_none_or(|registered| !registered.will_wake(cx.waker()))
-                {
-                    (
-                        false,
-                        waiter
-                            .waker
-                            .replace(candidate.take().expect("prepared futex waker")),
-                    )
-                } else {
-                    (false, None)
-                }
-            };
-            // Retire both ownership paths outside SpinNoIrq: the old
-            // registration and an unused candidate are equally capable of
-            // running arbitrary executor cleanup on drop.
-            drop(retired_waker);
-            drop(candidate);
-            if awakened {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        for (index, registration) in self.waiters.iter().enumerate() {
+            if let Some(waiter) = &registration.waiter
+                && poll_waiter(waiter, cx)
+            {
                 return Poll::Ready(Ok(index));
             }
         }
-
         Poll::Pending
     }
 }
@@ -930,19 +833,19 @@ fn clear_waiter_proc_state(task: &WeakAxTaskRef) {
 fn resolve_waiter_terminal(waiter: Arc<SpinNoIrq<WaiterEntry>>) -> (WaitTerminalOwnership, bool) {
     // Mark the waiter as cancelled first so a concurrent wake either already
     // owns completion or observes cancellation and does not count this waiter.
-    // Requeue tests `cancelled` while holding the same waiter lock, so the
+    // Requeue tests liveness while holding the same waiter lock, so the
     // captured owner cannot change after this point.
     let (owner, task, was_pi, requeued) = {
         let mut waiter = waiter.lock();
-        if waiter.awakened {
-            return (WaitTerminalOwnership::Woken, waiter.requeued_pi);
+        let (terminal, requeued) = waiter.state.resolve();
+        if terminal == WaitTerminalOwnership::Woken {
+            return (terminal, requeued);
         }
-        waiter.cancelled = true;
         (
-            waiter.owner.clone(),
+            waiter.state.owner().clone(),
             waiter.task.clone(),
-            waiter.pi.is_some(),
-            waiter.requeued_pi,
+            waiter.state.pi().is_some(),
+            requeued,
         )
     };
     // Upgrade/drop the task reference only after the waiter SpinNoIrq lock
@@ -955,14 +858,14 @@ fn resolve_waiter_terminal(waiter: Arc<SpinNoIrq<WaiterEntry>>) -> (WaitTerminal
         let mut deferred = DeferredWaiters::default();
         {
             let _gate = owner_entry.wq.gate.lock();
-            // No requeue can change `owner` after `cancelled` was published. A
+            // No requeue can change `owner` after cancellation was published. A
             // requeue that already held both queue gates will instead discard the
             // cancelled waiter before this gate is acquired, making removal a
             // harmless no-op.
             debug_assert!({
                 let waiter_entry = waiter.lock();
-                waiter_entry.cancelled
-                    && waiter_entry.owner.entry.as_ptr() == Arc::as_ptr(owner_entry)
+                !waiter_entry.state.is_waiting()
+                    && waiter_entry.state.owner().entry.as_ptr() == Arc::as_ptr(owner_entry)
             });
             let mut queue = owner_entry.wq.queue.lock();
             queue.remove(NonNull::from(waiter.as_ref()), &mut deferred);
@@ -997,52 +900,16 @@ fn resolve_single_wait(
     (result, requeued)
 }
 
-fn resolve_wait_any(
+fn resolve_wait_any<E>(
     registrations: &mut [WaitRegistration],
-    result: AxResult<usize>,
-) -> AxResult<usize> {
-    let proposed = result.as_ref().ok().copied();
-    let mut first_woken = None;
-    let mut proposed_woken = false;
-
-    for (index, registration) in registrations.iter_mut().enumerate() {
-        if registration.resolve_terminal() == WaitTerminalOwnership::Woken {
-            first_woken.get_or_insert(index);
-            proposed_woken |= proposed == Some(index);
-        }
-    }
-
-    if proposed_woken {
-        Ok(proposed.expect("proposed futex waitv winner"))
-    } else if let Some(index) = first_woken {
-        Ok(index)
-    } else {
-        result
-    }
-}
-
-fn resolve_wait_any_condition(
-    registrations: &mut [WaitRegistration],
-    result: WaitConditionResult<usize>,
-) -> WaitConditionResult<usize> {
-    let proposed = result.as_ref().ok().copied();
-    let mut first_woken = None;
-    let mut proposed_woken = false;
-
-    for (index, registration) in registrations.iter_mut().enumerate() {
-        if registration.resolve_terminal() == WaitTerminalOwnership::Woken {
-            first_woken.get_or_insert(index);
-            proposed_woken |= proposed == Some(index);
-        }
-    }
-
-    if proposed_woken {
-        Ok(proposed.expect("proposed futex waitv winner"))
-    } else if let Some(index) = first_woken {
-        Ok(index)
-    } else {
-        result
-    }
+    result: Result<usize, E>,
+) -> Result<usize, E> {
+    resolve_waitv(
+        registrations
+            .iter_mut()
+            .map(WaitRegistration::resolve_terminal),
+        result,
+    )
 }
 
 async fn wait_with_prepared_clock_timeout<F, T>(
@@ -1082,135 +949,34 @@ impl WaitQueue {
 
     fn wake_and_requeue_locked(
         src: &mut WaiterQueue,
-        wake_count: usize,
-        mask: u32,
-        mut requeue: Option<RequeueTarget<'_>>,
-        reject_pi: bool,
+        mut scan: WakeScan,
+        mut target: Option<(&mut WaiterQueue, &WaiterOwner)>,
         pending_wakers: &mut WakeBatch,
         retired: &mut DeferredWaiters,
     ) -> Result<(usize, usize), ()> {
-        let mut woke = 0;
-        let mut moved = 0;
-        // Kept waiters are appended back to `src`; bound the scan to the
-        // entries present when the gate was acquired so a non-woken waiter
-        // cannot make this drain loop revisit itself forever.
-        let initial_len = src.len;
-        let requeue_limit = requeue.as_ref().map_or(0, |(_, limit, _)| *limit);
-
-        for _ in 0..initial_len {
-            // `futex_requeue()` refuses to wake or requeue a waiter that still
-            // carries PI state (kernel/futex/requeue.c:606-609) and `break`s
-            // out of the scan, keeping the waiters it already woke or moved:
-            // the caller's `out_unlock` path still runs `wake_up_q(&wake_q)`.
-            // Its loop stops at the same point this budget does:
-            //     if (task_count - nr_wake >= nr_requeue)
-            //             break;
-            if reject_pi && woke + moved < wake_count + requeue_limit && src.front_rejects_pi(mask)
-            {
-                return Err(());
-            }
-            let Some(waiter) = src.pop_front() else {
-                break;
-            };
-            enum Action {
-                Drop,
-                Keep,
-                Requeue,
-            }
-
-            let action = {
-                let mut waiter = waiter.lock();
-                if waiter.cancelled {
-                    Action::Drop
-                } else if woke < wake_count && (waiter.bitset & mask) != 0 {
-                    waiter.awakened = true;
-                    woke += 1;
-                    Action::Drop
-                } else if let Some((_, limit, target_owner)) = requeue.as_mut()
-                    && moved < *limit
-                {
-                    waiter.owner = (*target_owner).clone();
-                    moved += 1;
-                    Action::Requeue
-                } else {
-                    Action::Keep
-                }
-            };
-
+        // Kept entries return to the tail. Visit the initial population
+        // exactly once, leaving prior wake/requeue effects intact on EINVAL.
+        for _ in 0..src.len {
+            let action = src
+                .visit_front(&mut scan, target.as_ref().map(|(_, owner)| *owner))
+                .expect("futex scan lost a linked waiter");
+            let mut pop = || src.pop_front().expect("visited futex head disappeared");
             match action {
-                Action::Drop => {
-                    let awakened = waiter.lock().awakened;
-                    if awakened {
-                        pending_wakers.push(waiter);
-                    } else {
-                        retired.push(waiter);
-                    }
+                WakeAction::RejectPi => return Err(()),
+                WakeAction::Retire => retired.push(pop()),
+                WakeAction::Wake => pending_wakers.push(pop()),
+                WakeAction::Keep => {
+                    let waiter = pop();
+                    src.push_back(waiter);
                 }
-                Action::Keep => src.push_back(waiter),
-                Action::Requeue => {
-                    let (dst, ..) = requeue.as_mut().unwrap();
-                    dst.push_back(waiter);
-                }
+                WakeAction::Requeue => target
+                    .as_mut()
+                    .expect("cross-key requeue target")
+                    .0
+                    .push_back(pop()),
             }
         }
-
-        Ok((woke, moved))
-    }
-
-    /// Applies the wake/requeue accounting for a source and target which are
-    /// the same queue. Linux still counts the waiters covered by
-    /// `nr_requeue` even though there is no physical queue move in this case.
-    fn wake_and_requeue_same_locked(
-        src: &mut WaiterQueue,
-        wake_count: usize,
-        requeue_count: usize,
-        mask: u32,
-        reject_pi: bool,
-        pending_wakers: &mut WakeBatch,
-        retired: &mut DeferredWaiters,
-    ) -> Result<(usize, usize), ()> {
-        let mut woke = 0;
-        let mut moved = 0;
-        // As in the cross-key path, kept waiters are reinserted at the tail.
-        // Only process the queue population that existed at the linearization
-        // point; otherwise a kept node would be processed indefinitely.
-        let initial_len = src.len;
-
-        for _ in 0..initial_len {
-            // See `wake_and_requeue_locked`: the PI rejection of
-            // `futex_requeue()` (kernel/futex/requeue.c:606-609) applies while
-            // the scan still has wake or requeue budget left.
-            if reject_pi && woke + moved < wake_count + requeue_count && src.front_rejects_pi(mask)
-            {
-                return Err(());
-            }
-            let Some(waiter) = src.pop_front() else {
-                break;
-            };
-            let action = {
-                let mut waiter = waiter.lock();
-                if waiter.cancelled {
-                    0
-                } else if woke < wake_count && (waiter.bitset & mask) != 0 {
-                    waiter.awakened = true;
-                    woke += 1;
-                    1
-                } else {
-                    if moved < requeue_count {
-                        moved += 1;
-                    }
-                    2
-                }
-            };
-
-            match action {
-                0 => retired.push(waiter),
-                1 => pending_wakers.push(waiter),
-                _ => src.push_back(waiter),
-            }
-        }
-
-        Ok((woke, moved))
+        Ok(scan.counts())
     }
 
     /// Publishes a non-PI waiter.  The entry carries no `rt_mutex_waiter`
@@ -1226,17 +992,11 @@ impl WaitQueue {
         // Allocate the waiter before taking the IRQ-safe gate.  If the
         // condition rejects publication, the temporary strong reference is
         // dropped only after the gate has been released.
-        let waiter = Arc::try_new(SpinNoIrq::new(WaiterEntry {
-            bitset,
-            awakened: false,
-            cancelled: false,
+        let waiter = Arc::try_new(SpinNoIrq::new(WaiterEntry::new(
             owner,
-            task: Arc::downgrade(&current()),
-            waker: None,
-            next: None,
-            pi: None,
-            requeued_pi: false,
-        }))
+            bitset,
+            Arc::downgrade(&current()),
+        )))
         .map_err(|_| WaitConditionError::Fault(AxError::NoMemory))?;
         let registration_waiter = waiter.clone();
         let mut waiter = Some(waiter);
@@ -1368,8 +1128,6 @@ impl WaitQueue {
 
     /// [`Self::register_waiter_if_condition`] for a priority-inheritance wait.
     ///
-    /// A plain waiter's entry is complete when it is allocated, so
-    /// `register_waiter_if_condition` can take its `pi` payload as an argument.
     /// A PI waiter's `rt_mutex_waiter` payload does not exist until the
     /// condition has classified the user word, so it is installed in the queue
     /// entry *under the queue gate*, immediately before publication. That
@@ -1395,17 +1153,11 @@ impl WaitQueue {
         // Allocate the waiter before taking the IRQ-safe gate.  If the
         // condition rejects publication, the temporary strong reference is
         // dropped only after the gate has been released.
-        let waiter = Arc::try_new(SpinNoIrq::new(WaiterEntry {
-            bitset,
-            awakened: false,
-            cancelled: false,
+        let waiter = Arc::try_new(SpinNoIrq::new(WaiterEntry::new(
             owner,
-            task: Arc::downgrade(&current()),
-            waker: None,
-            next: None,
-            pi: None,
-            requeued_pi: false,
-        }))
+            bitset,
+            Arc::downgrade(&current()),
+        )))
         .map_err(|_| WaitConditionError::Fault(AxError::NoMemory))?;
         let registration_waiter = waiter.clone();
         let mut waiter = Some(waiter);
@@ -1420,7 +1172,12 @@ impl WaitQueue {
                 Ok(Some(pi)) => {
                     // The payload must be visible to `pi_top_locked()` before
                     // the entry can be found in the queue.
-                    waiter.as_ref().expect("unpublished futex waiter").lock().pi = Some(pi);
+                    waiter
+                        .as_ref()
+                        .expect("unpublished futex waiter")
+                        .lock()
+                        .state
+                        .attach_pi(pi);
                     self.queue
                         .lock()
                         .push_back(waiter.take().expect("unpublished futex waiter"));
@@ -1523,8 +1280,8 @@ impl WaitQueue {
             let node = unsafe { ptr.as_ref() };
             let waiter = node.lock();
             cursor = waiter.next;
-            if let Some(pi) = waiter.pi
-                && !waiter.cancelled
+            if let Some(&pi) = waiter.state.pi()
+                && waiter.state.is_waiting()
                 && best.is_none_or(|(_, current)| pi.priority < current.priority)
             {
                 best = Some((ptr, pi));
@@ -1535,9 +1292,8 @@ impl WaitQueue {
 
     /// Runs `body` with both queue gates held in address order.
     ///
-    /// Two PI queues are never the same queue: `FUTEX_CMP_REQUEUE_PI` rejects
-    /// equal addresses with `EINVAL`. Locking in pointer order keeps two
-    /// concurrent requeues between the same pair from deadlocking.
+    /// Ordinary same-key operations need only one gate. Locking distinct
+    /// gates in pointer order keeps concurrent requeues from deadlocking.
     fn with_two_gates<T>(a: &Self, b: &Self, body: impl FnOnce() -> T) -> T {
         if core::ptr::eq(a, b) {
             let _a = a.gate.lock();
@@ -1564,7 +1320,7 @@ impl WaitQueue {
     /// becomes unowned; returning `false` means the word changed under us
     /// (`wake_futex_pi()`'s retry) and nothing is claimed. The candidate
     /// waiter's entry lock is held across the call, so a concurrent
-    /// cancellation — which marks `cancelled` under that same lock — cannot
+    /// cancellation — which publishes cancellation under that same lock — cannot
     /// make the publication name a waiter that has already left.
     pub fn pi_unlock<P>(&self, mut publish: P) -> PiUnlockOutcome
     where
@@ -1590,7 +1346,7 @@ impl WaitQueue {
                         // SAFETY: `target` is linked in `queue`, whose lock is
                         // held, so the queue-owned strong reference is live.
                         let mut entry = unsafe { target.as_ref() }.lock();
-                        if entry.cancelled {
+                        if !entry.state.is_waiting() {
                             // The top waiter was cancelled after the selection
                             // walk observed it; pick the next candidate instead
                             // of publishing a word that names a dead waiter.
@@ -1600,7 +1356,7 @@ impl WaitQueue {
                         if !publish(Some(pi.tid)) {
                             break;
                         }
-                        entry.awakened = true;
+                        entry.state.handoff_pi();
                         drop(entry);
                         let initial_len = queue.len;
                         for _ in 0..initial_len {
@@ -1678,10 +1434,8 @@ impl WaitQueue {
             if src.front_is_plain() {
                 return PiRequeueOutcome::Invalid;
             }
-            // Claim the top waiter under its entry lock so a cancellation —
-            // which marks `cancelled` under that same lock — cannot interleave
-            // between the selection and the publication; a cancelled candidate
-            // is skipped and the next-strongest waiter is selected instead.
+            // Recheck the selected waiter under its lock and keep it
+            // through publication. If cancellation won, retry selection.
             let (top, mode) = loop {
                 let Some((top, pi)) = Self::pi_top_locked(&src) else {
                     return PiRequeueOutcome::NoWaiters;
@@ -1689,7 +1443,7 @@ impl WaitQueue {
                 // SAFETY: `top` is linked in `src`, whose lock is held, so the
                 // queue-owned strong reference is live.
                 let mut entry = unsafe { top.as_ref() }.lock();
-                if entry.cancelled {
+                if !entry.state.is_waiting() {
                     drop(entry);
                     continue;
                 }
@@ -1699,15 +1453,14 @@ impl WaitQueue {
                 if mode == PiRequeueTarget::Promoted {
                     // `requeue_pi_wake_futex()`: the promoted waiter took the
                     // target and has to be woken.
-                    entry.awakened = true;
+                    entry.state.handoff_pi();
                 } else {
                     // `rt_mutex_start_proxy_lock()`: the promoted waiter joins
                     // the target's rt_mutex queue immediately
                     // (`kernel/futex/requeue.c:543-588`), so the strongest
                     // waiter is never stranded in the source queue when the
                     // requeue budget runs out.
-                    entry.owner = target_owner.clone();
-                    entry.requeued_pi = true;
+                    entry.state.requeue_pi(&target_owner);
                 }
                 drop(entry);
                 break (top, mode);
@@ -1748,7 +1501,7 @@ impl WaitQueue {
                     break;
                 };
                 let mut entry = waiter.lock();
-                if entry.cancelled {
+                if !entry.state.is_waiting() {
                     drop(entry);
                     src.push_back(waiter);
                     continue;
@@ -1760,18 +1513,14 @@ impl WaitQueue {
                     src.push_back(waiter);
                     break;
                 }
-                if !entry.pi.is_some() {
+                if entry.state.pi().is_none() {
                     // `(requeue_pi && !this->rt_waiter) || ... -> -EINVAL`
                     // (`kernel/futex/requeue.c:605-610`).
                     drop(entry);
                     src.push_back(waiter);
                     return PiRequeueOutcome::Invalid;
                 }
-                entry.owner = target_owner.clone();
-                // Linux `futex_requeue_pi_complete(this, 0)`: the waiter is
-                // queued on the target's rt_mutex, which
-                // `futex_wait_requeue_pi()` reports as `Q_REQUEUE_PI_DONE`.
-                entry.requeued_pi = true;
+                entry.state.requeue_pi(&target_owner);
                 moved += 1;
                 drop(entry);
                 dst.push_back(waiter);
@@ -1809,7 +1558,7 @@ impl WaitQueue {
                 let node = unsafe { ptr.as_ref() };
                 let waiter = node.lock();
                 cursor = waiter.next;
-                let boost = waiter.pi.is_some() && !waiter.cancelled;
+                let boost = waiter.state.pi().is_some() && waiter.state.is_waiting();
                 drop(waiter);
                 if boost {
                     // SAFETY: one more count cannot outlive the allocation
@@ -1822,7 +1571,15 @@ impl WaitQueue {
             }
         }
         for waiter in &queued {
-            if let Some(pi) = waiter.lock().pi {
+            let pi = {
+                let entry = waiter.lock();
+                entry
+                    .state
+                    .pi()
+                    .copied()
+                    .filter(|_| entry.state.is_waiting())
+            };
+            if let Some(pi) = pi {
                 pi_boost_owner(pi_state, &pi);
             }
         }
@@ -1855,10 +1612,8 @@ impl WaitQueue {
             // still runs `wake_up_q(&wake_q)` on the way to `-EINVAL`.
             Self::wake_and_requeue_locked(
                 &mut queue,
-                count,
-                mask,
+                WakeScan::new(count, 0, mask, reject_pi),
                 None,
-                reject_pi,
                 &mut pending_wakers,
                 &mut retired,
             )
@@ -1883,136 +1638,35 @@ impl WaitQueue {
     {
         let mut pending = WakeBatch::default();
         let mut retired = DeferredWaiters::default();
-        let woke = {
-            let (first, second) =
-                if (self as *const Self as usize) <= (target as *const Self as usize) {
-                    (self, target)
-                } else {
-                    (target, self)
-                };
-            let _first_gate = first.gate.lock();
-            let _second_gate = if core::ptr::eq(self, target) {
-                None
-            } else {
-                Some(second.gate.lock())
-            };
+        let result = Self::with_two_gates(self, target, || {
             let wake_target = operation()?;
-            // `futex_wake_op()` (kernel/futex/waitwake.c:330-347) applies the
-            // same PI rejection to both chains, and `goto out_unlock` keeps the
-            // wakeups the first chain already recorded while skipping the
-            // second chain entirely.
-            let mut rejected = false;
-            let first = Self::wake_and_requeue_locked(
-                &mut self.queue.lock(),
-                count,
-                u32::MAX,
-                None,
-                true,
-                &mut pending,
-                &mut retired,
-            );
-            let woke = match first {
-                Ok((woke, _)) => woke,
-                Err(()) => {
-                    rejected = true;
-                    0
-                }
+            // A PI rejection keeps earlier wakeups but skips the next
+            // chain. Wake batches are drained outside both gates on error.
+            let mut wake = |queue: &WaitQueue, limit| {
+                Self::wake_and_requeue_locked(
+                    &mut queue.queue.lock(),
+                    WakeScan::new(limit, 0, u32::MAX, true),
+                    None,
+                    &mut pending,
+                    &mut retired,
+                )
+                .map(|(woke, _)| woke)
+                .map_err(|()| WaitConditionError::Fault(AxError::InvalidInput))
             };
-            let woke = woke
-                + if wake_target && !rejected {
-                    match Self::wake_and_requeue_locked(
-                        &mut target.queue.lock(),
-                        target_count,
-                        u32::MAX,
-                        None,
-                        true,
-                        &mut pending,
-                        &mut retired,
-                    ) {
-                        Ok((woke, _)) => woke,
-                        Err(()) => {
-                            rejected = true;
-                            0
-                        }
-                    }
-                } else {
-                    0
-                };
-            (woke, rejected)
-        };
+            let mut woke = wake(self, count)?;
+            if wake_target {
+                woke += wake(target, target_count)?;
+            }
+            Ok(woke)
+        });
         pending.finish();
         retired.finish();
-        let (woke, rejected) = woke;
-        if rejected {
-            return Err(WaitConditionError::Fault(AxError::InvalidInput));
-        }
-        Ok(woke)
+        result
     }
 
     /// Checks if the wait queue is empty.
     pub fn is_empty(&self) -> bool {
         self.queue.lock().is_empty()
-    }
-
-    /// Requeue at most `count` tasks to the target wait queue.
-    pub fn requeue(&self, count: usize, target: &WaitQueue, target_owner: WaiterOwner) -> usize {
-        let mut pending_wakers = WakeBatch::default();
-        let mut retired = DeferredWaiters::default();
-        let moved = if core::ptr::eq(self, target) {
-            let _gate = self.gate.lock();
-            let mut queue = self.queue.lock();
-            let mut moved = 0;
-            let initial_len = queue.len;
-            for _ in 0..initial_len {
-                let Some(waiter) = queue.pop_front() else {
-                    break;
-                };
-                if waiter.lock().cancelled {
-                    retired.push(waiter);
-                } else if moved < count {
-                    moved += 1;
-                    queue.push_back(waiter);
-                } else {
-                    queue.push_back(waiter);
-                }
-            }
-            moved.min(count)
-        } else if (self as *const Self as usize) < (target as *const Self as usize) {
-            let _self_gate = self.gate.lock();
-            let _target_gate = target.gate.lock();
-            let mut src = self.queue.lock();
-            let mut dst = target.queue.lock();
-            Self::wake_and_requeue_locked(
-                &mut src,
-                0,
-                u32::MAX,
-                Some((&mut dst, count, &target_owner)),
-                false,
-                &mut pending_wakers,
-                &mut retired,
-            )
-            .expect("a wake-free requeue cannot reject PI waiters")
-            .1
-        } else {
-            let _target_gate = target.gate.lock();
-            let _self_gate = self.gate.lock();
-            let mut src = self.queue.lock();
-            let mut dst = target.queue.lock();
-            Self::wake_and_requeue_locked(
-                &mut src,
-                0,
-                u32::MAX,
-                Some((&mut dst, count, &target_owner)),
-                false,
-                &mut pending_wakers,
-                &mut retired,
-            )
-            .expect("a wake-free requeue cannot reject PI waiters")
-            .1
-        };
-        pending_wakers.finish();
-        retired.finish();
-        moved
     }
 
     /// Wakes and requeues waiters after atomically checking a user value.
@@ -2036,87 +1690,25 @@ impl WaitQueue {
     {
         let mut pending_wakers = WakeBatch::default();
         let mut retired = DeferredWaiters::default();
-        // The PI rejection stops the scan without rolling back what the scan
-        // already did; Linux keeps those wakeups (`goto out_unlock` still runs
-        // `wake_up_q(&wake_q)`) and the requeues `requeue_futex()` performed.
-        // The deferred batches must therefore be released on this path too,
-        // which is why the failure is recorded instead of propagated with `?`.
-        let mut rejected = false;
-        let result = if core::ptr::eq(self, target) {
-            let _gate = self.gate.lock();
-            if !compare()? {
-                return Ok(None);
-            }
-            let mut queue = self.queue.lock();
-            match Self::wake_and_requeue_same_locked(
-                &mut queue,
-                wake_count,
-                requeue_count,
-                mask,
-                true,
-                &mut pending_wakers,
-                &mut retired,
-            ) {
-                Ok(result) => result,
-                Err(()) => {
-                    rejected = true;
-                    (0, 0)
-                }
-            }
-        } else if (self as *const Self as usize) < (target as *const Self as usize) {
-            let _self_gate = self.gate.lock();
-            let _target_gate = target.gate.lock();
+        let result = Self::with_two_gates(self, target, || {
             if !compare()? {
                 return Ok(None);
             }
             let mut src = self.queue.lock();
-            let mut dst = target.queue.lock();
-            match Self::wake_and_requeue_locked(
+            let mut dst = (!core::ptr::eq(self, target)).then(|| target.queue.lock());
+            Self::wake_and_requeue_locked(
                 &mut src,
-                wake_count,
-                mask,
-                Some((&mut dst, requeue_count, &target_owner)),
-                true,
+                WakeScan::new(wake_count, requeue_count, mask, true),
+                dst.as_deref_mut().map(|queue| (queue, &target_owner)),
                 &mut pending_wakers,
                 &mut retired,
-            ) {
-                Ok(result) => result,
-                Err(()) => {
-                    rejected = true;
-                    (0, 0)
-                }
-            }
-        } else {
-            let _target_gate = target.gate.lock();
-            let _self_gate = self.gate.lock();
-            if !compare()? {
-                return Ok(None);
-            }
-            let mut src = self.queue.lock();
-            let mut dst = target.queue.lock();
-            match Self::wake_and_requeue_locked(
-                &mut src,
-                wake_count,
-                mask,
-                Some((&mut dst, requeue_count, &target_owner)),
-                true,
-                &mut pending_wakers,
-                &mut retired,
-            ) {
-                Ok(result) => result,
-                Err(()) => {
-                    rejected = true;
-                    (0, 0)
-                }
-            }
-        };
-
+            )
+            .map(Some)
+            .map_err(|()| WaitConditionError::Fault(AxError::InvalidInput))
+        });
         pending_wakers.finish();
         retired.finish();
-        if rejected {
-            return Err(WaitConditionError::Fault(AxError::InvalidInput));
-        }
-        Ok(Some(result))
+        result
     }
 
     /// Wakes up at most `wake_count` tasks and requeues up to
@@ -2187,17 +1779,11 @@ fn wait_on_any_futex_inner(
         .try_reserve_exact(waiters.len())
         .map_err(|_| WaitConditionError::Fault(AxError::NoMemory))?;
     for (futex, bitset) in &waiters {
-        let waiter = Arc::try_new(SpinNoIrq::new(WaiterEntry {
-            bitset: *bitset,
-            awakened: false,
-            cancelled: false,
-            owner: futex.waiter_owner(),
-            task: Arc::downgrade(&current()),
-            waker: None,
-            next: None,
-            pi: None,
-            requeued_pi: false,
-        }))
+        let waiter = Arc::try_new(SpinNoIrq::new(WaiterEntry::new(
+            futex.waiter_owner(),
+            *bitset,
+            Arc::downgrade(&current()),
+        )))
         .map_err(|_| WaitConditionError::Fault(AxError::NoMemory))?;
         waiters_refs.push(waiter);
     }
@@ -2280,10 +1866,7 @@ fn wait_on_any_futex_inner(
         Some((clock, deadline)) => match prepare_clock_sleep(clock, deadline) {
             Ok(sleeper) => Some(sleeper),
             Err(error) => {
-                return resolve_wait_any_condition(
-                    &mut registrations,
-                    Err(WaitConditionError::Fault(error)),
-                );
+                return resolve_wait_any(&mut registrations, Err(WaitConditionError::Fault(error)));
             }
         },
         None => None,
@@ -2310,7 +1893,7 @@ fn wait_on_any_futex_inner(
         Ok(Err(error)) => Err(WaitConditionError::Fault(error)),
         Err(error) => Err(WaitConditionError::Fault(AxError::from(error))),
     };
-    let result = resolve_wait_any_condition(&mut registrations, result);
+    let result = resolve_wait_any(&mut registrations, result);
     drop(waiters);
     result
 }
@@ -2701,7 +2284,11 @@ mod tests {
         }
         assert!(!src.wq.is_empty());
 
-        assert_eq!(src.wq.requeue(1, &dst.wq, owner(&dst)), 1);
+        assert_eq!(
+            src.wq
+                .wake_and_requeue(0, 1, &dst.wq, owner(&dst), u32::MAX),
+            Ok((0, 1))
+        );
         assert!(src.wq.is_empty());
         assert!(!dst.wq.is_empty());
 
@@ -2724,7 +2311,12 @@ mod tests {
             .unwrap()
             .expect("waiter registration failed");
 
-        assert_eq!(source.wq.requeue(1, &target.wq, target.waiter_owner()), 1);
+        assert_eq!(
+            source
+                .wq
+                .wake_and_requeue(0, 1, &target.wq, target.waiter_owner(), u32::MAX),
+            Ok((0, 1))
+        );
         // The target handle may disappear while its queue is still occupied;
         // the requeued waiter's owned-table token must perform the final idle
         // removal when cancellation detaches that last node.
@@ -2805,7 +2397,11 @@ mod tests {
         let src = Arc::new(FutexEntry::new());
         let dst = Arc::new(FutexEntry::new());
         let mut registration = register_test_waiter(&src);
-        assert_eq!(src.wq.requeue(1, &dst.wq, owner(&dst)), 1);
+        assert_eq!(
+            src.wq
+                .wake_and_requeue(0, 1, &dst.wq, owner(&dst), u32::MAX),
+            Ok((0, 1))
+        );
         assert_eq!(dst.wq.wake(1, u32::MAX), 1);
         assert_eq!(
             resolve_single_wait(&mut registration, Err(AxError::Interrupted)),
@@ -2813,7 +2409,11 @@ mod tests {
         );
 
         let mut registration = register_test_waiter(&src);
-        assert_eq!(src.wq.requeue(1, &dst.wq, owner(&dst)), 1);
+        assert_eq!(
+            src.wq
+                .wake_and_requeue(0, 1, &dst.wq, owner(&dst), u32::MAX),
+            Ok((0, 1))
+        );
         assert_eq!(
             resolve_single_wait(&mut registration, Err(AxError::TimedOut)),
             (Err(AxError::TimedOut), false)
@@ -3011,22 +2611,17 @@ mod tests {
         let src = Arc::new(FutexEntry::new());
         let dst = Arc::new(FutexEntry::new());
         #[allow(clippy::arc_with_non_send_sync)]
-        src.wq
-            .queue
-            .lock()
-            .push_back(Arc::new(SpinNoIrq::new(WaiterEntry {
-                bitset: u32::MAX,
-                awakened: false,
-                cancelled: true,
-                owner: owner(&src),
-                task: WeakAxTaskRef::new(),
-                waker: None,
-                next: None,
-                pi: None,
-                requeued_pi: false,
-            })));
+        src.wq.queue.lock().push_back(Arc::new(SpinNoIrq::new({
+            let mut waiter = WaiterEntry::new(owner(&src), u32::MAX, WeakAxTaskRef::new());
+            waiter.state.resolve();
+            waiter
+        })));
 
-        assert_eq!(src.wq.requeue(1, &dst.wq, owner(&dst)), 0);
+        assert_eq!(
+            src.wq
+                .wake_and_requeue(0, 1, &dst.wq, owner(&dst), u32::MAX),
+            Ok((0, 0))
+        );
         assert!(src.wq.is_empty());
         assert!(dst.wq.is_empty());
     }
@@ -3037,20 +2632,11 @@ mod tests {
 
         let src = Arc::new(FutexEntry::new());
         #[allow(clippy::arc_with_non_send_sync)]
-        src.wq
-            .queue
-            .lock()
-            .push_back(Arc::new(SpinNoIrq::new(WaiterEntry {
-                bitset: u32::MAX,
-                awakened: false,
-                cancelled: true,
-                owner: owner(&src),
-                task: WeakAxTaskRef::new(),
-                waker: None,
-                next: None,
-                pi: None,
-                requeued_pi: false,
-            })));
+        src.wq.queue.lock().push_back(Arc::new(SpinNoIrq::new({
+            let mut waiter = WaiterEntry::new(owner(&src), u32::MAX, WeakAxTaskRef::new());
+            waiter.state.resolve();
+            waiter
+        })));
 
         assert_eq!(src.wq.wake(1, u32::MAX), 0);
         assert!(src.wq.is_empty());
@@ -3062,17 +2648,11 @@ mod tests {
 
         let entry = Arc::new(FutexEntry::new());
         #[allow(clippy::arc_with_non_send_sync)]
-        let waiter = Arc::new(SpinNoIrq::new(WaiterEntry {
-            bitset: u32::MAX,
-            awakened: false,
-            cancelled: false,
-            owner: owner(&entry),
-            task: WeakAxTaskRef::new(),
-            waker: None,
-            next: None,
-            pi: None,
-            requeued_pi: false,
-        }));
+        let waiter = Arc::new(SpinNoIrq::new(WaiterEntry::new(
+            owner(&entry),
+            u32::MAX,
+            WeakAxTaskRef::new(),
+        )));
 
         // Keep this typed owner while the queue transfers its clone into a
         // raw Arc.  The count makes the raw ownership observable without
@@ -3105,17 +2685,11 @@ mod tests {
             src.wq
                 .queue
                 .lock()
-                .push_back(Arc::new(SpinNoIrq::new(WaiterEntry {
-                    bitset: u32::MAX,
-                    awakened: false,
-                    cancelled: false,
-                    owner: owner(&src),
-                    task: WeakAxTaskRef::new(),
-                    waker: None,
-                    next: None,
-                    pi: None,
-                    requeued_pi: false,
-                })));
+                .push_back(Arc::new(SpinNoIrq::new(WaiterEntry::new(
+                    owner(&src),
+                    u32::MAX,
+                    WeakAxTaskRef::new(),
+                ))));
         }
 
         let (woke, moved) = src
@@ -3379,6 +2953,47 @@ mod pi_tests {
 
     fn target_owner(entry: &Arc<FutexEntry>) -> WaiterOwner {
         WaiterOwner::without_table(Arc::downgrade(entry), FutexTableKey::Private(0))
+    }
+
+    #[test]
+    fn contended_pi_requeue_transfers_cancellation_and_handoff_to_target() {
+        for handoff in [false, true] {
+            let src = Arc::new(FutexEntry::new());
+            let dst = Arc::new(FutexEntry::new());
+            let mut registration = add_pi_waiter(&src, 42, fifo(1));
+            let _target_state = dst.pi_state();
+            assert_eq!(
+                src.wq.pi_requeue(&dst.wq, target_owner(&dst), 1, 0, |tid| {
+                    assert_eq!(tid, 42);
+                    Some(PiRequeueTarget::Contended)
+                }),
+                PiRequeueOutcome::Done { woke: 0, moved: 1 }
+            );
+            assert!(src.wq.is_empty());
+            assert_eq!(dst.wq.pi_top_tid(), Some(42));
+            if handoff {
+                assert_eq!(
+                    dst.wq.pi_unlock(|tid| tid == Some(42)),
+                    PiUnlockOutcome::HandedOff(42)
+                );
+            }
+            let expected = if handoff {
+                Ok(true)
+            } else {
+                Err(AxError::Interrupted)
+            };
+            assert_eq!(
+                resolve_single_wait(&mut registration, Err(AxError::Interrupted)),
+                (expected, true)
+            );
+            assert!(dst.wq.is_empty());
+            if !handoff {
+                assert!(
+                    !dst.is_pi(),
+                    "cancellation retires the target's idle PI state"
+                );
+            }
+        }
     }
 
     #[test]
