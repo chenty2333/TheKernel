@@ -6,6 +6,7 @@ use core::{
 
 use axerrno::{AxError, AxResult};
 use axruntime::klog::{self, ConsoleId};
+use axtask::event_listener::IrqSafeEvent;
 
 use crate::readiness::{POLICY_WORK_WAKE, WorkerWake};
 
@@ -361,10 +362,9 @@ pub(crate) fn init() {
 
 // Log producers only set a reader-notification bit; the deferred dispatcher
 // is the sole owner of waking blocked readers in scheduler context.
-static LOG_READERS: event_listener::Event = event_listener::Event::new();
+static LOG_READERS: IrqSafeEvent = IrqSafeEvent::new();
 
 pub(crate) fn notify_log_readers() {
-    let _guard = kernel_guard::NoPreemptIrqSave::new();
     LOG_READERS.notify(usize::MAX);
 }
 
@@ -373,9 +373,7 @@ pub(crate) async fn wait_for_log_data(cursor: u64) {
         if klog::available_from(cursor) != 0 {
             return;
         }
-        let mut slot = core::pin::pin!(axtask::event_listener::IrqSafeListenerSlot::new(
-            &LOG_READERS
-        ));
+        let mut slot = core::pin::pin!(LOG_READERS.slot());
         let listener = slot.as_mut().listen();
         // Publication between the empty check and registration cannot be lost.
         if klog::available_from(cursor) != 0 {

@@ -40,10 +40,6 @@ package = "tk-axtask"
 path = "../tk-axtask"
 version = "0.1.0"
 
-[dependencies.event-listener]
-version = "5.4.0"
-default-features = false
-
 [dependencies.kspin]
 version = "0.1"
 

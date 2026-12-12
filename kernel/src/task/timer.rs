@@ -21,13 +21,12 @@ use axhal::time::{NANOS_PER_SEC, TimeValue, monotonic_time_nanos};
 use axpoll::PollSet;
 use axtask::{
     AxTaskRef, TimerCallbackRegisterError, TimerCallbackToken, cancel_timer_callback,
+    event_listener::IrqSafeEvent,
     future::{BlockOnError, block_on},
     register_timer_callback,
 };
-use event_listener::{Event, listener};
 use kernel_guard::NoPreempt;
 use kspin::SpinNoIrq;
-use lazy_static::lazy_static;
 use linux_raw_sys::general::{RLIM_INFINITY, RLIMIT_CPU, SI_TIMER};
 use spin::Once;
 use strum::FromRepr;
@@ -1419,10 +1418,8 @@ impl Drop for PreparedClockSleep {
     }
 }
 
-lazy_static! {
-    static ref REALTIME_ALARM_EVENT: Event = Event::new();
-    static ref MONOTONIC_ALARM_EVENT: Event = Event::new();
-}
+static REALTIME_ALARM_EVENT: IrqSafeEvent = IrqSafeEvent::new();
+static MONOTONIC_ALARM_EVENT: IrqSafeEvent = IrqSafeEvent::new();
 
 // CPU-clock sleepers cannot be backed by a wall-clock deadline: a task which
 // is not consuming CPU must remain asleep indefinitely.  Keep their wake
@@ -3811,7 +3808,8 @@ fn alarm_task(clock: AlarmClock) -> Result<AxResult<()>, BlockOnError> {
     loop {
         // Register before inspecting the queues so a newly inserted earlier
         // deadline cannot race past us and get delayed until a stale timeout.
-        listener!(alarm_event(clock) => listener);
+        let mut slot = core::pin::pin!(alarm_event(clock).slot());
+        let listener = slot.as_mut().listen();
 
         if process_due(clock) {
             // One scheduling turn owns at most one fixed dispatch batch. A
@@ -3867,7 +3865,7 @@ pub fn spawn_alarm_task() -> Result<(), axerrno::AxError> {
     Ok(())
 }
 
-fn alarm_event(clock: AlarmClock) -> &'static Event {
+fn alarm_event(clock: AlarmClock) -> &'static IrqSafeEvent {
     match clock {
         AlarmClock::Realtime => &REALTIME_ALARM_EVENT,
         AlarmClock::Monotonic => &MONOTONIC_ALARM_EVENT,

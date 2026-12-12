@@ -4,11 +4,10 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use axtask::{
     can_block_current, current,
-    event_listener::IrqSafeListenerSlot,
+    event_listener::IrqSafeEvent,
     future::{block_on, interruptible},
     yield_now,
 };
-use event_listener::Event;
 
 /// A [`lock_api::RawMutex`] implementation.
 ///
@@ -16,7 +15,7 @@ use event_listener::Event;
 /// wait queue. When the mutex is unlocked, one task waiting on the queue will
 /// be woken up.
 pub struct RawMutex {
-    event: Event,
+    event: IrqSafeEvent,
     protocol: kspin::SpinNoIrq<()>,
     owner_id: AtomicU64,
     /// Number of registered listeners that may block on `event`.
@@ -42,7 +41,7 @@ impl RawMutex {
     #[inline(always)]
     pub const fn new() -> Self {
         Self {
-            event: Event::new(),
+            event: IrqSafeEvent::new(),
             protocol: kspin::SpinNoIrq::new(()),
             owner_id: AtomicU64::new(0),
             waiters: AtomicUsize::new(0),
@@ -131,7 +130,7 @@ impl RawMutex {
                 continue;
             }
 
-            let mut slot = core::pin::pin!(IrqSafeListenerSlot::new(&self.event));
+            let mut slot = core::pin::pin!(self.event.slot());
             let listener = slot.as_mut().listen();
             let interest = WaiterInterest::new(self);
             owner_id = self.owner_id.load(Ordering::SeqCst);
@@ -309,7 +308,7 @@ unsafe impl lock_api::RawMutex for RawMutex {
 
             // Registration initializes the event before waiter interest can
             // become visible to an unlocker.
-            let mut slot = core::pin::pin!(IrqSafeListenerSlot::new(&self.event));
+            let mut slot = core::pin::pin!(self.event.slot());
             let listener = slot.as_mut().listen();
             let _interest = WaiterInterest::new(self);
 
@@ -371,7 +370,7 @@ unsafe impl lock_api::RawMutex for RawMutex {
                 yield_now();
             }
         }
-        let _protocol = self.protocol.lock();
+        let protocol = self.protocol.lock();
         let next_owner = if self.waiters.load(Ordering::SeqCst) != 0 {
             HANDOFF_OWNER
         } else {
@@ -396,7 +395,7 @@ unsafe impl lock_api::RawMutex for RawMutex {
         if next_owner == HANDOFF_OWNER {
             #[cfg(test)]
             self.notify_calls.fetch_add(1, Ordering::Relaxed);
-            self.event.notify(1);
+            self.event.notify_locked(1, &protocol);
         }
     }
 
@@ -590,8 +589,7 @@ mod tests {
         let _test_serial = init_scheduler();
         let mutex = Mutex::new(());
         let raw = unsafe { mutex.raw() };
-        let mut slot =
-            core::pin::pin!(axtask::event_listener::IrqSafeListenerSlot::new(&raw.event));
+        let mut slot = core::pin::pin!(raw.event.slot());
         let listener = slot.as_mut().listen();
         let interest = super::WaiterInterest::new(raw);
         // The registering waiter has decided to retry its fast path, but

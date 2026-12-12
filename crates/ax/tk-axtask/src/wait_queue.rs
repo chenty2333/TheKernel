@@ -8,11 +8,9 @@ use core::{
 
 use axerrno::AxError;
 use axhal::time::{TimeValue, wall_time};
-use event_listener::Event;
-use kernel_guard::NoPreemptIrqSave;
 
 use crate::{
-    event_listener::IrqSafeListenerSlot,
+    event_listener::IrqSafeEvent,
     future::{BlockOnError, DeadlineReservation, Elapsed, TimerRegistrationError, block_on},
 };
 
@@ -74,12 +72,12 @@ impl From<WaitError> for AxError {
 /// assert_eq!(VALUE.load(Ordering::Acquire), 1);
 /// ```
 pub struct WaitQueue {
-    event: Event,
+    event: IrqSafeEvent,
 }
 
 macro_rules! irq_safe_listener {
     ($event:expr => $listener:ident) => {
-        let mut $listener = core::pin::pin!(IrqSafeListenerSlot::new(&$event));
+        let mut $listener = core::pin::pin!($event.slot());
         let mut $listener = $listener.as_mut().listen();
     };
 }
@@ -99,7 +97,6 @@ fn poll_listener<L>(mut listener: Pin<&mut L>, cx: &mut core::task::Context<'_>)
 where
     L: Future<Output = ()> + ?Sized,
 {
-    let _guard = NoPreemptIrqSave::new();
     listener.as_mut().poll(cx).map(|()| WaitWake::Notified)
 }
 
@@ -145,7 +142,7 @@ impl WaitQueue {
     /// Creates an empty wait queue.
     pub const fn new() -> Self {
         Self {
-            event: Event::new(),
+            event: IrqSafeEvent::new(),
         }
     }
 
@@ -364,10 +361,7 @@ impl WaitQueue {
     ///
     /// If `resched` is true, the current task will yield.
     pub fn notify_many(&self, count: usize, resched: bool) -> usize {
-        let n = {
-            let _guard = NoPreemptIrqSave::new();
-            self.event.notify(count)
-        };
+        let n = self.event.notify(count);
         if resched {
             crate::yield_now();
         }
@@ -397,7 +391,7 @@ mod tests {
     #[test]
     fn cancelling_selected_stack_listener_forwards_notification() {
         let queue = WaitQueue::new();
-        let mut next = core::pin::pin!(IrqSafeListenerSlot::new(&queue.event));
+        let mut next = core::pin::pin!(queue.event.slot());
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         let mut next_listener;
         {
