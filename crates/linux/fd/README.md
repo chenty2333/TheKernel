@@ -10,7 +10,12 @@ Version 0.1.0 provides:
 - a synchronized `ManagedFdTable` owning the real files-table identity,
   reservations, publication rollback, fork reference accounting, replacement,
   close/exec cleanup ordering and final teardown; typed resource hooks supply
-  OFD admission, file flush, dnotify and POSIX-lock primitives, not table policy;
+  file flush, dnotify and POSIX-lock primitives, not table policy;
+- a per-OFD `DescriptorLifetime` that admits publications, accounts for
+  visible descriptors and queued rights, and retires the publication authority
+  once, even when the final release is a rollback. The adapter supplies the
+  short lock, provider pre-close and notification source. Final object
+  destruction remains separate from descriptor retirement;
 
 - a caller-owned fixed-capacity `FdTable` with separate descriptor-local flags
   and shared OFD handles; alloc-enabled tables reserve their complete slot

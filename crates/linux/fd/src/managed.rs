@@ -217,12 +217,14 @@ impl<B: FdLifecycle, const N: usize> ManagedReservation<B, N> {
             .reservation
             .take()
             .ok_or(B::map_error(FdTableError::StaleToken))?;
-        let table_publication = match self
+        // A failed admission can retire the last publishable OFD reference.
+        // End the temporary write guard before dropping the descriptor token.
+        let prepared = self
             .table
             .entries
             .write()
-            .prepare_publication(reservation, description.clone())
-        {
+            .prepare_publication(reservation, description.clone());
+        let table_publication = match prepared {
             Ok(publication) => publication,
             Err(error) => {
                 self.reservation = Some(error.reservation);
@@ -327,15 +329,13 @@ impl<B: FdLifecycle, const N: usize> ManagedFdTable<B, N> {
             B::commit_publication(publication);
             committed += 1;
         }
+        drop(source);
         if let Some(error) = publication_error {
             for (_, committed_entry) in entries.iter().take(committed) {
                 B::descriptor_closed(committed_entry.description());
             }
-            drop(entries);
-            drop(source);
             return Err(error);
         }
-        drop(source);
         Ok(Self {
             id,
             dnotify_cleanup: Mutex::new(None),

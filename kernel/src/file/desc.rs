@@ -24,7 +24,10 @@ use linux_raw_sys::general::{
     POLLRDNORM, POLLWRBAND, POLLWRNORM, SI_SIGIO,
 };
 use spin::Mutex;
-use tk_linux_fd::{DeferredCloseAccount, ExternalOffset, OfdId, OpenFileDescriptionState};
+use tk_linux_fd::{
+    DeferredCloseAccount, DescriptorLifetime, DescriptorOwner, ExternalOffset, OfdId,
+    OpenFileDescriptionState, PublicationError,
+};
 use tk_linux_process_adapter::Pid;
 use tk_linux_signal::{SignalInfo, SignalPollPayload, Signo};
 
@@ -513,59 +516,28 @@ impl FileDescriptionId {
     }
 }
 
-#[derive(Default)]
-struct DescriptorLifetimeState {
-    references: usize,
-    pending_publications: usize,
-    /// SCM_RIGHTS queue custody is descriptor-publication authority: it keeps
-    /// an OFD eligible for later fd installation, unlike epoll/VMA/worker Arc
-    /// retention which merely keeps the object alive.
-    scm_custodies: usize,
-    ever_published: bool,
-    terminal: bool,
-    close_source: Option<Arc<PollSet<DESCRIPTION_CLOSE_WAITER_SLOTS>>>,
-}
+pub(crate) type DescriptorPublication = tk_linux_fd::DescriptorPublication<FileDescription>;
+type CloseSource = PollSet<DESCRIPTION_CLOSE_WAITER_SLOTS>;
 
-impl DescriptorLifetimeState {
-    fn is_quiescent(&self) -> bool {
-        self.ever_published
-            && self.references == 0
-            && self.pending_publications == 0
-            && self.scm_custodies == 0
+impl DescriptorOwner for FileDescription {
+    type Source = CloseSource;
+
+    fn lock_lifetime(
+        &self,
+    ) -> impl core::ops::DerefMut<Target = DescriptorLifetime<CloseSource>> + '_ {
+        self.descriptor_lifetime.lock()
     }
 
-    fn admit_publication(&mut self) -> AxResult<()> {
-        self.references
-            .checked_add(self.pending_publications)
-            .and_then(|total| total.checked_add(1))
-            .ok_or(AxError::TooManyOpenFiles)?;
-        self.pending_publications += 1;
-        Ok(())
-    }
-
-    fn commit_publication(&mut self) {
-        // A unique DescriptorPublication is created only after one successful
-        // admission, so both exact operations are proven by that charge.
-        self.pending_publications -= 1;
-        self.references += 1;
-        self.ever_published = true;
-    }
-
-    fn rollback_publication(&mut self) -> Option<Arc<PollSet<DESCRIPTION_CLOSE_WAITER_SLOTS>>> {
-        // The active token uniquely owns one pending charge.
-        self.pending_publications -= 1;
-        self.terminal_source_if_quiescent()
-    }
-
-    fn terminal_source_if_quiescent(
-        &mut self,
-    ) -> Option<Arc<PollSet<DESCRIPTION_CLOSE_WAITER_SLOTS>>> {
-        if self.is_quiescent() && !self.terminal {
-            self.terminal = true;
-            self.close_source.clone()
-        } else {
-            None
+    fn pre_close(&self) {
+        // Providers such as perf can settle remote custody while the caller
+        // still retains the OFD. final_close is the IRQ-safe fallback.
+        if axtask::can_block_current() {
+            self.inner.pre_close();
         }
+    }
+
+    fn close_source(source: Arc<CloseSource>) {
+        source.close();
     }
 }
 
@@ -584,54 +556,7 @@ impl ScmDescriptorCustody {
 
 impl Drop for ScmDescriptorCustody {
     fn drop(&mut self) {
-        let (close_source, should_pre_close) = {
-            let mut lifetime = self.description.descriptor_lifetime.lock();
-            debug_assert!(lifetime.scm_custodies != 0);
-            lifetime.scm_custodies = lifetime.scm_custodies.saturating_sub(1);
-            let should_pre_close = lifetime.is_quiescent();
-            (lifetime.terminal_source_if_quiescent(), should_pre_close)
-        };
-        if should_pre_close && axtask::can_block_current() {
-            self.description.inner.pre_close();
-        }
-        if let Some(source) = close_source {
-            source.close();
-        }
-    }
-}
-
-/// Admission for publishing one descriptor which refers to an OFD.
-///
-/// The pending charge prevents a concurrent last close from retiring epoll
-/// interests between fd-table admission and publication. Dropping an
-/// uncommitted value rolls that charge back and performs terminal notification
-/// if it was the last possible publication.
-#[must_use = "descriptor publication must be committed or rolled back"]
-pub(crate) struct DescriptorPublication {
-    description: Arc<FileDescription>,
-    active: bool,
-}
-
-impl DescriptorPublication {
-    pub(crate) fn commit(mut self) {
-        let mut lifetime = self.description.descriptor_lifetime.lock();
-        lifetime.commit_publication();
-        self.active = false;
-    }
-}
-
-impl Drop for DescriptorPublication {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let close_source = {
-            let mut lifetime = self.description.descriptor_lifetime.lock();
-            lifetime.rollback_publication()
-        };
-        if let Some(source) = close_source {
-            source.close();
-        }
+        DescriptorLifetime::release_custody(self.description.as_ref());
     }
 }
 
@@ -1262,7 +1187,7 @@ pub struct FileDescription {
     /// Serializes only status snapshots and short backend/OFD transitions.
     /// No user fault, wait, VFS I/O, or device operation may run under it.
     status_transition: StatusTransitionMutex<()>,
-    descriptor_lifetime: SpinNoIrq<DescriptorLifetimeState>,
+    descriptor_lifetime: SpinNoIrq<DescriptorLifetime<CloseSource>>,
     open_committed: AtomicBool,
     open_lease_publication: Option<lease::OpenLeasePublication>,
     notification_work: Option<Box<super::inotify::CloseWork>>,
@@ -1508,7 +1433,7 @@ impl FileDescription {
             sync_error: Mutex::new(SyncErrorCursor { observed }),
             syncfs_error,
             status_transition: StatusTransitionMutex::new(()),
-            descriptor_lifetime: SpinNoIrq::new(DescriptorLifetimeState::default()),
+            descriptor_lifetime: SpinNoIrq::new(DescriptorLifetime::default()),
             open_committed: AtomicBool::new(false),
             open_lease_publication,
             notification_work,
@@ -1806,20 +1731,9 @@ impl FileDescription {
     pub(crate) fn begin_descriptor_publication(
         self: &Arc<Self>,
     ) -> AxResult<DescriptorPublication> {
-        {
-            let mut lifetime = self.descriptor_lifetime.lock();
-            // A bare Arc (epoll/VMA/worker retention) is not descriptor
-            // publication authority. Queued SCM_RIGHTS obtains custody before
-            // the source table can lose its final descriptor, so it keeps this
-            // state non-terminal and reaches this path normally.
-            if lifetime.terminal {
-                return Err(AxError::BadState);
-            }
-            lifetime.admit_publication()?;
-        }
-        Ok(DescriptorPublication {
-            description: Arc::clone(self),
-            active: true,
+        DescriptorPublication::begin(self).map_err(|error| match error {
+            PublicationError::Closed => AxError::BadState,
+            PublicationError::Overflow => AxError::TooManyOpenFiles,
         })
     }
 
@@ -1833,27 +1747,8 @@ impl FileDescription {
     }
 
     pub(crate) fn descriptor_closed(&self) {
-        let (close_source, last_descriptor) = {
-            let mut lifetime = self.descriptor_lifetime.lock();
-            let Some(references) = lifetime.references.checked_sub(1) else {
-                error!("descriptor close observed an unaccounted OFD reference");
-                lifetime.terminal = true;
-                return;
-            };
-            lifetime.references = references;
-            let last_descriptor = lifetime.is_quiescent();
-            (lifetime.terminal_source_if_quiescent(), last_descriptor)
-        };
-        // The descriptor is still retained by the caller at this point.  A
-        // perf event can therefore synchronously settle remote PMU custody
-        // before its last FileLike reference becomes eligible for final_drop.
-        // `final_close` remains the mandatory IRQ-safe fallback for paths
-        // (such as table destruction) which cannot wait here.
-        if last_descriptor && axtask::can_block_current() {
-            self.inner.pre_close();
-        }
-        if let Some(source) = close_source {
-            source.close();
+        if !DescriptorLifetime::close(self) {
+            error!("descriptor close observed an unaccounted OFD reference");
         }
     }
 
@@ -1861,7 +1756,7 @@ impl FileDescription {
     /// collection uses this explicit count rather than mistaking a transient
     /// close-path Arc for a userspace-visible descriptor root.
     pub(crate) fn has_live_descriptor_references(&self) -> bool {
-        self.descriptor_lifetime.lock().references != 0
+        self.descriptor_lifetime.lock().references() != 0
     }
 
     /// Captures republishable SCM_RIGHTS custody while the caller still holds
@@ -1869,9 +1764,7 @@ impl FileDescription {
     /// last-descriptor close from running `pre_close` until the queued right
     /// is delivered, discarded, or swept.
     pub(crate) fn acquire_scm_custody(self: &Arc<Self>) -> ScmDescriptorCustody {
-        let mut lifetime = self.descriptor_lifetime.lock();
-        debug_assert!(lifetime.references != 0 || lifetime.scm_custodies != 0);
-        lifetime.scm_custodies = lifetime.scm_custodies.saturating_add(1);
+        self.descriptor_lifetime.lock().acquire_custody();
         ScmDescriptorCustody {
             description: Arc::clone(self),
         }
@@ -1881,28 +1774,9 @@ impl FileDescription {
         &self,
     ) -> Result<Arc<PollSet<DESCRIPTION_CLOSE_WAITER_SLOTS>>, DescriptorCloseRegistrationError>
     {
-        {
-            let lifetime = self.descriptor_lifetime.lock();
-            if lifetime.terminal {
-                return Err(DescriptorCloseRegistrationError::Closed);
-            }
-            if let Some(source) = lifetime.close_source.as_ref() {
-                return Ok(source.clone());
-            }
-        }
-
-        let candidate =
-            Arc::try_new(PollSet::new()).map_err(|_| DescriptorCloseRegistrationError::NoMemory)?;
-        let mut lifetime = self.descriptor_lifetime.lock();
-        if lifetime.terminal {
-            return Err(DescriptorCloseRegistrationError::Closed);
-        }
-        if let Some(source) = lifetime.close_source.as_ref() {
-            Ok(source.clone())
-        } else {
-            lifetime.close_source = Some(candidate.clone());
-            Ok(candidate)
-        }
+        DescriptorLifetime::try_close_source(self, DescriptorCloseRegistrationError::Closed, || {
+            Arc::try_new(PollSet::new()).map_err(|_| DescriptorCloseRegistrationError::NoMemory)
+        })
     }
 
     pub(crate) fn register_descriptor_close(
@@ -1925,12 +1799,12 @@ impl FileDescription {
 
     #[cfg(test)]
     pub(crate) fn descriptor_reference_count(&self) -> usize {
-        self.descriptor_lifetime.lock().references
+        self.descriptor_lifetime.lock().references()
     }
 
     #[cfg(test)]
     pub(crate) fn descriptor_pending_publication_count(&self) -> usize {
-        self.descriptor_lifetime.lock().pending_publications
+        self.descriptor_lifetime.lock().pending()
     }
 
     #[cfg(test)]
@@ -1952,14 +1826,14 @@ impl Drop for FileDescription {
         }
         let close_source = {
             let mut lifetime = self.descriptor_lifetime.lock();
-            if lifetime.references != 0 || lifetime.pending_publications != 0 {
+            if lifetime.references() != 0 || lifetime.pending() != 0 {
                 error!(
                     "FileDescription dropped with {} descriptor references and {} publications",
-                    lifetime.references, lifetime.pending_publications
+                    lifetime.references(),
+                    lifetime.pending()
                 );
             }
-            lifetime.terminal = true;
-            lifetime.close_source.take()
+            lifetime.finish()
         };
         if let Some(source) = close_source {
             source.close();
@@ -3093,51 +2967,6 @@ mod tests {
             path_context.validate_for(&path_only),
             Err(AxError::BadFileDescriptor)
         );
-    }
-
-    #[test]
-    fn descriptor_publication_charges_commit_and_rollback_exactly() {
-        let mut lifetime = DescriptorLifetimeState::default();
-        lifetime.admit_publication().unwrap();
-        lifetime.admit_publication().unwrap();
-        assert_eq!(lifetime.references, 0);
-        assert_eq!(lifetime.pending_publications, 2);
-
-        lifetime.commit_publication();
-        assert_eq!(lifetime.references, 1);
-        assert_eq!(lifetime.pending_publications, 1);
-        assert!(lifetime.ever_published);
-
-        assert!(lifetime.rollback_publication().is_none());
-        assert_eq!(lifetime.references, 1);
-        assert_eq!(lifetime.pending_publications, 0);
-    }
-
-    #[test]
-    fn descriptor_publication_rejects_overflow_without_saturation() {
-        let mut lifetime = DescriptorLifetimeState {
-            references: usize::MAX - 1,
-            ..DescriptorLifetimeState::default()
-        };
-
-        lifetime.admit_publication().unwrap();
-        assert_eq!(lifetime.admit_publication(), Err(AxError::TooManyOpenFiles));
-        lifetime.commit_publication();
-        assert_eq!(lifetime.references, usize::MAX);
-        assert_eq!(lifetime.pending_publications, 0);
-    }
-
-    #[test]
-    fn final_pending_rollback_retires_an_empty_published_epoch() {
-        let mut lifetime = DescriptorLifetimeState {
-            ever_published: true,
-            ..DescriptorLifetimeState::default()
-        };
-        lifetime.admit_publication().unwrap();
-
-        assert!(lifetime.rollback_publication().is_none());
-        assert_eq!(lifetime.pending_publications, 0);
-        assert!(lifetime.terminal);
     }
 
     #[test]

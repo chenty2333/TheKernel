@@ -3,35 +3,46 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 use std::{sync::mpsc, time::Duration};
 
 use super::*;
+use crate::{DescriptorLifetime, DescriptorOwner, DescriptorPublication};
 
 type Table = ManagedFdTable<Resources, 8>;
 struct Resources;
 struct Description {
     id: usize,
-    references: AtomicUsize,
-    pending: AtomicUsize,
+    lifetime: Mutex<DescriptorLifetime<AtomicUsize>>,
+    retirements: AtomicUsize,
     opened: AtomicBool,
     flushes: AtomicUsize,
     reject_publication: AtomicBool,
     table: Mutex<Weak<Table>>,
 }
-struct Publication {
-    description: Arc<Description>,
-    active: bool,
-}
-impl Drop for Publication {
-    fn drop(&mut self) {
-        if self.active {
-            self.description.pending.fetch_sub(1, Ordering::SeqCst);
+type Publication = DescriptorPublication<Description>;
+
+impl DescriptorOwner for Description {
+    type Source = AtomicUsize;
+
+    fn lock_lifetime(
+        &self,
+    ) -> impl core::ops::DerefMut<Target = DescriptorLifetime<Self::Source>> + '_ {
+        self.lifetime.lock()
+    }
+    fn pre_close(&self) {
+        assert!(self.lifetime.try_lock().is_some());
+        if let Some(table) = self.table.lock().upgrade() {
+            assert!(table.entries.try_write().is_some());
         }
+        self.retirements.fetch_add(1, Ordering::SeqCst);
+    }
+    fn close_source(source: Arc<AtomicUsize>) {
+        source.fetch_add(1, Ordering::SeqCst);
     }
 }
 impl Description {
     fn new(table: &Arc<Table>, id: usize) -> Arc<Self> {
         Arc::new(Self {
             id,
-            references: AtomicUsize::new(0),
-            pending: AtomicUsize::new(0),
+            lifetime: Mutex::new(DescriptorLifetime::default()),
+            retirements: AtomicUsize::new(0),
             opened: AtomicBool::new(false),
             flushes: AtomicUsize::new(0),
             reject_publication: AtomicBool::new(false),
@@ -39,10 +50,10 @@ impl Description {
         })
     }
     fn references(&self) -> usize {
-        self.references.load(Ordering::SeqCst)
+        self.lifetime.lock().references()
     }
     fn pending(&self) -> usize {
-        self.pending.load(Ordering::SeqCst)
+        self.lifetime.lock().pending()
     }
     fn flushes(&self) -> usize {
         self.flushes.load(Ordering::SeqCst)
@@ -74,28 +85,19 @@ impl FdLifecycle for Resources {
         if description.reject_publication.load(Ordering::SeqCst) {
             return Err(FdTableError::NoMemory);
         }
-        description.pending.fetch_add(1, Ordering::SeqCst);
-        Ok(Publication {
-            description: Arc::clone(description),
-            active: true,
-        })
+        Publication::begin(description).map_err(|_| FdTableError::BadDescriptor)
     }
-    fn commit_publication(mut publication: Publication) {
-        publication
-            .description
-            .references
-            .fetch_add(1, Ordering::SeqCst);
-        publication
-            .description
-            .pending
-            .fetch_sub(1, Ordering::SeqCst);
-        publication.active = false;
+    fn commit_publication(publication: Publication) {
+        publication.commit();
     }
     fn mark_open_committed(description: &Arc<Description>) {
         description.opened.store(true, Ordering::SeqCst);
     }
     fn descriptor_closed(description: &Arc<Description>) {
-        assert!(description.references.fetch_sub(1, Ordering::SeqCst) > 0);
+        if let Some(table) = description.table.lock().upgrade() {
+            assert!(table.entries.try_write().is_some());
+        }
+        assert!(DescriptorLifetime::close(description.as_ref()));
     }
     fn flush_on_close(description: &Arc<Description>) {
         // A real callback may acquire file/subsystem locks. The table's write
@@ -309,13 +311,84 @@ fn range_close_skips_pending_publications_and_outside_descriptors() {
     let pending = table.reserve(1, 8, false).unwrap();
     table.add_at_least(b.clone(), 2, 8, false).unwrap();
     table.add_at_least(c.clone(), 7, 8, true).unwrap();
+    let pending = pending.prepare_publication(b.clone()).unwrap();
     table.close_range(1, 6);
     assert_eq!(b.flushes.load(Ordering::SeqCst), 1);
     assert_eq!(a.flushes.load(Ordering::SeqCst), 0);
     assert_eq!(c.flushes.load(Ordering::SeqCst), 0);
-    assert_eq!(pending.publish(b.clone()).unwrap(), 1);
+    assert_eq!(pending.commit(), 1);
     table.close_range(1, u32::MAX);
     assert_eq!(b.flushes.load(Ordering::SeqCst), 2);
     assert_eq!(c.flushes.load(Ordering::SeqCst), 1);
     assert_eq!(table.try_fd_numbers().unwrap(), [0]);
+}
+
+#[test]
+fn prepared_rollback_retires_after_last_close_without_a_second_flush() {
+    let table = Arc::new(Table::new().unwrap());
+    let d = Description::new(&table, 1);
+    table.add_at_least(d.clone(), 0, 1, false).unwrap();
+    let pending = table
+        .reserve(1, 2, false)
+        .unwrap()
+        .prepare_publication(d.clone())
+        .unwrap();
+    let source =
+        DescriptorLifetime::try_close_source(d.as_ref(), (), || Ok(Arc::new(AtomicUsize::new(0))))
+            .unwrap();
+    drop(table.close(0).unwrap());
+    assert_eq!(d.retirements.load(Ordering::SeqCst), 0);
+    assert_eq!(source.load(Ordering::SeqCst), 0);
+    drop(pending);
+    assert_eq!(d.retirements.load(Ordering::SeqCst), 1);
+    assert_eq!(d.flushes(), 1);
+    assert_eq!(source.load(Ordering::SeqCst), 1);
+    assert!(table.add_at_least(d.clone(), 0, 1, false).is_err());
+    assert!(d.lifetime.lock().finish().is_none());
+}
+
+#[test]
+fn rights_and_peek_outlive_sender_but_not_last_custody() {
+    let table = Arc::new(Table::new().unwrap());
+    let d = Description::new(&table, 1);
+    table.add_at_least(d.clone(), 0, 1, false).unwrap();
+    d.lock_lifetime().acquire_custody();
+    drop(table.close(0).unwrap());
+    d.lock_lifetime().acquire_custody();
+    assert_eq!(d.references(), 0);
+    table.add_at_least(d.clone(), 1, 2, false).unwrap();
+    DescriptorLifetime::release_custody(d.as_ref());
+    drop(table.close(1).unwrap());
+    assert_eq!(d.retirements.load(Ordering::SeqCst), 0);
+    DescriptorLifetime::release_custody(d.as_ref());
+    assert_eq!(d.retirements.load(Ordering::SeqCst), 1);
+    assert!(Publication::begin(&d).is_err());
+}
+
+#[test]
+fn close_and_competing_registration_during_source_allocation() {
+    let table = Arc::new(Table::new().unwrap());
+    let d = Description::new(&table, 1);
+    table.add_at_least(d.clone(), 0, 1, false).unwrap();
+    let winner = Arc::new(AtomicUsize::new(0));
+    let source = DescriptorLifetime::try_close_source(d.as_ref(), (), || {
+        DescriptorLifetime::try_close_source(d.as_ref(), (), || Ok(winner.clone()))?;
+        Ok(Arc::new(AtomicUsize::new(0)))
+    })
+    .unwrap();
+    assert!(Arc::ptr_eq(&source, &winner));
+    drop(table.close(0).unwrap());
+    assert_eq!(winner.load(Ordering::SeqCst), 1);
+
+    let d = Description::new(&table, 2);
+    table.add_at_least(d.clone(), 0, 1, false).unwrap();
+    assert!(
+        DescriptorLifetime::try_close_source(d.as_ref(), (), || {
+            drop(table.close(0).unwrap());
+            Ok(Arc::new(AtomicUsize::new(0)))
+        })
+        .is_err()
+    );
+    assert!(DescriptorLifetime::try_close_source(d.as_ref(), (), || unreachable!()).is_err());
+    assert_eq!(d.retirements.load(Ordering::SeqCst), 1);
 }

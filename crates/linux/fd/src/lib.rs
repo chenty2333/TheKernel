@@ -28,6 +28,8 @@ mod epoll;
 #[cfg(feature = "alloc")]
 mod graph;
 #[cfg(feature = "alloc")]
+mod lifetime;
+#[cfg(feature = "alloc")]
 mod scm_rights;
 #[cfg(feature = "alloc")]
 mod subscription;
@@ -66,6 +68,8 @@ pub use epoll::{
 };
 #[cfg(feature = "alloc")]
 pub use graph::{EpollGraph, EpollGraphLimits, GraphEdgeToken, GraphError, GraphNodeToken};
+#[cfg(feature = "alloc")]
+pub use lifetime::{DescriptorLifetime, DescriptorOwner, DescriptorPublication, PublicationError};
 #[cfg(feature = "alloc")]
 pub use scm_rights::{
     ScmCustody, ScmEndpointRegistration, ScmRights, ScmRightsError, ScmRightsGraph,
