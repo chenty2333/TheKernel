@@ -253,14 +253,12 @@ struct ClassicAioWork {
 
 struct ClassicAioEngine {
     work: VecDeque<ClassicAioWork>,
-    workers_reserved: usize,
 }
 
 impl ClassicAioEngine {
     const fn new() -> Self {
         Self {
             work: VecDeque::new(),
-            workers_reserved: 0,
         }
     }
 
@@ -280,19 +278,23 @@ impl ClassicAioEngine {
         (class_rank, data)
     }
 
-    fn pop_highest_priority(&mut self) -> Option<ClassicAioWork> {
+    /// Exactly one worker is spawned per staged operation, but priority
+    /// selection means it may claim another submitter's operation. A worker
+    /// with only unpublished entries must wait; with no entries it must exit,
+    /// including on a wake from io_destroy or a failed spawn.
+    fn next_work(&mut self) -> AxResult<Option<ClassicAioWork>> {
+        if self.work.is_empty() {
+            return Ok(None);
+        }
         let index = self
             .work
             .iter()
             .enumerate()
             .filter(|(_, work)| work.published)
             .min_by_key(|(_, work)| Self::priority_key(&work.request.operation))
-            .map(|(index, _)| index)?;
-        self.work.remove(index)
-    }
-
-    fn has_published_work(&self) -> bool {
-        self.work.iter().any(|work| work.published)
+            .map(|(index, _)| index)
+            .ok_or(AxError::WouldBlock)?;
+        Ok(self.work.remove(index))
     }
 
     fn remove_context(&mut self, context: &AioContext) {
@@ -778,42 +780,28 @@ fn submit_classic_request(
         finish_retained_request(context, &request, 0);
         return Ok(());
     }
-    let queue_result = {
+    {
         let mut engine = CLASSIC_AIO_ENGINE.lock();
         if engine.work.try_reserve(1).is_err() {
-            Err(AxError::NoMemory)
-        } else {
-            engine.work.push_back(ClassicAioWork {
-                context: context.clone(),
-                request: request.clone(),
-                operation,
-                published: false,
-            });
-            engine.workers_reserved = engine.workers_reserved.saturating_add(1);
-            Ok(true)
+            drop(engine);
+            return submission_failed(context, &request, AxError::NoMemory);
         }
-    };
-    let start_worker = match queue_result {
-        Ok(start_worker) => start_worker,
-        Err(error) => {
-            return submission_failed(context, &request, error);
-        }
-    };
-    if start_worker {
-        if let Err(error) = axtask::try_spawn_with_name(run_classic_aio_engine, worker_name) {
-            {
-                let mut engine = CLASSIC_AIO_ENGINE.lock();
-                if let Some(index) = engine
-                    .work
-                    .iter()
-                    .position(|work| Arc::ptr_eq(&work.request, &request))
-                {
-                    engine.work.remove(index);
-                }
-                engine.workers_reserved = engine.workers_reserved.saturating_sub(1);
-            }
-            return submission_failed(context, &request, error);
-        }
+        engine.work.push_back(ClassicAioWork {
+            context: context.clone(),
+            request: request.clone(),
+            operation,
+            published: false,
+        });
+    }
+    if let Err(error) = axtask::try_spawn_with_name(run_classic_aio_engine, worker_name) {
+        let removed = {
+            let mut engine = CLASSIC_AIO_ENGINE.lock();
+            let index = engine.work.iter().position(|work| Arc::ptr_eq(&work.request, &request));
+            index.and_then(|i| engine.work.remove(i))
+        };
+        CLASSIC_AIO_ENGINE_WAKE.wake();
+        drop(removed);
+        return submission_failed(context, &request, error);
     }
     {
         let mut engine = CLASSIC_AIO_ENGINE.lock();
@@ -833,30 +821,14 @@ fn submit_classic_request(
 
 fn run_classic_aio_engine() {
     let work = loop {
-        let work = {
-            let mut engine = CLASSIC_AIO_ENGINE.lock();
-            engine.pop_highest_priority()
-        };
-        if let Some(work) = work {
-            break work;
-        }
-        if CLASSIC_AIO_ENGINE.lock().work.is_empty() {
-            let mut engine = CLASSIC_AIO_ENGINE.lock();
-            engine.workers_reserved = engine.workers_reserved.saturating_sub(1);
-            return;
-        }
-        if block_on_poll_set_uninterruptible(&CLASSIC_AIO_ENGINE_WAKE, || {
-            if CLASSIC_AIO_ENGINE.lock().has_published_work() {
-                Ok(())
-            } else {
-                Err(AxError::WouldBlock)
-            }
-        })
-        .is_err()
-        {
-            let mut engine = CLASSIC_AIO_ENGINE.lock();
-            engine.workers_reserved = engine.workers_reserved.saturating_sub(1);
-            return;
+        match block_on_poll_set_uninterruptible(&CLASSIC_AIO_ENGINE_WAKE, || {
+            CLASSIC_AIO_ENGINE.lock().next_work()
+        }) {
+            Ok(Some(work)) => break work,
+            Ok(None) => return,
+            // A failed wait registration cannot abandon a submitted request.
+            // Let the submitter publish or withdraw it, then check again.
+            Err(_) => axtask::yield_now(),
         }
     };
     let result = if work.request.operation.cancellation_requested() {
@@ -865,11 +837,7 @@ fn run_classic_aio_engine() {
         match issue_owned_classic_request(&work.context, &work.request) {
             // Accepted provider-owned work completes through
             // `AioOwnedCompletion`; never manufacture a second CQE here.
-            Ok(Err(())) => {
-                let mut engine = CLASSIC_AIO_ENGINE.lock();
-                engine.workers_reserved = engine.workers_reserved.saturating_sub(1);
-                return;
-            }
+            Ok(Err(())) => return,
             Ok(Ok(OwnedIssue::Legacy)) => {
                 if !begin_retained_request(&work.context, &work.request) {
                     -LinuxError::ECANCELED.code() as i64
@@ -887,8 +855,6 @@ fn run_classic_aio_engine() {
         }
     };
     finish_retained_request(&work.context, &work.request, result);
-    let mut engine = CLASSIC_AIO_ENGINE.lock();
-    engine.workers_reserved = engine.workers_reserved.saturating_sub(1);
 }
 
 /// Publishes an already-reserved owned request without an AIO/context/engine
@@ -1499,6 +1465,27 @@ mod tests {
         state.register(&mut batch, &request).unwrap();
         state.finish_submit(batch).unwrap();
         request
+    }
+
+    #[test]
+    fn worker_recheck_after_last_withdrawal_is_terminal_not_would_block() {
+        let _scheduler = crate::test_support::scheduler_test_context();
+        let context = Arc::new(context(1));
+        let description = crate::file::FileDescription::new(EventFd::new(0, false)).unwrap();
+        let mut engine = ClassicAioEngine::new();
+        engine.work.push_back(ClassicAioWork {
+            request: retain_request(&context, false),
+            context: context.clone(),
+            operation: ClassicAioOperation::Sync {
+                file: description.file_handle(),
+                data_only: false,
+                ioprio: 0,
+            },
+            published: false,
+        });
+        assert!(matches!(engine.next_work(), Err(AxError::WouldBlock)));
+        engine.remove_context(&context);
+        assert!(matches!(engine.next_work(), Ok(None)));
     }
 
     #[test]
