@@ -51,7 +51,8 @@ SCAN_BASELINE: dict[tuple[str, int], tuple[int, ...]] = {
     # Three additional BPF object-admission test matches are UAPI names, not
     # copied implementation text; see the outside-fence inventory.
     ("crates/linux", 25): (211, 59, 22, 44, 6, 20, 21),
-    ("kernel/src", 25): (157, 50, 24, 301, 16, 0, 0),
+    # Futex waiter extraction retired three unfenced comment matches.
+    ("kernel/src", 25): (157, 50, 24, 298, 16, 0, 0),
 # 2026-10-16 (V2: legacy kernel DRM core deleted in bc5bc89a; DRM moved onto
 # tk-drm-upstream with efidrm/sysfb, drm_format_helper, cfb/fb_io, sync_file,
 # dma-fence/dma-resv in tk-linux-kapi, and the i915 display parent-interface
@@ -128,8 +129,8 @@ AUDIT_CHECKED = {"crates/linux": 55, "kernel/src": 17, "crates/ax": 0}
 # naming a callee body beside a call-site quote.
 AUDIT_ALLOWLIST = {
     "crates/linux/mm/src/userfaultfd.rs:35",
-    "crates/linux/net/src/lib.rs:360",
-    "kernel/src/syscall/fs/io_uring.rs:765",
+    "crates/linux/net/src/lib.rs:364",
+    "kernel/src/syscall/fs/io_uring.rs:606",
 }
 
 

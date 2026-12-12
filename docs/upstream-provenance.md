@@ -182,10 +182,10 @@ could not gate anything.
 Three rows survive the pass, and none of them is a finding. Two are one class: a
 prose cite whose walk ran past a fence and collected the quotation belonging to
 the *neighbouring* cite. `mm/src/userfaultfd.rs:35`
-(`mm/userfaultfd.c:3659-3661`) and `net/src/lib.rs:347` (`net/socket.c:1947`)
+(`mm/userfaultfd.c:3659-3661`) and `net/src/lib.rs:364` (`net/socket.c:1947`)
 were both re-read against the reference tree and are right — `-EINVAL` before
 `vma_can_userfault()`, and `move_addr_to_kernel()` inside `__sys_bind()`. The
-third, `kernel/src/syscall/fs/io_uring.rs:765`, is the callee-body case named
+third, `kernel/src/syscall/fs/io_uring.rs:606`, is the callee-body case named
 above. The walk is not tightened to hide them: refusing to cross into a region
 that already carries its own attribution would also have hidden `msg.rs:171` and
 `:591`, where the marker above the block was right and the prose cite below it
@@ -1332,14 +1332,17 @@ SPDX status, not a conclusion about redistribution.
 | `kernel/src/drm/efidrm.rs`, `kernel/src/drm/sync_file.rs` | Platform/framebuffer and fd-table adapters for the `efidrm`/`sync_file` operations above | TheKernel adapter code; it wires to the upstream-derived GPL-only sysfb/sync_file functionality and does not change that source status |
 | `kernel/src/pseudofs/dev/console_fb.rs` | TheKernel console-surface implementation; behavior references include DRM fb-helper suspend/restore | TheKernel implementation, not a port of a Linux source file |
 
-The excerpts scanner does not measure function counts or attribute licenses.
-Its measured seven-field tuples, with the later BPF test-name delta above and
-pinned by `tests/ci/test_linux_excerpt_baseline.py`, are:
+The excerpts scanner measures line identity, not function counts or licenses.
+The futex waiter extraction removed two unfenced documentation matches and
+one line-comment match from `kernel/src/task/futex.rs` (301 to 298 outside
+fences at ≥25; unchanged code count). The bind and blind-registration
+citations above moved without changing the quoted text. The seven-field
+totals checked by `tests/ci/test_linux_excerpt_baseline.py` are:
 
 | Scope | >=40 | >=25 |
 | --- | --- | --- |
 | `crates/linux` | `(110,49,20,25,0,18,21)` | `(211,59,22,44,6,20,21)` |
-| `kernel/src` | `(85,41,19,130,8,0,0)` | `(157,50,24,301,16,0,0)` |
+| `kernel/src` | `(85,41,19,130,8,0,0)` | `(157,50,24,298,16,0,0)` |
 | `crates/ax` | `(0,0,0,1220,1186,0,0)` | `(18,15,4,3207,3164,0,0)` |
 
 Compared with the pre-migration baseline, `kernel/src` loses matches from the
