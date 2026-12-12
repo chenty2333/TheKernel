@@ -527,3 +527,40 @@ fn explicit_group_exit_overrides_prior_worker_status() {
     process.exit_thread(2, 42);
     assert_eq!(process.exit_code(), 9);
 }
+
+#[test]
+fn reserved_children_follow_adoption_without_becoming_visible() {
+    let domain = domain();
+    let init = init(&domain);
+    let parent = child(&domain, &init, 2);
+    let pending = domain
+        .prepare_fork(&parent, 3, None)
+        .unwrap()
+        .prepare_initial_thread(3)
+        .unwrap();
+    let rollback = domain.prepare_fork(&parent, 4, None).unwrap();
+    domain
+        .prepare_exit(&parent)
+        .unwrap()
+        .commit_with_reparent_handoff(
+            zombie(2),
+            |_| panic!("a reservation cannot be a zombie"),
+            |_| panic!("a reservation must not escape to the adapter"),
+        );
+    assert!(domain.reap(&parent).unwrap());
+    drop(parent);
+    let replacement = child(&domain, &init, 2);
+    assert!(domain.registry().get(3).is_none());
+    assert!(domain.registry().get(4).is_none());
+    drop(rollback);
+    let published = pending.commit();
+    assert!(Arc::ptr_eq(&published.parent().unwrap(), &init));
+    assert!(
+        replacement
+            .try_children(domain.registry())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(domain.registry().membership_count(), 3);
+    assert_eq!(domain.registry().thread_membership_count(), 1);
+}

@@ -205,3 +205,44 @@ fn concurrent_nested_exit_keeps_leaf_on_the_nearest_subreaper() {
         assert!(domain.reap(&subreaper).unwrap());
     }
 }
+
+#[test]
+fn reap_during_handoff_keeps_active_ancestry_distinct_from_reused_pid() {
+    let domain = domain();
+    let init = init(&domain);
+    let subreaper = live_child(&domain, &init, 2);
+    subreaper.set_child_subreaper(true);
+    let exiting = child(&domain, &subreaper, 3);
+    let first = child(&domain, &exiting, 4);
+    let middle = child(&domain, &exiting, 5);
+    let leaf = child(&domain, &middle, 6);
+    // A transferred zombie forces an unlocked callback before PID 5.
+    domain.exit(&first, zombie(4), drop).unwrap();
+    let mut moved = Vec::new();
+    domain
+        .prepare_exit(&exiting)
+        .unwrap()
+        .commit_with_reparent_handoff(zombie(3), drop, |batch| {
+            assert!(Arc::ptr_eq(batch.reaper(), &subreaper));
+            moved.extend(batch.reparented().map(|m| m.child().pid()));
+            if moved.len() != 1 {
+                return;
+            }
+            assert!(Arc::ptr_eq(&middle.parent().unwrap(), &exiting));
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert!(domain.reap(&exiting).unwrap());
+                    let replacement = live_child(&domain, &init, 3);
+                    replacement.set_child_subreaper(true);
+                    // Resolve through the *old* exit token, not the registry
+                    // entry now bound to the same numeric PID.
+                    domain.exit(&middle, zombie(5), drop).unwrap();
+                    assert!(Arc::ptr_eq(&leaf.parent().unwrap(), &subreaper));
+                });
+            });
+        });
+    assert_eq!(moved, [4, 5]);
+    assert!(!domain.reap(&exiting).unwrap());
+    assert!(Arc::ptr_eq(&middle.parent().unwrap(), &subreaper));
+    assert!(!Arc::ptr_eq(&domain.registry().get(3).unwrap(), &exiting));
+}

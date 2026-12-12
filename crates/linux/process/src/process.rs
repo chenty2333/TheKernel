@@ -5,7 +5,7 @@ use alloc::{
 use core::{
     any::Any,
     fmt,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 
 use intrusive_collections::{Bound, KeyAdapter, RBTree, RBTreeAtomicLink, intrusive_adapter};
@@ -202,11 +202,25 @@ impl ThreadGroup {
     }
 }
 
+// Reap may race the bounded adoption walk. In AdoptingReaped the PID is
+// already free, but the exit token still pins the identity until it leaves
+// its last topology section. Only Reaped may have no owner except a reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, bytemuck::Contiguous)]
+#[repr(u8)]
+enum ProcessPhase {
+    Reserved,
+    Published,
+    Adopting,
+    Zombie,
+    AdoptingReaped,
+    Reaped,
+}
+
 /// A process whose durable zombie state is supplied by the caller as `Z`.
 pub struct Process<Z> {
     registry_link: RBTreeAtomicLink,
     registry: Weak<ProcessRegistry<Z>>,
-    published: AtomicBool,
+    phase: AtomicU8,
     pid: Pid,
     /// Immutable kernel-owned identity retained for this process's entire
     /// lifetime, including after its live runtime state has gone away.
@@ -214,8 +228,6 @@ pub struct Process<Z> {
     /// The namespace-local reparenting domain this process belongs to.
     reaper_scope: Arc<ReaperScope<Z>>,
     init: bool,
-    is_zombie: AtomicBool,
-    reaped: AtomicBool,
     tg: SpinNoIrq<ThreadGroup>,
     exit_signal: Option<u8>,
     zombie_payload: SpinNoIrq<Option<Arc<Z>>>,
@@ -289,12 +301,10 @@ impl<Z> RegistryState<Z> {
 pub struct ProcessRegistry<Z> {
     // When both guards are needed, topology is always acquired before state.
     // Admission paths that touch state first release it before taking topology.
-    // Every removal of a published process must hold topology through the
-    // state-tree unlink. Consequently topology alone pins the registry-owned
-    // Arc behind every published ancestry Weak; unpublished admission rollback
-    // may unlink under state alone because it can never appear in ancestry.
+    // Fork admission, zombie publication, adoption and reap all serialize
+    // here. A reserved child may be adopted but never act as an ancestor.
     state: SpinNoIrq<RegistryState<Z>>,
-    topology: SpinNoIrq<()>,
+    topology: SpinNoIrq<ProcessTopology>,
     membership_limit: usize,
     thread_memberships: AtomicUsize,
 }
@@ -303,7 +313,7 @@ impl<Z> ProcessRegistry<Z> {
     fn new(membership_limit: usize) -> Self {
         Self {
             state: SpinNoIrq::new(RegistryState::new()),
-            topology: SpinNoIrq::new(()),
+            topology: SpinNoIrq::new(ProcessTopology),
             membership_limit: membership_limit.min(PROCESS_MEMBERSHIP_LIMIT),
             thread_memberships: AtomicUsize::new(0),
         }
@@ -339,7 +349,7 @@ impl<Z> ProcessRegistry<Z> {
         let state = self.state.lock();
         let process = state.entries.find(&pid).clone_pointer();
         drop(state);
-        process.filter(|process| process.published.load(Ordering::Acquire))
+        process.filter(|process| process.is_published())
     }
 
     /// Looks up one live process-group identity by PGID.
@@ -416,9 +426,7 @@ impl<Z> ProcessRegistry<Z> {
             return Err(ProcessError::WrongDomain);
         }
         let state = self.state.lock();
-        if !process.published.load(Ordering::Acquire)
-            || !Self::current_process_locked(&state, process)
-        {
+        if !process.is_published() || !Self::current_process_locked(&state, process) {
             return Err(ProcessError::NotPublished);
         }
         Ok(())
@@ -620,12 +628,17 @@ impl<Z> ProcessRegistry<Z> {
 
     fn admit(
         self: &Arc<Self>,
-        process: Arc<Process<Z>>,
+        allocation: ProcessAllocation<'_, Z>,
     ) -> Result<ProcessAdmission<Z>, ProcessError> {
-        if !self.belongs(&process) {
-            return Err(ProcessError::WrongDomain);
-        }
+        let parent = allocation.parent;
+        let process = Process::try_allocate(self, allocation)?;
         let group = process.group();
+        // A fork either precedes zombie publication (and is included even
+        // if still private when scanned), or cannot install its parent edge.
+        let _topology = self.topology.lock();
+        if parent.is_some_and(|parent| parent.is_zombie()) {
+            return Err(ProcessError::NotLive);
+        }
         let mut state = self.state.lock();
         if state.memberships >= self.membership_limit {
             return Err(ProcessError::Capacity);
@@ -708,7 +721,7 @@ pub struct ProcessDomain<Z> {
 /// parent scope's init when no eligible ancestor exists.
 pub struct ReaperScope<Z> {
     registry: Weak<ProcessRegistry<Z>>,
-    // Some retains the initialized identity even after reap drops the process.
+    // Some records initialization, with an empty Weak after reap.
     // A strong init would cycle through Process::reaper_scope and retain its
     // zombie payload and caller-owned namespace forever.
     init: SpinNoIrq<Option<Weak<Process<Z>>>>,
@@ -716,7 +729,7 @@ pub struct ReaperScope<Z> {
 }
 
 impl<Z> ReaperScope<Z> {
-    /// Returns this scope's namespace-init process after it has been published.
+    /// Returns this scope's namespace-init process until it is reaped.
     pub fn init_process(&self) -> Option<Arc<Process<Z>>> {
         self.init.lock().as_ref().and_then(Weak::upgrade)
     }
@@ -727,112 +740,97 @@ impl<Z> ReaperScope<Z> {
     }
 }
 
-fn reparent_if_owned<Z>(
-    child: &Process<Z>,
-    expected_parent: &Arc<Process<Z>>,
-    replacement: &Weak<Process<Z>>,
-) -> Option<Weak<Process<Z>>> {
-    let old_parent = {
-        let mut parent = child.parent.lock();
-        if parent.as_ptr() != Arc::as_ptr(expected_parent) {
-            return None;
-        }
-        core::mem::replace(&mut *parent, replacement.clone())
-    };
-    Some(old_parent)
-}
+// Methods on this state require the registry's exclusive topology guard.
+struct ProcessTopology;
 
-struct ReaperSelection<Z> {
-    reaper: Arc<Process<Z>>,
-    retired_first_ancestor: Option<Arc<Process<Z>>>,
-}
-
-fn select_reaper_for_exit_locked<Z>(
-    exiting: &Arc<Process<Z>>,
-    child: &Arc<Process<Z>>,
-    scope: &Arc<ReaperScope<Z>>,
-) -> ReaperSelection<Z> {
-    let mut fallback_scope = scope.clone();
-    let fallback = loop {
-        if let Some(init) = fallback_scope.init_process()
-            && !Arc::ptr_eq(&init, child)
-            && !Arc::ptr_eq(&init, exiting)
-            && !init.is_zombie()
-        {
-            break init;
+impl ProcessTopology {
+    fn reap<Z>(&mut self, process: &Process<Z>) -> bool {
+        process.set_phase(match process.phase() {
+            ProcessPhase::Adopting => ProcessPhase::AdoptingReaped,
+            ProcessPhase::Zombie => ProcessPhase::Reaped,
+            _ => return false,
+        });
+        // A detached init is no longer a fallback. Keep the initialized
+        // tombstone, but never upgrade its potentially last pin in a walk.
+        if process.is_init() {
+            *process.reaper_scope.init.lock() = Some(Weak::new());
         }
-        // Namespace init can already be reaped. Keep the acyclic outer-scope
-        // chain alive independently of that process and skip retired scopes.
-        let outer = fallback_scope
-            .outer_scope
-            .lock()
-            .clone()
-            .expect("a non-root scope init has an outer scope");
-        fallback_scope = outer;
-    };
-    let Some(first_ancestor) = exiting.parent() else {
-        return ReaperSelection {
-            reaper: fallback.clone(),
-            retired_first_ancestor: None,
-        };
-    };
-
-    // The caller owns the topology guard. Published-process removal follows
-    // topology -> state, so the registry's owning Arc keeps every ancestry
-    // pointer alive without taking state here. This avoids inverting state ->
-    // thread-group against thread admission's thread-group -> state check.
-    // Final exit reparents children before reap, therefore a live ancestry
-    // relation always names a process still present in this registry.
-    let first_ptr = Arc::as_ptr(&first_ancestor);
-    let mut candidate_ptr = first_ptr;
-    loop {
-        // SAFETY: `first_ancestor` retains `first_ptr`. Every later pointer was
-        // read from the parent relation of a registered live process while the
-        // topology guard prevents exit mutation and published registry removal,
-        // keeping the registry's owning Arc alive.
-        let candidate = unsafe { &*candidate_ptr };
-        if Arc::ptr_eq(&candidate.reaper_scope, scope) && candidate.is_child_subreaper() {
-            let tg = candidate.tg.lock();
-            if tg.live_threads != 0
-                && !tg.exit_prepared
-                && !candidate.is_zombie.load(Ordering::Acquire)
-            {
-                drop(tg);
-                let reaper = if candidate_ptr == first_ptr {
-                    return ReaperSelection {
-                        reaper: first_ancestor,
-                        retired_first_ancestor: None,
-                    };
-                } else {
-                    // SAFETY: the caller's topology guard prevents the
-                    // candidate's published registry Arc from being removed
-                    // until the newly incremented reference is materialized.
-                    unsafe {
-                        Arc::increment_strong_count(candidate_ptr);
-                        Arc::from_raw(candidate_ptr)
-                    }
-                };
-                return ReaperSelection {
-                    reaper,
-                    retired_first_ancestor: Some(first_ancestor),
-                };
-            }
-        }
-
-        if !Arc::ptr_eq(&candidate.reaper_scope, scope) {
-            break;
-        }
-        let parent = candidate.parent.lock();
-        let next_ptr = (parent.strong_count() != 0).then(|| parent.as_ptr());
-        drop(parent);
-        let Some(next_ptr) = next_ptr else {
-            break;
-        };
-        candidate_ptr = next_ptr;
+        true
     }
-    ReaperSelection {
-        reaper: fallback,
-        retired_first_ancestor: Some(first_ancestor),
+
+    fn finish_adoption<Z>(&mut self, process: &Process<Z>) {
+        process.set_phase(match process.phase() {
+            ProcessPhase::Adopting => ProcessPhase::Zombie,
+            ProcessPhase::AdoptingReaped => ProcessPhase::Reaped,
+            _ => unreachable!("only an active exit may finish adoption"),
+        });
+    }
+
+    fn reparent_if_owned<Z>(
+        &mut self,
+        child: &Process<Z>,
+        expected_parent: &Arc<Process<Z>>,
+        replacement: &Weak<Process<Z>>,
+    ) -> Option<Weak<Process<Z>>> {
+        let old_parent = {
+            let mut parent = child.parent.lock();
+            if parent.as_ptr() != Arc::as_ptr(expected_parent) {
+                return None;
+            }
+            core::mem::replace(&mut *parent, replacement.clone())
+        };
+        Some(old_parent)
+    }
+
+    // Resolve the nearest live subreaper once per batch, without taking
+    // registry state across a thread-group lock. Each hop has its own pin.
+    fn subreaper<Z>(
+        &self,
+        exiting: &Process<Z>,
+        retired: &mut Option<Arc<Process<Z>>>,
+    ) -> Option<Arc<Process<Z>>> {
+        let mut cursor = exiting.parent();
+        while let Some(candidate) = cursor {
+            // A detached ancestry edge may survive on an already-reaped
+            // exiting process. Do not destroy its last pin under topology.
+            // All other candidates are held by the registry or by an
+            // AdoptingReaped token until this topology section ends.
+            if candidate.phase() == ProcessPhase::Reaped {
+                *retired = Some(candidate);
+                break;
+            }
+            if !Arc::ptr_eq(&candidate.reaper_scope, &exiting.reaper_scope) {
+                break;
+            }
+            if candidate.is_child_subreaper() {
+                let tg = candidate.tg.lock();
+                if tg.live_threads != 0 && !tg.exit_prepared && !candidate.is_zombie() {
+                    drop(tg);
+                    return Some(candidate);
+                }
+            }
+            cursor = candidate.parent();
+        }
+        None
+    }
+
+    fn fallback<Z>(&self, exiting: &Arc<Process<Z>>, child: &Arc<Process<Z>>) -> Arc<Process<Z>> {
+        let mut scope = exiting.reaper_scope.clone();
+        loop {
+            if let Some(init) = scope.init_process()
+                && !Arc::ptr_eq(&init, child)
+                && !Arc::ptr_eq(&init, exiting)
+                && !init.is_zombie()
+            {
+                return init;
+            }
+            let outer = scope
+                .outer_scope
+                .lock()
+                .clone()
+                .expect("a non-root scope init has an outer scope");
+            scope = outer;
+        }
     }
 }
 
@@ -936,8 +934,7 @@ impl<Z> ProcessDomain<Z> {
                 .admit_session_group(session.clone(), group.clone(), true)?;
         let identity: Arc<dyn Any + Send + Sync> =
             Arc::try_new(identity).map_err(|_| ProcessError::NoMemory)?;
-        let process = Process::try_allocate(ProcessAllocation {
-            registry: &self.registry,
+        let admission = self.registry.admit(ProcessAllocation {
             pid,
             init: true,
             parent: None,
@@ -946,7 +943,7 @@ impl<Z> ProcessDomain<Z> {
             identity,
             reaper_scope: scope.clone(),
         })?;
-        let admission = self.registry.admit(process.clone())?;
+        let process = admission.process().clone();
 
         let mut init = scope.init.lock();
         if init.is_some() {
@@ -963,9 +960,9 @@ impl<Z> ProcessDomain<Z> {
 
     /// Reserves an unpublished child process and registry capacity credit.
     ///
-    /// The adapter must serialize this admission and its final commit against
-    /// [`exit`](Self::exit) for the same parent, as it already must serialize
-    /// the runtime resources installed between prepare and commit.
+    /// Exit adopts even a still-private reservation without reporting it to
+    /// the adapter. The adapter must serialize its own exact-task publication
+    /// and resource installation against exit.
     pub fn prepare_fork(
         &self,
         parent: &Arc<Process<Z>>,
@@ -1017,8 +1014,7 @@ impl<Z> ProcessDomain<Z> {
         }
         let identity: Arc<dyn Any + Send + Sync> =
             Arc::try_new(identity).map_err(|_| ProcessError::NoMemory)?;
-        let process = Process::try_allocate(ProcessAllocation {
-            registry: &self.registry,
+        self.registry.admit(ProcessAllocation {
             pid,
             init: false,
             parent: Some(parent),
@@ -1026,8 +1022,7 @@ impl<Z> ProcessDomain<Z> {
             exit_signal,
             identity,
             reaper_scope: scope.clone(),
-        })?;
-        self.registry.admit(process)
+        })
     }
 
     /// Reserves the init process of a newly created child reparenting scope.
@@ -1051,8 +1046,7 @@ impl<Z> ProcessDomain<Z> {
         }
         let identity: Arc<dyn Any + Send + Sync> =
             Arc::try_new(identity).map_err(|_| ProcessError::NoMemory)?;
-        let process = Process::try_allocate(ProcessAllocation {
-            registry: &self.registry,
+        let admission = self.registry.admit(ProcessAllocation {
             pid,
             init: true,
             parent: Some(parent),
@@ -1061,7 +1055,6 @@ impl<Z> ProcessDomain<Z> {
             identity,
             reaper_scope: scope.clone(),
         })?;
-        let admission = self.registry.admit(process)?;
         Ok(ScopedInitProcessAdmission {
             admission,
             scope: scope.clone(),
@@ -1143,7 +1136,7 @@ impl<Z> ProcessDomain<Z> {
             return Ok(ThreadExitTransition::LiveThreadsRemain);
         }
 
-        if self.is_root_init(process) || process.is_zombie.load(Ordering::Acquire) {
+        if self.is_root_init(process) || process.is_zombie() {
             return Err(ProcessError::NotLive);
         }
         if tg.exit_prepared {
@@ -1396,8 +1389,11 @@ impl<Z> ProcessDomain<Z> {
         if !self.registry.belongs(process) {
             return Err(ProcessError::WrongDomain);
         }
-        let topology = self.registry.topology.lock();
-        if process.reaped.load(Ordering::Acquire) {
+        let mut topology = self.registry.topology.lock();
+        if matches!(
+            process.phase(),
+            ProcessPhase::Reaped | ProcessPhase::AdoptingReaped
+        ) {
             drop(topology);
             return Ok(false);
         }
@@ -1406,13 +1402,7 @@ impl<Z> ProcessDomain<Z> {
             drop(topology);
             return Err(ProcessError::NotLive);
         }
-        if !process.is_zombie()
-            || process
-                .reaped
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
-            drop(topology);
+        if !topology.reap(process) {
             return Ok(false);
         }
 
@@ -1555,8 +1545,9 @@ impl<Z> ProcessExitAdmission<Z> {
         self.commit_with_reparent_handoff(payload, inherited_zombie, |_| {})
     }
 
-    /// Publishes the durable payload and hands every authoritative child to
-    /// reaper mapping to an adapter after releasing all core topology guards.
+    /// Publishes the durable payload and reports adopted, published children
+    /// to the adapter after releasing all core topology guards. Reservations
+    /// move privately, without a callback, until their own publication.
     ///
     /// `reparent_batch` may allocate, destroy arbitrary adapter objects, or
     /// acquire sleepable locks because it is never invoked under a core spin
@@ -1583,7 +1574,7 @@ impl<Z> ProcessExitAdmission<Z> {
         let mut payload_slot = self.process.zombie_payload.lock();
         debug_assert!(payload_slot.is_none());
         *payload_slot = Some(payload);
-        self.process.is_zombie.store(true, Ordering::Release);
+        self.process.set_phase(ProcessPhase::Adopting);
         tg.exit_prepared = false;
         self.committed = true;
         drop(payload_slot);
@@ -1604,77 +1595,71 @@ impl<Z> ProcessExitAdmission<Z> {
         // ancestor for the remaining children.
         let mut children = self.registry.processes_through_current_max();
         let mut finished = false;
-        let mut deferred_child = None;
         while !finished {
             let mut reparented = [const { None }; REPARENT_BATCH_LIMIT];
             let mut retired_scanned = [const { None }; REPARENT_BATCH_LIMIT];
             let mut retired_parents = [const { None }; REPARENT_BATCH_LIMIT];
             let mut retired_terminal = None;
-            let topology = self.registry.topology.lock();
+            let mut retired_ancestor = None;
+            let mut topology = self.registry.topology.lock();
+            let mut subreaper = None;
             let mut reparented_len = 0;
             let mut retired_scanned_len = 0;
             let mut batch_len = 0;
             let mut batch_reaper = None;
             while batch_len < REPARENT_BATCH_LIMIT {
-                let child = match deferred_child
-                    .take()
-                    .map(ProcessCursorStep::Process)
-                    .unwrap_or_else(|| children.next_raw())
-                {
+                let previous = children.after;
+                let child = match children.next_raw() {
                     ProcessCursorStep::Process(child) => child,
                     ProcessCursorStep::Finished(retired) => {
                         retired_terminal = retired;
                         finished = true;
+                        topology.finish_adoption(&self.process);
                         break;
                     }
                 };
                 batch_len += 1;
-                if !child.published.load(Ordering::Acquire) {
-                    retired_scanned[retired_scanned_len] = Some(child);
-                    retired_scanned_len += 1;
-                    continue;
-                }
                 if child.parent.lock().as_ptr() != Arc::as_ptr(&self.process) {
                     retired_scanned[retired_scanned_len] = Some(child);
                     retired_scanned_len += 1;
                     continue;
                 }
-                let selection =
-                    select_reaper_for_exit_locked(&self.process, &child, &self.process.reaper_scope);
-                let reaper = selection.reaper;
-                let retired_first_ancestor = selection.retired_first_ancestor;
+                let selected = subreaper.get_or_insert_with(|| {
+                    topology.subreaper(&self.process, &mut retired_ancestor)
+                });
+                let reaper = selected
+                    .clone()
+                    .unwrap_or_else(|| topology.fallback(&self.process, &child));
                 if batch_reaper
                     .as_ref()
-                    .is_some_and(|current: &Arc<Process<Z>>| !Arc::ptr_eq(current, &reaper))
+                    .is_some_and(|current| !Arc::ptr_eq(current, &reaper))
                 {
-                    deferred_child = Some(child);
-                    drop(retired_first_ancestor);
-                    drop(reaper);
+                    // Retry through the registry, not a retained identity:
+                    // this child may itself be reaped between sections.
+                    children.after = previous;
+                    retired_terminal = Some(child);
                     break;
                 }
-                let reaper_weak = Arc::downgrade(&reaper);
-                if let Some(old_parent) = reparent_if_owned(&child, &self.process, &reaper_weak) {
-                    let was_zombie = child.is_zombie();
-                    retired_parents[reparented_len] = Some(old_parent);
-                    reparented[reparented_len] = Some(ReparentedProcess { child, was_zombie });
-                    reparented_len += 1;
-                    if batch_reaper.is_none() {
-                        batch_reaper = Some(reaper.clone());
-                    }
-                    drop(reaper_weak);
-                    drop(retired_first_ancestor);
-                    drop(reaper);
-                    if was_zombie {
-                        // Preserve the existing prompt inherited-zombie wakeup
-                        // boundary instead of delaying it behind a full batch.
-                        break;
-                    }
-                } else {
-                    drop(reaper_weak);
-                    drop(retired_first_ancestor);
-                    drop(reaper);
+                // Publication holds tg. If still private, change the edge
+                // before publication but never expose the child in a handoff.
+                let publication = (!child.is_published()).then(|| child.tg.lock());
+                let published = child.is_published();
+                let old_parent =
+                    topology.reparent_if_owned(&child, &self.process, &Arc::downgrade(&reaper));
+                drop(publication);
+                retired_parents[batch_len - 1] = old_parent;
+                if !published || retired_parents[batch_len - 1].is_none() {
                     retired_scanned[retired_scanned_len] = Some(child);
                     retired_scanned_len += 1;
+                    continue;
+                }
+                let was_zombie = child.is_zombie();
+                reparented[reparented_len] = Some(ReparentedProcess { child, was_zombie });
+                reparented_len += 1;
+                batch_reaper.get_or_insert(reaper);
+                if was_zombie {
+                    // Preserve prompt inherited-zombie notification.
+                    break;
                 }
             }
             #[cfg(test)]
@@ -1684,6 +1669,7 @@ impl<Z> ProcessExitAdmission<Z> {
             // Weak/Arc reference-count decrements, arbitrary adapter work, and
             // inherited-zombie notification all happen after the IRQ-disabled
             // core topology section. The fixed arrays themselves never allocate.
+            drop(retired_ancestor);
             drop(retired_parents);
             drop(retired_scanned);
             drop(retired_terminal);
@@ -1796,7 +1782,7 @@ impl<Z> Iterator for Processes<'_, Z> {
             self.after = Some(next.pid);
             let last = self.last.replace(next.clone());
             drop(last);
-            if next.published.load(Ordering::Acquire) {
+            if next.is_published() {
                 return Some(next);
             }
         }
@@ -1866,7 +1852,7 @@ impl<Z> Iterator for ProcessesThroughCurrentMax<'_, Z> {
         loop {
             match self.next_raw() {
                 ProcessCursorStep::Process(process) => {
-                    if process.published.load(Ordering::Acquire) {
+                    if process.is_published() {
                         return Some(process);
                     }
                     drop(process);
@@ -1881,7 +1867,6 @@ impl<Z> Iterator for ProcessesThroughCurrentMax<'_, Z> {
 }
 
 struct ProcessAllocation<'a, Z> {
-    registry: &'a Arc<ProcessRegistry<Z>>,
     pid: Pid,
     init: bool,
     parent: Option<&'a Arc<Process<Z>>>,
@@ -1892,9 +1877,11 @@ struct ProcessAllocation<'a, Z> {
 }
 
 impl<Z> Process<Z> {
-    fn try_allocate(allocation: ProcessAllocation<'_, Z>) -> Result<Arc<Self>, ProcessError> {
+    fn try_allocate(
+        registry: &Arc<ProcessRegistry<Z>>,
+        allocation: ProcessAllocation<'_, Z>,
+    ) -> Result<Arc<Self>, ProcessError> {
         let ProcessAllocation {
-            registry,
             pid,
             init,
             parent,
@@ -1906,13 +1893,11 @@ impl<Z> Process<Z> {
         Arc::try_new(Self {
             registry_link: RBTreeAtomicLink::new(),
             registry: Arc::downgrade(registry),
-            published: AtomicBool::new(false),
+            phase: AtomicU8::new(ProcessPhase::Reserved as u8),
             pid,
             identity,
             reaper_scope,
             init,
-            is_zombie: AtomicBool::new(false),
-            reaped: AtomicBool::new(false),
             tg: SpinNoIrq::new(ThreadGroup::new()),
             exit_signal,
             zombie_payload: SpinNoIrq::new(None),
@@ -2014,7 +1999,7 @@ impl<Z> Process<Z> {
         registry.reserve_thread_member()?;
         let limit = registry.membership_limit;
         let mut tg = self.tg.lock();
-        if self.is_zombie.load(Ordering::Acquire) || self.reaped.load(Ordering::Acquire) {
+        if self.is_zombie() {
             drop(tg);
             registry.release_thread_member();
             return Err(ProcessError::NotLive);
@@ -2024,9 +2009,7 @@ impl<Z> Process<Z> {
             registry.release_thread_member();
             return Err(ProcessError::NotLive);
         }
-        if !allow_unpublished
-            && (!self.published.load(Ordering::Acquire) || !registry.contains_process(self))
-        {
+        if !allow_unpublished && (!self.is_published() || !registry.contains_process(self)) {
             drop(tg);
             registry.release_thread_member();
             return Err(ProcessError::NotPublished);
@@ -2234,9 +2217,25 @@ impl<Z> Process<Z> {
         self.tg.lock().exit_code
     }
 
+    fn phase(&self) -> ProcessPhase {
+        bytemuck::Contiguous::from_integer(self.phase.load(Ordering::Acquire))
+            .expect("only ProcessPhase values are stored")
+    }
+
+    fn set_phase(&self, phase: ProcessPhase) {
+        self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    fn is_published(&self) -> bool {
+        self.phase() != ProcessPhase::Reserved
+    }
+
     /// Returns whether this process has transitioned to zombie state.
     pub fn is_zombie(&self) -> bool {
-        self.is_zombie.load(Ordering::Acquire)
+        !matches!(
+            self.phase(),
+            ProcessPhase::Reserved | ProcessPhase::Published
+        )
     }
 }
 
@@ -2399,7 +2398,7 @@ impl<Z> ProcessAdmission<Z> {
     pub fn commit(mut self) {
         let process = self.process.clone();
         let _tg = process.tg.lock();
-        process.published.store(true, Ordering::Release);
+        process.set_phase(ProcessPhase::Published);
         self.committed = true;
     }
 
@@ -2422,14 +2421,14 @@ impl<Z> ProcessAdmission<Z> {
 
         let process = self.process.clone();
         let mut tg = process.tg.lock();
-        if process.published.load(Ordering::Acquire) || !self.registry.contains_process(&process) {
+        if process.is_published() || !self.registry.contains_process(&process) {
             return Err(ProcessError::NotPublished);
         }
-        if process.is_zombie.load(Ordering::Acquire) || process.reaped.load(Ordering::Acquire) {
+        if process.is_zombie() {
             return Err(ProcessError::NotLive);
         }
         thread.publish_locked(&mut tg, true)?;
-        process.published.store(true, Ordering::Release);
+        process.set_phase(ProcessPhase::Published);
         self.committed = true;
         drop(tg);
         Ok(process)
@@ -2497,7 +2496,7 @@ impl<Z> InitialProcessAdmission<Z> {
         let mut tg = process.tg.lock();
         let outcome = self.thread.publish_locked_infallible(&mut tg);
         debug_assert_eq!(outcome, ThreadPublicationOutcome::Live);
-        process.published.store(true, Ordering::Release);
+        process.set_phase(ProcessPhase::Published);
         self.process.committed = true;
         drop(tg);
         process
@@ -2537,16 +2536,11 @@ impl<Z> ThreadAdmission<Z> {
         if !self.node.link.is_linked() {
             return Err(ProcessError::NotPublished);
         }
-        if self.process.is_zombie.load(Ordering::Acquire)
-            || self.process.reaped.load(Ordering::Acquire)
-            || tg.group_exited
-            || tg.exit_prepared
-        {
+        if self.process.is_zombie() || tg.group_exited || tg.exit_prepared {
             return Err(ProcessError::NotLive);
         }
         if !allow_unpublished
-            && (!self.process.published.load(Ordering::Acquire)
-                || !self.registry.contains_process(&self.process))
+            && (!self.process.is_published() || !self.registry.contains_process(&self.process))
         {
             return Err(ProcessError::NotPublished);
         }
@@ -2782,7 +2776,12 @@ mod tests {
 
         *child_process.parent.lock() = Arc::downgrade(&second_process);
         assert!(
-            reparent_if_owned(&child_process, &first_process, &Arc::downgrade(&init),).is_none()
+            domain
+                .registry
+                .topology
+                .lock()
+                .reparent_if_owned(&child_process, &first_process, &Arc::downgrade(&init))
+                .is_none()
         );
         assert!(Arc::ptr_eq(
             &child_process.parent().unwrap(),
