@@ -34,7 +34,9 @@ like an unexpected result from `openat`.
 | Process | [Process domain](../crates/linux/process/src/lib.rs): PID bindings, parents, reaping and wait state | [Task integration](../kernel/src/task/): execution, scheduling, ptrace and exit ordering |
 | Paths and pseudo-files | [VFS](../crates/linux/vfs/src/context.rs): operation inputs and resolution policy; [pseudo-files](../crates/linux/pseudofs/): nodes and caches | [Mounts](../kernel/src/mounts.rs), live data and permission checks |
 | IPC | [IPC](../crates/linux/ipc/src/lib.rs): SysV registries, queue transitions, real-user accounting and semaphore transactions | Usercopy, blocking, attachments and POSIX queue integration |
-| Async I/O | [io_uring](../crates/linux/io-uring/): ring and request semantics | [Execution](../kernel/src/file/io_uring/), provider callbacks and completion delivery |
+| Async I/O | [AIO](../crates/linux/aio/src/context.rs): request and completion credits; [io_uring](../crates/linux/io-uring/): task bindings, pin charges and submissions | [Execution](../kernel/src/file/io_uring/), provider callbacks, actual page pins and usercopy |
+| Waiting and delivery | [Futex](../crates/linux/futex/src/waiter.rs): waiter ownership and wake arbitration; [signals](../crates/linux/signal/src/api/thread.rs): exact pending record and handler delivery | Queue locks, scheduler actions, FP state and user return |
+| Netlink | [Port table](../crates/linux/net/src/ports.rs): namespace-scoped reservation and release | [Socket](../kernel/src/file/netlink/mod.rs) lifetime, permissions and transport |
 
 ## Cross-component lifetimes
 
@@ -55,8 +57,15 @@ attachment counts. Page reclamation still waits for mapping retirement.
 
 [MountTree](../crates/linux/mount/src/tree.rs) pairs a namespace's retained
 root and records in one generation. The [mount adapter](../kernel/src/mounts.rs)
-serializes publication, rejects stale replacements and drops the retired
-root outside the lock.
+captures a revision before releasing the lock to validate a replacement.
+A successful commit swaps both together. A stale commit returns the
+unpublished tree; either outcome releases VFS owners outside the lock.
+
+A registered ring index is not an FD number. [The thread](../kernel/src/task/thread.rs)
+retains the exact file handle, so closing and reusing the original FD cannot
+retarget an index. A failed registration copyout withdraws only that index,
+not a prefix already returned to userspace. Exec and exit detach the table;
+they do not wait for the scheduler to drop its last reference to the task.
 
 ## Dependencies and tests
 

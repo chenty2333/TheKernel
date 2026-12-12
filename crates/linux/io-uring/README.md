@@ -69,6 +69,20 @@ same ring. Failed installation and lease-release operations return the exact
 owner or lease in their typed error, so rollback never destroys the final Arc
 under the table lock.
 
+## Registered resources
+
+`RegisteredRings<H>` is the table of handles for one **task**, not the
+registered-file table of one ring. The caller owns synchronization and
+attaches the table on demand. An absent context is different from an empty
+slot. `RingFdUpdate` decodes a single record; `update_ring_fds` reports
+the successful prefix. On copyout failure remove the current binding and
+drop its retained handle after unlocking.
+
+`RegisteredBufferPinBudget` charges both ring-local and shared page limits.
+Reserve before pinning, then bind the charge to the pin with `with_pin`.
+The resulting owner releases the lower pin before refunding capacity.
+An overlapping registration incurs its own charge.
+
 ## Deliberate 0.1 limits
 
 This first slice does not implement native async workers or io-wq, `SQPOLL` or
