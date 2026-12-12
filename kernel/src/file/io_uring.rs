@@ -44,9 +44,10 @@ use tk_linux_io_uring::{
     BufferLeaseRelease, BufferSlot, BufferTableId, CancelSelector, CompletionPublication,
     CompletionToken, CopiedSubmission, FileSlot, FileTableId, IORING_MAX_FIXED_FILES, IoUringError,
     IssuedRequest, LeaseRelease, MappingRegion, ParsedSubmission, PreparedRequest,
-    ProviderCancelOutcome, ReadWriteRequest, RegisteredBufferLease, RegisteredBufferTable,
-    RegisteredFileLease, RegisteredFileTable, RequestDescriptor, RequestId, RequestIssueError,
-    RequestRegistry, RequestReservation, RingId, RingLayout, SetupFlags, TerminalCause,
+    ProviderCancelOutcome, ReadWriteRequest, RegisteredBufferLease, RegisteredBufferPin,
+    RegisteredBufferPinBudget, RegisteredBufferTable, RegisteredFileLease, RegisteredFileTable,
+    RequestDescriptor, RequestId, RequestIssueError, RequestRegistry, RequestReservation,
+    ResourceBudget, ResourceCharge, RingId, RingLayout, SetupFlags, TerminalCause,
 };
 use tk_linux_process_adapter::Pid;
 use tk_linux_signal::SignalSet;
@@ -225,11 +226,14 @@ fn pending_stream_events() -> IoEvents {
 }
 
 static NEXT_RING_ID: AtomicU64 = AtomicU64::new(1);
-static IO_URING_REQUEST_SLOTS: AtomicUsize = AtomicUsize::new(0);
-static IO_URING_FIXED_FILE_SLOTS: AtomicUsize = AtomicUsize::new(0);
-static IO_URING_REGISTERED_BUFFER_SLOTS: AtomicUsize = AtomicUsize::new(0);
-static IO_URING_REGISTERED_BUFFER_PAGES: AtomicUsize = AtomicUsize::new(0);
-static IO_URING_REGISTERED_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+static IO_URING_REQUEST_SLOTS: ResourceBudget =
+    ResourceBudget::new(IO_URING_GLOBAL_REQUEST_SLOTS);
+static IO_URING_FIXED_FILE_SLOTS: ResourceBudget =
+    ResourceBudget::new(IO_URING_GLOBAL_FIXED_FILE_SLOTS);
+static IO_URING_REGISTERED_BUFFER_SLOTS: ResourceBudget =
+    ResourceBudget::new(IO_URING_GLOBAL_REGISTERED_BUFFER_SLOTS);
+static IO_URING_REGISTERED_BUFFER_PAGES: ResourceBudget =
+    ResourceBudget::new(IO_URING_GLOBAL_REGISTERED_BUFFER_PAGES);
 static DEFERRED_IO_URING_WORK: AtomicPtr<IoUring> = AtomicPtr::new(ptr::null_mut());
 static DEFERRED_POLL_CALLBACKS: AtomicPtr<PollCallbackState> = AtomicPtr::new(ptr::null_mut());
 // Only the policy worker consumes this detached continuation. New IRQ
@@ -803,8 +807,8 @@ pub(crate) struct IoUring {
     pending_publication_count: AtomicUsize,
     pending_nonterminal_publication_count: AtomicUsize,
     state: Mutex<RingState>,
-    registered_buffer_budget: Arc<RegisteredBufferPinBudget>,
-    _request_charge: RequestSlotCharge,
+    registered_buffer_budget: Arc<RegisteredBufferPinBudget<'static>>,
+    _request_charge: ResourceCharge<'static>,
 }
 
 // SAFETY: `self_weak` is initialized before the ring is published and is immutable
@@ -835,7 +839,9 @@ impl IoUring {
         let id = allocate_ring_id()?;
         let request_slots =
             usize::try_from(layout.sq_entries()).map_err(|_| AxError::InvalidInput)?;
-        let request_charge = RequestSlotCharge::try_new(request_slots)?;
+        let request_charge = IO_URING_REQUEST_SLOTS
+            .try_charge(request_slots)
+            .ok_or_else(|| AxError::from(LinuxError::ENOSPC))?;
         let ring_bytes = checked_page_round(layout.ring_bytes())?;
         let sqe_bytes = checked_page_round(layout.sqe_bytes())?;
         let rings = Arc::try_new(SharedPages::new_fixed(ring_bytes, PageSize::Size4K)?)
@@ -937,8 +943,12 @@ impl IoUring {
         for _ in 0..hint_words {
             poll_hint_bits.push(AtomicUsize::new(0));
         }
-        let registered_buffer_budget =
-            Arc::try_new(RegisteredBufferPinBudget::new()).map_err(|_| AxError::NoMemory)?;
+        let registered_buffer_budget = Arc::try_new(RegisteredBufferPinBudget::new(
+            &IO_URING_REGISTERED_BUFFER_PAGES,
+            IO_URING_RING_REGISTERED_BUFFER_PAGES,
+            PAGE_BYTES,
+        ))
+        .map_err(|_| AxError::NoMemory)?;
 
         let ring = Arc::try_new(Self {
             world,

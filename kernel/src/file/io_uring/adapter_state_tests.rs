@@ -196,17 +196,6 @@ impl FileLike for FixedFileTestObject {
     }
 }
 
-struct DropProbe {
-    name: &'static str,
-    order: Arc<SpinNoIrq<Vec<&'static str>>>,
-}
-
-impl Drop for DropProbe {
-    fn drop(&mut self) {
-        self.order.lock().push(self.name);
-    }
-}
-
 #[cfg(feature = "io-submit-batch")]
 struct BatchWakeCount(core::sync::atomic::AtomicUsize);
 
@@ -407,6 +396,7 @@ fn check_fixed_buffer_retirement(interleave_publication: bool) {
             .unwrap();
         ring.unregister_buffers().unwrap();
         assert!(ring.state.lock().registered_buffers.is_some());
+        assert_eq!(ring.registered_buffer_budget.charged_pages(), 1);
         let _publisher = BufferRetirementPublisher;
         if interleave_publication {
             *BUFFER_RETIREMENT_PUBLISHER.lock() = Some(Arc::downgrade(&ring));
@@ -561,6 +551,7 @@ fn check_fixed_buffer_retirement(interleave_publication: bool) {
             wake.retired.load(Ordering::Acquire),
             "{path}: CQE preceded lease retirement"
         );
+        assert_eq!(ring.registered_buffer_budget.charged_pages(), 0);
         ring.register_buffers(ring.world, &capability, vec![(0x1000, PAGE_BYTES)])
             .unwrap();
         ring.unregister_buffers().unwrap();
@@ -775,24 +766,24 @@ fn physical_finalization_sleep_error_is_bounded_fail_stop() {
 }
 
 #[test]
-fn registered_buffer_pin_budget_checks_cover_and_refunds() {
-    let budget = Arc::new(RegisteredBufferPinBudget::new());
-    assert!(
+fn registered_buffer_pin_budget_preserves_errno() {
+    let budget = Arc::new(RegisteredBufferPinBudget::new(
+        &IO_URING_REGISTERED_BUFFER_PAGES,
+        IO_URING_RING_REGISTERED_BUFFER_PAGES,
+        PAGE_BYTES,
+    ));
+    assert!(matches!(
         budget
             .try_charge(IO_URING_RING_REGISTERED_BUFFER_PAGES + 1)
-            .is_err()
-    );
+            .map_err(map_core_error),
+        Err(AxError::ResourceBusy)
+    ));
     assert!(matches!(
-        budget.try_charge(usize::MAX / PAGE_BYTES + 1),
+        budget
+            .try_charge(usize::MAX / PAGE_BYTES + 1)
+            .map_err(map_core_error),
         Err(AxError::NoMemory)
     ));
-
-    let charge = budget.try_charge(2).expect("small pin charge");
-    assert_eq!(budget.pages.load(Ordering::Acquire), 2);
-    assert_eq!(budget.bytes.load(Ordering::Acquire), 2 * PAGE_BYTES);
-    drop(charge);
-    assert_eq!(budget.pages.load(Ordering::Acquire), 0);
-    assert_eq!(budget.bytes.load(Ordering::Acquire), 0);
 }
 
 #[test]
@@ -945,22 +936,6 @@ fn fabricated_prepared_plan_segment_count_is_rejected() {
         IO_URING_PHYSICAL_MAX_SEGMENTS + 1,
     );
     assert!(matches!(plan.physical_segments(), Err(AxError::BadState)));
-}
-
-#[test]
-fn registered_buffer_lower_pin_drops_before_admission_charge() {
-    let order = Arc::new(SpinNoIrq::new(Vec::new()));
-    drop(PinBeforeCharge::new(
-        DropProbe {
-            name: "pin",
-            order: Arc::clone(&order),
-        },
-        DropProbe {
-            name: "charge",
-            order: Arc::clone(&order),
-        },
-    ));
-    assert_eq!(&*order.lock(), &["pin", "charge"]);
 }
 
 #[test]

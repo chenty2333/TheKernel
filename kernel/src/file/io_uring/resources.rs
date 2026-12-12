@@ -2,195 +2,9 @@
 
 use super::*;
 
-pub(super) struct RequestSlotCharge(usize);
-
-impl RequestSlotCharge {
-    pub(super) fn try_new(slots: usize) -> AxResult<Self> {
-        IO_URING_REQUEST_SLOTS
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(slots)
-                    .filter(|next| *next <= IO_URING_GLOBAL_REQUEST_SLOTS)
-            })
-            .map_err(|_| AxError::from(LinuxError::ENOSPC))?;
-        Ok(Self(slots))
-    }
-}
-
-impl Drop for RequestSlotCharge {
-    fn drop(&mut self) {
-        IO_URING_REQUEST_SLOTS.fetch_sub(self.0, Ordering::AcqRel);
-    }
-}
-
-pub(super) struct FixedFileSlotCharge(usize);
-
-impl FixedFileSlotCharge {
-    pub(super) fn try_new(slots: usize) -> AxResult<Self> {
-        // The fixed-file table is not the process descriptor table: Linux
-        // bounds one ring's table by `IORING_MAX_FIXED_FILES` and the
-        // caller's `RLIMIT_NOFILE` alone (`io_uring/rsrc.c:624-631`, both
-        // applied by `admit_registered_files()`), never by the descriptor
-        // table's own size.  Only the profile-wide slot budget below can
-        // still refuse a count that Linux would accept, and it can only do so
-        // once that many slots are already held across every ring.
-        IO_URING_FIXED_FILE_SLOTS
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(slots)
-                    .filter(|next| *next <= IO_URING_GLOBAL_FIXED_FILE_SLOTS)
-            })
-            .map_err(|_| AxError::NoMemory)?;
-        Ok(Self(slots))
-    }
-}
-
-impl Drop for FixedFileSlotCharge {
-    fn drop(&mut self) {
-        IO_URING_FIXED_FILE_SLOTS.fetch_sub(self.0, Ordering::AcqRel);
-    }
-}
-
-pub(super) struct RegisteredBufferSlotCharge(usize);
-
-impl RegisteredBufferSlotCharge {
-    pub(super) fn try_new(slots: usize) -> AxResult<Self> {
-        IO_URING_REGISTERED_BUFFER_SLOTS
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(slots)
-                    .filter(|next| *next <= IO_URING_GLOBAL_REGISTERED_BUFFER_SLOTS)
-            })
-            .map_err(|_| AxError::from(LinuxError::ENFILE))?;
-        Ok(Self(slots))
-    }
-}
-
-impl Drop for RegisteredBufferSlotCharge {
-    fn drop(&mut self) {
-        IO_URING_REGISTERED_BUFFER_SLOTS.fetch_sub(self.0, Ordering::AcqRel);
-    }
-}
-
-pub(super) struct RegisteredBufferPinBudget {
-    pub(super) pages: AtomicUsize,
-    pub(super) bytes: AtomicUsize,
-}
-
-impl RegisteredBufferPinBudget {
-    pub(super) const fn new() -> Self {
-        Self {
-            pages: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
-        }
-    }
-
-    pub(super) fn try_reserve(&self, pages: usize, bytes: usize, page_limit: usize) -> bool {
-        if self
-            .pages
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(pages).filter(|next| *next <= page_limit)
-            })
-            .is_err()
-        {
-            return false;
-        }
-        let byte_limit = page_limit.saturating_mul(PAGE_BYTES);
-        if self
-            .bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|next| *next <= byte_limit)
-            })
-            .is_err()
-        {
-            self.pages.fetch_sub(pages, Ordering::AcqRel);
-            return false;
-        }
-        true
-    }
-
-    pub(super) fn release(&self, pages: usize, bytes: usize) {
-        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
-        self.pages.fetch_sub(pages, Ordering::AcqRel);
-    }
-
-    pub(super) fn try_charge(
-        self: &Arc<Self>,
-        pages: usize,
-    ) -> AxResult<RegisteredBufferPinCharge> {
-        let bytes = pages.checked_mul(PAGE_BYTES).ok_or(AxError::NoMemory)?;
-        if !self.try_reserve(pages, bytes, IO_URING_RING_REGISTERED_BUFFER_PAGES) {
-            return Err(AxError::ResourceBusy);
-        }
-        if !try_reserve_global_registered_buffer_pin(pages, bytes) {
-            self.release(pages, bytes);
-            return Err(AxError::ResourceBusy);
-        }
-        Ok(RegisteredBufferPinCharge {
-            budget: Arc::clone(self),
-            pages,
-            bytes,
-        })
-    }
-}
-
-pub(super) struct RegisteredBufferPinCharge {
-    pub(super) budget: Arc<RegisteredBufferPinBudget>,
-    pub(super) pages: usize,
-    pub(super) bytes: usize,
-}
-
-impl Drop for RegisteredBufferPinCharge {
-    fn drop(&mut self) {
-        self.budget.release(self.pages, self.bytes);
-        IO_URING_REGISTERED_BUFFER_BYTES.fetch_sub(self.bytes, Ordering::AcqRel);
-        IO_URING_REGISTERED_BUFFER_PAGES.fetch_sub(self.pages, Ordering::AcqRel);
-    }
-}
-
-pub(super) struct PinBeforeCharge<P, C> {
-    pub(super) pin: Option<P>,
-    pub(super) _charge: C,
-}
-
-impl<P, C> PinBeforeCharge<P, C> {
-    pub(super) fn new(pin: P, charge: C) -> Self {
-        Self {
-            pin: Some(pin),
-            _charge: charge,
-        }
-    }
-}
-
-impl<P, C> Drop for PinBeforeCharge<P, C> {
-    fn drop(&mut self) {
-        drop(self.pin.take());
-    }
-}
-
-pub(super) fn try_reserve_global_registered_buffer_pin(pages: usize, bytes: usize) -> bool {
-    if IO_URING_REGISTERED_BUFFER_PAGES
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-            used.checked_add(pages)
-                .filter(|next| *next <= IO_URING_GLOBAL_REGISTERED_BUFFER_PAGES)
-        })
-        .is_err()
-    {
-        return false;
-    }
-    let byte_limit = IO_URING_GLOBAL_REGISTERED_BUFFER_PAGES.saturating_mul(PAGE_BYTES);
-    if IO_URING_REGISTERED_BUFFER_BYTES
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-            used.checked_add(bytes).filter(|next| *next <= byte_limit)
-        })
-        .is_err()
-    {
-        IO_URING_REGISTERED_BUFFER_PAGES.fetch_sub(pages, Ordering::AcqRel);
-        return false;
-    }
-    true
-}
-
 pub(super) struct RegisteredFiles {
     pub(super) table: RegisteredFileTable<FileDescription>,
-    pub(super) _charge: FixedFileSlotCharge,
+    pub(super) _charge: ResourceCharge<'static>,
 }
 
 /// Registered-buffer owner. The pin is retained until the table owner and
@@ -206,11 +20,7 @@ pub(super) struct RegisteredBuffer {
     pub(super) pin_len: usize,
     pub(super) segment_ends: Vec<usize>,
     pub(super) pin_segments_disjoint: bool,
-    // Release the lower VM/frame/page-cache pin before making this ring's
-    // admission charge reusable. A large unpin can yield enough observable
-    // time for another registration to consume the io_uring budget while the
-    // shared lower pin budget is still occupied.
-    pub(super) _pin_owner: PinBeforeCharge<PinnedUserSegmentsMut, RegisteredBufferPinCharge>,
+    pin_owner: RegisteredBufferPin<'static, PinnedUserSegmentsMut>,
 }
 
 // SAFETY: the owner retains the explicit address-space capability alongside the
@@ -223,7 +33,7 @@ unsafe impl Sync for RegisteredBuffer {}
 
 pub(super) struct RegisteredBuffers {
     pub(super) table: RegisteredBufferTable<RegisteredBuffer>,
-    pub(super) _charge: RegisteredBufferSlotCharge,
+    pub(super) _charge: ResourceCharge<'static>,
 }
 
 /// A ring-owned user region used exclusively for v6.18 registered wait
@@ -525,7 +335,7 @@ impl IoUringBufferLease {
         let offset = address
             .checked_sub(owner.pin_start)
             .ok_or(AxError::BadAddress)?;
-        let pin = owner._pin_owner.pin.as_ref().ok_or(AxError::BadState)?;
+        let pin = owner.pin_owner.pin();
         let end = offset.checked_add(length).ok_or(AxError::BadAddress)?;
         if end > owner.pin_len {
             return Err(AxError::BadAddress);
@@ -571,13 +381,7 @@ impl IoUringBufferLease {
         let IoUringBufferLeaseOwner::Registered(Some(lease)) = &self.owner else {
             return Err(AxError::OperationNotSupported);
         };
-        let pin = lease
-            .owner()
-            ._pin_owner
-            .pin
-            .as_ref()
-            .ok_or(AxError::BadState)?;
-        Ok(pin.provenance())
+        Ok(lease.owner().pin_owner.pin().provenance())
     }
 
     pub(crate) fn provided_id(&self) -> Option<u16> {
@@ -994,7 +798,9 @@ impl IoUring {
         if files.iter().flatten().any(Self::is_ring_description) {
             return Err(AxError::BadFileDescriptor);
         }
-        let charge = FixedFileSlotCharge::try_new(files.len())?;
+        let charge = IO_URING_FIXED_FILE_SLOTS
+            .try_charge(files.len())
+            .ok_or(AxError::NoMemory)?;
         let table_id = {
             let mut state = self.state.lock();
             if state.fixed_files.is_some() {
@@ -1233,7 +1039,9 @@ impl IoUring {
                 return Err(AxError::InvalidInput);
             }
         }
-        let charge = RegisteredBufferSlotCharge::try_new(buffers.len())?;
+        let charge = IO_URING_REGISTERED_BUFFER_SLOTS
+            .try_charge(buffers.len())
+            .ok_or_else(|| AxError::from(LinuxError::ENFILE))?;
         let table_id = {
             let mut state = self.state.lock();
             if state.final_close.phase != FinalClosePhase::Begin {
@@ -1258,7 +1066,10 @@ impl IoUring {
                 .ok_or(AxError::BadAddress)?;
             let page_len = page_end - page_start;
             let page_count = page_len / PAGE_BYTES;
-            let pin_charge = self.registered_buffer_budget.try_charge(page_count)?;
+            let pin_charge = self
+                .registered_buffer_budget
+                .try_charge(page_count)
+                .map_err(map_core_error)?;
             let pin = match try_pin_user_segments_to_user_longterm_with(
                 capability,
                 page_start as *mut u8,
@@ -1297,7 +1108,7 @@ impl IoUring {
                 segment_ends,
                 pin_segments_disjoint: physical_segments_are_disjoint(pin.segments()),
                 capability: capability.clone(),
-                _pin_owner: PinBeforeCharge::new(pin, pin_charge),
+                pin_owner: pin_charge.with_pin(pin),
             })
             .map_err(|_| AxError::NoMemory)?;
             if let Err(error) = table.install(

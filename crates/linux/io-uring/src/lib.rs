@@ -6,8 +6,8 @@
 //! This crate validates initial setup, enter, registration, and shared-ring
 //! values, parses copied SQE bytes, reserves terminal completion capacity
 //! before submission admission, and owns generation-safe request and
-//! registered-file state. It deliberately does not dereference userspace
-//! memory, perform atomic access to mapped pages, own a file descriptor, spawn
+//! registered-resource state and admission charges. It deliberately does not
+//! dereference userspace memory, perform atomic access to mapped pages, own a file descriptor, spawn
 //! workers, register concrete readiness callbacks, execute VFS I/O, install a
 //! signal mask, or map Linux errors to syscall return values.
 //!
@@ -19,6 +19,7 @@
 
 extern crate alloc;
 
+mod budget;
 mod buffer;
 mod enter;
 mod error;
@@ -29,6 +30,10 @@ mod setup;
 mod sqe;
 mod uapi;
 
+pub use budget::{
+    RegisteredBufferPin, RegisteredBufferPinBudget, RegisteredBufferPinCharge, ResourceBudget,
+    ResourceCharge,
+};
 pub use buffer::{
     BufferInstallError, BufferLeaseRelease, BufferLeaseReleaseError, BufferSlot, BufferTableId,
     BufferTableLifecycle, BufferTableProgress, RegisteredBufferLease, RegisteredBufferRange,
