@@ -113,6 +113,50 @@ pub struct ManagedFdTable<B: FdLifecycle, const N: usize> {
     entries: RwLock<LinuxFdTable<Arc<B::Description>, N>>,
 }
 
+/// Where to publish a retained open file description.
+#[derive(Clone, Copy)]
+pub enum InstallTarget {
+    /// Choose the lowest free number in a half-open range.
+    Lowest {
+        /// First eligible number.
+        minimum: usize,
+        /// Exclusive upper bound.
+        limit: usize,
+    },
+    /// Replace the current binding without an intervening vacancy.
+    Exact(FdNumber),
+}
+
+/// A failed admission refund and a displaced descriptor can both re-enter
+/// the caller. Never run either while the caller still holds its own gate.
+enum InstallCleanup<'a, B: FdLifecycle, const N: usize> {
+    None,
+    Refund(B::Publication),
+    Displaced {
+        table: &'a ManagedFdTable<B, N>,
+        watch: Option<B::Detached>,
+        description: Option<Arc<B::Description>>,
+    },
+}
+
+impl<B: FdLifecycle, const N: usize> Drop for InstallCleanup<'_, B, N> {
+    fn drop(&mut self) {
+        if let Self::Displaced {
+            table,
+            watch,
+            description,
+        } = self
+        {
+            drop(watch.take());
+            if let Some(description) = description.take() {
+                let removed = B::closed(description);
+                table.finish_close(&removed);
+            }
+        }
+        // Refund drops its uncommitted publication here.
+    }
+}
+
 /// Linux-style fd-number reservation. The slot is unavailable to concurrent
 /// open/dup operations but remains invisible to lookup until the caller has
 /// finished constructing the open file description and publishes it.
@@ -394,29 +438,77 @@ impl<B: FdLifecycle, const N: usize> ManagedFdTable<B, N> {
         limit: usize,
         cloexec: bool,
     ) -> Result<c_int, B::Error> {
-        let publication = B::begin_publication(&description)?;
+        let (result, cleanup) = self.install_description(
+            &description,
+            InstallTarget::Lowest {
+                minimum: min_fd,
+                limit,
+            },
+            cloexec,
+        );
+        drop(cleanup);
+        result
+    }
+
+    /// Publish under an outer transaction gate, such as seccomp ADDFD+SEND.
+    /// On return the table mutation is complete. Keep the cleanup alive until
+    /// the gate is unlocked, **including on error**: a failed admission refund
+    /// may itself be the last publication authority after a concurrent close.
+    pub fn install_description(
+        &self,
+        description: &Arc<B::Description>,
+        target: InstallTarget,
+        cloexec: bool,
+    ) -> (Result<c_int, B::Error>, impl Drop + '_) {
+        if let InstallTarget::Exact(fd) = target
+            && (fd.index() >= N || fd.get() > c_int::MAX as u32)
+        {
+            return (
+                Err(B::map_error(FdTableError::BadDescriptor)),
+                InstallCleanup::None,
+            );
+        }
+        let publication = match B::begin_publication(description) {
+            Ok(publication) => publication,
+            Err(error) => return (Err(error), InstallCleanup::None),
+        };
         let mut entries = self.entries.write();
-        let reservation = entries
-            .reserve(min_fd, limit, descriptor_flags(cloexec))
-            .map_err(B::map_error)?;
-        let fd = reservation.fd();
-        let published = entries.publish(reservation, description.clone());
-        if published.is_ok() {
-            B::commit_publication(publication);
-            B::mark_open_committed(&description);
+        let flags = descriptor_flags(cloexec);
+        let installed = match target {
+            InstallTarget::Exact(fd) => entries.replace(fd, description.clone(), flags),
+            InstallTarget::Lowest { minimum, limit } => entries
+                .reserve(minimum, limit, flags)
+                .and_then(|reservation| {
+                    entries
+                        .publish(reservation, description.clone())
+                        .map(|token| (token, None))
+                        .map_err(|error| error.error)
+                }),
+        };
+        let (token, removed) = match installed {
+            Ok(installed) => installed,
+            Err(error) => {
+                return (
+                    Err(B::map_error(error)),
+                    InstallCleanup::Refund(publication),
+                );
+            }
+        };
+        B::commit_publication(publication);
+        if matches!(target, InstallTarget::Lowest { .. }) {
+            B::mark_open_committed(description);
+        }
+        let cleanup = if let Some(removed) = removed {
+            let (description, _) = removed.into_parts();
+            InstallCleanup::Displaced {
+                table: self,
+                watch: B::detach_watch(self.id, B::description_id(&description)),
+                description: Some(description),
+            }
         } else {
-            drop(entries);
-            drop(publication);
-            return match published {
-                Ok(_) => Err(B::map_error(FdTableError::StaleToken)),
-                Err(error) => Err(B::map_error(error.error)),
-            };
-        }
-        drop(entries);
-        match published {
-            Ok(_) => Ok(fd.get() as c_int),
-            Err(error) => Err(B::map_error(error.error)),
-        }
+            InstallCleanup::None
+        };
+        (Ok(token.fd().get() as c_int), cleanup)
     }
 
     /// Reserves a number in this exact table, cancelling automatically on Drop.
@@ -691,48 +783,6 @@ impl<B: FdLifecycle, const N: usize> ManagedFdTable<B, N> {
             } else {
                 None
             };
-            (removed, dnotify)
-        };
-        drop(dnotify);
-        let removed = entry.map(|entry| {
-            let (description, _) = entry.into_parts();
-            B::closed(description)
-        });
-        if let Some(descriptor) = removed.as_ref() {
-            self.finish_close(descriptor);
-        }
-        Ok(removed)
-    }
-
-    /// Installs an externally retained OFD at one exact descriptor number.
-    /// Seccomp ADDFD uses this to inject a supervisor-owned description into
-    /// a stopped task without resolving a numeric source in the target table.
-    pub fn replace_description_at(
-        &self,
-        description: Arc<B::Description>,
-        new_fd: c_int,
-        cloexec: bool,
-    ) -> Result<Option<B::Closed>, B::Error> {
-        let new_fd = fd_number::<B>(new_fd)?;
-        if new_fd.index() >= N {
-            return Err(B::map_error(FdTableError::BadDescriptor));
-        }
-        let (entry, dnotify) = {
-            let publication = B::begin_publication(&description)?;
-            let mut entries = self.entries.write();
-            let (_, removed) = match entries.replace(new_fd, description, descriptor_flags(cloexec))
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    drop(entries);
-                    drop(publication);
-                    return Err(B::map_error(error));
-                }
-            };
-            B::commit_publication(publication);
-            let dnotify = removed.as_ref().and_then(|removed| {
-                B::detach_watch(self.id, B::description_id(removed.description()))
-            });
             (removed, dnotify)
         };
         drop(dnotify);

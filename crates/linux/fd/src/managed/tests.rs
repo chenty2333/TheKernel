@@ -392,3 +392,56 @@ fn close_and_competing_registration_during_source_allocation() {
     assert!(DescriptorLifetime::try_close_source(d.as_ref(), (), || unreachable!()).is_err());
     assert_eq!(d.retirements.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn failed_injection_defers_last_publication_refund_until_gate_release() {
+    for target in [
+        InstallTarget::Lowest {
+            minimum: 0,
+            limit: 1,
+        },
+        InstallTarget::Exact(FdNumber::new(0)),
+    ] {
+        let source = Arc::new(Table::new().unwrap());
+        let target_files = Arc::new(Table::new().unwrap());
+        let reserved = target_files.reserve(0, 1, false).unwrap();
+        let description = Description::new(&source, 1);
+        source
+            .add_at_least(description.clone(), 0, 1, false)
+            .unwrap();
+        let (result, cleanup) = target_files.install_description(&description, target, false);
+        assert!(matches!(
+            result,
+            Err(FdTableError::TableFull | FdTableError::Busy)
+        ));
+        drop(source.close(0).unwrap());
+        assert_eq!((description.references(), description.pending()), (0, 1));
+        assert_eq!(description.retirements.load(Ordering::SeqCst), 0);
+        drop(cleanup);
+        assert_eq!(description.pending(), 0);
+        assert_eq!(description.retirements.load(Ordering::SeqCst), 1);
+        assert_eq!(reserved.fd(), 0);
+        assert!(target_files.get_description(0).is_err());
+    }
+}
+
+#[test]
+fn exact_injection_is_visible_before_displaced_listener_retires() {
+    let table = Arc::new(Table::new().unwrap());
+    let listener = Description::new(&table, 1);
+    let source = Description::new(&table, 2);
+    table.add_at_least(listener.clone(), 0, 1, false).unwrap();
+    table.add_at_least(source.clone(), 1, 2, false).unwrap();
+
+    let (result, cleanup) =
+        table.install_description(&source, InstallTarget::Exact(FdNumber::new(0)), true);
+    assert_eq!(result, Ok(0));
+    assert!(Arc::ptr_eq(&table.get_description(0).unwrap(), &source));
+    assert!(table.get_cloexec(0).unwrap());
+    assert_eq!(source.references(), 2);
+    assert_eq!(listener.flushes(), 0);
+    assert_eq!(listener.retirements.load(Ordering::SeqCst), 0);
+    drop(cleanup);
+    assert_eq!(listener.flushes(), 1);
+    assert_eq!(listener.retirements.load(Ordering::SeqCst), 1);
+}

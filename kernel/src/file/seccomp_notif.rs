@@ -19,6 +19,7 @@ use axerrno::{AxError, AxResult, LinuxError};
 use axpoll::{IoEvents, PollRegistration, PollRegistrationError, PollSet, Pollable};
 use bytemuck::{Pod, Zeroable};
 use spin::Mutex;
+use tk_linux_fd::{FdNumber, InstallTarget};
 use tk_linux_seccomp::{
     SECCOMP_ADDFD_FLAG_SEND, SECCOMP_ADDFD_FLAG_SETFD, SECCOMP_IOCTL_NOTIF_ADDFD,
     SECCOMP_IOCTL_NOTIF_ID_VALID, SECCOMP_IOCTL_NOTIF_RECV, SECCOMP_IOCTL_NOTIF_SEND,
@@ -204,7 +205,10 @@ impl SeccompListener {
                 target_global_pid,
                 target_pid_ns,
                 target_task_id,
-                target_files,
+                // Keep one reference on the waiting tracee's stack until the
+                // request is removed. Dropping a request under the listener
+                // lock must never tear down the table and re-enter close().
+                target_files: target_files.clone(),
                 target_nofile,
                 received: false,
                 copyout_pending: false,
@@ -212,20 +216,17 @@ impl SeccompListener {
             });
         }
         self.wake_waiters();
-        let result = block_on_poll_io(self, IoEvents::READABLE, false, || self.take_reply(id));
-        // A signal which interrupts the tracee's syscall invalidates its
-        // notification before returning to the signal path.  Leaving it in
-        // the listener after EINTR would let a broker act on a later syscall
-        // which happened to reuse the same task/files context.  Completion
-        // wins over interruption in `block_on_poll_io`, so this removal only
-        // applies while there is no terminal response to consume.
-        if matches!(&result, Err(AxError::Interrupted)) {
-            self.cancel_request(id);
-        }
+        let result = block_on_poll_io(self, IoEvents::READABLE, false, || {
+            self.take_reply(id, None)
+        })
+        .or_else(|error| self.take_reply(id, Some(error)));
+        drop(target_files);
         result
     }
 
-    fn take_reply(&self, id: u64) -> AxResult<NotificationResult> {
+    // The final recheck and abandonment are one transition. A SEND committed
+    // between a wait failure and this lock acquisition must still win.
+    fn take_reply(&self, id: u64, abandon: Option<AxError>) -> AxResult<NotificationResult> {
         let mut state = self.state.lock();
         let Some(index) = state
             .requests
@@ -234,21 +235,23 @@ impl SeccompListener {
         else {
             return Err(LinuxError::ENOSYS.into());
         };
-        match state.requests[index].reply {
-            None => Err(AxError::WouldBlock),
-            Some(Reply::Value(value)) => {
-                state.requests.swap_remove(index);
-                Ok(NotificationResult::Value(value))
+        let result = match state.requests[index].reply {
+            Some(Reply::Value(value)) => Ok(NotificationResult::Value(value)),
+            Some(Reply::Errno(errno)) => Ok(NotificationResult::Errno(errno)),
+            Some(Reply::Continue) => Ok(NotificationResult::Continue),
+            None => {
+                let error = abandon.ok_or(AxError::WouldBlock)?;
+                state.record_cancellation(id);
+                Err(error)
             }
-            Some(Reply::Errno(errno)) => {
-                state.requests.swap_remove(index);
-                Ok(NotificationResult::Errno(errno))
-            }
-            Some(Reply::Continue) => {
-                state.requests.swap_remove(index);
-                Ok(NotificationResult::Continue)
-            }
+        };
+        let request = state.requests.swap_remove(index);
+        drop(state);
+        drop(request);
+        if result.is_err() {
+            self.wake_waiters();
         }
+        result
     }
 
     fn recv(&self, context: &IoctlContext, arg: usize) -> AxResult<usize> {
@@ -430,28 +433,34 @@ impl SeccompListener {
         // The target is the stopped task's files table, not the supervisor's.
         // Retaining the exact OFD also preserves status flags, locks, and
         // close lifetime exactly as dup-style descriptor injection requires.
-        let target_fd = if request.flags & SECCOMP_ADDFD_FLAG_SETFD != 0 {
+        let target = if request.flags & SECCOMP_ADDFD_FLAG_SETFD != 0 {
             if request.newfd as usize >= entry.target_nofile {
                 return Err(AxError::BadFileDescriptor);
             }
-            entry.target_files.replace_description_at(
-                source.description.clone(),
-                request.newfd as i32,
-                request.newfd_flags & linux_raw_sys::general::O_CLOEXEC != 0,
-            )?;
-            request.newfd as i32
+            InstallTarget::Exact(FdNumber::new(request.newfd))
         } else {
-            entry.target_files.add_at_least(
-                source.description.clone(),
-                0,
-                entry.target_nofile,
-                request.newfd_flags & linux_raw_sys::general::O_CLOEXEC != 0,
-            )?
+            InstallTarget::Lowest {
+                minimum: 0,
+                limit: entry.target_nofile,
+            }
         };
-        if request.flags & SECCOMP_ADDFD_FLAG_SEND != 0 {
-            entry.reply = Some(Reply::Value(target_fd as i64));
+        let files = entry.target_files.clone();
+        let (result, cleanup) = files.install_description(
+            &source.description,
+            target,
+            request.newfd_flags & linux_raw_sys::general::O_CLOEXEC != 0,
+        );
+        if let Ok(fd) = result
+            && request.flags & SECCOMP_ADDFD_FLAG_SEND != 0
+        {
+            entry.reply = Some(Reply::Value(fd as i64));
         }
         drop(state);
+        // A rollback or the displaced SETFD binding can retire this very
+        // listener. Release either only after the reply is committed and
+        // the notification lock is gone, even when installation failed.
+        drop(cleanup);
+        let target_fd = result?;
         self.wake_waiters();
         Ok(target_fd as usize)
     }
@@ -474,27 +483,13 @@ impl SeccompListener {
         self.waiters.wake();
     }
 
-    fn cancel_request(&self, id: u64) {
-        let mut state = self.state.lock();
-        if let Some(index) = state
-            .requests
-            .iter()
-            .position(|request| request.notification.id == id)
-        {
-            state.requests.swap_remove(index);
-            state.record_cancellation(id);
-        }
-        drop(state);
-        self.wake_waiters();
-    }
-
     fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
-        // There can be no successful reply after the final listener OFD has
-        // dropped. Drop all requests now rather than retaining abandoned
-        // tracee/file-table references through a lingering mapping.
-        state.requests.clear();
+        // SETFD can displace the last listener binding in the very operation
+        // that commits a SEND. That reply belongs to the waiting tracee now;
+        // only unanswered requests are cancelled by the final close.
+        state.requests.retain(|request| request.reply.is_some());
         drop(state);
         self.wake_waiters();
     }
@@ -633,5 +628,46 @@ impl Pollable for SeccompListener {
         } else {
             PollRegistration::empty()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_listener_close_preserves_committed_addfd_send_only_until_consumed() {
+        let listener = SeccompListener::try_new(false).unwrap();
+        let files = Arc::new(FdTable::new().unwrap());
+        let user_ns = crate::task::UserNamespace::try_new_root().unwrap();
+        let pid_ns = PidNamespace::try_new_root(user_ns).unwrap();
+        for (id, reply) in [(1, Some(Reply::Value(7))), (2, None)] {
+            listener.state.lock().requests.push(Request {
+                notification: RawNotif {
+                    id,
+                    ..RawNotif::default()
+                },
+                target_global_pid: 1,
+                target_pid_ns: pid_ns.clone(),
+                target_task_id: id,
+                target_files: files.clone(),
+                target_nofile: 8,
+                received: true,
+                copyout_pending: false,
+                reply,
+            });
+        }
+
+        listener.close();
+        assert_eq!(Arc::strong_count(&files), 2);
+        assert!(
+            matches!(listener.take_reply(2, None), Err(error) if error == AxError::from(LinuxError::ENOSYS))
+        );
+        assert!(matches!(
+            listener.take_reply(1, Some(AxError::Interrupted)),
+            Ok(NotificationResult::Value(7))
+        ));
+        assert!(listener.state.lock().requests.is_empty());
+        assert_eq!(Arc::strong_count(&files), 1);
     }
 }

@@ -89,6 +89,6 @@ pub use table::{
 mod managed;
 #[cfg(feature = "alloc")]
 pub use managed::{
-    FdLifecycle, ManagedCloseBatch, ManagedCloseOnExec, ManagedFdTable, ManagedPublication,
-    ManagedReservation,
+    FdLifecycle, InstallTarget, ManagedCloseBatch, ManagedCloseOnExec, ManagedFdTable,
+    ManagedPublication, ManagedReservation,
 };
