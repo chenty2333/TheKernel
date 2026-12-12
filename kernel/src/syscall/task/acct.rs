@@ -142,6 +142,7 @@ pub fn acct_process_exit(proc_data: &ProcessData, exit_code: i32, usage: TaskUsa
         accounting.uid,
         accounting.gid,
     );
+    drop(cmdline);
     let mut cursor = Cursor::new(record.as_slice());
     let _ = accounting.file.write(&mut cursor);
 }
