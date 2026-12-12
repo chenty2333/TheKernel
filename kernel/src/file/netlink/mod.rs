@@ -3546,7 +3546,7 @@ impl NetlinkSocket {
             NETLINK_PORTS.lock()
         };
         ports
-            .reserve(&self.net_ns, self.protocol, self.inode.inode(), request)
+            .reserve(&self.net_ns, self.protocol, request)
             .map_err(|error| match error {
                 NetlinkPortError::AddressInUse => AxError::from(LinuxError::EADDRINUSE),
                 NetlinkPortError::NoMemory => AxError::NoMemory,
@@ -3601,7 +3601,10 @@ impl Drop for NetlinkSocket {
             }
         }
         if let Some(port) = self.state.get_mut().port.take() {
-            NETLINK_PORTS.lock().release(port);
+            // The socket still holds its namespace, so the reservation
+            // cannot have been reaped by stale-namespace cleanup.
+            let released = NETLINK_PORTS.lock().release(port);
+            debug_assert!(released.is_ok());
         }
     }
 }

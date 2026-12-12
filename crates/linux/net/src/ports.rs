@@ -6,7 +6,15 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::num::NonZeroU32;
+use core::{
+    num::NonZeroU32,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+// A reservation must remain distinguishable across tables and after stale
+// namespace cleanup, even if the adapter reuses a socket inode or port ID.
+// Allocate an identity only on successful bind, never on lookup or delivery.
+static NEXT_RESERVATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NetlinkPortRequest {
@@ -26,7 +34,7 @@ pub enum NetlinkPortError {
 #[must_use = "keep the binding until final socket release"]
 pub struct NetlinkPort {
     id: NonZeroU32,
-    socket_inode: u64,
+    reservation: u64,
 }
 
 impl NetlinkPort {
@@ -44,7 +52,7 @@ struct Binding<N> {
     namespace: Weak<N>,
     protocol: u32,
     id: NonZeroU32,
-    socket_inode: u64,
+    reservation: u64,
 }
 
 pub struct NetlinkPortTable<N> {
@@ -69,7 +77,6 @@ impl<N> NetlinkPortTable<N> {
         &mut self,
         namespace: &Arc<N>,
         protocol: u32,
-        socket_inode: u64,
         request: NetlinkPortRequest,
     ) -> Result<NetlinkPort, NetlinkPortError> {
         self.bindings
@@ -101,20 +108,32 @@ impl<N> NetlinkPortTable<N> {
         self.bindings
             .try_reserve(1)
             .map_err(|_| NetlinkPortError::NoMemory)?;
+        let reservation = NEXT_RESERVATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| NetlinkPortError::NoMemory)?;
         self.bindings.push(Binding {
             namespace,
             protocol,
             id,
-            socket_inode,
+            reservation,
         });
-        Ok(NetlinkPort { id, socket_inode })
+        Ok(NetlinkPort { id, reservation })
     }
 
-    /// Consume the final socket's binding. Other namespaces and protocols
-    /// can have the very same numeric ID.
-    pub fn release(&mut self, port: NetlinkPort) {
-        self.bindings
-            .retain(|entry| entry.socket_inode != port.socket_inode);
+    /// Return the token unchanged if it belongs to a different table or
+    /// namespace cleanup has already retired its reservation.
+    pub fn release(&mut self, port: NetlinkPort) -> Result<(), NetlinkPort> {
+        let Some(index) = self
+            .bindings
+            .iter()
+            .position(|entry| entry.reservation == port.reservation)
+        else {
+            return Err(port);
+        };
+        self.bindings.swap_remove(index);
+        Ok(())
     }
 }
 
@@ -131,29 +150,29 @@ mod tests {
         let mut ports = NetlinkPortTable::default();
         let ns = Arc::new(());
         let other = Arc::new(());
-        let owner = ports.reserve(&ns, 0, 1, explicit(42)).unwrap();
-        let peer = ports.reserve(&other, 0, 2, explicit(42)).unwrap();
-        let different_protocol = ports.reserve(&ns, 2, 3, explicit(42)).unwrap();
+        let owner = ports.reserve(&ns, 0, explicit(42)).unwrap();
+        let peer = ports.reserve(&other, 0, explicit(42)).unwrap();
+        let different_protocol = ports.reserve(&ns, 2, explicit(42)).unwrap();
         assert!(owner.accepts_rebind(explicit(42)));
         assert!(!owner.accepts_rebind(explicit(43)));
         assert!(!owner.accepts_rebind(NetlinkPortRequest::Automatic(42)));
         assert_eq!(
-            ports.reserve(&ns.clone(), 0, 4, explicit(42)).unwrap_err(),
+            ports.reserve(&ns.clone(), 0, explicit(42)).unwrap_err(),
             NetlinkPortError::AddressInUse
         );
-        ports.release(owner);
-        let replacement = ports.reserve(&ns, 0, 4, explicit(42)).unwrap();
+        ports.release(owner).unwrap();
+        let replacement = ports.reserve(&ns, 0, explicit(42)).unwrap();
         for (namespace, protocol) in [(&other, 0), (&ns, 2)] {
             assert_eq!(
                 ports
-                    .reserve(namespace, protocol, 5, explicit(42))
+                    .reserve(namespace, protocol, explicit(42))
                     .unwrap_err(),
                 NetlinkPortError::AddressInUse
             );
         }
-        ports.release(replacement);
-        ports.release(peer);
-        ports.release(different_protocol);
+        ports.release(replacement).unwrap();
+        ports.release(peer).unwrap();
+        ports.release(different_protocol).unwrap();
         assert!(ports.bindings.is_empty());
     }
 
@@ -164,18 +183,36 @@ mod tests {
             ..Default::default()
         };
         let ns = Arc::new(());
-        let mut bind = |inode, preferred| {
+        let mut bind = |preferred| {
             ports
-                .reserve(&ns, 0, inode, NetlinkPortRequest::Automatic(preferred))
+                .reserve(&ns, 0, NetlinkPortRequest::Automatic(preferred))
                 .unwrap()
         };
-        let a = bind(1, 1);
-        let b = bind(2, 1);
-        let c = bind(3, 0);
+        let a = bind(1);
+        let b = bind(1);
+        let c = bind(0);
         assert_eq!([a.id(), b.id(), c.id()], [1, u32::MAX, 2]);
-        ports.release(a);
-        ports.release(b);
-        ports.release(c);
+        ports.release(a).unwrap();
+        ports.release(b).unwrap();
+        ports.release(c).unwrap();
+    }
+
+    #[test]
+    fn foreign_table_cannot_consume_binding_even_for_the_same_address() {
+        let mut owner = NetlinkPortTable::default();
+        let mut other = NetlinkPortTable::default();
+        let ns = Arc::new(());
+        let a = owner.reserve(&ns, 0, explicit(7)).unwrap();
+        let b = other.reserve(&ns, 0, explicit(7)).unwrap();
+        let a = other.release(a).unwrap_err();
+        for table in [&mut owner, &mut other] {
+            assert_eq!(
+                table.reserve(&ns, 0, explicit(7)).unwrap_err(),
+                NetlinkPortError::AddressInUse
+            );
+        }
+        owner.release(a).unwrap();
+        other.release(b).unwrap();
     }
 
     #[test]
@@ -183,17 +220,17 @@ mod tests {
         let mut ports = NetlinkPortTable::default();
         let ns = Arc::new(());
         let weak = Arc::downgrade(&ns);
-        let stale = ports.reserve(&ns, 0, 1, explicit(9)).unwrap();
+        let stale = ports.reserve(&ns, 0, explicit(9)).unwrap();
         drop(ns);
         assert!(weak.upgrade().is_none());
         let new_ns = Arc::new(());
-        let new = ports.reserve(&new_ns, 0, 2, explicit(9)).unwrap();
+        let new = ports.reserve(&new_ns, 0, explicit(9)).unwrap();
         assert_eq!(ports.bindings.len(), 1);
-        ports.release(stale);
+        assert!(ports.release(stale).is_err());
         assert_eq!(
-            ports.reserve(&new_ns, 0, 3, explicit(9)).unwrap_err(),
+            ports.reserve(&new_ns, 0, explicit(9)).unwrap_err(),
             NetlinkPortError::AddressInUse
         );
-        ports.release(new);
+        ports.release(new).unwrap();
     }
 }
