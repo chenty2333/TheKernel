@@ -3,10 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    # `dev` is the integration branch, so it is gated by the same pipeline as
-    # `main`; a branch that only CI runs on pull requests stops being tested
-    # the moment it is merged forward without a PR.
-    branches: [main, dev]
+    branches: [main]
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:

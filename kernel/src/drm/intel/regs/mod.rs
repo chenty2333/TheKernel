@@ -450,10 +450,8 @@ impl RegisterWindow {
 /// Every entry is read-only and answerable without forcewake.  They are chosen
 /// so that a log line answers a question: which graphics IP is this, which
 /// display IP, is the interrupt block there, how much memory does the firmware
-/// say the device has and where does it start.  The deep register reference --
-/// bit fields, sequences, everything a display port would need -- is
-/// `docs/design/intel-display-registers.md`; this table is only what a probe
-/// can read before it owns the device.
+/// say the device has and where does it start. This table covers only
+/// what a probe can read before it owns the device.
 ///
 /// Three registers a reader might expect are deliberately absent:
 ///

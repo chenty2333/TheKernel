@@ -1,5 +1,10 @@
 # Licensing map
 
+> **Historical record.** Retained for attribution, including references to
+> files that have moved or been retired. For the source you are using, start
+> with its manifest, SPDX headers and adjacent notices. See the
+> [documentation index](README.md) for how to retrieve an older file.
+
 The inventory below was measured on the `dev` worktree, commit `d38a2db7` plus
 uncommitted WIP, on 2026-09-21. It is a dated snapshot; the repository changed
 substantially afterward. The current 2026-10-16 DRM V2 architecture uses the

@@ -197,55 +197,38 @@ def add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def test_cmd(args: argparse.Namespace) -> int:
-    if args.suite == "all" and getattr(args, "rseq_slice_extension", False):
-        raise ProductError("use test --suite abi --rseq-slice-extension for the enabled compatibility lane")
-    if args.suite != "apps" and getattr(args, "accel", None) is None:
-        args.accel = "tcg"
-    if getattr(args, "kernel_cmdline", None) is not None and args.suite != "fbcon":
+    if args.package is not None and args.suite != "host":
+        raise ProductError("--package requires --suite host")
+    if args.kernel_cmdline is not None and args.suite != "fbcon":
         raise ProductError("test --kernel-cmdline is currently supported only for --suite fbcon")
-    if getattr(args, "app", None) and args.suite != "apps":
+    if args.app and args.suite != "apps":
         raise ProductError("test --app requires --suite apps")
-    # `fbcon` is deliberately not part of `all`: it asserts on a firmware
-    # framebuffer and therefore fixes the graphics profile and the screenshot
-    # path, which the other suites select independently.  Run it as
-    # `test --suite fbcon --graphics-profile firmware-fb --screenshot OUT.ppm`.
-    suites = ("host", "guest", "abi", "graphics", "cpu") if args.suite == "all" else (args.suite,)
-    explicit_timeout = args.timeout
-    for suite in suites:
-        # Resolved per suite rather than once: under `--suite all` the guest
-        # suite's larger default must not leak into the others.
-        args.timeout = (explicit_timeout if explicit_timeout is not None
-                        else product_suites.suite_default_timeout(suite))
-        if suite == "host":
-            product_suites.host_test_cmd()
-        elif suite == "guest":
-            result = product_boot.system_test_cmd(args)
-            if result:
-                return result
-        elif suite == "abi":
-            product_build.run_checked([sys.executable, "tools/ci/linux_abi_gate.py", "all", "--final"])
-            result = product_suites.abi_test_cmd(args)
-            if result:
-                return result
-        elif suite == "apps":
-            result = product_suites.apps_test_cmd(args)
-            if result:
-                return result
-        elif suite == "graphics":
-            if not args.rootfs or not args.screenshot:
-                raise ProductError("graphics suite requires --rootfs and --screenshot")
-            result = product_graphics.graphics_smoke_cmd(args)
-            if result:
-                return result
-        elif suite == "fbcon":
-            result = product_graphics.fbcon_suite_cmd(args)
-            if result:
-                return result
-        elif suite == "cpu":
-            result = product_suites.cpu_test_cmd(args)
-            if result:
-                return result
-    return 0
+    if args.suite == "tools":
+        return product_suites.tooling_test_cmd()
+    if args.suite == "host":
+        return product_suites.host_test_cmd(args.package)
+
+    if args.timeout is None:
+        args.timeout = product_suites.suite_default_timeout(args.suite)
+    if args.suite == "apps":
+        # TCG here is a diagnostic, not the acceptance configuration.
+        return product_suites.apps_test_cmd(args)
+    if args.accel is None:
+        args.accel = "kvm" if args.suite in ("abi", "cpu") else "tcg"
+    if args.suite == "guest":
+        return product_boot.system_test_cmd(args)
+    if args.suite == "abi":
+        product_build.run_checked([sys.executable, "tools/ci/linux_abi_gate.py", "all", "--final"])
+        return product_suites.abi_test_cmd(args)
+    if args.suite == "graphics":
+        if not args.rootfs or not args.screenshot:
+            raise ProductError("graphics suite requires --rootfs and --screenshot")
+        return product_graphics.graphics_smoke_cmd(args)
+    if args.suite == "fbcon":
+        return product_graphics.fbcon_suite_cmd(args)
+    if args.suite == "cpu":
+        return product_suites.cpu_test_cmd(args)
+    raise ProductError(f"unknown test suite: {args.suite}")
 
 
 def bench_cmd(args: argparse.Namespace) -> int:
@@ -267,8 +250,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="./tools/thekernel.py")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    verify = sub.add_parser("verify", help="run repository verification (daily, full, hardware)")
-    verify.add_argument("--tier", choices=("daily", "full", "hardware"), default="daily")
+    verify = sub.add_parser("verify", help="run a repository verification tier")
+    verify.add_argument("--tier", choices=("static", "daily", "full", "hardware"), default="daily")
+    verify.add_argument("--list", action="store_true", help="list the selected stages without executing them")
     verify.set_defaults(func=verify_cmd)
 
     build = sub.add_parser("build", help="build the x86_64 q35/UEFI kernel and ESP")
@@ -309,10 +293,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_graphics_smoke_arguments(test)
     test.add_argument(
         "--suite",
-        choices=("host", "guest", "abi", "apps", "graphics", "cpu", "fbcon", "all"),
+        choices=("tools", "host", "guest", "abi", "apps", "graphics", "cpu", "fbcon"),
         required=True,
-        help="suite to run; apps requires explicit --accel (TCG is diagnostic only)",
+        help="one suite; cpu and abi default to KVM, apps requires explicit --accel",
     )
+    test.add_argument("-p", "--package", help="host only: run one exact Cargo package with its CI test settings")
     test.add_argument("--run-cpus", type=int)
     test.add_argument("--kernel-cmdline", help="fbcon only: append literal boot arguments")
     test.add_argument("--guest-kernel-cmdline", help="guest suite: append literal boot arguments")
@@ -351,6 +336,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
+        if args.command == "verify" and args.list:
+            return verify_cmd(args)
         # The payload selection changes which rootfs image is built and which
         # one the kernel embeds, so the parsed `--toolchain` value is exported
         # before any command resolves artifact paths.  Reading

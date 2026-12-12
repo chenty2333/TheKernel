@@ -46,6 +46,29 @@ class VerificationTests(unittest.TestCase):
                 self.assertNotIn(name + ":", output)
                 self.assertEqual(git("show", ":" + name).stdout, (root / name).read_bytes())
 
+    def test_static_is_exactly_the_prebuild_gates(self):
+        state = Path("/home/build")
+        daily = verify.plan("daily", state)
+        static = verify.plan("static", state)
+        self.assertEqual(static, daily[:next(i for i, s in enumerate(daily) if s.name == "host")])
+        self.assertTrue(static and all(s.failure == "static" for s in static))
+
+    def test_preview_needs_no_state_or_toolchain(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from tools import thekernel
+        with patch.object(thekernel.product_state, "state_lock", side_effect=AssertionError), \
+                patch.object(verify, "state_root", side_effect=AssertionError), \
+                patch.object(verify, "execute", side_effect=AssertionError):
+            for tier in ("static", "daily", "full", "hardware"):
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(thekernel.main(["verify", "--list", "--tier", tier]), 0)
+                stages = verify.plan(tier, Path("/home/build"))
+                self.assertEqual([line.split()[0] for line in output.getvalue().splitlines() if "(" in line],
+                                 [stage.name for stage in stages])
+                self.assertNotIn("PASS", output.getvalue())
+
     def test_daily_is_bounded_and_does_not_build_desktop_or_run_comparisons(self):
         stages = verify.plan("daily", Path("/home/build"))
         commands = [stage.command for stage in stages]

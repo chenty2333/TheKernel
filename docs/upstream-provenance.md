@@ -1,5 +1,10 @@
 # Upstream provenance
 
+> **Historical record.** Retained for attribution, including references to
+> files that have moved or been retired. For the source you are using, start
+> with its manifest, SPDX headers and adjacent notices. See the
+> [documentation index](README.md) for how to retrieve an older file.
+
 The inventory below began as a measurement of the `dev` worktree at commit
 `d38a2db7` plus uncommitted WIP, re-scanned 2026-09-21, against the Linux 7.2.3
 reference tree at `/home/ava/Desktop/linux-7.2.3` and this repository's

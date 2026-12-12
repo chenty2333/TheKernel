@@ -26,7 +26,7 @@
 //!   draws through the boot page table's linear map, [`paging_rebind`] draws
 //!   through the kernel page table, and [`boot_freeze`] sits between them so
 //!   the painter can never write through a mapping the running page table does
-//!   not have.  See `docs/design/early-screen.md` for the exact live ranges.
+//!   not have.
 //!
 //! The renderer is deliberately a pure function of a geometry description and
 //! a byte slice ([`paint`]), so every layout rule it enforces -- stride, pixel

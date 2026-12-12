@@ -1,75 +1,80 @@
-# Build and host boundary
+# Building and running
 
-This document is the short version of TheKernel's build contract. It exists to
-keep the repository from growing a second build framework or a host daemon.
+Run commands at the checkout root. Make uses a short-lived Docker Compose
+service; there is no background VM or host networking setup. Use
+`make bootstrap` once per new development volume. It installs the helper
+and selects the [pinned Rust toolchain](../rust-toolchain.toml).
+The first build needs network access. For rootless Podman behind
+`DOCKER_HOST`, set `THEKERNEL_ROOTLESS_PODMAN=1`.
 
-## One path
+## Choose what boots
 
-```text
-make / tools/dev/dev-run.sh
-          │
-          ▼
-  dev-env/compose.yaml (one `dev` service, `run --rm`)
-          │
-          ▼
-    tools/thekernel.py
-          │
-          ├── tools/build/build-guest-tools.sh
-          ├── tools/build/build-rootfs.sh
-          ├── tools/build/build-graphics-rootfs.sh
-          ├── tools/build/build-x86-uefi-esp.sh
-          └── Cargo / QEMU / verification suites
+| Command | What it prepares |
+| --- | --- |
+| `make build` | System profile: the kernel and a UEFI disk image with the guest test environment |
+| `make run ACCEL=tcg` | Shell profile: BusyBox with interactive serial I/O, no KVM required |
+| `make run RUN_ARGS="--toolchain gcc"` | Shell with a distribution compiler, using KVM |
+| `make test SUITE=guest RUN_ARGS="--toolchain nested"` | System tests with the nested QEMU payload |
+| `make run-gui RUN_ARGS=--build` | Separate [Weston desktop](graphics-rootfs.md), not the BusyBox rootfs |
+
+`make build` prints the kernel and ESP paths **inside the execution
+environment**. A system build is not a shell build. To prepare a shell now
+and boot it later:
+
+```sh
+make build RUN_ARGS="--profile shell" MEMORY=1G
+make run-existing MEMORY=1G ACCEL=tcg
 ```
 
-`tools/thekernel.py` owns command selection, artifact identity, locks, and
-build/boot/test sequencing. The shell scripts below it each build one artifact
-and are not parallel user-facing workflows. `tools/dev/dev-run.sh` is the host
-boundary: from a host it enters the checked-in image; from inside that image it
-executes directly rather than nesting containers.
+Use the same profile, payload, memory and build options. `--no-build`
+checks existing artifacts; it does not compile source edits. After a
+change, drop that flag or use `make run`. `SMP` limits the CPUs available
+to a run; `RUN_CPUS` chooses how many to start. For example,
+`make run SMP=4 RUN_CPUS=1 ACCEL=tcg` boots one CPU. The [machine
+profile](hardware.md) fixes the compiled slot limit.
 
-The `hardware` verification tier is intentionally the exception. It runs on a
-KVM runner with the host toolchain because the runner itself is the device under
-test. It still uses the same `tools/thekernel.py` entry point and state layout.
+## Inspect the environment
 
-## State and storage
+```sh
+./tools/dev/dev-shell.sh -- bash
+./tools/thekernel.py build --help
+./tools/thekernel.py run --help
+ls "$HOME/.cache/thekernel-targets"
+```
 
-| Data | Default location | Lifetime |
-| --- | --- | --- |
-| Rust toolchain and Cargo cache in the dev image | Docker volume `thekernel-dev_thekernel-home` | Persistent, regenerable |
-| Product outputs and run logs in the dev image | `/home/thekernel/.cache/thekernel-targets` | Persistent, regenerable |
-| Host hardware-tier outputs | `~/.cache/thekernel-targets` | Persistent, regenerable |
-| Desktop user home disk | `~/.local/share/thekernel/desktop/` | User data; do not clean automatically |
+The last three commands run **inside** the shell. The checkout is
+`/workspace`. Host absolute paths are not automatically mounted. To rebuild
+the image after changing the Dockerfile, exit and use
+`./tools/dev/dev-shell.sh --build -- bash`.
 
-The project rejects `/tmp` and `/dev/shm` for persistent artifacts. `make
-docker-clean` deliberately removes only the named development volume and local
-image; it does not prune unrelated Docker data.
+## Where the files go
 
-## Container safety invariants
+In Compose, `/home/thekernel` is the persistent `thekernel-home` volume.
+The default state root is `$HOME/.cache/thekernel-targets` **in that
+volume**. On a native hardware runner the same expression resolves under
+the runner's own home. Only native commands accept `THEKERNEL_STATE_DIR`.
+Keep build trees and disk images on persistent storage, not tmpfs.
 
-The development container is an execution boundary, not a service:
+| Under the state root | Purpose |
+| --- | --- |
+| `out/` | Guest filesystems and staged boot artifacts |
+| `target/thekernel/` | Cargo outputs, separated by target and profile |
+| `runs/` | Per-run console, kernel and runner output |
+| `test-tmp/`, `source-cache/` | Test scratch and regenerable source inputs |
+| `graphics-desktop/`, `graphics-downloads/` | Incremental desktop build and downloads |
 
-* Compose defines one `dev` service and `restart: "no"`.
-* Commands use `docker compose run --rm`; there is no `up`, boot-time unit, or
-  detached container in the repository.
-* The container uses the normal bridge network. It never uses `network: host`
-  and never configures a physical interface, DHCP server, TFTP server, or DNS
-  daemon on the host.
-* The old privileged `builder` service is gone. Local KVM and VirGL are passed
-  through only when their device nodes already exist (`/dev/kvm` and
-  `/dev/dri`); CI without those devices uses TCG/software rendering.
-* `make host-cleanup` is a narrow repair tool for installations that predate
-  this contract. It only recognizes the exact historical names
-  `thekernel-boot`, `thekernel-netboot`, `thekernel-boot.service`, and
-  `thekernel-netboot.service`/`.timer`.
+`make clean` removes the first four rows, not the entire state directory.
+It refuses to race a running product command. `make docker-clean` removes
+the local development image, not the home volume. **Do not delete that
+volume to clear a build cache**: the default [desktop home](graphics-rootfs.md)
+is user data in the same volume.
 
-If an old host installation still contains one of those entries, first run
-`tools/dev/host-cleanup.sh` to inspect it, then rerun with `--fix`. The script
-does not alter unrelated containers, services, or NetworkManager profiles.
+## Where to change the build
 
-## Adding a new build step
-
-Add it to `tools/thekernel.py` and its matching verification/tests first. Keep
-large generated files below the state root, acquire the existing build lock,
-and expose it through `make` only by calling `tools/dev/dev-run.sh`. Do not add a
-second Compose service, a background container, a host-network mode, or a
-systemd autostart unit for a build or boot experiment.
+[Make](../Makefile) forwards to [dev-run](../tools/dev/dev-run.sh), which
+enters the container unless already inside it. The [CLI](../tools/thekernel.py)
+parses options. [State](../tools/product_state.py) owns artifact paths,
+locks and invalidation; [build](../tools/product_build.py) composes Cargo,
+rootfs and ESP builders; [boot](../tools/product_boot.py) selects the VM and
+run directory. Add inputs to the owning builder and its cache identity
+together. Test rebuilding and reusing the variant before adding a shortcut.

@@ -2,7 +2,7 @@
 # This is a binding index, not a new trace, runtime verdict, or complete
 # application dependency declaration. The static ABI contract gate checks
 # provenance anchors, production symbols, and registered guest probes.
-observations = "docs/design/procfs-sysfs-coverage.md"
+observations = "docs/abi.md"
 
 [[interface]]
 consumer = "pmap"

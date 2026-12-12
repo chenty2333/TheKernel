@@ -33,7 +33,7 @@
 //! entity.
 //!
 //! Provenance: this implementation was independently derived from this
-//! repository's `docs/design/0001-eevdf-readiness.md` contract.  No external
+//! repository's original EEVDF readiness contract.  No external
 //! implementation or source-code text was consulted or incorporated; the
 //! red-black algorithms and invariant tests below are original Rust code.
 

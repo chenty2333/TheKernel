@@ -326,7 +326,7 @@ CONTRACT_FIELDS = {
     "errno_order", "usercopy", "state", "concurrency", "teardown",
 }
 CELL_FIELDS = {"number", "name", "status", "contract", "handler", "conditional", "tests", "validation_gaps", "limitations"}
-# Citation convention (docs/design/abi-contract-system.md): a contract record
+# Citation convention (docs/abi.md): a contract record
 # cites the pinned Linux release as `Linux <path>:<line>`, with the path
 # relative to the release root and an optional `-<line>` end.  A record that
 # does not carry one is not unverifiable: it is listed in

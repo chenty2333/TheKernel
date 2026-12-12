@@ -12,7 +12,7 @@ properties that are decidable from the files themselves:
 
 The point is to fail loudly when a profile is edited into an inconsistent
 state, not to substitute for a boot on the real machine.  See
-`docs/design/n305-platform.md` for what only hardware can settle.
+`docs/hardware.md` for what only hardware can settle.
 """
 
 from __future__ import annotations

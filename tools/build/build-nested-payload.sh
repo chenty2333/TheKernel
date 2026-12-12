@@ -16,8 +16,7 @@
 #
 # The GLib step is the one that makes this possible at all: upstream notes that
 # most libraries QEMU's system emulation uses are unavailable for static
-# linking, and GLib is the dependency that decides it.  It is available; see
-# docs/design/guest-toolchain-and-nested-qemu.md for the measured evidence.
+# linking. Build GLib here rather than relying on the host shared library.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

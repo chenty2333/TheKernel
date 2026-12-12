@@ -23,9 +23,7 @@
 //! Each entry records where its facts come from.  A field that could not be
 //! established from public documentation is left as `None` or as an empty
 //! table rather than filled with a plausible value, and the probe reports the
-//! absence.  The deep register reference -- offsets, bit fields, sequences --
-//! is `docs/design/intel-display-registers.md`; this file holds only what
-//! identifies a part.
+//! absence. For register layouts see `tk-intel-gt` (intel_display_regs_upstream).
 
 /// The graphics generation a device belongs to.
 ///

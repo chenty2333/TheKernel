@@ -35,8 +35,7 @@
 #   truncate, tar, gzip, python3, and 7z/7zr/bsdtar to read the ISO's own
 #   package index.
 #
-# This script does not write to a USB device.  It produces an image file; see
-# docs/design/n305-bringup.md for the two commands that put it on a stick.
+# This script produces an image file, not a USB device write. See docs/hardware.md.
 
 set -euo pipefail
 

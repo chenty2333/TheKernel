@@ -80,7 +80,8 @@ def host_test_selection(packages: list[dict]) -> list[dict]:
     return selected
 
 
-def host_test_cmd() -> int:
+def tooling_test_cmd() -> int:
+    """Run the repository and standalone ABI tools without building Rust targets."""
     test_tmp = product_state.state_root() / "test-tmp"
     test_tmp.mkdir(parents=True, exist_ok=True)
     python_env = {**os.environ, "TMPDIR": str(test_tmp)}
@@ -93,6 +94,15 @@ def host_test_cmd() -> int:
         product_build.run_checked([sys.executable, "-m", "unittest", "discover", "-s", root], env=python_env)
     product_build.run_checked([sys.executable, "-m", "unittest", "abi.experiment.independent.test_recordio"],
                               env=python_env)
+    return 0
+
+
+def host_test_cmd(package_name: str | None = None) -> int:
+    """An exact package selection uses the same flags as its full host run."""
+    if package_name is None:
+        tooling_test_cmd()
+    test_tmp = product_state.state_root() / "test-tmp"
+    test_tmp.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS") or "2",
            "RUST_TEST_THREADS": "1", "TMPDIR": str(test_tmp),
            "CARGO_TARGET_DIR": str(product_state.state_root() / "target" / "thekernel" / "host")}
@@ -110,6 +120,10 @@ def host_test_cmd() -> int:
     if metadata.returncode:
         raise ProductError(metadata.stderr.strip() or "cannot discover component host tests")
     selected = host_test_selection(json.loads(metadata.stdout)["packages"])
+    if package_name is not None:
+        selected = [p for p in selected if p["name"] == package_name]
+        if not selected and package_name != "tk-kernel":
+            raise ProductError(f"not a host-tested package: {package_name}")
     # Separate invocations preserve declared component test features; a
     # workspace-wide union changes scheduler and platform semantics.  A
     # component whose test binary references the per-CPU accessors needs the
@@ -122,7 +136,9 @@ def host_test_cmd() -> int:
         if settings.get("percpu-linker", False):
             command_env = {**env, "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": percpu_rustflags}
         product_build.run_checked(component_host_test_command(package), env=command_env)
-    env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] = percpu_rustflags
+    if package_name is not None and package_name != "tk-kernel":
+        return 0
+    env = {**env, "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": percpu_rustflags}
     product_build.run_checked(["cargo", "test", "--locked", "--manifest-path", "kernel/Cargo.toml",
                  "--no-default-features", "--tests", "--features",
                  "bpf,perf-sampling,axtask/test", "--target",
@@ -399,8 +415,6 @@ def abi_test_cmd(args: argparse.Namespace) -> int:
     if enabled and args.allow_skip:
         raise ProductError("enabled rseq slice ABI lane does not accept --allow-skip")
     programs, cases = abi_selection(rseq_slice_extension=enabled)
-    # Default ABI still uses the staged product shell image even if test
-    # --suite all supplies an external image to the graphics smoke.
     lane = "abi-rseq-slice" if enabled else "abi"
     with paired_guest(args, lane, args.rootfs if enabled else None) as (targets, rootfs, output):
         directory = run_abi_differential(AbiConfig(

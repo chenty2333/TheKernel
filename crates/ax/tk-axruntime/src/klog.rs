@@ -65,11 +65,8 @@ use core::{
 use kspin::SpinNoIrq;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-/// The retained log. Sized from the measured boot, not from a wish: a whole boot
-/// is about 114 records and 25 KiB of text (`docs/design/kernel-log-retention.md`
-/// §4), so this holds roughly ten boots before the front starts overwriting --
-/// enough that a `dmesg` asked for after a long-running storm still finds the
-/// boot that started it.
+/// The retained log is bounded. Once full it overwrites older records;
+/// readers must account for gaps rather than assuming the boot is retained.
 ///
 /// The ring is `bytes` plus [`Store::marks`], so this number is paid for twice
 /// and it is paid for in `.data`: [`Store::new`] gives `console_loglevel` its

@@ -458,8 +458,7 @@ static int test_signal_fp(void) {
         "signal-fp-child");
 }
 
-/* Phase-0 contract probes for the guest toolchain and nested QEMU plan
- * (docs/design/guest-toolchain-and-nested-qemu.md).  Each one measures a
+/* Guest toolchain and nested QEMU probes. Each one measures a
  * contract a compiler or an emulator depends on and classifies its own
  * findings as required or informational, so a non-zero result here means a
  * required contract failed rather than that a probe was unable to look. */

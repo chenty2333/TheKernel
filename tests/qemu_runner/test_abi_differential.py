@@ -353,12 +353,6 @@ class AbiDifferentialTests(unittest.TestCase):
             self.assertNotIn("PARTIAL", stdout.getvalue())
             build.assert_not_called()
 
-            all_args = parser.parse_args(["test", "--suite", "all", "--rseq-slice-extension"])
-            with patch.object(product_suites, "host_test_cmd") as host:
-                with self.assertRaisesRegex(product_state.ProductError, "--suite abi"):
-                    thekernel.test_cmd(all_args)
-                host.assert_not_called()
-
     def test_enabled_rseq_cli_build_asks_for_the_enabled_oracle(self):
         from types import SimpleNamespace
         from tools import product_build, product_state, product_suites, thekernel
@@ -406,25 +400,18 @@ class AbiDifferentialTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn("mutually exclusive", result.stderr)
 
-    def test_all_invokes_each_suite_and_propagates_abi_failure(self):
-        from tools import product_boot, product_build, product_graphics, product_suites, thekernel
-        args = thekernel.build_parser().parse_args([
-            "test", "--suite", "all", "--rootfs", "graphics.img", "--screenshot", "screen.png",
-        ])
-        calls = []
-        with ExitStack() as stack:
-            for owner, name in (
-                (product_suites, "host_test_cmd"),
-                (product_boot, "system_test_cmd"),
-                (product_suites, "abi_test_cmd"),
-                (product_graphics, "graphics_smoke_cmd"),
-                (product_suites, "cpu_test_cmd"),
-            ):
-                stack.enter_context(patch.object(owner, name, side_effect=lambda *a, _name=name: calls.append(_name) or 0))
-            stack.enter_context(patch.object(product_build, "run_checked", side_effect=lambda command: calls.append("static-abi")))
-            self.assertEqual(thekernel.test_cmd(args), 0)
-            self.assertEqual(calls, ["host_test_cmd", "system_test_cmd", "static-abi", "abi_test_cmd", "graphics_smoke_cmd", "cpu_test_cmd"])
-            calls.clear()
-            with patch.object(product_suites, "abi_test_cmd", return_value=7):
-                self.assertEqual(thekernel.test_cmd(args), 7)
-            self.assertEqual(calls, ["host_test_cmd", "system_test_cmd", "static-abi"])
+    def test_abi_requires_static_gate_and_propagates_guest_failure(self):
+        from tools import product_build, product_suites, thekernel
+        from tools.product_state import ProductError
+        args = thekernel.build_parser().parse_args(["test", "--suite", "abi"])
+        with patch.object(product_build, "run_checked") as gate, \
+                patch.object(product_suites, "abi_test_cmd", return_value=7) as guest:
+            gate.side_effect = ProductError("invalid contracts")
+            with self.assertRaisesRegex(ProductError, "invalid contracts"):
+                thekernel.test_cmd(args)
+            guest.assert_not_called()
+            gate.side_effect = None
+            self.assertEqual(thekernel.test_cmd(args), 7)
+            self.assertEqual(gate.call_args.args[0][1:], ["tools/ci/linux_abi_gate.py", "all", "--final"])
+            guest.assert_called_once_with(args)
+            self.assertEqual(args.accel, "kvm")

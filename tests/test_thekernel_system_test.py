@@ -786,6 +786,45 @@ class SystemTestGateTests(unittest.TestCase):
         self.assertFalse(any("platform-example" in command for command in invocations))
         self.assertTrue(any("tk-axtask" in command and "--features" in command for command in invocations))
 
+    def test_focused_host_run_preserves_the_full_suite_command_and_linker(self):
+        metadata = {"packages": [
+            {"name": "tk-foo", "metadata": {"thekernel": {"layer": "mechanism",
+                "host-test": {"features": ["full"], "percpu-linker": True}}}},
+            {"name": "tk-other", "metadata": {"thekernel": {"layer": "linux_abi"}}},
+        ]}
+        with test_tmpdir() as directory, patch.dict(os.environ, {"THEKERNEL_STATE_DIR": directory}), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, stdout=json.dumps(metadata))), patch.object(product_build, "run_checked") as commands:
+            product_suites.host_test_cmd()
+            full = commands.call_args_list
+            for name, marker in (("tk-foo", "tk-foo"), ("tk-kernel", "kernel/Cargo.toml")):
+                commands.reset_mock()
+                args = thekernel.build_parser().parse_args(["test", "--suite", "host", "-p", name])
+                self.assertEqual(thekernel.test_cmd(args), 0)
+                expected = next(call for call in full if marker in call.args[0])
+                self.assertIn("percpu.x", expected.kwargs["env"]["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"])
+                self.assertEqual(commands.call_args_list, [expected])
+
+    def test_invalid_package_does_not_fall_back_to_a_full_run(self):
+        with test_tmpdir() as directory, patch.dict(os.environ, {"THEKERNEL_STATE_DIR": directory}), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, stdout='{"packages": []}')), patch.object(product_build, "run_checked") as commands:
+            for suite in ("host", "guest", "tools"):
+                args = thekernel.build_parser().parse_args(["test", "--suite", suite, "-p", "typo"])
+                with self.assertRaisesRegex(product_state.ProductError, "package"):
+                    thekernel.test_cmd(args)
+            commands.assert_not_called()
+
+    def test_tools_does_not_require_cargo(self):
+        with test_tmpdir() as directory, patch.dict(os.environ, {"THEKERNEL_STATE_DIR": directory}), \
+                patch.object(subprocess, "run") as run, patch.object(product_build, "run_checked") as commands:
+            args = thekernel.build_parser().parse_args(["test", "--suite", "tools"])
+            self.assertEqual(thekernel.test_cmd(args), 0)
+            run.assert_not_called()
+            self.assertTrue(commands.called)
+            for call in commands.call_args_list:
+                self.assertEqual(call.args[0][:3], [sys.executable, "-m", "unittest"])
+
     def test_host_suite_isolates_product_build_environment(self) -> None:
         from types import SimpleNamespace
         inherited = {"RUSTFLAGS": "-C link-arg=-Tkernel.lds",
@@ -820,8 +859,6 @@ class SystemTestGateTests(unittest.TestCase):
             {"name": "percpu-example", "metadata": {"thekernel": {"host-test": {
                 "selected": True, "percpu-linker": True}}}},
         ]}
-        # Snapshot each invocation's flags at call time: the kernel test that
-        # follows reuses and mutates the shared component environment.
         seen = {}
         def record(command, env):
             if command[:3] == ["cargo", "test", "--locked"]:
@@ -948,21 +985,19 @@ class SystemTestGateTests(unittest.TestCase):
         self.assertEqual(product_build.Q35_PCI_HOLE_LOW_RAM_LIMIT, 2 * product_build.GIB)
         self.assertEqual(product_build.Q35_HIGH_MEMORY_BASE, 4 * product_build.GIB)
 
-    def test_ktap_skip_is_rejected_by_default_gate(self) -> None:
-        with test_tmpdir() as directory:
-            log = Path(directory) / "console.log"
-            log.write_text(
-                "KTAP version 1\nok 1 - supported\nok 2 - unavailable # SKIP guest ABI\n",
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(product_state.ProductError, "KTAP SKIP"):
-                product_boot.reject_ktap_skips_in_log(log)
+    def test_skip_preview_still_requires_a_complete_successful_plan(self) -> None:
+        from tools.ktap import COMPLETION_MARKER, KtapError, validate_ktap_log
 
-    def test_ktap_without_skip_remains_acceptable(self) -> None:
-        with test_tmpdir() as directory:
-            log = Path(directory) / "console.log"
-            log.write_text("KTAP version 1\nok 1 - supported\n", encoding="utf-8")
-            product_boot.reject_ktap_skips_in_log(log)
+        text = "KTAP version 1\n1..2\nok 1 - first\nok 2 - second # SKIP unavailable\n"
+        with self.assertRaisesRegex(KtapError, "KTAP SKIP"):
+            validate_ktap_log(text + COMPLETION_MARKER)
+        validate_ktap_log(text + COMPLETION_MARKER, allow_skip=True)
+        with self.assertRaisesRegex(KtapError, "completion marker"):
+            validate_ktap_log(text, allow_skip=True)
+        with self.assertRaisesRegex(KtapError, "declared plan"):
+            validate_ktap_log(text.replace("1..2", "1..3") + COMPLETION_MARKER, allow_skip=True)
+        with self.assertRaisesRegex(KtapError, "not ok 1 - first"):
+            validate_ktap_log(text.replace("ok 1", "not ok 1"), allow_skip=True)
 
     def test_graphics_smoke_flavors_come_from_the_dual_parsed_manifest(self) -> None:
         flavors = product_graphics.graphics_flavors()
@@ -1019,7 +1054,7 @@ class SystemTestGateTests(unittest.TestCase):
 
         spec = calls["spec"]
         self.assertTrue(spec.shutdown_after_marker)
-        self.assertTrue(spec.reject_ktap_skips)
+        self.assertFalse(spec.allow_ktap_skips)
         self.assertEqual(spec.rootfs_transport, "module")
         self.assertIsNone(spec.stop_after_marker)
 
@@ -1217,46 +1252,33 @@ class SystemTestGateTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"artifact")
             workdir = root / "new" / "system-test"
-            observed = {}
+            from contextlib import redirect_stderr
+            from io import StringIO
+            from tools.qemu_runner.model import RunResult
+
+            spec = product_boot.RunSpec(
+                accel="tcg", timeout=30, workdir=workdir, interactive=False,
+                input_after_marker=None, stop_after_marker=None, commands=None,
+                extra_block=None, shutdown_after_marker=True, run_cpus=4,
+            )
 
             def fake_run(config):
-                observed["config"] = config
-                self.assertTrue(config.workdir.is_dir())
-                self.assertEqual(
-                    config.input_path.read_text(encoding="utf-8"),
-                    product_boot.SYSTEM_TEST_SHUTDOWN_COMMANDS,
-                )
-                return type("Result", (), {
-                    "returncode": 0,
-                    "error_message": None,
-                    "log_path": config.log_path,
-                    "diagnostic_log_path": config.workdir / "kernel.log",
-                    "guest_clean_shutdown": True,
-                    "intentionally_stopped": False,
-                })()
+                self.assertEqual(config.workdir, workdir.resolve())
+                self.assertEqual(config.input_path.read_text(encoding="utf-8"),
+                                 product_boot.SYSTEM_TEST_SHUTDOWN_COMMANDS)
+                config.log_path.write_text("KTAP version 1\n1..1\n" + transcript)
+                return RunResult(code, config.log_path, error)
 
-            original_run = product_boot.run
-            try:
-                product_boot.run = fake_run
-                self.assertEqual(product_boot.run_product.__wrapped__(
-                    artifacts,
-                    product_boot.RunSpec(
-                        accel="tcg",
-                        timeout=30,
-                        workdir=workdir,
-                        interactive=False,
-                        input_after_marker=None,
-                        stop_after_marker=None,
-                        commands=None,
-                        extra_block=None,
-                        shutdown_after_marker=True,
-                        run_cpus=4,
-                    ),
-                ), 0)
-            finally:
-                product_boot.run = original_run
+            with patch.object(product_boot, "run", side_effect=fake_run):
+                transcript = "ok 1 - first\n# THEKERNEL_SYSTEM_TEST_COMPLETE\n"
+                code, error = 0, None
+                self.assertEqual(product_boot.run_product.__wrapped__(artifacts, spec), 0)
 
-            self.assertEqual(observed["config"].workdir, workdir.resolve())
+                transcript = "not ok 1 - exit-status\n# KTAP suite failed failures=1 skips=0\n"
+                code, error = 4, "QEMU exited before input-ready marker"
+                with redirect_stderr(StringIO()) as diagnostics:
+                    self.assertEqual(product_boot.run_product.__wrapped__(artifacts, spec), 4)
+                self.assertIn("not ok 1 - exit-status", diagnostics.getvalue())
 
 
 class DesktopHomeTests(unittest.TestCase):

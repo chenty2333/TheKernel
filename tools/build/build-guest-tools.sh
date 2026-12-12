@@ -7,8 +7,7 @@
 # downloaded by the guest and no package manager runs in the guest: every
 # version used here is pinned, and the pinned sources are what get built.
 #
-# See docs/design/guest-toolchain-and-nested-qemu.md for why this shape was
-# chosen and which contracts in the kernel each tool depends on.
+# Select the payload through --toolchain; see docs/build-workflow.md.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

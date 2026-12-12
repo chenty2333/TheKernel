@@ -370,7 +370,7 @@ fn firmware_aperture() -> Candidate {
                 // bootloader's tag and reports which one it was on the
                 // diagnostic channel only, which a machine with no serial port
                 // cannot read. This is everything the kernel can say until that
-                // accessor exists; see docs/design/display-dispatch.md 5.4.
+                // accessor exists.
                 "the bootloader handed over no framebuffer this kernel can draw into",
             ))?;
             let surface = bootfb::BootFb::new(&framebuffer).map_err(|error| {

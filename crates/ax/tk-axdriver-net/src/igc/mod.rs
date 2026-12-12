@@ -48,10 +48,8 @@
 //! There is no i225/i226 device model in QEMU, so this driver cannot be
 //! boot-tested: a QEMU boot can only ever exercise the paths that *reject* a
 //! machine without the part.  The evidence for the paths that touch the device
-//! is host tests over synthetic apertures plus the cited register facts, and
-//! the design note `docs/design/nic-igc.md` lists claim by claim what that
-//! does and does not establish.  Every value this driver ever read from a real
-//! i225 has, so far, been read zero times.
+//! is limited to synthetic apertures and register documentation. This
+//! does not establish that the driver works on a physical i225.
 
 pub mod api;
 pub mod base;

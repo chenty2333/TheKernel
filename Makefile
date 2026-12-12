@@ -1,10 +1,6 @@
-# Thin developer entry points. Product build and boot behavior lives in
-# tools/thekernel.py. Every target that needs the toolchain goes through
-# tools/dev/dev-run.sh, so a host shell and an entered development shell use the
-# same image, cache, limits, and dependency set.
-
-# Matches the product default in tools/thekernel.py; --smp only bounds the
-# --run-cpus ceiling, so the default run still boots RUN_CPUS processors.
+# Keep product behavior in tools/thekernel.py. Only discovery runs outside
+# the development environment; make with no arguments never starts a VM.
+.DEFAULT_GOAL := help
 SMP ?= 4
 RUN_CPUS ?= $(SMP)
 # Matches the product default in tools/thekernel.py; 512M guests also boot
@@ -30,65 +26,61 @@ DEV_RUN = ./tools/dev/dev-run.sh
 # its named HOME volume.
 DEV_ENV = env -u THEKERNEL_STATE_DIR THEKERNEL_DEV_MEMORY=$(DEV_MEMORY) CARGO_BUILD_JOBS=$(CARGO_JOBS)
 
-.PHONY: run run-gui run-existing bootstrap build lint lint-strict test bench verify clean \
+.PHONY: help plan run run-gui run-existing bootstrap build lint lint-strict test bench verify clean \
 	docker-clean host-cleanup
 
-# The default image carries no tool payload, so the guest shell has no
-# compiler; boot the distribution-compiler image with
-# `make run RUN_ARGS="--toolchain gcc"` (the first build downloads ~100 MiB
-# of pinned RPMs).
-run:
+help:
+	@printf '%s\n' 'TheKernel | x86_64' ''
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(firstword $(MAKEFILE_LIST))
+	@printf '%s\n' '' 'Examples:' '  make test PACKAGE=tk-linux-ipc' '  make plan TIER=full' '  make run ACCEL=tcg' '  See docs/README.md for setup, test scopes and storage.'
+
+plan: ## Show verification stages without starting Docker or running checks
+	@python3 -B tools/thekernel.py verify --tier $(TIER) --list
+
+run: ## Build and boot a shell (ACCEL=kvm or tcg)
 	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py run --profile shell --interactive \
 		--smp $(SMP) --run-cpus $(RUN_CPUS) --memory $(MEMORY) \
 		--accel $(ACCEL) --timeout $(TIMEOUT) $(RUN_ARGS)
 
-run-existing:
+run-existing: ## Boot a matching shell build without rebuilding
 	$(MAKE) run RUN_ARGS="--no-build $(RUN_ARGS)"
 
 # Reuse desktop images; RUN_ARGS=--build updates them before starting.
 run-gui: MEMORY = 2G
 run-gui: DEV_MEMORY = 16g
-run-gui:
+run-gui: ## Open Weston; set RUN_ARGS=--build on first use
 	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py run-gui \
 		--smp $(SMP) --run-cpus $(RUN_CPUS) --memory $(MEMORY) \
 		--accel $(ACCEL) --timeout $(TIMEOUT) $(RUN_ARGS)
 
-bootstrap:
+bootstrap: ## Install the pinned toolchain and build helper
 	$(DEV_ENV) $(DEV_RUN) ./tools/dev/setup-toolchain.sh
 
-build:
-	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py build --smp $(SMP) --memory $(MEMORY)
+build: ## Build the kernel, root filesystem and UEFI boot image
+	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py build --smp $(SMP) --memory $(MEMORY) $(RUN_ARGS)
 
-lint:
-	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py lint --smp $(SMP) --memory $(MEMORY)
+lint: ## Check the product configuration
+	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py lint --smp $(SMP) --memory $(MEMORY) $(RUN_ARGS)
 
-# The escalation path, developer-only.  `lint` above is what CI enforces: three
-# packages, two denied Clippy groups, no `-D warnings`.  This runs every member
-# on the host target and promotes every warning the in-code allowances do not
-# cover, which the tree does not pass today -- run it to size that work, not to
-# gate it. It still uses the same development container as the regular lint
-# gate.
-lint-strict:
+lint-strict: ## Check the entire workspace with warnings denied (not CI)
 	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py lint --workspace --deny-warnings
 
-test:
-	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py test --suite $(SUITE) $(RUN_ARGS)
+test: ## Run one SUITE (default: host); PACKAGE selects one host crate
+	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py test --suite $(SUITE) $(if $(PACKAGE),--package $(PACKAGE)) $(RUN_ARGS)
 
 bench: SUITE = all
-bench:
+bench: ## Run a KVM comparison (SUITE=all by default)
 	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py bench --suite $(SUITE) $(RUN_ARGS)
 
-verify:
+verify: ## Run TIER=static, daily (default), full or hardware
 	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py verify --tier $(TIER)
 
-clean:
+clean: ## Remove generated product outputs and run logs
 	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py clean
 
-host-cleanup:
+host-cleanup: ## Remove obsolete TheKernel host services and containers
 	./tools/dev/host-cleanup.sh --fix
 
-# Also deletes the named volume thekernel-home (the container-side rustup
-# toolchain) and the locally built development image.
-docker-clean:
-	docker compose -f dev-env/compose.yaml down -v --remove-orphans
-	-docker image rm thekernel-dev:local
+# The named volume can contain the user's desktop home, not just build inputs.
+docker-clean: ## Remove only the local development image; preserve the home volume
+	docker image rm thekernel-dev:local

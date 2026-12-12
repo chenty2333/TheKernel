@@ -408,8 +408,7 @@ fn describe_aperture(aperture: Option<&'static Aperture>, bar: &pci::Bar) -> Str
 /// The interpretation is deliberately thin, and every field named here is one
 /// whose position and meaning are documented rather than inferred.  This kernel
 /// has never read these registers on real silicon, and a wrong confident
-/// sentence in a log is worse than a raw value.  The full bit layouts live in
-/// `docs/design/intel-display-registers.md`.
+/// sentence in a log is worse than a raw value.
 fn interpret(register: Register, value: u64) -> String {
     match register.meaning() {
         Meaning::GraphicsIp | Meaning::DisplayIp => {

@@ -80,7 +80,7 @@ mmio-ranges = [
 # arrives as a Multiboot2 module or from disk, and no driver in this tree maps a
 # BAR there -- so the entry bought nothing and risked the whole boot.  Add one
 # only from a measurement, taken from the capture bundle's `/proc/iomem` as
-# `docs/design/n305-bringup.md` describes.
+# `docs/hardware.md` describes.
 virtio-mmio-ranges = [] # [(uint, uint)]
 # FALLBACK ONLY.  The ECAM base is a machine fact and the kernel reads it from
 # the ACPI MCFG table during early boot; this value is used only when firmware

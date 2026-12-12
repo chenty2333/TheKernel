@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tools import product_build, product_state
-from tools.ktap import COMPLETION_MARKER, KtapError, reject_ktap_skips, validate_ktap_log
+from tools.ktap import COMPLETION_MARKER, KtapError, validate_ktap_log
 from tools.product_state import REPO_ROOT, Artifacts, ProductError
 from tools.qemu_runner import Interaction, RunConfig, RunLimits, RunnerError, run
 from tools.qemu_runner.model import QmpCheckpoint, QmpColorBlock, QmpControls, QmpTextCells
@@ -64,7 +64,7 @@ class RunSpec:
     detect_kernel_crash: bool = True
     shutdown_after_marker: bool = False
     completion_after_shutdown: str | None = None
-    reject_ktap_skips: bool = False
+    allow_ktap_skips: bool = False
     graphics_profile: str = "headless"
     rootfs: Path | None = None
     rootfs_transport: str = "module"
@@ -239,25 +239,17 @@ def run_product(artifacts: Artifacts, spec: RunSpec) -> int:
                     encoding="utf-8", errors="replace").splitlines()):
             print("thekernel: guest did not complete the smoke and shut down cleanly", file=sys.stderr)
             return result.returncode or 1
-    if result.guest_clean_shutdown and spec.reject_ktap_skips:
+    if spec.shutdown_after_marker:
         try:
-            validate_ktap_log(result.log_path.read_text(encoding="utf-8", errors="replace"))
-        except KtapError as error:
-            raise ProductError(str(error)) from error
+            validate_ktap_log(result.log_path.read_text(encoding="utf-8", errors="replace"),
+                              allow_skip=spec.allow_ktap_skips)
+        except (KtapError, OSError) as error:
+            print(f"thekernel: guest: {error}", file=sys.stderr)
+            return result.returncode or 1
+        if not result.guest_clean_shutdown or result.error_message is not None:
+            print("thekernel: guest did not shut down cleanly", file=sys.stderr)
+            return result.returncode or 1
     return result.returncode
-
-
-def reject_ktap_skips_in_log(log_path: Path) -> None:
-    """Keep a green system-test run distinct from an unsupported test case."""
-
-    try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as error:
-        raise ProductError(f"cannot read system-test log: {error}") from error
-    try:
-        reject_ktap_skips(text)
-    except KtapError as error:
-        raise ProductError(str(error)) from error
 
 
 def prepare_desktop_home(path: Path | None = None) -> Path:
@@ -408,7 +400,7 @@ def system_test_cmd(args: argparse.Namespace) -> int:
             # case budget and land as `case-timeout`, which sends the next reader
             # hunting a slow test instead of a dead kernel.
             detect_kernel_crash=True,
-            reject_ktap_skips=not args.allow_skip,
+            allow_ktap_skips=args.allow_skip,
             rootfs_transport=rootfs_transport,
             run_cpus=run_cpus,
             qemu_extra_args=(("-device", "intel-iommu,intremap=on")

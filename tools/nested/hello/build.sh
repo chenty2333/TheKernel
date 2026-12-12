@@ -13,8 +13,7 @@
 # Setting HELLO_ACPI_SHUTDOWN=1 produces <output-dir>/hello-acpi.elf instead:
 # the same artifact, except that the success path powers the machine off with
 # an ACPI S5 transition and QEMU therefore exits 0.  The default build is
-# unchanged and stays byte-identical, because the isa-debug-exit variant is
-# the measured Phase 2a result and its hash is recorded in the design note.
+# unchanged: it still reports success through isa-debug-exit.
 #
 # The build needs no network, no libc, no libgcc and no cross toolchain: only
 # the host's gcc/binutils/as/ld/objcopy.  No *library* is ever linked -- the

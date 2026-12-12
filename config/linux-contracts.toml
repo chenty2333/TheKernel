@@ -8681,7 +8681,7 @@ validation_gaps = ["explicit-none"]
 limitations = ["TheKernel has no MMF_OOM_SKIP state for a still-attached mm; it cannot preserve Linux's success after an OOM worker already marked the mm as skipped, including when the normal dying-process eligibility check fails."]
 
 # Shrink-only ratchets, enforced by tools/ci/linux_abi_gate.py and described
-# in docs/design/abi-contract-system.md.
+# in docs/abi.md.
 #
 # `uncited_contracts` names every [[contract]] record that carries no
 # `Linux <path>:<line>` citation.  The gate fails on an uncited record outside

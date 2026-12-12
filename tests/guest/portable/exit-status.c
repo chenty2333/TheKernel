@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <linux/futex.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -75,11 +76,20 @@ static int concurrent_clone_exit(void)
     return failed;
 }
 
+/* Sleeping does not establish exit order: the leader can be descheduled
+ * immediately after clone. Its clear_child_tid store follows the group's
+ * exit bookkeeping, so only then may the last thread choose status zero. */
+static int leader_live = 1;
+
 static int late_worker(void *unused)
 {
     (void)unused;
-    struct timespec delay = {.tv_nsec = 50000000};
-    syscall(SYS_nanosleep, &delay, NULL);
+    const struct timespec timeout = {.tv_sec = 3};
+    while (__atomic_load_n(&leader_live, __ATOMIC_ACQUIRE)) {
+        if (syscall(SYS_futex, &leader_live, FUTEX_WAIT, 1, &timeout, NULL, 0) < 0 &&
+            errno != EAGAIN && errno != EINTR)
+            syscall(SYS_exit_group, 126);
+    }
     syscall(SYS_exit, 0);
     return 0;
 }
@@ -90,7 +100,8 @@ static int leader_exits_first(void)
     if (child < 0) return 1;
     if (!child) {
         void *stack = malloc(65536);
-        if (!stack || clone(late_worker, (char *)stack + 65536,
+        if (!stack || syscall(SYS_set_tid_address, &leader_live) < 0 ||
+            clone(late_worker, (char *)stack + 65536,
                 CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, NULL) < 0)
             _exit(127);
         syscall(SYS_exit, 42);

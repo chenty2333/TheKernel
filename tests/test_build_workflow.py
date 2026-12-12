@@ -31,6 +31,22 @@ class BuildWorkflowTests(unittest.TestCase):
             section = makefile.split(target, 1)[1].split("\n\n", 1)[0]
             self.assertIn("$(DEV_RUN)", section, target)
 
+    def test_make_discovery_and_cleanup_do_not_start_or_remove_volumes(self) -> None:
+        import subprocess
+
+        def recipe(*args):
+            return subprocess.check_output(["make", "-n", *args], cwd=ROOT, text=True)
+
+        self.assertNotIn("dev-run.sh", recipe())
+        self.assertIn("verify --tier full --list", recipe("plan", "TIER=full"))
+        self.assertIn("test --suite host --package tk-linux-ipc", recipe("test", "PACKAGE=tk-linux-ipc"))
+        self.assertIn("build --smp 4 --memory 1G --profile shell",
+                      recipe("build", "SMP=4", "MEMORY=1G", "RUN_ARGS=--profile shell"))
+        cleanup = recipe("docker-clean")
+        self.assertIn("docker image rm", cleanup)
+        self.assertNotIn("compose", cleanup)
+        self.assertNotIn("volume rm", cleanup)
+
     def test_dev_run_does_not_nest_containers(self) -> None:
         runner = (ROOT / "tools/dev/dev-run.sh").read_text(encoding="utf-8")
         self.assertIn('THEKERNEL_DEV_CONTAINER:-0', runner)
