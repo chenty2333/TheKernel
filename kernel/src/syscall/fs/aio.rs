@@ -3,7 +3,6 @@ use alloc::{
     collections::{BTreeMap, VecDeque},
     string::String,
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::{
     mem::{align_of, offset_of, size_of},
@@ -32,9 +31,7 @@ use linux_raw_sys::general::{
 // the same critical sections with a spin mutex.
 #[cfg(test)]
 use spin::Mutex;
-use tk_linux_aio::{
-    AioContextId as AbiAioContextId, AioContextSnapshot, cancelled_completion, plan_destroy,
-};
+use tk_linux_aio::{AioError, ContextState, RetainedRequest, Retired, Submission, Terminal};
 use tk_linux_process_adapter::Pid;
 use tk_linux_signal::SignalSet;
 use tk_linux_usercopy::{UserMemory, UserMemoryContext, VmMutPtr, VmPtr};
@@ -45,7 +42,9 @@ use super::io::{
 };
 use crate::{
     async_operation::{AsyncOperation, TerminalClaim},
-    file::{CLASSIC_AIO_BUDGET, FileHandle, FileLike, event::EventFd, get_file_like, get_typed_file},
+    file::{
+        CLASSIC_AIO_BUDGET, FileHandle, FileLike, event::EventFd, get_file_like, get_typed_file,
+    },
     mm::{UserMemoryCapability, map_usercopy_error},
     readiness::{block_on_poll_set_uninterruptible, block_on_poll_set_until},
     task::{AsThread, with_blocked_signals},
@@ -142,21 +141,8 @@ fn write_io_event<M: UserMemory + ?Sized>(
 
 struct AioContext {
     owner: Pid,
-    max_events: usize,
-    state: Mutex<AioContextState>,
+    state: Mutex<ContextState<'static, AioRequest>>,
     waiters: PollSet,
-}
-
-struct AioContextState {
-    events: VecDeque<IoEvent>,
-    /// Requests which crossed the asynchronous issue boundary.  A request is
-    /// removed by exactly one terminal claimant: its worker, io_cancel, or
-    /// teardown.  Keeping this separate from completion delivery is what
-    /// makes `io_cancel` race-safe instead of merely searching the CQ.
-    requests: BTreeMap<u64, Arc<AioRequest>>,
-    in_flight: usize,
-    accepting: bool,
-    teardown_release: bool,
 }
 
 /// One classic-AIO request retained after `io_submit` returns.
@@ -390,123 +376,60 @@ fn current_aio_owner() -> Pid {
     current().as_thread().proc_data.proc.pid()
 }
 
-fn lifecycle_snapshot(
-    context: &AioContext,
-    state: &AioContextState,
-) -> AxResult<AioContextSnapshot> {
-    let capacity = u32::try_from(context.max_events).map_err(|_| AxError::InvalidInput)?;
-    let outstanding = state.events.len().saturating_add(state.in_flight);
-    let submitted = u32::try_from(outstanding).map_err(|_| AxError::InvalidInput)?;
-    AioContextSnapshot::new(context.owner as u64, capacity)
-        .map(|snapshot| AioContextSnapshot {
-            submitted,
-            ..snapshot
-        })
-        .map_err(|_| AxError::InvalidInput)
-}
+impl RetainedRequest for AioRequest {
+    fn object(&self) -> u64 {
+        self.iocb
+    }
 
-fn release_context_events(context: &AioContext) {
-    let should_release = {
-        let mut state = context.state.lock();
-        if state.teardown_release && state.in_flight == 0 {
-            state.teardown_release = false;
-            true
-        } else {
-            false
-        }
-    };
-    if should_release {
-        CLASSIC_AIO_BUDGET.release(context.max_events);
+    fn data(&self) -> u64 {
+        self.data
+    }
+
+    fn is_poll(&self) -> bool {
+        self.is_poll
+    }
+
+    fn begin_issue(&self) -> bool {
+        self.operation.begin_issue()
+    }
+
+    fn claim_terminal(&self, proposed: Terminal) -> Option<Terminal> {
+        // A cooperative cancellation may have woken the worker first. A
+        // successful provider withdrawal after issue instead arrives as an
+        // explicit Cancelled proposal even though the token is ISSUING.
+        self.operation.claim_terminal().map(|claim| match claim {
+            TerminalClaim::Cancelled => Terminal::Cancelled,
+            TerminalClaim::Completed => proposed,
+        })
+    }
+
+    fn request_cancel(&self) {
+        let _ = self.operation.request_cancel();
     }
 }
 
-/// Completes a retained request.  The map removal is the terminal claim: a
-/// cancellation or teardown which got there first makes this late worker a
-/// no-op and prevents double eventfd/CQ publication.
-fn finish_retained_request(context: &AioContext, request: &Arc<AioRequest>, result: i64) {
-    // The request-map ownership and AsyncOperation terminal claim are one
-    // linearization point.  Do not claim before acquiring `state`: a
-    // concurrent io_cancel used to be able to remove the request between the
-    // two steps, leaving a worker with a terminal token but no completion.
-    let published = {
-        let mut state = context.state.lock();
-        let Some(current) = state.requests.get(&request.iocb) else {
-            return;
-        };
-        if !Arc::ptr_eq(current, request) {
-            // Pointer collisions cannot happen while a request is retained;
-            // retain the explicit branch so a future key representation does
-            // not silently let an obsolete worker finish a replacement.
-            return;
-        }
-        let Some(terminal) = request.operation.claim_terminal() else {
-            return;
-        };
-        state
-            .requests
-            .remove(&request.iocb)
-            .expect("terminal claimant retained request map entry");
-        state.in_flight = state.in_flight.saturating_sub(1);
-        if state.accepting {
-            state.events.push_back(IoEvent {
-                data: request.data,
-                obj: request.iocb,
-                res: if terminal == TerminalClaim::Cancelled {
-                    // io_cancel may have woken this worker before it got
-                    // the context lock. Both claimants publish the same ABI.
-                    cancelled_completion(request.is_poll)
-                } else {
-                    result
-                },
-                res2: 0,
-            });
-            true
-        } else {
-            false
-        }
-    };
-    if published && let Some(event) = &request.resfd {
+fn publish_terminal(context: &AioContext, request: &Arc<AioRequest>, proposed: Terminal) {
+    // Claim the operation and move its slot to the CQ under the same lock.
+    // Eventfd callbacks and readiness wakes must run after unlocking.
+    if !context.state.lock().complete(request, proposed) {
+        return;
+    }
+    if let Some(event) = &request.resfd {
         let _ = event.signal(1);
     }
     context.waiters.wake();
-    release_context_events(context);
 }
 
-/// Crosses the irreversible provider-issue boundary.  Context ownership,
-/// teardown admission, and the operation transition are deliberately one
-/// lock order (`AioContextState` then `AsyncOperation`): io_cancel or destroy
-/// which removes the request first can never leave a worker issuing it later.
+fn finish_retained_request(context: &AioContext, request: &Arc<AioRequest>, result: i64) {
+    publish_terminal(context, request, Terminal::Completed(result));
+}
+
 fn begin_retained_request(context: &AioContext, request: &Arc<AioRequest>) -> bool {
-    let state = context.state.lock();
-    state.accepting
-        && state
-            .requests
-            .get(&request.iocb)
-            .is_some_and(|current| Arc::ptr_eq(current, request))
-        && request.operation.begin_issue()
+    context.state.lock().begin_issue(request)
 }
 
-/// Claims every live request during context teardown.  Teardown must not wait
-/// for a provider which cannot be interrupted after it has crossed its I/O
-/// boundary: the worker keeps its Arc and becomes a no-op on return, while the
-/// context releases its AIO_NR reservation immediately.
-fn retire_retained_requests(context: &AioContext) {
-    let requests = {
-        let mut state = context.state.lock();
-        let requests = state.requests.values().cloned().collect::<Vec<_>>();
-        for request in &requests {
-            let _ = request.operation.request_cancel();
-            let claimed = request.operation.claim_terminal();
-            debug_assert!(
-                claimed.is_some(),
-                "live AIO map entry without terminal claim"
-            );
-        }
-        state.requests.clear();
-        state.in_flight = 0;
-        requests
-    };
-    for request in requests {
+fn retire_retained_requests(context: &AioContext, retired: Retired<'static, AioRequest>) {
+    retired.cancel(|request| {
         // Detach provider ownership without an AIO/context lock.  A queued
         // request is returned unpublished; a submitted provider is asked to
         // cancel but teardown never waits for an in-flight backend.
@@ -535,11 +458,10 @@ fn retire_retained_requests(context: &AioContext) {
             RetiredProvider::None => {}
         }
         request.operation.wake_waiters();
-    }
+    });
     CLASSIC_AIO_ENGINE.lock().remove_context(context);
     CLASSIC_AIO_ENGINE_WAKE.wake();
     context.waiters.wake();
-    release_context_events(context);
 }
 
 fn run_poll_request(
@@ -584,19 +506,15 @@ fn context_for_current(ctx: u64) -> AxResult<Arc<AioContext>> {
     Ok(context)
 }
 
-fn reserve_submission_slots(context: &AioContext, requested: usize) -> AxResult<usize> {
-    let mut state = context.state.lock();
-    if !state.accepting {
-        return Err(AxError::InvalidInput);
-    }
-    let used = state.events.len().saturating_add(state.in_flight);
-    let available = context.max_events.saturating_sub(used);
-    if available == 0 && requested != 0 {
-        return Err(LinuxError::EAGAIN.into());
-    }
-    let reserved = requested.min(available);
-    state.in_flight += reserved;
-    Ok(reserved)
+fn reserve_submission_slots(context: &AioContext, requested: usize) -> AxResult<Submission> {
+    context
+        .state
+        .lock()
+        .reserve(requested)
+        .map_err(|error| match error {
+            AioError::Limit => LinuxError::EAGAIN.into(),
+            _ => AxError::InvalidInput,
+        })
 }
 
 fn read_iocb_ptr<M: UserMemory + ?Sized>(
@@ -714,10 +632,11 @@ fn iocb_ioprio(iocb: &Iocb) -> AxResult<u16> {
 
 /// Transfers an IOCB poll request to a dedicated task.  Unlike the historical
 /// implementation this does not inspect readiness and manufacture a CQE in
-/// `io_submit`: the request remains in `AioContextState::requests` until its
+/// `io_submit`: the context retains the request until its
 /// readiness waiter, cancellation, or teardown wins the terminal claim.
 fn submit_poll_request(
     context: &Arc<AioContext>,
+    batch: &mut Submission,
     iocb_ptr: *const Iocb,
     iocb: &Iocb,
     resfd: Option<FileHandle<EventFd>>,
@@ -748,31 +667,18 @@ fn submit_poll_request(
     let mut name = String::new();
     name.try_reserve_exact(8).map_err(|_| AxError::NoMemory)?;
     name.push_str("aio-poll");
-    {
-        let mut state = context.state.lock();
-        if !state.accepting {
-            return Err(AxError::InvalidInput);
-        }
-        if state.requests.contains_key(&request.iocb) {
-            return Err(AxError::InvalidInput);
-        }
-        state.requests.insert(request.iocb, request.clone());
-    }
+    context
+        .state
+        .lock()
+        .register(batch, &request)
+        .map_err(|_| AxError::InvalidInput)?;
     let worker_context = context.clone();
     let worker_request = request.clone();
     if let Err(error) = axtask::try_spawn_with_name(
         move || run_poll_request(worker_context, worker_request, file, interest),
         name,
     ) {
-        let mut state = context.state.lock();
-        if state
-            .requests
-            .get(&request.iocb)
-            .is_some_and(|current| Arc::ptr_eq(current, &request))
-        {
-            let _ = request.operation.claim_terminal();
-            state.requests.remove(&request.iocb);
-        }
+        context.state.lock().rollback(&request);
         return Err(error);
     }
     Ok(())
@@ -780,6 +686,7 @@ fn submit_poll_request(
 
 fn submit_classic_request(
     context: &Arc<AioContext>,
+    batch: &mut Submission,
     iocb_ptr: *const Iocb,
     iocb: &Iocb,
     resfd: Option<FileHandle<EventFd>>,
@@ -808,6 +715,9 @@ fn submit_classic_request(
         Ok(owned) => owned,
         Err((error, _completion)) => return Err(error),
     };
+    // After registration, io_cancel can also set the provider to Terminal
+    // while aborting a prepared request. That is not a zero-length success.
+    let zero_length = matches!(&owned, ClassicAioOwnedPreparation::Zero);
     {
         let mut provider = request.provider.lock();
         match owned {
@@ -835,14 +745,12 @@ fn submit_classic_request(
         .try_reserve_exact(7)
         .map_err(|_| AxError::NoMemory)?;
     worker_name.push_str("aio-io");
-    {
-        let mut state = context.state.lock();
-        if !state.accepting || state.requests.contains_key(&request.iocb) {
-            return Err(AxError::InvalidInput);
-        }
-        state.requests.insert(request.iocb, request.clone());
-    }
-    if matches!(&*request.provider.lock(), AioProviderState::Terminal) {
+    context
+        .state
+        .lock()
+        .register(batch, &request)
+        .map_err(|_| AxError::InvalidInput)?;
+    if zero_length {
         finish_retained_request(context, &request, 0);
         return Ok(());
     }
@@ -864,15 +772,7 @@ fn submit_classic_request(
     let start_worker = match queue_result {
         Ok(start_worker) => start_worker,
         Err(error) => {
-            let mut state = context.state.lock();
-            if state
-                .requests
-                .get(&request.iocb)
-                .is_some_and(|current| Arc::ptr_eq(current, &request))
-            {
-                let _ = request.operation.claim_terminal();
-                state.requests.remove(&request.iocb);
-            }
+            context.state.lock().rollback(&request);
             return Err(error);
         }
     };
@@ -889,15 +789,7 @@ fn submit_classic_request(
                 }
                 engine.workers_reserved = engine.workers_reserved.saturating_sub(1);
             }
-            let mut state = context.state.lock();
-            if state
-                .requests
-                .get(&request.iocb)
-                .is_some_and(|current| Arc::ptr_eq(current, &request))
-            {
-                let _ = request.operation.claim_terminal();
-                state.requests.remove(&request.iocb);
-            }
+            context.state.lock().rollback(&request);
             return Err(error);
         }
     }
@@ -1111,37 +1003,6 @@ fn aio_poll_events_to_linux(events: IoEvents) -> u32 {
     linux
 }
 
-fn finish_io_submit(
-    context: &AioContext,
-    reserved: usize,
-    completions: VecDeque<IoEvent>,
-    submitted: isize,
-) -> AxResult<isize> {
-    let mut state = context.state.lock();
-    state.in_flight = state.in_flight.saturating_sub(reserved);
-    if state.accepting {
-        state.events.extend(completions);
-    }
-    drop(state);
-    context.waiters.wake();
-    Ok(submitted)
-}
-
-fn fail_io_submit(
-    context: &AioContext,
-    reserved: usize,
-    completions: VecDeque<IoEvent>,
-    submitted: isize,
-    error: AxError,
-) -> AxResult<isize> {
-    finish_io_submit(context, reserved, completions, submitted)?;
-    if submitted == 0 {
-        Err(error)
-    } else {
-        Ok(submitted)
-    }
-}
-
 pub fn sys_io_setup<M: UserMemory + ?Sized>(
     memory: &mut UserMemoryContext<'_, M>,
     nr_events: u32,
@@ -1156,50 +1017,49 @@ pub fn sys_io_setup<M: UserMemory + ?Sized>(
     if nr_events > AIO_HARD_MAX_EVENTS {
         return Err(AxError::InvalidInput);
     }
-    // The ABI owns context-capacity admission; allocation/publication and
-    // usercopy rollback remain in the kernel transaction below.
-    AioContextSnapshot::new(current_aio_owner() as u64, nr_events as u32)
-        .map_err(|_| AxError::InvalidInput)?;
-    CLASSIC_AIO_BUDGET
-        .try_reserve(nr_events)
-        .map_err(|_| LinuxError::EAGAIN)?;
-
+    let owner = current_aio_owner();
+    if owner == 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let state =
+        ContextState::new(&CLASSIC_AIO_BUDGET, nr_events).map_err(|_| LinuxError::EAGAIN)?;
     let context = Arc::new(AioContext {
-        owner: current_aio_owner(),
-        max_events: nr_events,
-        state: Mutex::new(AioContextState {
-            events: VecDeque::new(),
-            requests: BTreeMap::new(),
-            in_flight: 0,
-            accepting: true,
-            teardown_release: false,
-        }),
+        owner,
+        state: Mutex::new(state),
         waiters: PollSet::new(),
     });
     let id = {
         let mut manager = AIO_CONTEXTS.lock();
-        let id = match manager.allocate_context_id() {
-            Ok(id) => id,
-            Err(error) => {
-                CLASSIC_AIO_BUDGET.release(nr_events);
-                return Err(error);
-            }
-        };
+        let id = manager.allocate_context_id()?;
         debug_assert!(!manager.contexts.contains_key(&id));
-        manager.contexts.insert(id, context);
+        manager.contexts.insert(id, context.clone());
         id
     };
     if let Err(err) = VmMutPtr::vm_write(ctxp, memory, id) {
-        AIO_CONTEXTS.lock().contexts.remove(&id);
-        CLASSIC_AIO_BUDGET.release(nr_events);
+        // Another task may already have found or destroyed the context.
+        // Roll back only our binding; the detached owner releases its charge.
+        let removed = {
+            let mut manager = AIO_CONTEXTS.lock();
+            if manager
+                .contexts
+                .get(&id)
+                .is_some_and(|live| Arc::ptr_eq(live, &context))
+            {
+                manager.contexts.remove(&id)
+            } else {
+                None
+            }
+        };
+        if let Some(context) = removed {
+            close_detached_context(&context);
+        }
         return Err(map_usercopy_error(err));
     }
     Ok(0)
 }
 
 pub fn sys_io_destroy(ctx: u64) -> AxResult<isize> {
-    let abi_context = AbiAioContextId::new(ctx).ok_or(AxError::InvalidInput)?;
-    let context = {
+    let (context, retired) = {
         let mut manager = AIO_CONTEXTS.lock();
         let context = manager
             .contexts
@@ -1209,22 +1069,19 @@ pub fn sys_io_destroy(ctx: u64) -> AxResult<isize> {
         if context.owner != current_aio_owner() {
             return Err(AxError::InvalidInput);
         }
-        let mut state = context.state.lock();
-        let snapshot = lifecycle_snapshot(&context, &state)?;
-        plan_destroy(abi_context, snapshot).map_err(|_| AxError::InvalidInput)?;
-        state.accepting = false;
-        state.teardown_release = true;
-        drop(state);
+        let retired = context.state.lock().close().ok_or(AxError::InvalidInput)?;
         manager.contexts.remove(&ctx);
-        context
+        (context, retired)
     };
-    // Context destruction detaches and cancels every retained request before
-    // returning.  Waiting here would make exec/exit and io_destroy hostage to
-    // a provider that has already entered an uncancellable backend call.
-    retire_retained_requests(&context);
-    context.state.lock().events.clear();
-    release_context_events(&context);
+    retire_retained_requests(&context, retired);
     Ok(0)
+}
+
+// Exec/exit and setup rollback already removed the binding under the
+// manager lock. No second destroy can acquire it.
+fn close_detached_context(context: &AioContext) {
+    let retired = context.state.lock().close().expect("detached live context");
+    retire_retained_requests(context, retired);
 }
 
 pub fn sys_io_submit<M: UserMemory + ?Sized>(
@@ -1242,58 +1099,15 @@ pub fn sys_io_submit<M: UserMemory + ?Sized>(
     if nr == 0 {
         return Ok(0);
     }
-    let reserved = reserve_submission_slots(&context, nr as usize)?;
-
-    let mut submitted = 0isize;
-    let mut retained = 0usize;
-    let completions = VecDeque::new();
-
-    // Slots are reserved as one admission transaction.  A poll request keeps
-    // its slot until a terminal claimant removes it; all not-yet-issued and
-    // synchronously completed slots are released on the common failure path.
-    for index in 0..reserved {
-        let ptr = match read_iocb_ptr(memory, iocbpp, index) {
-            Ok(ptr) if !ptr.is_null() => ptr,
-            Ok(_) => {
-                return fail_io_submit(
-                    &context,
-                    reserved.saturating_sub(retained),
-                    completions,
-                    submitted,
-                    AxError::BadAddress,
-                );
-            }
-            Err(err) => {
-                return fail_io_submit(
-                    &context,
-                    reserved.saturating_sub(retained),
-                    completions,
-                    submitted,
-                    err,
-                );
-            }
-        };
-        let iocb = match VmPtr::vm_read(ptr, memory).map_err(map_usercopy_error) {
-            Ok(iocb) => iocb,
-            Err(err) => {
-                return fail_io_submit(
-                    &context,
-                    reserved.saturating_sub(retained),
-                    completions,
-                    submitted,
-                    err,
-                );
-            }
-        };
-        if let Err(err) = validate_iocb_common(&iocb) {
-            return fail_io_submit(
-                &context,
-                reserved.saturating_sub(retained),
-                completions,
-                submitted,
-                err,
-            );
+    let mut batch = reserve_submission_slots(&context, nr as usize)?;
+    let count = batch.remaining();
+    let mut submit_one = |index| -> AxResult {
+        let ptr = read_iocb_ptr(memory, iocbpp, index)?;
+        if ptr.is_null() {
+            return Err(AxError::BadAddress);
         }
+        let iocb = VmPtr::vm_read(ptr, memory).map_err(map_usercopy_error)?;
+        validate_iocb_common(&iocb)?;
         // `__io_submit_one()` opens the descriptor before it looks at the
         // RESFD eventfd and before it writes `KIOCB_KEY` back
         // (`fs/aio.c:2026-2046`), so a closed `aio_fildes` is -EBADF even when
@@ -1301,65 +1115,14 @@ pub fn sys_io_submit<M: UserMemory + ?Sized>(
         // per-opcode paths below re-resolve the descriptor because they also
         // apply the type, mode and placement rules; this probe only fixes the
         // order in which the failures are reported.
-        if let Err(err) = get_file_like(iocb.aio_fildes as i32).map(drop) {
-            return fail_io_submit(
-                &context,
-                reserved.saturating_sub(retained),
-                completions,
-                submitted,
-                err,
-            );
-        }
-        let resfd = match resfd_file(&iocb) {
-            Ok(resfd) => resfd,
-            Err(err) => {
-                return fail_io_submit(
-                    &context,
-                    reserved.saturating_sub(retained),
-                    completions,
-                    submitted,
-                    err,
-                );
-            }
-        };
-        if let Err(err) = write_iocb_key(memory, ptr) {
-            return fail_io_submit(
-                &context,
-                reserved.saturating_sub(retained),
-                completions,
-                submitted,
-                err,
-            );
-        }
-        let ioprio = match iocb_ioprio(&iocb) {
-            Ok(ioprio) => ioprio,
-            Err(err) => {
-                return fail_io_submit(
-                    &context,
-                    reserved.saturating_sub(retained),
-                    completions,
-                    submitted,
-                    err,
-                );
-            }
-        };
-
+        drop(get_file_like(iocb.aio_fildes as i32)?);
+        let resfd = resfd_file(&iocb)?;
+        write_iocb_key(memory, ptr)?;
+        let ioprio = iocb_ioprio(&iocb)?;
         if iocb.aio_lio_opcode == IOCB_CMD_POLL {
-            if let Err(err) = submit_poll_request(&context, ptr, &iocb, resfd, ioprio) {
-                return fail_io_submit(
-                    &context,
-                    reserved.saturating_sub(retained),
-                    completions,
-                    submitted,
-                    err,
-                );
-            }
-            retained += 1;
-            submitted += 1;
-            continue;
+            return submit_poll_request(&context, &mut batch, ptr, &iocb, resfd, ioprio);
         }
-
-        let operation = match prepare_classic_aio_operation(
+        let operation = prepare_classic_aio_operation(
             capability.clone(),
             iocb.aio_lio_opcode,
             iocb.aio_fildes as i32,
@@ -1368,38 +1131,24 @@ pub fn sys_io_submit<M: UserMemory + ?Sized>(
             iocb.aio_offset,
             iocb.aio_rw_flags,
             ioprio,
-        ) {
-            Ok(operation) => operation,
-            Err(err) => {
-                return fail_io_submit(
-                    &context,
-                    reserved.saturating_sub(retained),
-                    completions,
-                    submitted,
-                    err,
-                );
-            }
-        };
-        if let Err(err) = submit_classic_request(&context, ptr, &iocb, resfd, operation) {
-            return fail_io_submit(
-                &context,
-                reserved.saturating_sub(retained),
-                completions,
-                submitted,
-                err,
-            );
-        }
-        retained += 1;
-        submitted += 1;
-        continue;
-    }
+        )?;
+        submit_classic_request(&context, &mut batch, ptr, &iocb, resfd, operation)
+    };
 
-    finish_io_submit(
-        &context,
-        reserved.saturating_sub(retained),
-        completions,
-        submitted,
-    )
+    let mut result = Ok(count as isize);
+    for index in 0..count {
+        if let Err(error) = submit_one(index) {
+            result = if index == 0 {
+                Err(error)
+            } else {
+                Ok(index as isize)
+            };
+            break;
+        }
+    }
+    context.state.lock().finish_submit(batch);
+    context.waiters.wake();
+    result
 }
 
 /// Waits for and copies out one completion batch.
@@ -1429,7 +1178,7 @@ fn io_getevents_waited<M: UserMemory + ?Sized>(
         Interrupted,
     }
 
-    let enough_events = || context.state.lock().events.len() >= min_nr;
+    let enough_events = || context.state.lock().ready() >= min_nr;
     let wait_result = if min_nr == 0 || enough_events() {
         WaitResult::Ready
     } else {
@@ -1438,7 +1187,7 @@ fn io_getevents_waited<M: UserMemory + ?Sized>(
             .transpose()?;
         match block_on_poll_set_until(&context.waiters, deadline, || {
             let state = context.state.lock();
-            if state.events.len() >= min_nr || !state.accepting {
+            if state.ready() >= min_nr || !state.accepting() {
                 Ok(())
             } else {
                 Err(AxError::WouldBlock)
@@ -1452,31 +1201,29 @@ fn io_getevents_waited<M: UserMemory + ?Sized>(
     };
 
     let mut state = context.state.lock();
-    let count = nr.min(state.events.len());
+    let count = nr.min(state.ready());
     if count == 0 {
         return match wait_result {
             WaitResult::Interrupted => Err(AxError::Interrupted),
-            WaitResult::Ready if !state.accepting => Err(AxError::InvalidInput),
+            WaitResult::Ready if !state.accepting() => Err(AxError::InvalidInput),
             WaitResult::Ready | WaitResult::TimedOut => Ok(0),
         };
     }
 
-    // Copy and consume one event at a time.  A fault in the Nth destination
-    // slot must not replay the successfully exposed prefix on the next call;
-    // Linux's AIO ring advances exactly with successful usercopy.
-    let mut copied = 0usize;
-    while copied < count {
-        let event = *state.events.front().ok_or(AxError::InvalidInput)?;
-        match write_io_event(memory, events.wrapping_add(copied), event) {
-            Ok(()) => {
-                state.events.pop_front();
-                copied += 1;
-            }
-            Err(_error) if copied != 0 => return Ok(copied as isize),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(copied as isize)
+    state
+        .copy_events(count, |index, event| {
+            write_io_event(
+                memory,
+                events.wrapping_add(index),
+                IoEvent {
+                    data: event.data,
+                    obj: event.object,
+                    res: event.result,
+                    res2: event.result2,
+                },
+            )
+        })
+        .map(|copied| copied as isize)
 }
 
 /// `io_getevents(2)`.
@@ -1540,8 +1287,7 @@ pub fn sys_io_cancel<M: UserMemory + ?Sized>(
     let request = context
         .state
         .lock()
-        .requests
-        .get(&(iocb as u64))
+        .lookup(iocb as u64)
         .cloned()
         .ok_or(AxError::InvalidInput)?;
 
@@ -1637,43 +1383,8 @@ pub fn sys_io_cancel<M: UserMemory + ?Sized>(
 /// Finalizes a successful cancellation unless the awakened worker (or
 /// context teardown) has already claimed and removed the exact request.
 fn finish_cancelled_request(context: &AioContext, request: &Arc<AioRequest>) {
-    let published = {
-        let mut state = context.state.lock();
-        if state
-            .requests
-            .get(&request.iocb)
-            .is_some_and(|current| Arc::ptr_eq(current, request))
-        {
-            let _ = request.operation.claim_terminal();
-            state.requests.remove(&request.iocb);
-            state.in_flight = state.in_flight.saturating_sub(1);
-            // The cancellation event is delivered through the completion
-            // queue like any other completion; the deprecated `result`
-            // argument stays untouched.
-            if state.accepting {
-                state.events.push_back(IoEvent {
-                    data: request.data,
-                    obj: request.iocb,
-                    // A cancelled poll request publishes mangle_poll(0) == 0;
-                    // every other request publishes -ECANCELED.  See
-                    // `tk_linux_aio::cancelled_completion`.
-                    res: cancelled_completion(request.is_poll),
-                    res2: 0,
-                });
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    };
-    if published && let Some(event) = &request.resfd {
-        let _ = event.signal(1);
-    }
+    publish_terminal(context, request, Terminal::Cancelled);
     request.operation.wake_waiters();
-    context.waiters.wake();
-    release_context_events(context);
 }
 
 pub fn cleanup_process_aio(owner: Pid) {
@@ -1693,13 +1404,7 @@ pub fn cleanup_process_aio(owner: Pid) {
             break;
         };
 
-        {
-            let mut state = context.state.lock();
-            state.accepting = false;
-            state.teardown_release = true;
-            state.events.clear();
-        }
-        retire_retained_requests(&context);
+        close_detached_context(&context);
     }
 }
 
@@ -1735,17 +1440,13 @@ mod tests {
 
     static NEXT_AIO_CTX_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    static TEST_BUDGET: tk_linux_aio::event_budget::EventBudget =
+        tk_linux_aio::event_budget::EventBudget::new(usize::MAX);
+
     fn context(max_events: usize) -> AioContext {
         AioContext {
             owner: 1,
-            max_events,
-            state: Mutex::new(AioContextState {
-                events: VecDeque::new(),
-                requests: BTreeMap::new(),
-                in_flight: 0,
-                accepting: true,
-                teardown_release: false,
-            }),
+            state: Mutex::new(ContextState::new(&TEST_BUDGET, max_events).unwrap()),
             waiters: PollSet::new(),
         }
     }
@@ -1762,12 +1463,10 @@ mod tests {
             pending_provider_result: Mutex::new(None),
             is_poll,
         });
-        reserve_submission_slots(context, 1).unwrap();
-        context
-            .state
-            .lock()
-            .requests
-            .insert(request.iocb, request.clone());
+        let mut batch = reserve_submission_slots(context, 1).unwrap();
+        let mut state = context.state.lock();
+        state.register(&mut batch, &request).unwrap();
+        state.finish_submit(batch);
         request
     }
 
@@ -1788,15 +1487,18 @@ mod tests {
                     finish_retained_request(&context, &request, POLLIN as i64);
                 }
                 assert!(!request.operation.request_cancel());
-                let state = context.state.lock();
-                assert!(state.requests.is_empty());
-                assert_eq!(state.in_flight, 0);
-                assert_eq!(state.events.len(), 1);
-                let event = state.events.front().unwrap();
-                assert_eq!(event.obj, request.iocb);
-                assert_eq!(event.data, request.data);
-                assert_eq!(event.res, expected);
-                assert_eq!(event.res2, 0);
+                let mut state = context.state.lock();
+                assert!(state.lookup(request.iocb).is_none());
+                assert_eq!(state.ready(), 1);
+                state
+                    .copy_events(1, |_, event| {
+                        assert_eq!(event.object, request.iocb);
+                        assert_eq!(event.data, request.data);
+                        assert_eq!(event.result, expected);
+                        assert_eq!(event.result2, 0);
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
             }
         }
     }
@@ -1808,43 +1510,28 @@ mod tests {
         assert!(begin_retained_request(&context, &request));
         assert!(!request.operation.request_cancel());
         finish_retained_request(&context, &request, POLLIN as i64);
-        let state = context.state.lock();
-        assert!(state.requests.is_empty());
-        assert_eq!(state.in_flight, 0);
-        assert_eq!(state.events.len(), 1);
-        assert_eq!(state.events.front().unwrap().res, POLLIN as i64);
+        let mut state = context.state.lock();
+        assert!(state.lookup(request.iocb).is_none());
+        assert_eq!(state.ready(), 1);
+        state
+            .copy_events(1, |_, event| {
+                assert_eq!(event.result, POLLIN as i64);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
     }
 
     #[test]
-    fn submission_reservations_share_the_hard_capacity() {
-        let context = context(4);
-        assert_eq!(reserve_submission_slots(&context, 3).unwrap(), 3);
-        assert_eq!(reserve_submission_slots(&context, 3).unwrap(), 1);
+    fn submission_errors_distinguish_full_and_destroyed_contexts() {
+        let context = context(1);
+        let batch = reserve_submission_slots(&context, 1).unwrap();
         assert_eq!(
             reserve_submission_slots(&context, 1).unwrap_err(),
             LinuxError::EAGAIN.into()
         );
-    }
-
-    #[test]
-    fn completions_release_in_flight_slots_but_remain_accounted() {
-        let context = context(2);
-        let reserved = reserve_submission_slots(&context, 2).unwrap();
-        let mut completions = VecDeque::new();
-        completions.push_back(IoEvent::default());
-        finish_io_submit(&context, reserved, completions, 1).unwrap();
-
-        let state = context.state.lock();
-        assert_eq!(state.in_flight, 0);
-        assert_eq!(state.events.len(), 1);
-        drop(state);
-        assert_eq!(reserve_submission_slots(&context, 2).unwrap(), 1);
-    }
-
-    #[test]
-    fn closed_context_rejects_new_submissions() {
-        let context = context(1);
-        context.state.lock().accepting = false;
+        let retired = context.state.lock().close().unwrap();
+        retired.cancel(|_| unreachable!());
+        context.state.lock().finish_submit(batch);
         assert_eq!(
             reserve_submission_slots(&context, 1).unwrap_err(),
             AxError::InvalidInput
