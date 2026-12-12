@@ -2130,6 +2130,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> AxResult<()> {
     // Declare custody before the guard so a failed prepare/unwind cannot
     // destroy a filter chain under lifecycle serialization.
     let seccomp_retirement_plan;
+    let retired_rings;
     let mut lifecycle = thr.proc_data.lock_process_lifecycle();
     // Reserve the bounded terminal-retirement entry before group exit can
     // become irreversible.  A full queue must still be reported while the
@@ -2359,6 +2360,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> AxResult<()> {
         thr.retire_fs_context()
     };
     let mut retired_fd_table = Some(thr.retire_fd_table());
+    retired_rings = thr.detach_io_uring_context();
     // Do not defer cwd/root release to scheduler Arc destruction.
     drop(retired_fs_context);
     if final_exit.is_none() {
@@ -2577,6 +2579,8 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> AxResult<()> {
     // edits cannot accidentally move credential free callbacks back under it.
     drop(task_parent_publication.take());
     drop(lifecycle);
+    // A registered handle may be the last owner of the ring finalizer.
+    drop(retired_rings);
     if final_thread {
         // VT_PROCESS owners are process-scoped.  Do this only after the
         // final process-exit transaction has released its lifecycle locks:

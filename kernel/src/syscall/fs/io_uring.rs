@@ -1,10 +1,4 @@
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet},
-    string::String,
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     cell::RefCell,
     ffi::c_int,
@@ -24,13 +18,13 @@ use axpoll::IoEvents;
 use axtask::future;
 use linux_raw_sys::general::{AT_FDCWD, CAP_SYS_ADMIN, RESOLVE_IN_ROOT};
 use memory_addr::PAGE_SIZE_4K;
-use spin::Mutex;
 use tk_linux_io_uring::{
     BufferSlot, EnterFlags, EnterRequest, FeatureFlags, FileTarget, IO_URING_PARAMS_BYTES,
     IoUringError, IoUringGeteventsArg, IoUringParams, LegacySignalMask, ParsedSubmission,
     PreparedRequest, ReadWriteRequest, RegistrationDispatch, RegistrationHeader,
-    RegistrationOperation, RegistrationRequest, SetupRequest, SubmissionOperation, TerminalCause,
-    UnsupportedOutcome, UnsupportedRegistration, encode_probe, probe_output_bytes,
+    RegistrationOperation, RegistrationRequest, RingFdUpdate, SetupRequest, SubmissionOperation,
+    TerminalCause, UnsupportedOutcome, UnsupportedRegistration, encode_probe, probe_output_bytes,
+    update_ring_fds,
 };
 use tk_linux_signal::SignalSet;
 
@@ -109,37 +103,6 @@ const REGISTERED_BUFFER_MAX_LEN: usize = 1 << 30;
 // buffers: its ABI limit is INT_MAX 4K pages, not the registered-buffer 1GiB
 // policy cap.
 const MEM_REGION_MAX_LEN: usize = (i32::MAX as usize) * PAGE_SIZE_4K;
-const IO_RINGFD_REG_MAX: usize = 16;
-
-/// v6.18 registered rings are task-local resources. The table stores typed
-/// owners rather than descriptor numbers, so fd reuse/final descriptor close
-/// cannot retarget an existing index.
-struct RegisteredRingTable {
-    rings: Vec<Option<Arc<IoUring>>>,
-}
-
-static REGISTERED_RINGS: Mutex<BTreeMap<u64, RegisteredRingTable>> = Mutex::new(BTreeMap::new());
-
-/// Linux's `current->io_uring` lifetime is distinct from whether that task
-/// currently owns any registered-ring indexes.  Keep the task context as its
-/// own TID-keyed object so an empty index table cannot change unregister's
-/// usercopy ordering.
-static IO_URING_TASK_CONTEXTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
-
-/// Per-task restriction publications of `io_register_restrictions_task()`
-/// (`io_uring/register.c:201-240`).  Linux allows a task to register its
-/// restriction exactly once; a second attempt is -EPERM.
-static IO_URING_TASK_RESTRICTIONS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
-
-fn current_task_context_id() -> u64 {
-    axtask::current().as_thread().kernel_tid() as u64
-}
-
-fn ensure_current_task_io_uring_context() {
-    IO_URING_TASK_CONTEXTS
-        .lock()
-        .insert(current_task_context_id());
-}
 
 fn validate_registered_buffer_range(address: usize, length: usize) -> AxResult<()> {
     if length == 0 {
@@ -297,6 +260,9 @@ pub fn sys_io_uring_setup(
             &IoUringParams::from_layout(ring.layout()).encode(),
         )
         .map_err(map_usercopy_error)?;
+    // Like io_uring_create(), attach after params copyout and before making
+    // the descriptor visible. Even an empty context affects later lookups.
+    axtask::current().as_thread().ensure_io_uring_context()?;
     Ok(publication.commit() as isize)
 }
 
@@ -422,27 +388,21 @@ fn register_probe(
         .map_err(map_usercopy_error)
 }
 
-fn copied_ring_update(capability: &UserMemoryCapability, address: usize) -> AxResult<(u32, u64)> {
-    let raw = capability
+fn copied_ring_update(
+    capability: &UserMemoryCapability,
+    base: u64,
+    item: usize,
+) -> AxResult<(usize, RingFdUpdate)> {
+    let address = (base as usize)
+        .checked_add(item * 16)
+        .ok_or(AxError::BadAddress)?;
+    let bytes = capability
         .read_abi_value(address as *const [u8; 16])
         .map_err(map_usercopy_error)?;
-    if raw[4..8].iter().any(|byte| *byte != 0) {
-        return Err(AxError::InvalidInput);
-    }
     Ok((
-        u32::from_ne_bytes(raw[0..4].try_into().unwrap()),
-        u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+        address,
+        RingFdUpdate::decode(bytes).map_err(map_policy_error)?,
     ))
-}
-
-fn copy_ring_update_offset(
-    capability: &UserMemoryCapability,
-    address: usize,
-    offset: u32,
-) -> AxResult<()> {
-    capability
-        .write_bytes(address, &offset.to_ne_bytes())
-        .map_err(map_usercopy_error)
 }
 
 fn register_ring_fds(
@@ -450,97 +410,23 @@ fn register_ring_fds(
     argument: u64,
     count: u32,
 ) -> AxResult<usize> {
-    if count == 0 || count as usize > IO_RINGFD_REG_MAX {
-        return Err(AxError::InvalidInput);
-    }
-    // io_uring_add_tctx_node follows the bounded nr_args validation and
-    // precedes the caller-controlled update-array copy.
-    ensure_current_task_io_uring_context();
-    let base = usize::try_from(argument).map_err(|_| AxError::BadAddress)?;
-    let task = axtask::current().as_thread().kernel_tid() as u64;
-    let mut completed = 0usize;
-    for item in 0..usize::try_from(count).map_err(|_| AxError::InvalidInput)? {
-        let address = base
-            .checked_add(item.checked_mul(16).ok_or(AxError::BadAddress)?)
-            .ok_or(AxError::BadAddress)?;
-        let (requested, data) = match copied_ring_update(capability, address) {
-            Ok(value) => value,
-            Err(_) if completed != 0 => return Ok(completed),
-            Err(error) => return Err(error),
-        };
-        // IORING_FILE_INDEX_ALLOC is the sole automatic-index marker.  An
-        // explicit index is validated before fget(), so an invalid offset
-        // cannot be obscured by an unrelated invalid `data` descriptor.
-        let automatic = requested == u32::MAX;
-        if !automatic && requested as usize >= IO_RINGFD_REG_MAX {
-            return if completed != 0 {
-                Ok(completed)
-            } else {
-                Err(AxError::InvalidInput)
-            };
+    // RegistrationRequest already validated the count. Attach before the
+    // first usercopy, even if that copy faults.
+    let current = axtask::current();
+    let thread = current.as_thread();
+    thread.ensure_io_uring_context()?;
+    update_ring_fds(count, |item| {
+        let (address, update) = copied_ring_update(capability, argument, item)?;
+        let owner = ring_from_fd(update.fd())?;
+        let index = thread.register_ring(update, owner)?;
+        if let Err(error) = capability.write_bytes(address, &update.assigned(index)) {
+            // Only this task edits its own slots. Retract exactly this item;
+            // earlier copied records remain registered.
+            thread.unregister_ring(index);
+            return Err(map_usercopy_error(error));
         }
-        // `io_uring_rsrc_update2.data` carries an `int fd`; Linux consumes
-        // its low 32 bits and ignores upper-bit noise rather than validating
-        // the raw u64 as a sign-extended integer.
-        let fd = (data as u32) as i32;
-        let target = match ring_from_fd(fd) {
-            Ok(ring) => ring.clone_object(),
-            Err(_) if completed != 0 => return Ok(completed),
-            Err(error) => return Err(error),
-        };
-        let assigned = {
-            let mut tables = REGISTERED_RINGS.lock();
-            let table = tables
-                .entry(task)
-                .or_insert_with(|| RegisteredRingTable { rings: Vec::new() });
-            let assigned = if automatic {
-                table
-                    .rings
-                    .iter()
-                    .position(Option::is_none)
-                    .unwrap_or(table.rings.len())
-            } else {
-                requested as usize
-            };
-            // A valid occupied index, or automatic placement after all 16
-            // slots are full, is the EBUSY resource-exhaustion case.
-            if assigned >= IO_RINGFD_REG_MAX
-                || table.rings.get(assigned).is_some_and(Option::is_some)
-            {
-                return if completed != 0 {
-                    Ok(completed)
-                } else {
-                    Err(AxError::ResourceBusy)
-                };
-            }
-            if assigned == table.rings.len() {
-                table
-                    .rings
-                    .try_reserve_exact(1)
-                    .map_err(|_| AxError::NoMemory)?;
-                table.rings.push(None);
-            }
-            table.rings[assigned] = Some(target);
-            u32::try_from(assigned).map_err(|_| AxError::InvalidInput)?
-        };
-        if let Err(error) = copy_ring_update_offset(capability, address, assigned) {
-            // The copyout is part of publication: callers cannot discover a
-            // newly allocated index after EFAULT, so retract this exact slot
-            // before returning. Earlier successfully copied records remain.
-            if let Some(table) = REGISTERED_RINGS.lock().get_mut(&task)
-                && let Some(slot) = table.rings.get_mut(assigned as usize)
-            {
-                *slot = None;
-            }
-            return if completed != 0 {
-                Ok(completed)
-            } else {
-                Err(error)
-            };
-        }
-        completed += 1;
-    }
-    Ok(completed)
+        Ok(())
+    })
 }
 
 fn unregister_ring_fds(
@@ -548,53 +434,16 @@ fn unregister_ring_fds(
     argument: u64,
     count: u32,
 ) -> AxResult<usize> {
-    if count == 0 || count as usize > IO_RINGFD_REG_MAX {
-        return Err(AxError::InvalidInput);
-    }
-    let task = current_task_context_id();
-    // Linux has no per-task io_uring context to update, so unregister is a
-    // zero-result no-op before it even touches the caller's update array.
-    if !IO_URING_TASK_CONTEXTS.lock().contains(&task) {
+    let current = axtask::current();
+    let thread = current.as_thread();
+    if !thread.has_io_uring_context() {
         return Ok(0);
     }
-    let base = usize::try_from(argument).map_err(|_| AxError::BadAddress)?;
-    let mut completed = 0usize;
-    for item in 0..usize::try_from(count).map_err(|_| AxError::InvalidInput)? {
-        let address = base
-            .checked_add(item.checked_mul(16).ok_or(AxError::BadAddress)?)
-            .ok_or(AxError::BadAddress)?;
-        let (offset, data) = match copied_ring_update(capability, address) {
-            Ok(value) => value,
-            Err(_) if completed != 0 => return Ok(completed),
-            Err(error) => return Err(error),
-        };
-        if data != 0 || offset as usize >= IO_RINGFD_REG_MAX {
-            return if completed != 0 {
-                Ok(completed)
-            } else {
-                Err(AxError::InvalidInput)
-            };
-        }
-        let mut tables = REGISTERED_RINGS.lock();
-        // Linux treats an absent per-task table and an already-empty entry as
-        // a successful no-op; neither condition revives a descriptor lookup.
-        if let Some(table) = tables.get_mut(&task)
-            && let Some(slot) = table.rings.get_mut(offset as usize)
-        {
-            slot.take();
-        }
-        completed += 1;
-    }
-    Ok(completed)
-}
-
-/// Called by exec and exact task teardown. The task identity is released
-/// before its numeric TID can be reused, and no numeric fd lookup occurs
-/// during teardown.
-pub(crate) fn release_registered_ring_fds(task: u64) {
-    IO_URING_TASK_CONTEXTS.lock().remove(&task);
-    IO_URING_TASK_RESTRICTIONS.lock().remove(&task);
-    REGISTERED_RINGS.lock().remove(&task);
+    update_ring_fds(count, |item| {
+        let (_, update) = copied_ring_update(capability, argument, item)?;
+        thread.unregister_ring(update.removal().map_err(map_policy_error)?);
+        Ok(())
+    })
 }
 
 fn register_wait_region(
@@ -729,19 +578,11 @@ fn registered_extended_enter_argument(
     ))
 }
 
-fn registered_ring(index: i32) -> AxResult<Arc<IoUring>> {
-    if index < 0 {
-        return Err(AxError::InvalidInput);
-    }
-    let task = axtask::current().as_thread().kernel_tid() as u64;
-    let tables = REGISTERED_RINGS.lock();
-    let Some(table) = tables.get(&task) else {
-        return Err(AxError::InvalidInput);
-    };
-    let Some(slot) = table.rings.get(index as usize) else {
-        return Err(AxError::InvalidInput);
-    };
-    slot.clone().ok_or(AxError::BadFileDescriptor)
+fn registered_ring(index: i32) -> AxResult<FileHandle<IoUring>> {
+    axtask::current()
+        .as_thread()
+        .registered_ring(index)
+        .map_err(map_policy_error)
 }
 
 pub fn sys_io_uring_register(
@@ -773,10 +614,8 @@ pub fn sys_io_uring_register(
     };
     if dispatch == RegistrationDispatch::Blind {
         // `io_register_restrictions_task()` admits the caller before it looks
-        // at the record: an already-restricted task is -EPERM, and a caller
-        // without `no_new_privs` or CAP_SYS_ADMIN is -EACCES
-        // (`io_uring/register.c:208-217`), both ahead of the `nr_args` and
-        // copy_from_user() checks that `decode` reproduces.
+        // at the record. This profile never installs task restrictions, so
+        // only the privilege check can fail ahead of decoding.
         if request.blind_task_restriction() {
             admit_task_restriction_registration()?;
         }
@@ -786,7 +625,7 @@ pub fn sys_io_uring_register(
     let ring = if request.use_registered_ring() {
         registered_ring(fd)?
     } else {
-        ring_from_fd(fd)?.clone_object()
+        ring_from_fd(fd)?
     };
     let world = axtask::current().as_thread().proc_data.world;
     ring.admit_world(world)?;
@@ -847,7 +686,7 @@ pub fn sys_io_uring_register(
         RegistrationOperation::EnableRings => {
             ring.enable()?;
             if ring.sqpoll_enabled() {
-                start_sqpoll_worker(ring.clone())?;
+                start_sqpoll_worker(ring.clone_object())?;
                 ring.wake_sqpoll();
             }
         }
@@ -877,12 +716,6 @@ pub fn sys_io_uring_register(
 fn admit_task_restriction_registration() -> AxResult<()> {
     let current = axtask::current();
     let thread = current.as_thread();
-    if IO_URING_TASK_RESTRICTIONS
-        .lock()
-        .contains(&(thread.kernel_tid() as u64))
-    {
-        return Err(AxError::from(LinuxError::EPERM));
-    }
     if !thread.no_new_privs() && !thread.has_effective_capability(CAP_SYS_ADMIN) {
         return Err(AxError::from(LinuxError::EACCES));
     }
@@ -3257,7 +3090,7 @@ pub fn sys_io_uring_enter(
     let ring = if enter_flags.contains(EnterFlags::REGISTERED_RING) {
         registered_ring(fd)?
     } else {
-        ring_from_fd(fd)?.clone_object()
+        ring_from_fd(fd)?
     };
     ring.admit_world(axtask::current().as_thread().proc_data.world)?;
     if ring.disabled() {
@@ -3286,7 +3119,7 @@ pub fn sys_io_uring_enter(
         // the task context. Earlier outer validation/disabled failures above
         // intentionally leave no context; SQPOLL has its reviewed worker
         // ownership semantics and does not attach here.
-        ensure_current_task_io_uring_context();
+        axtask::current().as_thread().ensure_io_uring_context()?;
     }
     let (mut submitted, complete_batch) = if ring.sqpoll_enabled() {
         // SQPOLL owns SQ consumption.  An enter edge is only a low-latency

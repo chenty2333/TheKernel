@@ -730,7 +730,7 @@ fn do_execve(
     // covers flags/descriptors added after preparation and has no recoverable
     // branch or runtime invariant panic.
     cloexec.commit();
-    crate::syscall::fs::io_uring::release_registered_ring_fds(thr.kernel_tid() as u64);
+    let retired_rings = thr.detach_io_uring_context();
     crate::file::inotify::wait_current_close_notifications();
 
     crate::syscall::cleanup_process_aio(proc_data.proc.pid());
@@ -868,6 +868,8 @@ fn do_execve(
     // Registration must not observe the new mm before old-mm retirement and
     // process image publication have completed as one topology transition.
     drop(uprobe_topology);
+    // Release old-image OFDs only after the exec and topology gates.
+    drop(retired_rings);
     Ok(0)
 }
 

@@ -33,11 +33,15 @@
 
 #define IORING_SETUP_CQSIZE (1U << 3)
 #define IORING_ENTER_GETEVENTS (1U << 0)
+#define IORING_ENTER_REGISTERED_RING (1U << 4)
 #define IORING_REGISTER_BUFFERS 0U
 #define IORING_UNREGISTER_BUFFERS 1U
 #define IORING_REGISTER_FILES 2U
 #define IORING_UNREGISTER_FILES 3U
 #define IORING_REGISTER_PROBE 8U
+#define IORING_REGISTER_RING_FDS 20U
+#define IORING_UNREGISTER_RING_FDS 21U
+#define IORING_REGISTER_USE_REGISTERED_RING (1U << 31)
 #define IORING_OP_NOP 0U
 #define IORING_OP_READ_FIXED 4U
 #define IORING_OP_WRITE_FIXED 5U
@@ -591,6 +595,90 @@ static int expect_register_error(struct ring *ring, uint32_t opcode,
     long result = syscall(SYS_io_uring_register, ring->fd, opcode, argument, count);
     if (result != -1 || errno != expected_errno) {
         return fail_value(stage, result == -1 ? errno : result, expected_errno);
+    }
+    return 0;
+}
+
+static long enter_registered(uint32_t index) {
+    return syscall(SYS_io_uring_enter, index, 0U, 0U,
+                   IORING_ENTER_REGISTERED_RING, NULL, 0U);
+}
+
+static int test_registered_ring_fds(struct ring *ring) {
+    /* Setup attached this task but has not populated any slots. */
+    if (enter_registered(15) != -1 || errno != EBADF ||
+        enter_registered(16) != -1 || errno != EINVAL) {
+        return fail("registered-ring-empty");
+    }
+
+    /* Leave this second ring unmapped: its registered handle must keep the
+     * OFD and its finalizer alive without a VMA or another open descriptor.
+     * Only this ring has fixed files, so unregister identifies the original. */
+    struct io_uring_params params = {0};
+    int original = (int)syscall(SYS_io_uring_setup, 2U, &params);
+    int sparse = -1;
+    if (original < 0 ||
+        syscall(SYS_io_uring_register, original, IORING_REGISTER_FILES, &sparse, 1U)) {
+        return fail("registered-ring-original");
+    }
+
+    /* The second record can be read and its offset is writable, but copying
+     * the entire record back faults. Only the sparse first slot commits. */
+    struct ring_update {
+        uint32_t offset, reserved;
+        uint64_t data;
+    };
+    size_t page = page_round(1);
+    unsigned char *area = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (area == MAP_FAILED) return fail("registered-ring-map");
+    struct ring_update *updates = (void *)(area + page - 24);
+    updates[0] = (struct ring_update){.offset = 15, .data = original};
+    updates[1] = (struct ring_update){.offset = 13, .data = original};
+    if (mprotect(area + page, page, PROT_READ) ||
+        syscall(SYS_io_uring_register, ring->fd, IORING_REGISTER_RING_FDS,
+                updates, 2U) != 1 ||
+        munmap(area, 2 * page) || enter_registered(13) != -1 || errno != EBADF) {
+        return fail("registered-ring-prefix");
+    }
+
+    /* The child inherited both descriptors but not the parent's task
+     * context. Faulting registration attaches it before the first copy. */
+    pid_t child = fork();
+    if (child == 0) {
+        if (enter_registered(15) != -1 || errno != EINVAL ||
+            syscall(SYS_io_uring_register, ring->fd, IORING_UNREGISTER_RING_FDS,
+                    NULL, 1U) != 0 ||
+            expect_register_error(ring, IORING_REGISTER_RING_FDS, NULL, 1U,
+                                  EFAULT, "child-register-fault") ||
+            expect_register_error(ring, IORING_UNREGISTER_RING_FDS, NULL, 1U,
+                                  EFAULT, "child-unregister-fault") ||
+            enter_registered(15) != -1 || errno != EBADF) {
+            _exit(1);
+        }
+        _exit(0);
+    }
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status)) {
+        return fail("registered-ring-child-context");
+    }
+
+    if (close(original) || dup2(ring->fd, original) != original ||
+        enter_registered(15) != 0 ||
+        syscall(SYS_io_uring_register, 15U,
+                IORING_UNREGISTER_FILES | IORING_REGISTER_USE_REGISTERED_RING,
+                NULL, 0U) || close(original)) {
+        return fail("registered-ring-close-reuse");
+    }
+    struct ring_update remove = {.offset = 15};
+    if (syscall(SYS_io_uring_register, 15U,
+                IORING_UNREGISTER_RING_FDS | IORING_REGISTER_USE_REGISTERED_RING,
+                &remove, 1U) != 1 ||
+        enter_registered(15) != -1 || errno != EBADF ||
+        syscall(SYS_io_uring_register, ring->fd, IORING_UNREGISTER_RING_FDS,
+                &remove, 1U) != 1) {
+        return fail("registered-ring-self-unregister");
     }
     return 0;
 }
@@ -1163,7 +1251,7 @@ static int test_ring(int *dma_direct_diagnostics_available) {
         return fail_value("setup-layout", ring.params.features,
                           IORING_FEATURES_EXPECTED);
     }
-    if (map_ring(&ring)) {
+    if (test_registered_ring_fds(&ring) || map_ring(&ring)) {
         return 1;
     }
 

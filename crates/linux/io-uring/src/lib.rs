@@ -28,6 +28,7 @@ mod request;
 mod resource;
 mod setup;
 mod sqe;
+mod task_rings;
 mod uapi;
 
 pub use budget::{
@@ -70,6 +71,7 @@ pub use sqe::{
     SubmissionOperation, SyncFileRangeRequest, TimeoutRequest, UringCmdRequest,
     classify_submission_opcode, opcode_definition,
 };
+pub use task_rings::{RegisteredRings, RingFdUpdate, RingIndex, update_ring_fds};
 pub use uapi::{
     DecodedSubmissionEntry, IO_URING_CQE_BYTES, IO_URING_PARAMS_BYTES, IO_URING_PROBE_HEADER_BYTES,
     IO_URING_PROBE_OP_BYTES, IO_URING_RING_OFFSETS_BYTES, IO_URING_SQE_BYTES, IORING_OP_SUPPORTED,

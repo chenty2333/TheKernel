@@ -23,6 +23,7 @@ use axtask::{
 use extern_trait::extern_trait;
 use scope_local::{ActiveScope, Scope};
 use tk_linux_fd::DeferredCloseAccount;
+use tk_linux_io_uring::{IoUringError, RegisteredRings, RingFdUpdate, RingIndex};
 use tk_linux_process_adapter::Pid;
 use tk_linux_rseq::ThreadRseq;
 use tk_linux_seccomp::SeccompState;
@@ -44,7 +45,9 @@ use super::{
     security::LandlockDomain,
     timer::{TimeManager, request_process_cpu_evaluation},
 };
-use crate::file::OpenCredentials;
+use crate::file::{FileHandle, IoUring, OpenCredentials};
+
+type TaskRings = RegisteredRings<FileHandle<IoUring>>;
 
 /// Linux x86 I/O-port state. It is deliberately task-local: threads in one
 /// process may grant different port ranges. The grant bitmap is shared after
@@ -375,6 +378,10 @@ pub struct Thread {
 
     /// Linux `files_struct`, independently selected for every task.
     fd_table: SpinNoIrq<Option<Arc<FdTableSlot>>>,
+
+    /// Not inherited, even by a CLONE_FILES sibling. An attached context
+    /// remains present after the last registered ring is removed.
+    io_uring_context: SpinNoIrq<Option<Box<TaskRings>>>,
 
     /// One atomically consistent, task-local seccomp mode and filter ancestry
     /// published through the independent bounded seccomp RCU domain.
@@ -1113,6 +1120,7 @@ impl Thread {
             credential,
             fs_context: SpinNoIrq::new(Some(fs_context)),
             fd_table: SpinNoIrq::new(Some(fd_table)),
+            io_uring_context: SpinNoIrq::new(None),
             seccomp,
             seccomp_terminal_disabled,
             landlock: SpinNoIrq::new(landlock),
@@ -1438,6 +1446,54 @@ impl Thread {
     /// Acquires one Linux task ownership of this `fs_struct`.
     pub(crate) fn fs_context_for_child(&self) -> Arc<FsContextSlot> {
         FsContextSlot::share_for_task(self.fs_context.lock().as_ref().expect("retired fs_struct"))
+    }
+
+    pub(crate) fn has_io_uring_context(&self) -> bool {
+        self.io_uring_context.lock().is_some()
+    }
+
+    /// Only the running thread attaches its context or edits its slots.
+    /// Never allocate, copy user records, or retire an OFD under this lock.
+    pub(crate) fn ensure_io_uring_context(&self) -> AxResult<()> {
+        if !self.has_io_uring_context() {
+            let rings = Box::try_new(TaskRings::default()).map_err(|_| AxError::NoMemory)?;
+            let mut context = self.io_uring_context.lock();
+            if context.is_none() {
+                *context = Some(rings);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn registered_ring(&self, index: i32) -> Result<FileHandle<IoUring>, IoUringError> {
+        let context = self.io_uring_context.lock();
+        TaskRings::lookup(context.as_deref(), index).cloned()
+    }
+
+    pub(crate) fn register_ring(
+        &self,
+        update: RingFdUpdate,
+        ring: FileHandle<IoUring>,
+    ) -> AxResult<RingIndex> {
+        let result = {
+            let mut context = self.io_uring_context.lock();
+            let table = context.as_mut().ok_or(AxError::InvalidInput)?;
+            table.install(update, ring)
+        };
+        result.map_err(|_rejected| AxError::ResourceBusy)
+    }
+
+    pub(crate) fn unregister_ring(&self, index: RingIndex) {
+        let removed = self
+            .io_uring_context
+            .lock()
+            .as_mut()
+            .and_then(|table| table.remove(index));
+        drop(removed);
+    }
+
+    pub(crate) fn detach_io_uring_context(&self) -> Option<Box<TaskRings>> {
+        self.io_uring_context.lock().take()
     }
 
     pub(crate) fn fd_table(&self) -> Arc<crate::file::FdTable> {
@@ -2241,7 +2297,6 @@ impl Thread {
 
 impl Drop for Thread {
     fn drop(&mut self) {
-        crate::syscall::release_registered_ring_fds(self.kernel_tid() as u64);
         // Task teardown is a lifecycle edge, not a deferred scheduler hint.
         // A surviving descriptor (or inherited child-only file) may still
         // retain a group Arc, so force its exact placement through the same
