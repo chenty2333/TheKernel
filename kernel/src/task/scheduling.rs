@@ -1,29 +1,11 @@
 //! Published Linux task scheduling state and RR interval reporting.
 
-use core::sync::atomic::{AtomicU32, Ordering};
-
-use axtask::{AxTaskRef, RR_TIMESLICE_TICKS, TaskSchedulingSnapshot};
+use axtask::{AxTaskRef, TaskSchedulingSnapshot};
+pub(crate) use axtask::{
+    rr_timeslice_ms as sched_rr_timeslice_ms, set_rr_timeslice_ms as set_sched_rr_timeslice_ms,
+};
 
 use super::AsThread;
-
-const SCHED_RR_TIMESLICE_MS_DEFAULT: u32 = {
-    let ms = (RR_TIMESLICE_TICKS * 1000) / axconfig::TICKS_PER_SEC;
-    if ms == 0 { 1 } else { ms as u32 }
-};
-static SCHED_RR_TIMESLICE_MS: AtomicU32 = AtomicU32::new(SCHED_RR_TIMESLICE_MS_DEFAULT);
-
-pub(crate) fn sched_rr_timeslice_ms() -> u32 {
-    SCHED_RR_TIMESLICE_MS.load(Ordering::Relaxed)
-}
-
-pub(crate) fn set_sched_rr_timeslice_ms(value: i32) {
-    let value = if value <= 0 {
-        SCHED_RR_TIMESLICE_MS_DEFAULT
-    } else {
-        value as u32
-    };
-    SCHED_RR_TIMESLICE_MS.store(value, Ordering::Relaxed);
-}
 
 /// Publishes the scheduler result into the durable Linux task/process views.
 ///

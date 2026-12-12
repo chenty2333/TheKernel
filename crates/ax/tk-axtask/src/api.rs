@@ -14,9 +14,9 @@ pub use axsched::{
     EevdfTaskParams as SchedState, RR_TIMESLICE_TICKS, RT_PRIORITY_MAX, RT_PRIORITY_MIN,
     RequestedSlice, eevdf_profile, rr_timeslice_ticks,
 };
-#[cfg(feature = "sched-eevdf")]
-use core::sync::atomic::{AtomicU32, Ordering};
 use kernel_guard::NoPreemptIrqSave;
+#[cfg(feature = "sched-eevdf")]
+use kspin::SpinNoIrq;
 use spin::Once;
 
 #[cfg(feature = "sched-eevdf")]
@@ -83,7 +83,7 @@ pub const RR_TIMESLICE_MS_DEFAULT: u32 = {
 };
 
 #[cfg(feature = "sched-eevdf")]
-static RR_TIMESLICE_MS: AtomicU32 = AtomicU32::new(RR_TIMESLICE_MS_DEFAULT);
+static RR_TIMESLICE_MS: SpinNoIrq<u32> = SpinNoIrq::new(RR_TIMESLICE_MS_DEFAULT);
 
 /// Returns the configured round-robin interval in milliseconds.
 ///
@@ -91,7 +91,7 @@ static RR_TIMESLICE_MS: AtomicU32 = AtomicU32::new(RR_TIMESLICE_MS_DEFAULT);
 /// consumes the corresponding whole-tick budget from [`rr_timeslice_ticks`].
 #[cfg(feature = "sched-eevdf")]
 pub fn rr_timeslice_ms() -> u32 {
-    RR_TIMESLICE_MS.load(Ordering::Relaxed)
+    *RR_TIMESLICE_MS.lock()
 }
 
 /// Returns the effective round-robin quantum consumed by the scheduler.
@@ -110,20 +110,21 @@ pub fn rr_timeslice_effective_ticks() -> usize {
 /// millisecond value for userspace reporting.
 #[cfg(feature = "sched-eevdf")]
 pub fn set_rr_timeslice_ms(value: i32) {
-    let milliseconds = if value <= 0 {
-        RR_TIMESLICE_MS_DEFAULT
+    let (milliseconds, ticks) = if value <= 0 {
+        (RR_TIMESLICE_MS_DEFAULT, RR_TIMESLICE_TICKS)
     } else {
-        value as u32
+        let milliseconds = value as u32;
+        let ticks = u64::from(milliseconds)
+            .saturating_mul(axconfig::TICKS_PER_SEC.max(1) as u64)
+            .div_ceil(1_000) as usize;
+        (milliseconds, ticks)
     };
-    let ticks = (u64::from(milliseconds)
-        .saturating_mul(axconfig::TICKS_PER_SEC.max(1) as u64)
-        .saturating_add(999)
-        / 1_000)
-        .max(1)
-        .min(usize::MAX as u64) as usize;
+    // Serialize competing sysctl writers and readback. The scheduler
+    // samples the atomic tick budget directly, never this control lock.
+    let mut requested = RR_TIMESLICE_MS.lock();
     let accepted = set_rr_timeslice_ticks(ticks);
     debug_assert!(accepted);
-    RR_TIMESLICE_MS.store(milliseconds, Ordering::Relaxed);
+    *requested = milliseconds;
 }
 
 static DEFERRED_WORK_DISPATCHER: Once<fn()> = Once::new();
@@ -1672,6 +1673,38 @@ mod rr_timeslice_tests {
 
         set_rr_timeslice_ms(0);
         assert_eq!(rr_timeslice_ms(), RR_TIMESLICE_MS_DEFAULT);
+        assert_eq!(rr_timeslice_effective_ticks(), RR_TIMESLICE_TICKS);
+    }
+
+    #[test]
+    fn rr_interval_write_controls_actual_eevdf_rotation() {
+        use axsched::{BaseScheduler, EEVDFScheduler, EEVDFTask};
+
+        let _quantum = axsched::test_utils::lock_rr_timeslice();
+        let _restore = RestoreRequestedMs(rr_timeslice_ms());
+        set_rr_timeslice_ms(1);
+        let expected = axconfig::TICKS_PER_SEC.max(1).div_ceil(1_000);
+        let mut queue = EEVDFScheduler::new();
+        for id in 0..2 {
+            let task = Arc::new(EEVDFTask::new(id));
+            task.configure(SchedState {
+                class: SchedClass::RoundRobin,
+                nice: 0,
+                rt_priority: 20,
+            })
+            .unwrap();
+            queue.add_task(task).unwrap();
+        }
+
+        // A reset affects renewals, not either already assigned budget.
+        set_rr_timeslice_ms(-1);
+        for budget in [expected, expected, RR_TIMESLICE_TICKS] {
+            let current = queue.pick_next_task().unwrap();
+            for tick in 1..=budget {
+                assert_eq!(queue.task_tick(&current), tick == budget);
+            }
+            queue.put_prev_task(current, true).unwrap();
+        }
     }
 }
 
