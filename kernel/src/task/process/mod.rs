@@ -34,7 +34,7 @@ use tk_linux_signal::{
 };
 
 use super::AsThread;
-use crate::syscall::ipc::{IpcNamespace, SemUndo, apply_sem_undo};
+use crate::ipc::{IpcNamespace, ProcessIpc};
 
 /// x86 protection-key allocation belongs to an mm, not to an individual
 /// thread. Key zero starts allocated but may be freed and reallocated, as in
@@ -438,10 +438,8 @@ pub(crate)     exec_committed: Mutex<bool>,
     /// is task-local in `Thread::namespaces`; do not use this for current-task
     /// lookup or namespace-changing syscalls.
     namespaces: RwLock<NamespaceProxy>,
-    /// IPC namespaces in which this process has installed a process-wide SHM
-    /// attachment or mq_notify registration. A registering thread may switch
-    /// namespace or exit before final process teardown.
-    touched_ipc_namespaces: SpinNoIrq<Vec<Arc<IpcNamespace>>>,
+    /// Survives the individual task's setns/unshare and retires before wait.
+    pub(crate) ipc: ProcessIpc,
 }
 
 #[cfg(test)]
@@ -494,11 +492,6 @@ pub(crate) fn try_new(
             group_leader_credential,
             Some(namespaces.pid()),
         )?;
-        let mut touched_ipc_namespaces = Vec::new();
-        touched_ipc_namespaces
-            .try_reserve_exact(1)
-            .map_err(|_| AxError::NoMemory)?;
-        touched_ipc_namespaces.push(namespaces.ipc());
         let image_tlb_state = {
             let image = aspace.lock();
             image.merge_resident_highwater(image.resident_user_bytes() as u64 / 1024);
@@ -585,7 +578,7 @@ pub(crate) fn try_new(
             vfork_event,
 
             namespaces: RwLock::new(namespaces),
-            touched_ipc_namespaces: SpinNoIrq::new(touched_ipc_namespaces),
+            ipc: ProcessIpc::new(),
         };
         executable_rollback.0 = None;
         let data = Arc::try_new(data).map_err(|_| AxError::NoMemory)?;
@@ -1174,67 +1167,6 @@ pub(crate) fn ipc_ns(&self) -> Arc<IpcNamespace> {
         self.namespaces.read().ipc()
     }
 
-pub(crate) fn register_touched_ipc_namespace(
-        &self,
-        namespace: Arc<IpcNamespace>,
-    ) -> AxResult<()> {
-        let mut touched = self.touched_ipc_namespaces.lock();
-        if touched.iter().any(|known| Arc::ptr_eq(known, &namespace)) {
-            return Ok(());
-        }
-        touched.try_reserve(1).map_err(|_| AxError::NoMemory)?;
-        touched.push(namespace);
-        Ok(())
-    }
-
-    /// Fallibly snapshots every IPC namespace that owns process-lifetime
-    /// objects for this process. A fork into a new current IPC namespace must
-    /// still inherit SysV mappings backed by the parent's older namespaces;
-    /// consulting only `ipc_ns()` would silently lose those attachments.
-pub(crate) fn touched_ipc_namespaces_snapshot(&self) -> AxResult<Vec<Arc<IpcNamespace>>> {
-        let touched = self.touched_ipc_namespaces.lock();
-        let mut snapshot = Vec::new();
-        snapshot
-            .try_reserve_exact(touched.len())
-            .map_err(|_| AxError::NoMemory)?;
-        snapshot.extend(touched.iter().cloned());
-        Ok(snapshot)
-    }
-
-pub(crate) fn cleanup_touched_ipc_namespaces(&self, pid: Pid) {
-        // Exit cannot allocate or keep a SpinNoIrq guard across namespace
-        // cleanup (those paths may take sleepable manager locks). Drain the
-        // already-reserved ownership vector, then release the IRQ-safe guard
-        // before invoking either cleanup operation.
-        let namespaces = {
-            let mut touched = self.touched_ipc_namespaces.lock();
-            core::mem::take(&mut *touched)
-        };
-        for namespace in namespaces {
-            crate::syscall::ipc::cleanup_process_mqueue_notifications_in(&namespace, pid);
-            // SysV attachments are retired here, in the exiting task's own
-            // context and before `publish_final_process_exit` makes the zombie
-            // waitable, exactly as Linux's `exit_shm()` runs from `do_exit()`
-            // ahead of `exit_notify()`. This is what makes an IPC_RMID segment
-            // unreachable at the moment its last attachment disappears: a
-            // parent's `wait()` returning is itself the proof that the exited
-            // process owns nothing. Leaving it to the deferred VMA mapping
-            // finalizer is not equivalent, because AddrSpace teardown (and its
-            // TLB grace) completes after the zombie is published, so `shmat`
-            // could still find the removed shmid.
-            //
-            // Page lifetime is not decided here. Every mapping of the segment
-            // holds its own `Arc<SharedPages>` through its `SharedBackend`, and
-            // an unmap releases that ownership only after its TLB grace
-            // (`AddrSpace::unmap_areas_with_tlb_grace`), so the segment's own
-            // reference is never the last one while a mapping or a translation
-            // still needs the frames. A record removed here only turns the
-            // still-outstanding VMA lease's deferred finalizer into an
-            // exact-match no-op, which is the same state an explicit `shmdt`
-            // already produces while its lease is outstanding.
-            crate::syscall::ipc::clear_proc_shm_in_namespace(&namespace, pid);
-        }
-    }
 pub(crate) fn net_ns(&self) -> Arc<NetworkNamespace> {
         self.namespaces.read().net()
     }

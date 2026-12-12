@@ -2448,7 +2448,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> AxResult<()> {
         acct_process_exit(&thr.proc_data, process.exit_code(), self_usage);
         thr.proc_data.release_executable();
         crate::syscall::cleanup_process_aio(process.pid());
-        thr.proc_data.cleanup_touched_ipc_namespaces(process.pid());
+        thr.proc_data.ipc.retire(process.pid());
         let closed_fds = retired_fd_table
             .take()
             .expect("final exit retains files_struct");

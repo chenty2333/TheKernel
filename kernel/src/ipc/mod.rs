@@ -1,3 +1,14 @@
+//! IPC namespace and task bindings. The Linux component owns queue and
+//! registry transitions; these adapters connect them to memory, waits and VFS.
+//! Syscall dispatch, procfs and task teardown all use the same objects.
+
+mod mqueue;
+mod msg;
+mod process;
+mod sem;
+mod shm;
+mod undo;
+
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
@@ -9,12 +20,6 @@ use axsync::Mutex as IpcMutex;
 use axtask::current;
 #[cfg(all(test, not(target_os = "none")))]
 use spin::Mutex as IpcMutex;
-use tk_linux_process_adapter::Pid;
-
-mod mqueue;
-mod msg;
-mod sem;
-mod shm;
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::{
     ctypes::{c_ulong, c_ushort},
@@ -25,8 +30,37 @@ use tk_linux_ipc::{
     accounting::{ChargeError, UserLedger},
 };
 use tk_linux_process::NamespaceKind;
+use tk_linux_process_adapter::Pid;
 
-pub use self::{mqueue::*, msg::*, sem::*, shm::*};
+pub(crate) use self::{
+    mqueue::{
+        MQUEUE_DIR_MODE, MqFd, MqReadiness, PosixMqueue, mq_msg_max, mq_msgsize_max, mq_queues_max,
+        mqueuefs_lookup, mqueuefs_metadata, mqueuefs_names, mqueuefs_poll, mqueuefs_read,
+        mqueuefs_readiness, mqueuefs_unlink, mqueuefs_write, set_mq_msg_max, set_mq_msgsize_max,
+        set_mq_queues_max, sys_mq_getsetattr, sys_mq_notify, sys_mq_open, sys_mq_timedreceive,
+        sys_mq_timedsend, sys_mq_unlink,
+    },
+    msg::{
+        msg_next_id, msgmni_limit, set_msg_next_id, set_msgmni_limit, sys_msgctl, sys_msgget,
+        sys_msgrcv, sys_msgsnd, sysvipc_msg_snapshot,
+    },
+    process::ProcessIpc,
+    sem::{
+        parse_sem_limits, sem_limits_string, sem_next_id, set_sem_limits, set_sem_next_id,
+        sys_semctl, sys_semget, sys_semop, sys_semtimedop, sysvipc_sem_snapshot,
+    },
+    shm::{
+        set_shm_next_id, shm_next_id, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget,
+        sysvipc_shm_snapshot,
+    },
+    undo::{SemUndoState, SemUndoTaskOwner},
+};
+use self::{
+    mqueue::{MqManager, MqNotificationRegistry},
+    msg::MsgManager,
+    sem::SemManager,
+    shm::ShmManager,
+};
 use crate::task::{
     AsThread, Cred, Kgid, Kuid, NamespaceObject, NamespaceState, UserNamespace, ns_capable,
     publish_namespace,
@@ -150,34 +184,34 @@ impl IpcNamespace {
         self.namespace.id().get()
     }
 
-    pub(crate) fn msg_manager(&self) -> &Mutex<MsgManager> {
+    fn msg_manager(&self) -> &Mutex<MsgManager> {
         &self.msg
     }
-    pub(crate) fn sem_manager(&self) -> &Mutex<SemManager> {
+    fn sem_manager(&self) -> &Mutex<SemManager> {
         &self.sem
     }
-    pub(crate) fn shm_manager(&self) -> &IpcMutex<ShmManager> {
+    fn shm_manager(&self) -> &IpcMutex<ShmManager> {
         &self.shm
     }
-    pub(crate) fn shm_transaction(&self) -> &IpcMutex<()> {
+    fn shm_transaction(&self) -> &IpcMutex<()> {
         &self.shm_transaction
     }
-    pub(crate) fn mqueue_manager(&self) -> &Mutex<MqManager> {
+    fn mqueue_manager(&self) -> &Mutex<MqManager> {
         &self.mqueue
     }
-    pub(crate) fn mqueue_notifications(&self) -> &Mutex<MqNotificationRegistry> {
+    fn mqueue_notifications(&self) -> &Mutex<MqNotificationRegistry> {
         &self.mqueue_notifications
     }
 
-    pub(crate) fn next_sem_id(&self) -> &AtomicI32 {
+    fn next_sem_id(&self) -> &AtomicI32 {
         &self.sem_next_id
     }
-    pub(crate) fn next_shm_id(&self) -> &AtomicI32 {
+    fn next_shm_id(&self) -> &AtomicI32 {
         &self.shm_next_id
     }
 
     /// Linux `ns->msg_ctlmni`.
-    pub(crate) fn msgmni(&self) -> usize {
+    fn msgmni(&self) -> usize {
         self.msg.lock().limit()
     }
 
@@ -188,14 +222,14 @@ impl IpcNamespace {
     /// `extra2 = &ipc_mni`, so a write outside `[0, ipc_mni]` fails with
     /// EINVAL and leaves the stored value untouched.  `ipc_addid()` clamps
     /// again defensively (`ipc/util.c:287-288`).
-    pub(crate) fn set_msgmni(&self, value: usize) -> AxResult<()> {
+    fn set_msgmni(&self, value: usize) -> AxResult<()> {
         self.msg
             .lock()
             .set_limit(value)
             .map_err(|_| LinuxError::EINVAL.into())
     }
 
-    pub(crate) fn sem_limits(&self) -> (usize, usize, usize, usize) {
+    fn sem_limits(&self) -> (usize, usize, usize, usize) {
         (
             self.semmsl.load(Ordering::Relaxed),
             self.semmns.load(Ordering::Relaxed),
@@ -211,7 +245,7 @@ impl IpcNamespace {
     /// the identifier ceiling with `sem_check_semmni()`, which returns ERANGE
     /// unless `semmni` is in `[0, ipc_mni]` (`ipc/util.h:248-255`); a failed
     /// check restores the previous `semmni`.
-    pub(crate) fn set_sem_limits(
+    fn set_sem_limits(
         &self,
         semmsl: usize,
         semmns: usize,
@@ -241,7 +275,7 @@ impl IpcNamespace {
     /// write `next_id`.  Arming a chosen identifier is exactly the primitive
     /// that could otherwise defeat `ipc_checkid()`, so the capability is what
     /// keeps identifier aliasing a privileged operation.
-    pub(crate) fn may_set_next_id(&self) -> bool {
+    fn may_set_next_id(&self) -> bool {
         let curr = axtask::current();
         let thread = curr.as_thread();
         let cred = thread.current_cred();
@@ -400,7 +434,7 @@ const DEFAULT_SHMALL: usize = usize::MAX - (1 << 24);
 
 impl IpcNamespace {
     /// Linux `ns->shm_ctlmax`, checked first by `newseg()` (`ipc/shm.c:717`).
-    pub(crate) fn shm_ctlmax(&self) -> usize {
+    fn shm_ctlmax(&self) -> usize {
         self.shm_ctlmax.load(Ordering::Relaxed)
     }
 
@@ -409,24 +443,24 @@ impl IpcNamespace {
     /// Linux binds the entry to `proc_doulongvec_minmax()` with no `extra1` or
     /// `extra2` (`ipc/ipc_sysctl.c:79-84`), so every `unsigned long` is
     /// accepted and the value is stored verbatim.
-    pub(crate) fn set_shm_ctlmax(&self, value: usize) {
+    fn set_shm_ctlmax(&self, value: usize) {
         self.shm_ctlmax.store(value, Ordering::Relaxed);
     }
 
     /// Linux `ns->shm_ctlall`, the page ceiling `newseg()` adds the request to
     /// (`ipc/shm.c:722-726`).
-    pub(crate) fn shm_ctlall(&self) -> usize {
+    fn shm_ctlall(&self) -> usize {
         self.shm_ctlall.load(Ordering::Relaxed)
     }
 
     /// Store a new `/proc/sys/kernel/shmall`, unbounded like `shmmax`
     /// (`ipc/ipc_sysctl.c:85-90`).
-    pub(crate) fn set_shm_ctlall(&self, value: usize) {
+    fn set_shm_ctlall(&self, value: usize) {
         self.shm_ctlall.store(value, Ordering::Relaxed);
     }
 
     /// Linux `ns->shm_ctlmni`, the `ipc_addid()` ceiling (`ipc/shm.c:782`).
-    pub(crate) fn shm_ctlmni(&self) -> usize {
+    fn shm_ctlmni(&self) -> usize {
         self.shm_ctlmni.load(Ordering::Relaxed)
     }
 
@@ -435,7 +469,7 @@ impl IpcNamespace {
     /// Linux `ipc/ipc_sysctl.c:91-98` uses `proc_dointvec_minmax()` with
     /// `extra1 = SYSCTL_ZERO` and `extra2 = &ipc_mni`, so a value outside
     /// `[0, IPCMNI]` is `EINVAL` and the stored limit is untouched.
-    pub(crate) fn set_shm_ctlmni(&self, value: usize) -> AxResult<()> {
+    fn set_shm_ctlmni(&self, value: usize) -> AxResult<()> {
         if value > tk_linux_ipc::IPCMNI as usize {
             return Err(AxError::InvalidInput);
         }
@@ -445,7 +479,7 @@ impl IpcNamespace {
 
     /// Linux `ns->mq_queues_max`, the first admission check of
     /// `mqueue_create_attr()`.
-    pub(crate) fn mq_queues_max(&self) -> usize {
+    fn mq_queues_max(&self) -> usize {
         self.mq_queues_max.load(Ordering::Relaxed)
     }
 
@@ -454,12 +488,12 @@ impl IpcNamespace {
     /// Linux `ipc/mq_sysctl.c:24-29` binds it to a plain `proc_dointvec()`, so
     /// unlike its two siblings it has no range and a write of `0` succeeds - it
     /// only makes every further unprivileged `mq_open()` `ENOSPC`.
-    pub(crate) fn set_mq_queues_max(&self, value: usize) {
+    fn set_mq_queues_max(&self, value: usize) {
         self.mq_queues_max.store(value, Ordering::Relaxed);
     }
 
     /// Linux `ns->mq_msg_max`, the unprivileged per-queue message ceiling.
-    pub(crate) fn mq_msg_max(&self) -> usize {
+    fn mq_msg_max(&self) -> usize {
         self.mq_msg_max.load(Ordering::Relaxed)
     }
 
@@ -468,7 +502,7 @@ impl IpcNamespace {
     /// Linux `ipc/mq_sysctl.c:30-37` bounds it with `extra1 = &MIN_MSGMAX` and
     /// `extra2 = &HARD_MSGMAX` (`include/linux/ipc_namespace.h:121,123`), so
     /// anything outside `[1, 65536]` is `EINVAL`.
-    pub(crate) fn set_mq_msg_max(&self, value: usize) -> AxResult<()> {
+    fn set_mq_msg_max(&self, value: usize) -> AxResult<()> {
         if value < MQ_MSG_MAX_MIN || value > tk_linux_ipc::MQ_MSG_MAX_HARD as usize {
             return Err(AxError::InvalidInput);
         }
@@ -477,7 +511,7 @@ impl IpcNamespace {
     }
 
     /// Linux `ns->mq_msgsize_max`, the unprivileged per-message size ceiling.
-    pub(crate) fn mq_msgsize_max(&self) -> usize {
+    fn mq_msgsize_max(&self) -> usize {
         self.mq_msgsize_max.load(Ordering::Relaxed)
     }
 
@@ -488,7 +522,7 @@ impl IpcNamespace {
     /// (`include/linux/ipc_namespace.h:124,126`), so the writable window is
     /// `[128, 16 MiB]` and a smaller value - which would silently clamp every
     /// new queue - is `EINVAL` instead.
-    pub(crate) fn set_mq_msgsize_max(&self, value: usize) -> AxResult<()> {
+    fn set_mq_msgsize_max(&self, value: usize) -> AxResult<()> {
         if value < MQ_MSGSIZE_MAX_MIN
             || value > tk_linux_ipc::MQ_MSGSIZE_MAX_HARD as usize
         {

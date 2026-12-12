@@ -3,7 +3,6 @@ mod bpf;
 mod dispatch;
 pub(crate) mod fs;
 mod io_mpx;
-pub(crate) mod ipc;
 pub(crate) mod landlock;
 mod mm;
 mod net;
@@ -26,7 +25,7 @@ pub(crate) use tk_linux_usercopy::RawSigevent;
 
 pub(crate) use self::sync::init_membarrier_ipi;
 pub use self::{
-    fs::*, io_mpx::*, ipc::*, landlock::*, mm::*, net::*, resources::*, seccomp::*, signal::*,
+    fs::*, io_mpx::*, landlock::*, mm::*, net::*, resources::*, seccomp::*, signal::*,
     sync::*, sys::*, task::*, time::*,
 };
 use crate::{

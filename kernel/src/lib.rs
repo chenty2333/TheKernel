@@ -30,6 +30,7 @@ mod config;
 mod deferred_work;
 pub mod drm;
 mod file;
+mod ipc;
 mod jit_memory;
 mod keyring;
 mod mm;

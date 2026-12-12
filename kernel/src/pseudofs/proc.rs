@@ -68,7 +68,7 @@ use crate::{
         },
         try_boxed_names,
     },
-    syscall::{
+    ipc::{
         mq_msg_max, mq_msgsize_max,
         mq_queues_max, msg_next_id, msgmni_limit, parse_sem_limits, sem_limits_string, sem_next_id,
         set_mq_msg_max, set_mq_msgsize_max, set_mq_queues_max, set_msg_next_id,

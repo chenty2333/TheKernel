@@ -33,22 +33,30 @@ like an unexpected result from `openat`.
 | Address space | [MM](../crates/linux/mm/src/lib.rs): VMA topology, lineage, transaction tokens | [Mappings](../kernel/src/mm/aspace/), faults, file backends and [TLB synchronization](../kernel/src/mm/tlb.rs) |
 | Process | [Process domain](../crates/linux/process/src/lib.rs): PID bindings, parents, reaping and wait state | [Task integration](../kernel/src/task/): execution, scheduling, ptrace and exit ordering |
 | Paths and pseudo-files | [VFS](../crates/linux/vfs/src/context.rs): operation inputs and resolution policy; [pseudo-files](../crates/linux/pseudofs/): nodes and caches | [Mounts](../kernel/src/mounts.rs), live data and permission checks |
-| IPC | [IPC](../crates/linux/ipc/src/lib.rs): SysV registries, queue and semaphore transactions | Usercopy, blocking, attachments and POSIX queue integration |
+| IPC | [IPC](../crates/linux/ipc/src/lib.rs): SysV registries, queue transitions, real-user accounting and semaphore transactions | Usercopy, blocking, attachments and POSIX queue integration |
 | Async I/O | [io_uring](../crates/linux/io-uring/): ring and request semantics | [Execution](../kernel/src/file/io_uring/), provider callbacks and completion delivery |
 
-Some boundaries still run backwards. [mqueuefs](../kernel/src/pseudofs/mqueue.rs)
-calls the [syscall module](../kernel/src/syscall/ipc/mqueue.rs) for queue
-operations. The latter owns `PosixMqueue`, the name registry, waiters and
-notifications. Removing a name must leave open handles usable and must not
-release the queue's resource charge prematurely. Moving just the name
-lookup to a crate would not transfer ownership of that lifetime.
+## Cross-component lifetimes
 
-For a second example, follow `cleanup_touched_ipc_namespaces` before
-`publish_final_process_exit` in [task exit](../kernel/src/task/ops.rs).
-Once a parent can reap the child, it can inspect shared memory. Deferring
-the child's detach until an unrelated final reference drops changes what
-the parent can observe. Test the ordering, not the implementation's choice
-of helper functions.
+The [IPC adapter](../kernel/src/ipc/mod.rs) connects the syscall dispatcher,
+[mqueuefs](../kernel/src/pseudofs/mqueue.rs) and task teardown to the same
+namespace. [POSIX queue state](../crates/linux/ipc/src/mqueue.rs) retains
+its charge across unlink. A charge pins only its resource ledger: pinning
+the namespace would create a cycle through the name table. A new queue
+with the old name must survive rollback of an older open.
+
+[ProcessIpc](../kernel/src/ipc/process.rs) tracks the namespaces where a
+process attached shared memory or installed a notification, independently
+of later namespace switches. Fork rebinds live SHM leases in the private
+child image before publishing them. CLONE_VM shares leases instead.
+On [final exit](../kernel/src/task/ops.rs), `ProcessIpc::retire` runs before
+`publish_final_process_exit`: once wait returns, the parent can inspect
+attachment counts. Page reclamation still waits for mapping retirement.
+
+[MountTree](../crates/linux/mount/src/tree.rs) pairs a namespace's retained
+root and records in one generation. The [mount adapter](../kernel/src/mounts.rs)
+serializes publication, rejects stale replacements and drops the retired
+root outside the lock.
 
 ## Dependencies and tests
 

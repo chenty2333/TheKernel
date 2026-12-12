@@ -37,7 +37,7 @@ use tk_linux_ipc::{
 };
 use tk_linux_signal::{PreparedSignal, SignalInfo, SignalRtPayload, Signo};
 use tk_linux_usercopy::{
-    UserMemory, UserMemoryContext, VmMutPtr, VmPtr, vm_load, vm_load_until_nul_bounded,
+    RawSigevent, UserMemory, UserMemoryContext, VmMutPtr, VmPtr, vm_load, vm_load_until_nul_bounded,
     vm_write_slice,
 };
 
@@ -48,7 +48,6 @@ use crate::{
         get_typed_file,
     },
     mm::map_usercopy_error,
-    syscall::RawSigevent,
     task::{
         AsThread, Kgid, Kuid, PidNamespace, ProcStateHint, ProcessData, UserNamespace,
         prepare_queued_signal_for_process, send_prepared_signal_to_process_data,
@@ -1386,12 +1385,6 @@ pub(crate) fn cleanup_process_mqueue_notifications_in(namespace: &IpcNamespace, 
     }
 }
 
-pub(crate) fn cleanup_process_mqueue_notifications(pid: u32) {
-    let curr = current();
-    let namespace = curr.as_thread().ipc_ns();
-    cleanup_process_mqueue_notifications_in(&namespace, pid);
-}
-
 pub fn sys_mq_open<M: UserMemory + ?Sized>(
     memory: &mut UserMemoryContext<'_, M>,
     name: *const c_char,
@@ -1646,9 +1639,7 @@ pub fn sys_mq_notify<M: UserMemory + ?Sized>(
     if notifier.is_some() {
         // mq_notify belongs to the process, not the task which happened to
         // install it. Remember this IPC manager before registry publication.
-        current_thread
-            .proc_data
-            .register_touched_ipc_namespace(ipc_ns.clone())?;
+        current_thread.proc_data.ipc.retain(&ipc_ns)?;
         notifier.as_mut().expect("checked above").ipc_ns = Some(Arc::downgrade(&ipc_ns));
     }
 
@@ -2268,7 +2259,7 @@ mod tests {
             Err(AxError::InvalidInput)
         ));
         assert!(matches!(
-            namespace.set_mq_msgsize_max(crate::syscall::ipc::MQ_MSGSIZE_MAX_MIN - 1),
+            namespace.set_mq_msgsize_max(super::super::MQ_MSGSIZE_MAX_MIN - 1),
             Err(AxError::InvalidInput)
         ));
         assert!(matches!(

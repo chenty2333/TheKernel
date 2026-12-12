@@ -12,6 +12,11 @@ use tk_linux_usercopy::{UserMemory, UserMemoryContext};
 use super::*;
 use crate::{
     file::IoctlContext,
+    ipc::{
+        sys_mq_getsetattr, sys_mq_notify, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend,
+        sys_mq_unlink, sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd, sys_semctl, sys_semget,
+        sys_semop, sys_semtimedop, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget,
+    },
     mm::{AddrSpace, UserMemoryCapability, with_user_memory},
 };
 

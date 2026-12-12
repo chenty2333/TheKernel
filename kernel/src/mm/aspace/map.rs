@@ -43,19 +43,23 @@ impl AddrSpace {
     /// Snapshot live finalizer identities without taking any subsystem lock.
     /// Fork uses this before acquiring IPC metadata so retired SysV records
     /// awaiting their deferred finalizer cannot be inherited as live VMAs.
-    pub(crate) fn mapping_finalizer_identities(&self) -> AxResult<Vec<usize>> {
+    pub(crate) fn mapping_finalizer_identities(
+        &self,
+        include: impl Fn(&DeferredMappingFinalizer) -> bool,
+    ) -> AxResult<Vec<usize>> {
         let mut identities = Vec::new();
         identities
             .try_reserve(self.mappings.tree().len())
             .map_err(|_| AxError::NoMemory)?;
         for area in self.mappings.tree().iter() {
-            if let Some(finalizer) = area.backend().mapping_finalizer() {
-                let identity = finalizer.identity();
-                if !identities.contains(&identity) {
-                    identities.push(identity);
-                }
+            if let Some(finalizer) = area.backend().mapping_finalizer()
+                && include(finalizer)
+            {
+                identities.push(finalizer.identity());
             }
         }
+        identities.sort_unstable();
+        identities.dedup();
         Ok(identities)
     }
 

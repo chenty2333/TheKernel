@@ -314,7 +314,7 @@ pub fn init(args: &[String], envs: &[String]) {
         UtsNamespace::try_new_initial(user_ns.clone()).expect("Failed to allocate init UTS namespace");
     let init_mount_ns = MountNamespace::try_new_initial(user_ns.clone())
         .expect("Failed to allocate init mount namespace");
-    let init_ipc_ns = crate::syscall::ipc::IpcNamespace::try_new_initial(user_ns.clone())
+    let init_ipc_ns = crate::ipc::IpcNamespace::try_new_initial(user_ns.clone())
         .expect("Failed to allocate init IPC namespace");
     let init_cgroup_ns = CgroupNamespace::try_new_initial(user_ns.clone())
         .expect("Failed to allocate init cgroup namespace");

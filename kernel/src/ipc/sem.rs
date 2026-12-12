@@ -14,7 +14,7 @@ use linux_raw_sys::{
     ctypes::{c_int, c_ulong, c_ushort},
     general::*,
 };
-pub(crate) use tk_linux_ipc::sysv_sem::SemUndo;
+use tk_linux_ipc::sysv_sem::SemUndo;
 use tk_linux_ipc::{
     IpcId, IpcPermission, SemBuf as AbiSemBuf, ipcid_compose, ipcid_to_idx, ipcid_to_seqx,
     sysv_sem::{
@@ -393,7 +393,7 @@ impl SemManager {
 /// `do_smart_update(sma, NULL, 0, 1, ...)`, which stamps `sem_otime` - not
 /// `sem_ctime` - because an undo is an operation, not a `semctl()` change
 /// (`ipc/sem.c:997-1011`, `:2436-2438`).
-pub(crate) fn apply_sem_undo(manager: &Mutex<SemManager>, undo: &mut SemUndo, pid: Pid) {
+pub(super) fn apply_sem_undo(manager: &Mutex<SemManager>, undo: &mut SemUndo, pid: Pid) {
     for batch in undo.take_batches().iter() {
         let array = manager.lock().get_array_by_semid(batch.semid());
         let Some(array) = array else {
@@ -1311,7 +1311,7 @@ mod setall_snapshot_tests {
 
     #[test]
     fn final_task_owner_applies_undo_despite_retained_inspection_refs() {
-        use crate::task::SemUndoState;
+        use crate::ipc::SemUndoState;
 
         let _context = crate::test_support::scheduler_test_context();
         let ns = super::super::IpcNamespace::try_new(UserNamespace::try_new_root().unwrap()).unwrap();

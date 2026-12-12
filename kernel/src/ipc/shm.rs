@@ -980,6 +980,12 @@ pub(crate) struct SysvAttachmentFinalizer {
 }
 
 impl SysvAttachmentFinalizer {
+    /// Exclude ordinary file cleanups and attachments installed by a
+    /// different process sharing this mm. Only the named owner has a bucket.
+    pub(super) fn owned_by(lease: &DeferredMappingFinalizer, pid: Pid) -> bool {
+        lease.downcast_ref::<Self>().is_some_and(|owner| owner.pid == pid)
+    }
+
     fn new(
         namespace: Arc<IpcNamespace>,
         pid: Pid,
@@ -2656,7 +2662,7 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> AxResult<isize> {
     // Retain this manager only after every lock-external revalidation and
     // address/rlimit check has succeeded, but before the VMA can become
     // visible, so final teardown is independent of a later setns/unshare.
-    proc_data.register_touched_ipc_namespace(ipc_ns.clone())?;
+    proc_data.ipc.retain(&ipc_ns)?;
     let (pages, first_pages_reservation) =
         reserve_first_shmat_pages(shm_inner.clone(), provisional_pages)?;
     let backend = Backend::try_new_shared(start_addr, pages.clone())?;
@@ -3009,11 +3015,11 @@ pub fn sys_shmdt(shmaddr: usize) -> AxResult<isize> {
     let candidates = aspace_handle
         .lock()
         .sysv_shmdt_finalizer_candidates(shmaddr)?;
-    let namespaces = proc_data.touched_ipc_namespaces_snapshot()?;
+    let namespaces = proc_data.ipc.snapshot()?;
     let mut selected = None;
     for identity in candidates {
         let mut provenance = None;
-        for namespace in &namespaces {
+        for namespace in namespaces.iter() {
             let Some(record) =
                 shm_attachment_record_by_finalizer_identity_in_namespace(namespace, pid, identity)
             else {

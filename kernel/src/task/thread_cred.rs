@@ -385,7 +385,7 @@ impl Thread {
         user_ns: Arc<UserNamespace>,
         prepared_namespace: super::process::PreparedNamespaceProxyReplacement,
         replacement_fs: Option<Arc<FsContextSlot>>,
-        replacement_sem_undo: Option<Arc<super::process::SemUndoState>>,
+        replacement_sem_undo: Option<Arc<crate::ipc::SemUndoState>>,
         post_transition_validate: impl FnOnce(&Cred) -> AxResult<()>,
     ) -> AxResult<()> {
         let prepared_credential = self.credential.prepare().finish_user_namespace(user_ns)?;

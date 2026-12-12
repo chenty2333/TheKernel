@@ -37,10 +37,8 @@ use crate::{
     },
     mm::map_usercopy_error,
     mounts,
-    syscall::{
-        MqFd,
-        fs::mount::{FsMountFd, FsOpenFd},
-    },
+    ipc::MqFd,
+    syscall::fs::mount::{FsMountFd, FsOpenFd},
     task::AsThread,
 };
 

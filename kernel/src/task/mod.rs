@@ -73,7 +73,7 @@ pub(crate) use self::{
         NetworkNamespace, PendingThreadPublication, PidNamespace, Process, ProcessAccessState,
         ProcessGroup, ProcessIdentity, ProcessImageAccessSnapshot, ProcessInitialAdmission,
         ProcessMmLayout, ProcessReparentBatch, ProcessThreadAdmission, PtraceReverseLink,
-        PtraceTaskExit, PtraceTaskExitReport, SemUndoState, Session, ThreadExitTransition,
+        PtraceTaskExit, PtraceTaskExitReport, Session, ThreadExitTransition,
         TimeNamespace, UTS_FIELD_LEN, UserNamespace, UserNamespaceId, UtsNamespace,
         ZombieSchedulerSnapshot, ZombieSnapshot, claim_ptrace_exit, init_process_domain,
         is_exact_child_of_thread, lookup_active_user_namespace, prepare_session_sid_binding,

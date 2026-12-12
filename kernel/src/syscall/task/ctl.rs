@@ -949,14 +949,14 @@ pub fn sys_unshare(flags: usize) -> AxResult<isize> {
                 private_fs_context = Some(fs_context);
             }
             let private_ipc_ns = if flags & CLONE_NEWIPC != 0 {
-                Some(crate::syscall::ipc::IpcNamespace::try_new(
+                Some(crate::ipc::IpcNamespace::try_new(
                     namespace_owner.clone(),
                 )?)
             } else {
                 None
             };
             let private_sem_undo = if let Some(ipc_ns) = private_ipc_ns.as_ref() {
-                Some(crate::task::SemUndoState::try_new(ipc_ns.clone())?)
+                Some(crate::ipc::SemUndoState::try_new(ipc_ns.clone())?)
             } else if flags & CLONE_SYSVSEM != 0 {
                 // `unshare(CLONE_SYSVSEM)` is equivalent to `sys_exit()` for
                 // the undo list (`kernel/fork.c:3280-3284`): `exit_sem()`
@@ -967,7 +967,7 @@ pub fn sys_unshare(flags: usize) -> AxResult<isize> {
                 // the adjustments here would apply them twice: once when
                 // the last task attachment retires, and again when a task
                 // using the new list exits.
-                Some(crate::task::SemUndoState::try_new(thread.ipc_ns())?)
+                Some(crate::ipc::SemUndoState::try_new(thread.ipc_ns())?)
             } else {
                 None
             };
@@ -1144,7 +1144,7 @@ pub fn sys_setns(fd: i32, nstype: u32) -> AxResult<isize> {
     }
     enum Replacement {
         Cgroup(Arc<crate::task::CgroupNamespace>),
-        Ipc(Arc<crate::syscall::ipc::IpcNamespace>),
+        Ipc(Arc<crate::ipc::IpcNamespace>),
         Mount(Arc<crate::task::MountNamespace>),
         Net(Arc<crate::task::NetworkNamespace>),
         PidForChildren(Arc<crate::task::PidNamespace>),
@@ -1220,7 +1220,7 @@ pub fn sys_setns(fd: i32, nstype: u32) -> AxResult<isize> {
         .map(|root| thread.prepare_fs_context_for_mount_namespace(root.clone()))
         .transpose()?;
     let replacement_sem_undo = match &replacement {
-        Replacement::Ipc(ipc_ns) => Some(crate::task::SemUndoState::try_new(ipc_ns.clone())?),
+        Replacement::Ipc(ipc_ns) => Some(crate::ipc::SemUndoState::try_new(ipc_ns.clone())?),
         _ => None,
     };
     // A user namespace may only be entered from an ancestor, never re-entered
@@ -1428,7 +1428,7 @@ fn sys_setns_pidfd(pidfd: &PidFd, flags: u32) -> AxResult<isize> {
             None
         };
         let replacement_sem_undo = if flags & CLONE_NEWIPC != 0 {
-            Some(crate::task::SemUndoState::try_new(target.ipc())?)
+            Some(crate::ipc::SemUndoState::try_new(target.ipc())?)
         } else {
             None
         };

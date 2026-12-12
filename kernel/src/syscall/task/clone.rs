@@ -30,7 +30,7 @@ use crate::{
         AsThread, Cred, CredentialSlot, Dumpability, FsContextSlot, InitialProcessThreadAdmission,
         NamespaceProxy, NetworkNamespace, PendingCredentialPublication, PendingThreadPublication,
         ProcessAccessState, ProcessData, ProcessIdentity, ProcessInitialAdmission,
-        ProcessThreadAdmission, PtraceRelationshipOrigin, SchedulerSeed, SemUndoState,
+        ProcessThreadAdmission, PtraceRelationshipOrigin, SchedulerSeed,
         TaskParentChoice, Thread, fs_context_publication, get_process_data, get_task,
         linux_pid_from_task_id, lock_task_parent_publication, notify_ptrace_attach_stop,
         prepare_task_table_admission, process_domain, real_parent_node_for_choice,
@@ -1051,7 +1051,7 @@ impl CloneArgs {
                 calling_thread.mount_ns()
             };
             let ipc_ns = if flags.contains(CloneFlags::NEWIPC) {
-                crate::syscall::ipc::IpcNamespace::try_new(namespace_owner.clone())?
+                crate::ipc::IpcNamespace::try_new(namespace_owner.clone())?
             } else {
                 calling_thread.ipc_ns()
             };
@@ -1260,7 +1260,7 @@ impl CloneArgs {
                 // CLONE_SYSVSEM shares an existing adjustment list; unshare
                 // applies the caller's list and detaches from it, so the
                 // unsharing caller also starts empty (`exit_sem()`).
-                SemUndoState::try_new(calling_thread.ipc_ns())?
+                crate::ipc::SemUndoState::try_new(calling_thread.ipc_ns())?
             })
         } else {
             None
@@ -1366,72 +1366,18 @@ impl CloneArgs {
         // bounds, so no observer can see a mixed first commit.
         thr.publish_scheduler_clamp(child_util_min, child_util_max, 0);
 
-        // A distinct mm receives distinct SysV attachment ownership. CLONE_VM
-        // (including vfork) shares the parent's VMA leases and must not rebind
-        // them to a second process. Conversely CLONE_NEWIPC still inherits
-        // mappings backed by every older IPC namespace the parent touched, so
-        // current `ipc_ns()` alone is not an authoritative attachment set.
-        let shm_namespaces = if flags.contains(CloneFlags::VM) {
-            Vec::new()
+        // CLONE_VM shares existing VMA leases. A distinct mm must rebind
+        // all inherited leases before the child becomes visible, even if
+        // CLONE_NEWIPC gave it a different current namespace.
+        let ipc_snapshot = if flags.contains(CloneFlags::VM) {
+            None
         } else {
-            old_proc_data.touched_ipc_namespaces_snapshot()?
+            Some(old_proc_data.ipc.snapshot()?)
         };
-        // Snapshot the exact child MM image before taking any IPC
-        // transaction. Deferred teardown can leave visible IPC records after
-        // the VMA disappeared, and the parent may change after cloning.
-        let live_shm_finalizers = if flags.contains(CloneFlags::VM) {
-            Vec::new()
-        } else {
-            new_proc_data
-                .aspace()
-                .lock()
-                .mapping_finalizer_identities()?
-        };
-        let mut shm_admissions = Vec::new();
-        shm_admissions
-            .try_reserve_exact(shm_namespaces.len())
-            .map_err(|_| AxError::NoMemory)?;
-        for namespace in &shm_namespaces {
-            new_proc_data.register_touched_ipc_namespace(namespace.clone())?;
-            let admission = crate::syscall::ipc::prepare_proc_shm_in_namespace(
-                namespace,
-                old_proc_data.proc.pid(),
-                new_proc_data.proc.pid(),
-                &live_shm_finalizers,
-            )?;
-            for rebind in admission.finalizer_rebinds() {
-                if rebind.parent.finalizer_identity == 0 {
-                    return Err(AxError::BadState);
-                }
-                let finalizer = crate::syscall::ipc::try_new_sysv_attachment_finalizer(
-                    namespace.clone(),
-                    new_proc_data.proc.pid(),
-                    rebind.child,
-                )?;
-                let finalizer_identity = finalizer.identity();
-                crate::syscall::ipc::bind_shm_attachment_finalizer_identity_in_namespace(
-                    namespace,
-                    new_proc_data.proc.pid(),
-                    rebind.child,
-                    finalizer_identity,
-                )?;
-                match new_proc_data
-                    .aspace()
-                    .lock()
-                    .rebind_mapping_finalizer(rebind.parent.finalizer_identity, finalizer)
-                {
-                    Ok(_) => {}
-                    // The child-mm snapshot admitted this identity, so a
-                    // missing rebind means the clone image changed under us.
-                    // Fail the transaction; dropping its admission removes
-                    // the hidden child record rather than publishing an
-                    // attachment with no VMA owner.
-                    Err(AxError::NotFound) => return Err(AxError::BadState),
-                    Err(error) => return Err(error),
-                }
-            }
-            shm_admissions.push(admission);
-        }
+        let shm_admissions = ipc_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.prepare_fork(old_proc_data.proc.pid(), &new_proc_data))
+            .transpose()?;
 
         #[cfg(target_arch = "x86_64")]
         let mut pending_cet_stack = if crate::task::current_user_live_cet_state().u_cet & 1 != 0 {
@@ -1672,7 +1618,7 @@ impl CloneArgs {
         if let Some(admission) = cgroup_admission {
             admission.commit();
         }
-        for admission in shm_admissions {
+        if let Some(admission) = shm_admissions {
             admission.commit();
         }
         if let Some((publication, pidfd)) = pending_pidfd.take() {

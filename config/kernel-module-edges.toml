@@ -8,6 +8,10 @@
 # The syscall and pseudo-file adapters read/call those owners, never vice versa.
 # Completion, RCU, mapping and probe queues own their wake channels; readiness
 # supplies the common sleeping primitive and does not redirect work to syscall.
+# IPC is an integration owner, not a syscall child. Dispatch, init, tasks and
+# pseudo-files bind the same namespace. The adapter needs file/clock/wait
+# services, MM + uprobe for SHM remapping, and the mqueuefs location downcast.
+# ipc -> test_support is only for hosted scheduler fixtures.
 schema = 2
 
 edges = [
@@ -35,6 +39,10 @@ edges = [
     "file -> readiness",
     "file -> task",
     "file -> time",
+    "ipc -> file",
+    "ipc -> mm",
+    "ipc -> task",
+    "ipc -> time",
     "keyring -> task",
     "keyring -> time",
     "mm -> config",
@@ -64,6 +72,7 @@ edges = [
     "pseudofs -> bpf_security",
     "pseudofs -> drm",
     "pseudofs -> file",
+    "pseudofs -> ipc",
     "pseudofs -> keyring",
     "pseudofs -> mm",
     "pseudofs -> mounts",
@@ -72,7 +81,6 @@ edges = [
     "pseudofs -> pmu_registry",
     "pseudofs -> power",
     "pseudofs -> readiness",
-    "pseudofs -> syscall",
     "pseudofs -> task",
     "pseudofs -> time",
     "readiness -> task",
@@ -81,6 +89,7 @@ edges = [
     "syscall -> bpf_security",
     "syscall -> config",
     "syscall -> file",
+    "syscall -> ipc",
     "syscall -> keyring",
     "syscall -> mm",
     "syscall -> modules",
@@ -93,6 +102,7 @@ edges = [
     "syscall -> task",
     "syscall -> time",
     "task -> file",
+    "task -> ipc",
     "task -> keyring",
     "task -> mm",
     "task -> pseudofs",
@@ -127,6 +137,7 @@ inline_edges = [
     "entry -> deferred_work",
     "entry -> drm",
     "entry -> file",
+    "entry -> ipc",
     "entry -> jit_memory",
     "entry -> mm",
     "entry -> modules",
@@ -154,6 +165,12 @@ inline_edges = [
     "file -> test_support",
     "file -> time",
     "file -> uprobe",
+    "ipc -> file",
+    "ipc -> mm",
+    "ipc -> pseudofs",
+    "ipc -> task",
+    "ipc -> test_support",
+    "ipc -> uprobe",
     "jit_memory -> mm",
     "keyring -> readiness",
     "keyring -> task",
@@ -210,6 +227,7 @@ inline_edges = [
     "syscall -> config",
     "syscall -> deferred_work",
     "syscall -> file",
+    "syscall -> ipc",
     "syscall -> keyring",
     "syscall -> mm",
     "syscall -> modules",
@@ -231,6 +249,7 @@ inline_edges = [
     "task -> bpf",
     "task -> config",
     "task -> file",
+    "task -> ipc",
     "task -> keyring",
     "task -> mm",
     "task -> mounts",

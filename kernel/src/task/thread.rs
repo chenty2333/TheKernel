@@ -356,7 +356,7 @@ pub struct Thread {
     /// SEM_UNDO follows the task's IPC namespace attachment.  It is not a
     /// ProcessData field: setns/unshare may retarget one task while siblings
     /// continue to operate on their original IPC manager.
-    sem_undo: SpinNoIrq<Option<super::process::SemUndoTaskOwner>>,
+    sem_undo: SpinNoIrq<Option<crate::ipc::SemUndoTaskOwner>>,
 
     /// The task's single atomically published immutable security identity.
     ///
@@ -1086,7 +1086,7 @@ impl Thread {
         // SEM_UNDO follows the live task namespace, not ProcessData's leader
         // snapshot. Clone/unshare may replace this private state before task
         // publication.
-        let sem_undo = super::process::SemUndoState::try_new(namespaces.ipc())?;
+        let sem_undo = crate::ipc::SemUndoState::try_new(namespaces.ipc())?;
         let thread = Box::try_new(Thread {
             ptrace_terminal: Arc::try_new(super::process::PtraceTaskExit::new(
                 namespaces.pid(),
@@ -1239,7 +1239,7 @@ impl Thread {
     pub(crate) fn mount_ns(&self) -> Arc<super::process::MountNamespace> {
         self.namespaces.lock().mount()
     }
-    pub(crate) fn ipc_ns(&self) -> Arc<crate::syscall::IpcNamespace> {
+    pub(crate) fn ipc_ns(&self) -> Arc<crate::ipc::IpcNamespace> {
         self.namespaces.lock().ipc()
     }
     pub(crate) fn net_ns(&self) -> Arc<super::process::NetworkNamespace> {
@@ -1276,14 +1276,14 @@ impl Thread {
         drop(old);
     }
 
-    pub(crate) fn sem_undo(&self) -> Option<Arc<super::process::SemUndoState>> {
+    pub(crate) fn sem_undo(&self) -> Option<Arc<crate::ipc::SemUndoState>> {
         self.sem_undo
             .lock()
             .as_ref()
             .map(|owner| owner.state().clone())
     }
 
-    pub(crate) fn replace_sem_undo(&self, replacement: Arc<super::process::SemUndoState>) {
+    pub(crate) fn replace_sem_undo(&self, replacement: Arc<crate::ipc::SemUndoState>) {
         let old = self.replace_sem_undo_deferred(replacement);
         old.retire(self.proc_data.proc.pid());
     }
@@ -1292,8 +1292,8 @@ impl Thread {
     /// The caller retires the displaced list only after that gate is released.
     pub(crate) fn replace_sem_undo_deferred(
         &self,
-        replacement: Arc<super::process::SemUndoState>,
-    ) -> super::process::SemUndoTaskOwner {
+        replacement: Arc<crate::ipc::SemUndoState>,
+    ) -> crate::ipc::SemUndoTaskOwner {
         let owner = replacement.attach_task();
         self.sem_undo
             .lock()
@@ -1307,7 +1307,7 @@ impl Thread {
     pub(crate) fn commit_namespace_with_sem_undo(
         &self,
         prepared: super::process::PreparedNamespaceProxyReplacement,
-        replacement: Arc<super::process::SemUndoState>,
+        replacement: Arc<crate::ipc::SemUndoState>,
     ) {
         let (old_proxy, old) = {
             let _publication = super::fs_context_publication();
@@ -1327,7 +1327,7 @@ impl Thread {
         &self,
         prepared: super::process::PreparedNamespaceProxyReplacement,
         replacement_fs: Option<Arc<FsContextSlot>>,
-        replacement_sem_undo: Option<Arc<super::process::SemUndoState>>,
+        replacement_sem_undo: Option<Arc<crate::ipc::SemUndoState>>,
     ) {
         let (old_proxy, old_fs, old_sem_undo) = {
             let _publication = super::fs_context_publication();
