@@ -564,3 +564,47 @@ fn reserved_children_follow_adoption_without_becoming_visible() {
     assert_eq!(domain.registry().membership_count(), 3);
     assert_eq!(domain.registry().thread_membership_count(), 1);
 }
+
+#[test]
+fn a_reaped_ancestor_does_not_hide_the_next_live_subreaper() {
+    let domain = domain();
+    let init = init(&domain);
+    let subreaper = child(&domain, &init, 2);
+    domain
+        .prepare_thread(&subreaper, 2)
+        .unwrap()
+        .commit()
+        .unwrap();
+    subreaper.set_child_subreaper(true);
+    let upper = child(&domain, &subreaper, 3);
+    let middle = child(&domain, &upper, 4);
+    let exiting = child(&domain, &middle, 5);
+    let first = child(&domain, &exiting, 6);
+    let last = child(&domain, &exiting, 7);
+    domain.exit(&first, zombie(6), drop).unwrap();
+
+    let mut moved = Vec::new();
+    domain
+        .prepare_exit(&exiting)
+        .unwrap()
+        .commit_with_reparent_handoff(zombie(5), drop, |batch| {
+            assert!(Arc::ptr_eq(batch.reaper(), &subreaper));
+            moved.extend(batch.reparented().map(|entry| entry.child().pid()));
+            if moved == [6] {
+                // Reap bottom-up. Neither ancestor sees the detached child
+                // in its scan, but both original parent links still resolve.
+                assert!(domain.reap(&exiting).unwrap());
+                exit_and_reap(&domain, &middle);
+                exit_and_reap(&domain, &upper);
+                let replacement = child(&domain, &init, 4);
+                domain
+                    .prepare_thread(&replacement, 4)
+                    .unwrap()
+                    .commit()
+                    .unwrap();
+                replacement.set_child_subreaper(true);
+            }
+        });
+    assert_eq!(moved, [6, 7]);
+    assert!(Arc::ptr_eq(&last.parent().unwrap(), &subreaper));
+}

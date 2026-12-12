@@ -202,17 +202,14 @@ impl ThreadGroup {
     }
 }
 
-// Reap may race the bounded adoption walk. In AdoptingReaped the PID is
-// already free, but the exit token still pins the identity until it leaves
-// its last topology section. Only Reaped may have no owner except a reader.
+// Reap may race the bounded adoption walk. Once Reaped, an identity
+// no longer has a guaranteed registry pin, even during its own handoff.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, bytemuck::Contiguous)]
 #[repr(u8)]
 enum ProcessPhase {
     Reserved,
     Published,
-    Adopting,
     Zombie,
-    AdoptingReaped,
     Reaped,
 }
 
@@ -740,30 +737,28 @@ impl<Z> ReaperScope<Z> {
     }
 }
 
+// If an unlinked ancestor loses its last external owner during a walk,
+// retire the process and any speculative next pin after unlocking.
+struct RetiredAncestor<Z> {
+    _process: Process<Z>,
+    _next: Option<Arc<Process<Z>>>,
+}
+
 // Methods on this state require the registry's exclusive topology guard.
 struct ProcessTopology;
 
 impl ProcessTopology {
     fn reap<Z>(&mut self, process: &Process<Z>) -> bool {
-        process.set_phase(match process.phase() {
-            ProcessPhase::Adopting => ProcessPhase::AdoptingReaped,
-            ProcessPhase::Zombie => ProcessPhase::Reaped,
-            _ => return false,
-        });
+        if process.phase() != ProcessPhase::Zombie {
+            return false;
+        }
+        process.set_phase(ProcessPhase::Reaped);
         // A detached init is no longer a fallback. Keep the initialized
         // tombstone, but never upgrade its potentially last pin in a walk.
         if process.is_init() {
             *process.reaper_scope.init.lock() = Some(Weak::new());
         }
         true
-    }
-
-    fn finish_adoption<Z>(&mut self, process: &Process<Z>) {
-        process.set_phase(match process.phase() {
-            ProcessPhase::Adopting => ProcessPhase::Zombie,
-            ProcessPhase::AdoptingReaped => ProcessPhase::Reaped,
-            _ => unreachable!("only an active exit may finish adoption"),
-        });
     }
 
     fn reparent_if_owned<Z>(
@@ -787,17 +782,32 @@ impl ProcessTopology {
     fn subreaper<Z>(
         &self,
         exiting: &Process<Z>,
-        retired: &mut Option<Arc<Process<Z>>>,
+        retired: &mut Option<RetiredAncestor<Z>>,
     ) -> Option<Arc<Process<Z>>> {
         let mut cursor = exiting.parent();
         while let Some(candidate) = cursor {
-            // A detached ancestry edge may survive on an already-reaped
-            // exiting process. Do not destroy its last pin under topology.
-            // All other candidates are held by the registry or by an
-            // AdoptingReaped token until this topology section ends.
+            // An ancestor reaped between batches can still lead to a
+            // live subreaper. Its parent link is frozen after unlink.
+            // Follow it by identity, never through a potentially reused PID.
             if candidate.phase() == ProcessPhase::Reaped {
-                *retired = Some(candidate);
-                break;
+                let next = if Arc::ptr_eq(&candidate.reaper_scope, &exiting.reaper_scope) {
+                    candidate.parent()
+                } else {
+                    None
+                };
+                // Unlike registered nodes this temporary pin can be the
+                // last one. Atomically relinquish it, moving the unlinked
+                // object (and next pin) outside the guard for destruction
+                // if the weak chain expired. Never race a strong_count test.
+                if let Some(last) = Arc::into_inner(candidate) {
+                    *retired = Some(RetiredAncestor {
+                        _process: last,
+                        _next: next,
+                    });
+                    break;
+                }
+                cursor = next;
+                continue;
             }
             if !Arc::ptr_eq(&candidate.reaper_scope, &exiting.reaper_scope) {
                 break;
@@ -1390,10 +1400,7 @@ impl<Z> ProcessDomain<Z> {
             return Err(ProcessError::WrongDomain);
         }
         let mut topology = self.registry.topology.lock();
-        if matches!(
-            process.phase(),
-            ProcessPhase::Reaped | ProcessPhase::AdoptingReaped
-        ) {
+        if process.phase() == ProcessPhase::Reaped {
             drop(topology);
             return Ok(false);
         }
@@ -1574,7 +1581,7 @@ impl<Z> ProcessExitAdmission<Z> {
         let mut payload_slot = self.process.zombie_payload.lock();
         debug_assert!(payload_slot.is_none());
         *payload_slot = Some(payload);
-        self.process.set_phase(ProcessPhase::Adopting);
+        self.process.set_phase(ProcessPhase::Zombie);
         tg.exit_prepared = false;
         self.committed = true;
         drop(payload_slot);
@@ -1614,7 +1621,6 @@ impl<Z> ProcessExitAdmission<Z> {
                     ProcessCursorStep::Finished(retired) => {
                         retired_terminal = retired;
                         finished = true;
-                        topology.finish_adoption(&self.process);
                         break;
                     }
                 };
