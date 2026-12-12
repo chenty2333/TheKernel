@@ -83,10 +83,18 @@ failed or abandoned protection leaves its ledger unchanged. Successful PTE
 mutation invokes the adapter's synchronization and sidecar publication before
 committing the prepared lineage and topology generations. Metadata and fixed
 replacement tokens retain the existing exact-tree rollback owners and are
-bound to their originating topology. Deferred unmap/remap keeps identity state
+bound to their originating topology. Deferred unmap keeps identity state
 until the embedding transaction settles; its opaque `PreparedMappingChanges`
 selects advance versus retirement across all fragments, including survivors
 outside the changed ranges.
+
+For moves and duplicates, `PreparedTopologyRemap` admits the staged and
+final fragment counts before any withdrawal. It prepares both possible
+ledger changes: destination alone, and (for a move) destination and source
+together. Once the destination is withdrawn, the adapter calls `finish`
+even on failure. Removing staged fragments cannot restore a replaced VMA;
+only a clean rollback into a hole preserves the old generation. Sidecars
+receive the same outcome before the ledger and topology generation advance.
 
 The component does not own a page table, backend implementation, TLB fence,
 file, UFFD object, or implicit current task. The embedding kernel passes those

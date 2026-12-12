@@ -302,25 +302,6 @@ where
     Ok(count)
 }
 
-pub fn admit_staged_fragments_after_unmaps<B>(
-    areas: &MemorySet<B>,
-    ranges: &[VirtAddrRange],
-    staged_fragments: usize,
-    limit: usize,
-) -> TopologyResult
-where
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
-{
-    let remaining = projected_fragment_count_after_unmaps(areas, ranges)?;
-    let projected = remaining
-        .checked_add(staged_fragments)
-        .ok_or(TopologyError::NoMemory)?;
-    if areas.len().max(projected) > limit {
-        return Err(TopologyError::NoMemory);
-    }
-    Ok(())
-}
-
 pub fn prepare_mapping_generation_advances_for_range<B>(
     areas: &MemorySet<B>,
     identities: &MappingIdentityIndex,

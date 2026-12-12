@@ -268,6 +268,12 @@ impl PreparedPkeyDemotion {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RemapKind {
+    Duplicate,
+    Move,
+}
+
 pub(super) enum RemapDestination {
     Empty,
     Replace,
@@ -336,49 +342,6 @@ pub(super) const fn classify_existing_lineage_population_failure(
         ExistingLineageMapError::Published(error)
     } else {
         ExistingLineageMapError::Preserved(error)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RemapTransactionEffect {
-    Preserved,
-    Destructive,
-}
-
-pub(super) const fn classify_failed_remap_effect(
-    destination_changed: bool,
-    rollback_failed: bool,
-) -> RemapTransactionEffect {
-    if destination_changed || rollback_failed {
-        RemapTransactionEffect::Destructive
-    } else {
-        RemapTransactionEffect::Preserved
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct MappingTransactionFailure {
-    pub(super) error: AxError,
-    pub(super) effect: RemapTransactionEffect,
-}
-
-impl MappingTransactionFailure {
-    pub(super) fn preserved(error: AxError) -> Self {
-        Self {
-            error,
-            effect: RemapTransactionEffect::Preserved,
-        }
-    }
-
-    pub(super) fn into_replace_error(self) -> ReplaceMappingError {
-        match self.effect {
-            RemapTransactionEffect::Preserved => {
-                ReplaceMappingError::AddressSpacePreserved(self.error)
-            }
-            RemapTransactionEffect::Destructive => {
-                ReplaceMappingError::AddressSpaceChanged(self.error)
-            }
-        }
     }
 }
 

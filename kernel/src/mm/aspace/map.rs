@@ -760,10 +760,10 @@ impl AddrSpace {
             // immediately.  A nonlinear replacement must retain both outcomes
             // until the replacement has either fully published or been restored.
             let uffd_plan =
-                self.preflight_remap_uffd(UffdRemapKind::Move, true, start, size, start, size)?;
+                self.preflight_remap_uffd(RemapKind::Move, true, start, size, start, size)?;
             if let Err(error) = self.unmap_areas_with_tlb_grace(start, size) {
                 deferred_wake
-                    .merge(self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::Preserved));
+                    .merge(uffd_plan.resolve(self.uffd.as_deref_mut(), RemapOutcome::Preserved));
                 return Err(error.into());
             }
             self.refresh_growdown_starts();
@@ -789,7 +789,8 @@ impl AddrSpace {
                     let restored = self.unmap_areas_with_tlb_grace(start, size).is_ok();
                     if restored && let Some(replacement_mutations) = replacement_mutations {
                         self.mappings
-                            .commit_identity_mutations(&replacement_mutations);
+                            .commit_identity_mutations(&replacement_mutations)
+                            .expect("remap rollback retains its originating topology");
                     }
                     for (address, length, flags, lineage, rollback, _) in fragments.into_iter() {
                         if self
@@ -798,9 +799,9 @@ impl AddrSpace {
                             )
                             .is_err()
                         {
-                            deferred_wake.merge(self.resolve_remap_uffd(
-                                uffd_plan,
-                                RemapUffdOutcome::DestructiveFailure,
+                            deferred_wake.merge(uffd_plan.resolve(
+                                self.uffd.as_deref_mut(),
+                                RemapOutcome::DestructiveFailure,
                             ));
                             self.commit_topology_generation(next_topology_generation);
                             return Err(AxError::BadState);
@@ -808,12 +809,14 @@ impl AddrSpace {
                     }
                     if restored {
                         self.apply_remap_policy(start, &policy);
-                        deferred_wake
-                            .merge(self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::Preserved));
+                        deferred_wake.merge(
+                            uffd_plan.resolve(self.uffd.as_deref_mut(), RemapOutcome::Preserved),
+                        );
                         return Err(error);
                     }
                     deferred_wake.merge(
-                        self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::DestructiveFailure),
+                        uffd_plan
+                            .resolve(self.uffd.as_deref_mut(), RemapOutcome::DestructiveFailure),
                     );
                     self.commit_topology_generation(next_topology_generation);
                     return Err(AxError::BadState);
@@ -824,7 +827,8 @@ impl AddrSpace {
                 .commit_identity_mutations(&source_mutations)
                 .expect("mapping transaction retains its originating topology");
             self.commit_topology_generation(next_topology_generation);
-            deferred_wake.merge(self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::Committed));
+            deferred_wake
+                .merge(uffd_plan.resolve(self.uffd.as_deref_mut(), RemapOutcome::Committed));
             Ok(())
         })();
         LockExternalUffdOutcome::new(outcome, deferred_wake)

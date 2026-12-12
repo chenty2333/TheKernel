@@ -12,17 +12,17 @@ impl AddrSpace {
         staged_fragments: usize,
         stage: impl FnOnce(&mut Self, MappingLineage) -> AxResult<T>,
     ) -> LockExternalUffdOutcome<T, AxError> {
-        self.duplicate_mapping_transaction(
+        self.remap_transaction(
+            RemapKind::Duplicate,
             RemapDestination::Empty,
             source_start,
             source_size,
             destination_start,
             destination_size,
             staged_fragments,
-            MAX_VMA_FRAGMENTS,
             stage,
         )
-        .map_err(|failure| failure.error)
+        .map_err(ReplaceMappingError::into_error)
     }
 
     pub(crate) fn replace_and_duplicate_mapping_transaction<T>(
@@ -34,17 +34,16 @@ impl AddrSpace {
         staged_fragments: usize,
         stage: impl FnOnce(&mut Self, MappingLineage) -> AxResult<T>,
     ) -> LockExternalUffdOutcome<T, ReplaceMappingError> {
-        self.duplicate_mapping_transaction(
+        self.remap_transaction(
+            RemapKind::Duplicate,
             RemapDestination::Replace,
             source_start,
             source_size,
             destination_start,
             destination_size,
             staged_fragments,
-            MAX_VMA_FRAGMENTS,
             stage,
         )
-        .map_err(MappingTransactionFailure::into_replace_error)
     }
 
     pub(crate) fn move_mapping_into_empty_transaction<T>(
@@ -56,17 +55,17 @@ impl AddrSpace {
         staged_fragments: usize,
         stage: impl FnOnce(&mut Self, MappingLineage) -> AxResult<T>,
     ) -> LockExternalUffdOutcome<T, AxError> {
-        self.move_mapping_transaction(
+        self.remap_transaction(
+            RemapKind::Move,
             RemapDestination::Empty,
             source_start,
             source_size,
             destination_start,
             destination_size,
             staged_fragments,
-            MAX_VMA_FRAGMENTS,
             stage,
         )
-        .map_err(|failure| failure.error)
+        .map_err(ReplaceMappingError::into_error)
     }
 
     pub(crate) fn replace_and_move_mapping_transaction<T>(
@@ -78,17 +77,16 @@ impl AddrSpace {
         staged_fragments: usize,
         stage: impl FnOnce(&mut Self, MappingLineage) -> AxResult<T>,
     ) -> LockExternalUffdOutcome<T, ReplaceMappingError> {
-        self.move_mapping_transaction(
+        self.remap_transaction(
+            RemapKind::Move,
             RemapDestination::Replace,
             source_start,
             source_size,
             destination_start,
             destination_size,
             staged_fragments,
-            MAX_VMA_FRAGMENTS,
             stage,
         )
-        .map_err(MappingTransactionFailure::into_replace_error)
     }
 
     /// Populates the area with physical frames, returning false if the area

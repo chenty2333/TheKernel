@@ -43,17 +43,6 @@ pub(super) fn projected_fragment_count_after_unmaps<
     tk_linux_mm::topology::projected_fragment_count_after_unmaps(areas, ranges)
         .map_err(topology_error)
 }
-pub(super) fn admit_staged_fragments_after_unmaps<
-    B: memory_set::MappingBackend<Addr = VirtAddr>,
->(
-    areas: &MemorySet<B>,
-    ranges: &[VirtAddrRange],
-    staged: usize,
-    limit: usize,
-) -> AxResult {
-    tk_linux_mm::topology::admit_staged_fragments_after_unmaps(areas, ranges, staged, limit)
-        .map_err(topology_error)
-}
 pub(super) fn prepare_mapping_generation_advances_for_range<
     B: memory_set::MappingBackend<Addr = VirtAddr>,
 >(

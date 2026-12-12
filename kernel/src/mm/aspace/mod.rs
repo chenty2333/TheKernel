@@ -34,13 +34,13 @@ use tk_linux_mm::{
     InvalidationReason, MappingAccess, MappingGeneration, MappingId, MappingKind, MappingSnapshot,
     MmError, PageRange, PinBudget, PinBudgetCharge, PinOwner, PinQuota, PinRegistry, PinRequest,
     PinReservation, PinToken, PolicyRangeSet, UffdRegisterMode, UffdRegistration, UserRange,
-    topology::{MappingTopology, PreparedProtectRange, PreparedTopologyProtect},
+    topology::{MappingTopology, PreparedProtectRange, PreparedTopologyProtect, RemapOutcome},
 };
 
 use super::{
     DeferredMappingFinalizer, DeferredUffdWake, LockExternalUffdOutcome, OptionalUffdPlan,
-    PreparedRemapUffd, PreparedUffdMutation, RemapUffdOutcome, UffdFaultLeafState,
-    UffdIcacheSynchronization, UffdPagePublication, UffdRemapKind, UffdResolverLease,
+    PreparedRemapUffd, PreparedUffdMutation, UffdFaultLeafState, UffdIcacheSynchronization,
+    UffdPagePublication, UffdResolverLease,
     asid::{AddressSpaceToken, HardwareAddressSpaceId, reserve_hardware_address_space_id},
     checked_align_up_4k,
     ldt::{ENTRIES, Ldt, UserDesc},

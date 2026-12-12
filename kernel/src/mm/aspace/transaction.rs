@@ -489,8 +489,8 @@ impl AddrSpace {
 
     /// Stages one fragment under an already reserved lineage without
     /// publishing topology or generation state. The caller must hold the
-    /// address-space lock and finish through one of the transaction helpers
-    /// below, which owns both commit and rollback.
+    /// address-space lock and finish through `remap_transaction`, which
+    /// owns both commit and rollback.
     pub(crate) fn stage_mapping_fragment(
         &mut self,
         start: VirtAddr,
@@ -615,7 +615,7 @@ impl AddrSpace {
 
     pub(super) fn preflight_remap_uffd(
         &mut self,
-        kind: UffdRemapKind,
+        kind: RemapKind,
         fixed: bool,
         source_start: VirtAddr,
         source_size: usize,
@@ -648,324 +648,94 @@ impl AddrSpace {
         })
     }
 
-    pub(super) fn resolve_remap_uffd(
+    pub(super) fn remap_transaction<T>(
         &mut self,
-        prepared: PreparedRemapUffd,
-        outcome: RemapUffdOutcome,
-    ) -> DeferredUffdWake {
-        if let Some(state) = self.uffd.as_deref_mut() {
-            state.resolve_remap(prepared, outcome)
-        } else {
-            assert!(
-                matches!(prepared, PreparedRemapUffd::None),
-                "armed UFFD remap plan lost its address-space state"
-            );
-            DeferredUffdWake::empty()
-        }
-    }
-
-    pub(super) fn finish_failed_mapping_transaction(
-        &mut self,
-        operation_error: AxError,
-        destination_start: VirtAddr,
-        destination_size: usize,
-        destination_lineage: MappingLineage,
-        destination_mutations: &tk_linux_mm::topology::PreparedMappingChanges,
-        destination_changed: bool,
-        next_topology_generation: MappingGeneration,
-        uffd_plan: PreparedRemapUffd,
-        wake: &mut DeferredUffdWake,
-    ) -> MappingTransactionFailure {
-        let rollback =
-            self.rollback_staged_mapping(destination_start, destination_size, destination_lineage);
-        let rollback_error = rollback.err();
-        let effect = classify_failed_remap_effect(destination_changed, rollback_error.is_some());
-        wake.merge(self.resolve_remap_uffd(
-            uffd_plan,
-            match effect {
-                RemapTransactionEffect::Preserved => RemapUffdOutcome::Preserved,
-                RemapTransactionEffect::Destructive => RemapUffdOutcome::DestructiveFailure,
-            },
-        ));
-        if destination_changed {
-            self.mappings
-                .commit_identity_mutations(destination_mutations);
-        }
-        if effect == RemapTransactionEffect::Destructive {
-            self.commit_topology_generation(next_topology_generation);
-        }
-        MappingTransactionFailure {
-            error: rollback_error.unwrap_or(operation_error),
-            effect,
-        }
-    }
-
-    pub(super) fn duplicate_mapping_transaction<T>(
-        &mut self,
+        kind: RemapKind,
         destination: RemapDestination,
         source_start: VirtAddr,
         source_size: usize,
         destination_start: VirtAddr,
         destination_size: usize,
         staged_fragments: usize,
-        fragment_limit: usize,
         stage: impl FnOnce(&mut Self, MappingLineage) -> AxResult<T>,
-    ) -> LockExternalUffdOutcome<T, MappingTransactionFailure> {
+    ) -> LockExternalUffdOutcome<T, ReplaceMappingError> {
+        use ReplaceMappingError::{AddressSpaceChanged, AddressSpacePreserved};
+        use tk_linux_mm::topology::RemapCompletion;
+
         let mut wake = DeferredUffdWake::empty();
         let outcome = (|| {
             self.validate_region(source_start, source_size)
-                .map_err(MappingTransactionFailure::preserved)?;
+                .map_err(AddressSpacePreserved)?;
             self.validate_region(destination_start, destination_size)
-                .map_err(MappingTransactionFailure::preserved)?;
+                .map_err(AddressSpacePreserved)?;
             if staged_fragments == 0 {
-                return Err(MappingTransactionFailure::preserved(AxError::InvalidInput));
+                return Err(AddressSpacePreserved(AxError::InvalidInput));
+            }
+            let moving = kind == RemapKind::Move;
+            // A move withdraws its source: pins and seals precede geometry
+            // checks. A duplicate checks coverage before the source seal.
+            if moving {
+                self.check_no_user_io_pin_overlap(
+                    source_start,
+                    source_size,
+                    InvalidationReason::Remap,
+                )
+                .map_err(AddressSpacePreserved)?;
+                self.check_no_seal_overlap(source_start, source_size)
+                    .map_err(AddressSpacePreserved)?;
             }
             let source_range = VirtAddrRange::from_start_size(source_start, source_size);
             let destination_range =
                 VirtAddrRange::from_start_size(destination_start, destination_size);
             if source_range.overlaps(destination_range) {
-                return Err(MappingTransactionFailure::preserved(AxError::InvalidInput));
+                return Err(AddressSpacePreserved(AxError::InvalidInput));
             }
-            if !range_is_fully_mapped(self.mappings.tree(), source_start, source_size) {
-                return Err(MappingTransactionFailure::preserved(AxError::BadAddress));
+            if !moving {
+                if !range_is_fully_mapped(self.mappings.tree(), source_start, source_size) {
+                    return Err(AddressSpacePreserved(AxError::BadAddress));
+                }
+                self.check_no_seal_overlap(source_start, source_size)
+                    .map_err(AddressSpacePreserved)?;
             }
-            self.check_no_seal_overlap(source_start, source_size)
-                .map_err(MappingTransactionFailure::preserved)?;
-
             let replacing = matches!(destination, RemapDestination::Replace);
-            if !replacing
-                && !range_is_empty(self.mappings.tree(), destination_start, destination_size)
-            {
-                return Err(MappingTransactionFailure::preserved(AxError::InvalidInput));
-            }
             if replacing {
                 self.check_no_seal_overlap(destination_start, destination_size)
-                    .map_err(MappingTransactionFailure::preserved)?;
+                    .map_err(AddressSpacePreserved)?;
                 self.check_no_user_io_pin_overlap(
                     destination_start,
                     destination_size,
                     InvalidationReason::Remap,
                 )
-                .map_err(MappingTransactionFailure::preserved)?;
+                .map_err(AddressSpacePreserved)?;
+            } else if !range_is_empty(self.mappings.tree(), destination_start, destination_size) {
+                return Err(AddressSpacePreserved(AxError::InvalidInput));
             }
-
-            let destination_mutations = if replacing {
-                self.mappings
-                    .prepare_unmap(destination_start, destination_size)
-                    .map_err(topology_error)
-                    .map_err(MappingTransactionFailure::preserved)?
-            } else {
-                self.mappings.empty_changes()
-            };
-            let policy = self
-                .prepare_remap_policy(source_start, source_size, destination_size)
-                .map_err(MappingTransactionFailure::preserved)?;
-            let destination_unmaps = [destination_range];
-            let unmaps = if replacing {
-                destination_unmaps.as_slice()
-            } else {
-                &[]
-            };
-            admit_staged_fragments_after_unmaps(
-                self.mappings.tree(),
-                unmaps,
-                staged_fragments,
-                fragment_limit,
-            )
-            .map_err(MappingTransactionFailure::preserved)?;
-            if replacing {
-                self.preflight_transaction_unmap(destination_start, destination_size)
-                    .map_err(MappingTransactionFailure::preserved)?;
-            }
-            let next_topology_generation = self
-                .next_topology_generation()
-                .map_err(MappingTransactionFailure::preserved)?;
-            let destination_lineage = self
-                .prepare_fresh_mapping_lineage()
-                .map_err(MappingTransactionFailure::preserved)?;
-            let uffd_plan = match self.preflight_remap_uffd(
-                UffdRemapKind::Duplicate,
-                replacing,
-                source_start,
-                source_size,
-                destination_start,
-                destination_size,
-            ) {
-                Ok(plan) => plan,
-                Err(error) => {
-                    let removed = self.remove_mapping_lineage_if_unused(destination_lineage);
-                    debug_assert!(removed);
-                    return Err(MappingTransactionFailure::preserved(error));
-                }
-            };
-
-            let destination_changed = !destination_mutations.is_empty();
-            if replacing
-                && let Err(error) =
-                    self.destroy_remap_destination(destination_start, destination_size)
-            {
-                let removed = self.remove_mapping_lineage_if_unused(destination_lineage);
-                debug_assert!(removed);
-                wake.merge(self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::Preserved));
-                return Err(MappingTransactionFailure::preserved(error));
-            }
-
-            let staged = stage(self, destination_lineage);
-            match staged {
-                Ok(value)
-                    if lineage_exactly_covers_range(
-                        self.mappings.tree(),
-                        destination_lineage,
-                        destination_start,
-                        destination_size,
-                    ) =>
-                {
-                    self.apply_remap_policy(destination_start, &policy);
-                    wake.merge(self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::Committed));
-                    self.mappings
-                        .commit_identity_mutations(&destination_mutations);
-                    self.commit_topology_generation(next_topology_generation);
-                    Ok(value)
-                }
-                Ok(_) => Err(self.finish_failed_mapping_transaction(
-                    AxError::BadState,
-                    destination_start,
-                    destination_size,
-                    destination_lineage,
-                    &destination_mutations,
-                    destination_changed,
-                    next_topology_generation,
-                    uffd_plan,
-                    &mut wake,
-                )),
-                Err(operation_error) => Err(self.finish_failed_mapping_transaction(
-                    operation_error,
-                    destination_start,
-                    destination_size,
-                    destination_lineage,
-                    &destination_mutations,
-                    destination_changed,
-                    next_topology_generation,
-                    uffd_plan,
-                    &mut wake,
-                )),
-            }
-        })();
-        LockExternalUffdOutcome::new(outcome, wake)
-    }
-
-    pub(super) fn move_mapping_transaction<T>(
-        &mut self,
-        destination: RemapDestination,
-        source_start: VirtAddr,
-        source_size: usize,
-        destination_start: VirtAddr,
-        destination_size: usize,
-        staged_fragments: usize,
-        fragment_limit: usize,
-        stage: impl FnOnce(&mut Self, MappingLineage) -> AxResult<T>,
-    ) -> LockExternalUffdOutcome<T, MappingTransactionFailure> {
-        let mut wake = DeferredUffdWake::empty();
-        let outcome = (|| {
-            self.validate_region(source_start, source_size)
-                .map_err(MappingTransactionFailure::preserved)?;
-            self.validate_region(destination_start, destination_size)
-                .map_err(MappingTransactionFailure::preserved)?;
-            if staged_fragments == 0 {
-                return Err(MappingTransactionFailure::preserved(AxError::InvalidInput));
-            }
-            self.check_no_user_io_pin_overlap(source_start, source_size, InvalidationReason::Remap)
-                .map_err(MappingTransactionFailure::preserved)?;
-            self.check_no_seal_overlap(source_start, source_size)
-                .map_err(MappingTransactionFailure::preserved)?;
-            let source_range = VirtAddrRange::from_start_size(source_start, source_size);
-            let destination_range =
-                VirtAddrRange::from_start_size(destination_start, destination_size);
-            if source_range.overlaps(destination_range) {
-                return Err(MappingTransactionFailure::preserved(AxError::InvalidInput));
-            }
-
-            let replacing = matches!(destination, RemapDestination::Replace);
-            if !replacing
-                && !range_is_empty(self.mappings.tree(), destination_start, destination_size)
-            {
-                return Err(MappingTransactionFailure::preserved(AxError::InvalidInput));
-            }
-            if replacing {
-                self.check_no_seal_overlap(destination_start, destination_size)
-                    .map_err(MappingTransactionFailure::preserved)?;
-                self.check_no_user_io_pin_overlap(
-                    destination_start,
-                    destination_size,
-                    InvalidationReason::Remap,
-                )
-                .map_err(MappingTransactionFailure::preserved)?;
-            }
-
-            if !range_is_fully_mapped(self.mappings.tree(), source_start, source_size) {
-                return Err(MappingTransactionFailure::preserved(AxError::BadAddress));
-            }
-            let destination_mutations = if replacing {
-                self.mappings
-                    .prepare_unmap(destination_start, destination_size)
-                    .map_err(topology_error)
-                    .map_err(MappingTransactionFailure::preserved)?
-            } else {
-                self.mappings.empty_changes()
-            };
-            let replacement_success_ranges = [destination_range, source_range];
-            let source_success_ranges = [source_range];
-            let success_ranges = if replacing {
-                replacement_success_ranges.as_slice()
-            } else {
-                source_success_ranges.as_slice()
-            };
-            let success_mutations = self
+            let topology = self
                 .mappings
-                .prepare_unmap_ranges(success_ranges)
+                .prepare_remap(
+                    moving.then_some(source_range),
+                    replacing.then_some(destination_range),
+                    staged_fragments,
+                    MAX_VMA_FRAGMENTS,
+                )
                 .map_err(topology_error)
-                .map_err(MappingTransactionFailure::preserved)?;
-            if success_mutations.is_empty() {
-                return Err(MappingTransactionFailure::preserved(AxError::BadAddress));
-            }
-
+                .map_err(AddressSpacePreserved)?;
             let policy = self
                 .prepare_remap_policy(source_start, source_size, destination_size)
-                .map_err(MappingTransactionFailure::preserved)?;
-            let replacement_destination_unmaps = [destination_range];
-            let destination_unmaps = if replacing {
-                replacement_destination_unmaps.as_slice()
-            } else {
-                &[]
-            };
-            admit_staged_fragments_after_unmaps(
-                self.mappings.tree(),
-                destination_unmaps,
-                staged_fragments,
-                fragment_limit,
-            )
-            .map_err(MappingTransactionFailure::preserved)?;
-            admit_staged_fragments_after_unmaps(
-                self.mappings.tree(),
-                success_ranges,
-                staged_fragments,
-                fragment_limit,
-            )
-            .map_err(MappingTransactionFailure::preserved)?;
+                .map_err(AddressSpacePreserved)?;
             if replacing {
                 self.preflight_transaction_unmap(destination_start, destination_size)
-                    .map_err(MappingTransactionFailure::preserved)?;
+                    .map_err(AddressSpacePreserved)?;
             }
-            self.preflight_transaction_unmap(source_start, source_size)
-                .map_err(MappingTransactionFailure::preserved)?;
-            let next_topology_generation = self
-                .next_topology_generation()
-                .map_err(MappingTransactionFailure::preserved)?;
+            if moving {
+                self.preflight_transaction_unmap(source_start, source_size)
+                    .map_err(AddressSpacePreserved)?;
+            }
             let destination_lineage = self
                 .prepare_fresh_mapping_lineage()
-                .map_err(MappingTransactionFailure::preserved)?;
+                .map_err(AddressSpacePreserved)?;
             let uffd_plan = match self.preflight_remap_uffd(
-                UffdRemapKind::Move,
+                kind,
                 replacing,
                 source_start,
                 source_size,
@@ -976,81 +746,62 @@ impl AddrSpace {
                 Err(error) => {
                     let removed = self.remove_mapping_lineage_if_unused(destination_lineage);
                     debug_assert!(removed);
-                    return Err(MappingTransactionFailure::preserved(error));
+                    return Err(AddressSpacePreserved(error));
                 }
             };
-
-            let destination_changed = !destination_mutations.is_empty();
             if replacing
                 && let Err(error) =
                     self.destroy_remap_destination(destination_start, destination_size)
             {
                 let removed = self.remove_mapping_lineage_if_unused(destination_lineage);
                 debug_assert!(removed);
-                wake.merge(self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::Preserved));
-                return Err(MappingTransactionFailure::preserved(error));
+                wake.merge(uffd_plan.resolve(self.uffd.as_deref_mut(), RemapOutcome::Preserved));
+                return Err(AddressSpacePreserved(error));
             }
 
-            let staged = stage(self, destination_lineage);
-            let operation: AxResult<T> = match staged {
-                Ok(value)
-                    if lineage_exactly_covers_range(
-                        self.mappings.tree(),
-                        destination_lineage,
-                        destination_start,
-                        destination_size,
-                    ) =>
-                {
-                    self.apply_remap_policy(destination_start, &policy);
-                    let source_commit = self.unmap_areas_with_tlb_grace(source_start, source_size);
-                    match source_commit {
-                        Ok(()) => {
-                            self.refresh_growdown_starts();
-                            Self::clear_interval(
-                                &mut self.wipe_on_fork_ranges,
-                                source_start,
-                                source_size,
-                            );
-                            Self::clear_interval(
-                                &mut self.dontfork_ranges,
-                                source_start,
-                                source_size,
-                            );
-                            Self::clear_interval_vec(
-                                &mut self.dontdump_ranges,
-                                source_start,
-                                source_size,
-                            );
-                            self.clear_locked_range(source_start, source_size);
-                            wake.merge(
-                                self.resolve_remap_uffd(uffd_plan, RemapUffdOutcome::Committed),
-                            );
-                            self.mappings
-                                .commit_identity_mutations(&success_mutations)
-                                .expect("mapping transaction retains its originating topology");
-                            self.commit_topology_generation(next_topology_generation);
-                            return Ok(value);
-                        }
-                        Err(error) => Err(error.into()),
-                    }
+            // From here the previously occupied destination is gone. Even
+            // when staging fails, resolve UFFD and the ledger together.
+            let staged = stage(self, destination_lineage).and_then(|value| {
+                if !lineage_exactly_covers_range(
+                    self.mappings.tree(),
+                    destination_lineage,
+                    destination_start,
+                    destination_size,
+                ) {
+                    return Err(AxError::BadState);
                 }
-                Ok(_) => Err(AxError::BadState),
-                Err(error) => Err(error),
+                self.apply_remap_policy(destination_start, &policy);
+                if moving {
+                    self.unmap_areas_with_tlb_grace(source_start, source_size)?;
+                    self.refresh_growdown_starts();
+                    Self::clear_interval(&mut self.wipe_on_fork_ranges, source_start, source_size);
+                    Self::clear_interval(&mut self.dontfork_ranges, source_start, source_size);
+                    Self::clear_interval_vec(&mut self.dontdump_ranges, source_start, source_size);
+                    self.clear_locked_range(source_start, source_size);
+                }
+                Ok(value)
+            });
+            let (result, completion) = match staged {
+                Ok(value) => (Ok(value), RemapCompletion::Committed),
+                Err(error) => match self.rollback_staged_mapping(
+                    destination_start,
+                    destination_size,
+                    destination_lineage,
+                ) {
+                    Ok(()) => (Err(error), RemapCompletion::RolledBack),
+                    Err(rollback) => (Err(rollback), RemapCompletion::RollbackFailed),
+                },
             };
-
-            Err(self.finish_failed_mapping_transaction(
-                operation
-                    .err()
-                    .expect("failed remap operation lost its error"),
-                destination_start,
-                destination_size,
-                destination_lineage,
-                &destination_mutations,
-                destination_changed,
-                next_topology_generation,
-                uffd_plan,
-                &mut wake,
-            ))
+            let effect = topology
+                .finish(&mut self.mappings, completion, |effect| {
+                    wake.merge(uffd_plan.resolve(self.uffd.as_deref_mut(), effect));
+                })
+                .expect("remap holds the originating address space until publication");
+            result.map_err(|error| match effect {
+                RemapOutcome::Preserved => AddressSpacePreserved(error),
+                RemapOutcome::DestructiveFailure => AddressSpaceChanged(error),
+                RemapOutcome::Committed => unreachable!("committed remap cannot fail"),
+            })
         })();
         LockExternalUffdOutcome::new(outcome, wake)
     }

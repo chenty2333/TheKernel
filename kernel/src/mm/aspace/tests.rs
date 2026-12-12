@@ -629,16 +629,74 @@ fn first_uffd_profile_rejects_huge_backend_granules() {
 }
 
 #[test]
-fn failed_remap_effect_marks_visible_destination_residue_as_changed() {
-    assert_eq!(
-        classify_failed_remap_effect(false, false),
-        RemapTransactionEffect::Preserved
-    );
-    for (destination_changed, rollback_failed) in [(true, false), (false, true), (true, true)] {
-        assert_eq!(
-            classify_failed_remap_effect(destination_changed, rollback_failed),
-            RemapTransactionEffect::Destructive
-        );
+fn failed_fixed_remap_removes_staged_prefix_but_not_source() {
+    let source = VirtAddr::from(0x1000);
+    let destination = VirtAddr::from(0x4000);
+    let size = 2 * PAGE_SIZE_4K;
+    let flags = MappingFlags::USER | MappingFlags::READ;
+    for kind in [RemapKind::Move, RemapKind::Duplicate] {
+        for occupied in [false, true] {
+            let mut mm = AddrSpace::new_empty(source, TEST_SPACE_SIZE).unwrap();
+            mm.map(
+                source,
+                size,
+                flags,
+                false,
+                Backend::new_alloc(source, PageSize::Size4K),
+            )
+            .unwrap();
+            if occupied {
+                mm.map(
+                    destination,
+                    size,
+                    flags,
+                    false,
+                    Backend::new_alloc(destination, PageSize::Size4K),
+                )
+                .unwrap();
+            }
+            let generation = mm.mappings.generation();
+            let original = mm.find_area(source).unwrap().lineage();
+            let identity = mm.mapping_identity(original).unwrap();
+            let failure = mm
+                .remap_transaction(
+                    kind,
+                    RemapDestination::Replace,
+                    source,
+                    size,
+                    destination,
+                    size,
+                    2,
+                    |mm, lineage| {
+                        mm.stage_mapping_fragment(
+                            destination,
+                            PAGE_SIZE_4K,
+                            flags,
+                            false,
+                            Backend::new_alloc(destination, PageSize::Size4K),
+                            false,
+                            lineage,
+                        )?;
+                        Err::<(), _>(AxError::NoMemory)
+                    },
+                )
+                .finish()
+                .unwrap_err();
+            assert_eq!(failure.mapping_changed(), occupied);
+            assert_eq!(failure.into_error(), AxError::NoMemory);
+            assert!(mm.find_area(destination).is_none());
+            assert_eq!(mm.find_area(source).unwrap().lineage(), original);
+            assert_eq!(mm.mapping_identity(original).unwrap(), identity);
+            assert_eq!(mm.mappings.identities().len(), 1);
+            assert_eq!(
+                mm.mappings.generation(),
+                if occupied {
+                    generation.next().unwrap()
+                } else {
+                    generation
+                }
+            );
+        }
     }
 }
 

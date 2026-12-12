@@ -1,10 +1,13 @@
 use std::cell::Cell;
 
-use memory_addr::VirtAddr;
+use memory_addr::{VirtAddr, VirtAddrRange};
 use memory_set::{DeferredUnmapBackend, MappingBackend, MappingError, MappingLineage, MemoryArea};
 use tk_linux_mm::{
     MappingGeneration, MappingId, MmError,
-    topology::{MappingIdentityState, MappingTopology, PreparedProtectRange, TopologyError},
+    topology::{
+        MappingIdentityState, MappingTopology, PreparedProtectRange, RemapCompletion, RemapOutcome,
+        TopologyError,
+    },
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -422,4 +425,161 @@ fn committed_replacement_retains_its_token_when_install_or_rollback_names_anothe
         .release();
     assert_eq!(tree(&first), first_before);
     assert_eq!(first_pt, first_pt_before);
+}
+
+#[test]
+fn remap_of_a_shared_lineage_retires_only_after_both_withdrawals() {
+    let source = VirtAddrRange::from_start_size(va(0x1000), 0x1000);
+    let destination = VirtAddrRange::from_start_size(va(0x4000), 0x1000);
+    for (moving, completion, expected) in [
+        (false, RemapCompletion::Committed, RemapOutcome::Committed),
+        (true, RemapCompletion::Committed, RemapOutcome::Committed),
+        (
+            true,
+            RemapCompletion::RolledBack,
+            RemapOutcome::DestructiveFailure,
+        ),
+        (
+            true,
+            RemapCompletion::RollbackFailed,
+            RemapOutcome::DestructiveFailure,
+        ),
+    ] {
+        let mut owner = owner(100);
+        let mut pt = vec![0; 0x8000];
+        reserve(&mut owner, 2, 7);
+        for start in [0x1000, 0x4000] {
+            owner
+                .map(area(2, start, 0x1000, 1), &mut pt, false)
+                .unwrap();
+        }
+        let plan = owner
+            .prepare_remap(moving.then_some(source), Some(destination), 1, 2)
+            .unwrap();
+        reserve(&mut owner, 3, 1);
+        owner
+            .unmap_deferred_with_limit(destination.start, 0x1000, &mut pt, 2)
+            .unwrap()
+            .release();
+        owner
+            .map(area(3, 0x4000, 0x1000, 2), &mut pt, false)
+            .unwrap();
+        let source_withdrawn = moving && completion == RemapCompletion::Committed;
+        if source_withdrawn {
+            owner
+                .unmap_deferred_with_limit(source.start, 0x1000, &mut pt, 2)
+                .unwrap()
+                .release();
+        } else if completion == RemapCompletion::RolledBack {
+            owner
+                .unmap_deferred_with_limit(destination.start, 0x1000, &mut pt, 2)
+                .unwrap()
+                .release();
+            assert!(owner.remove_identity_if_unused(lineage(3)));
+        }
+        let mut published = None;
+        let outcome = plan
+            .finish(&mut owner, completion, |effect| published = Some(effect))
+            .unwrap();
+        assert_eq!(published, Some(expected));
+        assert_eq!(outcome, expected);
+        assert_eq!(owner.generation().get(), 2);
+        if source_withdrawn {
+            assert_eq!(owner.identity(lineage(2)), Err(TopologyError::BadState));
+        } else {
+            assert_eq!(owner.identity(lineage(2)).unwrap().generation.get(), 8);
+        }
+        if completion != RemapCompletion::RolledBack {
+            assert_eq!(owner.identity(lineage(3)).unwrap().generation.get(), 1);
+        }
+    }
+}
+
+#[test]
+fn remap_into_a_hole_publishes_only_if_staged_fragments_survive_failure() {
+    let source = VirtAddrRange::from_start_size(va(0x1000), 0x1000);
+    let hole = VirtAddrRange::from_start_size(va(0x4000), 0x1000);
+    for fixed in [false, true] {
+        let mut owner = owner(100);
+        let mut pt = vec![0; 0x8000];
+        reserve(&mut owner, 2, 1);
+        owner
+            .map(area(2, 0x1000, 0x1000, 1), &mut pt, false)
+            .unwrap();
+        let plan = owner
+            .prepare_remap(Some(source), fixed.then_some(hole), 1, 2)
+            .unwrap();
+        assert_eq!(
+            plan.finish(
+                &mut owner,
+                RemapCompletion::RolledBack,
+                |effect| assert_eq!(effect, RemapOutcome::Preserved)
+            ),
+            Ok(RemapOutcome::Preserved)
+        );
+        assert_eq!(owner.generation().get(), 1);
+        let plan = owner
+            .prepare_remap(Some(source), fixed.then_some(hole), 1, 2)
+            .unwrap();
+        reserve(&mut owner, 3, 1);
+        owner
+            .map(area(3, 0x4000, 0x1000, 2), &mut pt, false)
+            .unwrap();
+        assert_eq!(
+            plan.finish(&mut owner, RemapCompletion::RollbackFailed, |_| {}),
+            Ok(RemapOutcome::DestructiveFailure)
+        );
+        assert_eq!(owner.generation().get(), 2);
+        assert_eq!(owner.identity(lineage(2)).unwrap().generation.get(), 1);
+        assert_eq!(owner.identity(lineage(3)).unwrap().generation.get(), 1);
+    }
+}
+
+#[test]
+fn remap_admits_peak_and_split_counts_and_rejects_stale_or_foreign_publication() {
+    let mut first = owner(100);
+    let mut second = owner(101);
+    let mut pt = vec![0; 0x8000];
+    reserve(&mut first, 2, 1);
+    first
+        .map(area(2, 0x1000, 0x3000, 1), &mut pt, false)
+        .unwrap();
+    let before = tree(&first);
+    let whole = VirtAddrRange::from_start_size(va(0x1000), 0x3000);
+    let middle = VirtAddrRange::from_start_size(va(0x2000), 0x1000);
+    let gap = VirtAddrRange::from_start_size(va(0x3000), 0x2000);
+    // Staging needs two slots even when just one will remain. With a
+    // middle-page withdrawal the source split needs a third at commit.
+    for (source, limit) in [(whole, 1), (middle, 2)] {
+        assert!(matches!(
+            first.prepare_remap(Some(source), None, 1, limit),
+            Err(TopologyError::NoMemory)
+        ));
+    }
+    assert!(matches!(
+        first.prepare_remap(Some(gap), None, 1, 3),
+        Err(TopologyError::Policy(MmError::RangeNotMapped))
+    ));
+    assert!(matches!(
+        first.prepare_remap(Some(whole), Some(middle), 1, 3),
+        Err(TopologyError::InvalidInput)
+    ));
+    let plan = first.prepare_remap(Some(whole), None, 1, 2).unwrap();
+    assert_eq!(
+        plan.finish(&mut second, RemapCompletion::Committed, |_| panic!(
+            "foreign sidecar published"
+        )),
+        Err(TopologyError::BadState)
+    );
+    let plan = first.prepare_remap(Some(middle), None, 1, 3).unwrap();
+    first.commit_generation(first.next_generation().unwrap());
+    assert_eq!(
+        plan.finish(&mut first, RemapCompletion::Committed, |_| panic!(
+            "stale sidecar published"
+        )),
+        Err(TopologyError::BadState)
+    );
+    assert_eq!(tree(&first), before);
+    assert_eq!(first.identity(lineage(2)).unwrap().generation.get(), 1);
+    assert_eq!(second.generation().get(), 1);
 }

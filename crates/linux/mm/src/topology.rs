@@ -18,15 +18,17 @@ use memory_set::{
 use crate::{MappingGeneration, MappingId, MmError};
 
 mod ledger;
+mod remap;
 pub use ledger::{
     MappingIdentityIndex, MappingIdentityMutation, MappingIdentityState, TopologyError,
-    TopologyResult, admit_staged_fragments_after_unmaps, commit_mapping_identity_mutations,
-    lineage_covers_range, lineage_exactly_covers_range, lineage_is_contained_in_range,
-    mapping_identity, normalize_ranges, prepare_mapping_generation_advances_for_range,
+    TopologyResult, commit_mapping_identity_mutations, lineage_covers_range,
+    lineage_exactly_covers_range, lineage_is_contained_in_range, mapping_identity,
+    normalize_ranges, prepare_mapping_generation_advances_for_range,
     prepare_unmap_mapping_mutations, prepare_unmap_mapping_mutations_for_ranges,
     projected_fragment_count_after_unmaps, range_is_empty, range_is_fully_mapped,
     range_is_owned_by_lineage,
 };
+pub use remap::{PreparedTopologyRemap, RemapCompletion, RemapOutcome};
 
 /// Sole owner of one address-space mapping tree, its logical identities and
 /// topology generation. Physical backing and page-table lifetime are supplied
@@ -101,13 +103,6 @@ impl<B: MappingBackend<Addr = VirtAddr>> MappingTopology<B> {
             .get_mut(lineage)
             .expect("existing mapping lineage disappeared")
             .generation = generation;
-    }
-    pub fn empty_changes(&self) -> PreparedMappingChanges {
-        PreparedMappingChanges {
-            owner: self.id,
-            advance_range: None,
-            mutations: Vec::new(),
-        }
     }
     pub fn prepare_generation_advances(
         &self,

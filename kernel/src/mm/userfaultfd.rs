@@ -24,10 +24,10 @@ use tk_linux_mm::{
     FaultLoad, FaultRequest, FaultType, MappingId, MappingSnapshot, MmError, PageRange,
     UffdApiState, UffdFaultPolicy, UffdIoctls, UffdRegisterMode, UffdRegistration,
     UffdRegistrationId, UffdRegistrationIntent, UffdRegistrationPlan, UffdRegistrationReplacement,
-    UffdRegistrationRequest, UffdRegistrationTable,
+    UffdRegistrationRequest, UffdRegistrationTable, topology::RemapOutcome,
 };
 
-use super::AddrSpace;
+use super::{AddrSpace, RemapKind};
 
 pub(crate) const UFFD_MAX_HANDLERS: usize = 16;
 pub(crate) const UFFD_MAX_REGISTRATIONS: usize = 64;
@@ -291,12 +291,6 @@ pub(crate) enum OptionalUffdPlan {
     Armed(UffdPlanToken),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum UffdRemapKind {
-    Duplicate,
-    Move,
-}
-
 /// Copy-only sidecar authority frozen before one remap transaction mutates
 /// its VMA/PTE state.
 ///
@@ -319,11 +313,22 @@ pub(crate) enum PreparedRemapUffd {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RemapUffdOutcome {
-    Preserved,
-    DestructiveFailure,
-    Committed,
+impl PreparedRemapUffd {
+    pub(crate) fn resolve(
+        self,
+        state: Option<&mut UffdAddressSpaceState>,
+        outcome: RemapOutcome,
+    ) -> DeferredUffdWake {
+        if let Some(state) = state {
+            state.resolve_remap(self, outcome)
+        } else {
+            assert!(
+                matches!(self, Self::None),
+                "armed UFFD remap plan lost its address-space state"
+            );
+            DeferredUffdWake::empty()
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -988,7 +993,7 @@ impl UffdAddressSpaceState {
     /// revision; failure to arm the second releases the first immediately.
     pub(crate) fn preflight_remap<F>(
         &mut self,
-        kind: UffdRemapKind,
+        kind: RemapKind,
         fixed: bool,
         source: PageRange,
         destination: PageRange,
@@ -998,18 +1003,18 @@ impl UffdAddressSpaceState {
         F: FnMut(UffdRegistration) -> AxResult<MappingSnapshot>,
     {
         match (kind, fixed) {
-            (UffdRemapKind::Duplicate, false) => Ok(PreparedRemapUffd::None),
-            (UffdRemapKind::Duplicate, true) => {
+            (RemapKind::Duplicate, false) => Ok(PreparedRemapUffd::None),
+            (RemapKind::Duplicate, true) => {
                 let destination =
                     self.preflight_unmap_ranges(0, [Some(destination), None], &mut current)?;
                 Ok(PreparedRemapUffd::FixedDuplicate { destination })
             }
-            (UffdRemapKind::Move, false) => {
+            (RemapKind::Move, false) => {
                 let on_success =
                     self.preflight_unmap_ranges(0, [Some(source), None], &mut current)?;
                 Ok(PreparedRemapUffd::NonfixedMove { on_success })
             }
-            (UffdRemapKind::Move, true) => {
+            (RemapKind::Move, true) => {
                 let on_failure =
                     self.preflight_unmap_ranges(0, [Some(destination), None], &mut current)?;
                 let on_success = match self.preflight_unmap_ranges(
@@ -1151,16 +1156,16 @@ impl UffdAddressSpaceState {
     pub(crate) fn resolve_remap(
         &mut self,
         prepared: PreparedRemapUffd,
-        outcome: RemapUffdOutcome,
+        outcome: RemapOutcome,
     ) -> DeferredUffdWake {
         match prepared {
             PreparedRemapUffd::None => DeferredUffdWake::empty(),
             PreparedRemapUffd::FixedDuplicate { destination } => match outcome {
-                RemapUffdOutcome::Preserved => {
+                RemapOutcome::Preserved => {
                     self.abort_plan(destination);
                     DeferredUffdWake::empty()
                 }
-                RemapUffdOutcome::DestructiveFailure | RemapUffdOutcome::Committed => {
+                RemapOutcome::DestructiveFailure | RemapOutcome::Committed => {
                     self.commit_plan(destination)
                 }
             },
@@ -1168,23 +1173,23 @@ impl UffdAddressSpaceState {
                 on_failure,
                 on_success,
             } => match outcome {
-                RemapUffdOutcome::Preserved => {
+                RemapOutcome::Preserved => {
                     self.abort_plan(on_failure);
                     self.abort_plan(on_success);
                     DeferredUffdWake::empty()
                 }
-                RemapUffdOutcome::DestructiveFailure => {
+                RemapOutcome::DestructiveFailure => {
                     self.abort_plan(on_success);
                     self.commit_plan(on_failure)
                 }
-                RemapUffdOutcome::Committed => {
+                RemapOutcome::Committed => {
                     self.abort_plan(on_failure);
                     self.commit_plan(on_success)
                 }
             },
             PreparedRemapUffd::NonfixedMove { on_success } => match outcome {
-                RemapUffdOutcome::Committed => self.commit_plan(on_success),
-                RemapUffdOutcome::Preserved | RemapUffdOutcome::DestructiveFailure => {
+                RemapOutcome::Committed => self.commit_plan(on_success),
+                RemapOutcome::Preserved | RemapOutcome::DestructiveFailure => {
                     self.abort_plan(on_success);
                     DeferredUffdWake::empty()
                 }
@@ -4006,22 +4011,22 @@ mod tests {
     fn fixed_move_resolves_both_alternatives_and_releases_bounded_slots() {
         for (outcome, expected_ranges) in [
             (
-                RemapUffdOutcome::Preserved,
+                RemapOutcome::Preserved,
                 [
                     Some(page_range(0x1000, 0x2000)),
                     Some(page_range(0x5000, 0x2000)),
                 ],
             ),
             (
-                RemapUffdOutcome::DestructiveFailure,
+                RemapOutcome::DestructiveFailure,
                 [Some(page_range(0x1000, 0x2000)), None],
             ),
-            (RemapUffdOutcome::Committed, [None, None]),
+            (RemapOutcome::Committed, [None, None]),
         ] {
             let (mut state, source, destination) = registered_remap_state();
             let prepared = state
                 .preflight_remap(
-                    UffdRemapKind::Move,
+                    RemapKind::Move,
                     true,
                     source.range(),
                     destination.range(),
@@ -4049,14 +4054,14 @@ mod tests {
     #[test]
     fn duplicate_and_nonfixed_move_resolve_only_their_owned_delta() {
         for outcome in [
-            RemapUffdOutcome::Preserved,
-            RemapUffdOutcome::DestructiveFailure,
-            RemapUffdOutcome::Committed,
+            RemapOutcome::Preserved,
+            RemapOutcome::DestructiveFailure,
+            RemapOutcome::Committed,
         ] {
             let (mut duplicate, source, destination) = registered_remap_state();
             let prepared = duplicate
                 .preflight_remap(
-                    UffdRemapKind::Duplicate,
+                    RemapKind::Duplicate,
                     true,
                     source.range(),
                     destination.range(),
@@ -4072,7 +4077,7 @@ mod tests {
                 .map(UffdRegistration::range)
                 .collect();
             duplicate_ranges.sort_by_key(|range| range.start());
-            let expected = if outcome == RemapUffdOutcome::Preserved {
+            let expected = if outcome == RemapOutcome::Preserved {
                 vec![source.range(), destination.range()]
             } else {
                 vec![source.range()]
@@ -4097,36 +4102,26 @@ mod tests {
             )
             .unwrap();
         let prepared = moved
-            .preflight_remap(
-                UffdRemapKind::Move,
-                false,
-                source.range(),
-                destination,
-                |_| panic!("fully retired source needs no survivor snapshot"),
-            )
+            .preflight_remap(RemapKind::Move, false, source.range(), destination, |_| {
+                panic!("fully retired source needs no survivor snapshot")
+            })
             .unwrap();
         moved
-            .resolve_remap(prepared, RemapUffdOutcome::DestructiveFailure)
+            .resolve_remap(prepared, RemapOutcome::DestructiveFailure)
             .finish();
         assert_eq!(moved.registrations.len(), 1);
         let retry = moved
-            .preflight_remap(
-                UffdRemapKind::Move,
-                false,
-                source.range(),
-                destination,
-                |_| panic!("fully retired source needs no survivor snapshot"),
-            )
+            .preflight_remap(RemapKind::Move, false, source.range(), destination, |_| {
+                panic!("fully retired source needs no survivor snapshot")
+            })
             .unwrap();
-        moved
-            .resolve_remap(retry, RemapUffdOutcome::Committed)
-            .finish();
+        moved.resolve_remap(retry, RemapOutcome::Committed).finish();
         assert!(moved.registrations.is_empty());
 
         let nonce = moved.next_plan_nonce;
         let duplicate = moved
             .preflight_remap(
-                UffdRemapKind::Duplicate,
+                RemapKind::Duplicate,
                 false,
                 source.range(),
                 destination,
@@ -4136,7 +4131,7 @@ mod tests {
         assert!(matches!(duplicate, PreparedRemapUffd::None));
         assert_eq!(moved.next_plan_nonce, nonce);
         moved
-            .resolve_remap(duplicate, RemapUffdOutcome::Committed)
+            .resolve_remap(duplicate, RemapOutcome::Committed)
             .finish();
     }
 
@@ -4180,7 +4175,7 @@ mod tests {
 
         assert!(matches!(
             state.preflight_remap(
-                UffdRemapKind::Move,
+                RemapKind::Move,
                 true,
                 page_range(0x3000, PAGE_SIZE_4K),
                 page_range(0x6000, PAGE_SIZE_4K),
