@@ -17,7 +17,7 @@ use axfs_ng_vfs::{FsNameBuf, FsPathBuf};
 use axhal::time::wall_time;
 use axpoll::{IoEvents, PollSet, Pollable};
 #[cfg(not(test))]
-use axsync::Mutex;
+pub(super) use axsync::Mutex;
 use axtask::{WaitError, WaitQueue, current};
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::general::{
@@ -29,11 +29,11 @@ use linux_raw_sys::general::{
 // tests below exercise the same queue/registry critical sections with a spin
 // mutex; blocking/wakeup behavior remains covered only by kernel/guest tests.
 #[cfg(test)]
-use spin::Mutex;
+pub(super) use spin::Mutex;
 use tk_linux_ipc::{
-    MqAttributeError, MqKey, MqLimits, MqNameError, MqUnlinkError, MqUnlinkRequest,
-    authorize_mq_unlink, mq_notify_fires, mqueue_insert_prefix, validate_mq_attributes,
-    validate_mq_name, validate_priority,
+    MqAttributeError, MqLimits, MqNameError, MqUnlinkError, MqUnlinkRequest, authorize_mq_unlink,
+    mqueue::{Message, Names, Queue, Sent},
+    validate_mq_attributes, validate_mq_name, validate_priority,
 };
 use tk_linux_signal::{PreparedSignal, SignalInfo, SignalRtPayload, Signo};
 use tk_linux_usercopy::{
@@ -111,21 +111,7 @@ struct MqSender {
     pid_ns: Arc<PidNamespace>,
 }
 
-#[derive(Clone)]
-struct MqMessage {
-    priority: u32,
-    sequence: u64,
-    sender: MqSender,
-    data: Vec<u8>,
-}
-
-/// A message that has not entered `msg_tree`, i.e. the `struct msg_msg` Linux
-/// holds between `load_msg()` and either `msg_insert()` or `pipelined_send()`.
-struct MqOutgoing {
-    priority: u32,
-    sender: MqSender,
-    data: Vec<u8>,
-}
+type MqMessage = Message<MqSender>;
 
 /// One task sleeping in `mq_timedreceive`, the analogue of Linux
 /// `struct ext_wait_queue` on `info->e_wait_q[RECV]`.
@@ -151,7 +137,7 @@ struct MqSenderWaiter {
     handed_off: AtomicBool,
     /// The staged message, taken exactly once: either by `pipelined_receive()`
     /// or by the sender's own successful attempt.
-    staged: Mutex<Option<MqOutgoing>>,
+    staged: Mutex<Option<MqMessage>>,
     waker: Arc<WaitQueue>,
 }
 
@@ -214,11 +200,7 @@ pub(crate) struct PosixMqueue {
     mode: __kernel_mode_t,
     uid: u32,
     gid: u32,
-    maxmsg: usize,
-    msgsize: usize,
-    messages: Vec<MqMessage>,
-    next_sequence: u64,
-    notifier: Option<MqNotifier>,
+    state: Queue<MqSender, MqNotifier, MqCharge>,
     /// `info->e_wait_q[RECV]`: tasks sleeping in `mq_timedreceive`. Linux
     /// registers a waiter only while `msg_tree` is empty, so the queue never
     /// holds messages and waiting receivers at the same time.
@@ -230,9 +212,6 @@ pub(crate) struct PosixMqueue {
     /// Weak here avoids manager -> queue -> namespace retention; mqd file
     /// descriptions retain the namespace strongly while they are usable.
     ipc_ns: Weak<IpcNamespace>,
-    /// Queue-lifetime RLIMIT_MSGQUEUE reservation. Open descriptors retain the
-    /// queue after unlink, so this must not be tied to its directory name.
-    charge: Option<MqCharge>,
 }
 
 pub(crate) struct MqReadiness {
@@ -240,9 +219,7 @@ pub(crate) struct MqReadiness {
     pub(crate) writable: PollSet,
 }
 
-pub(crate) struct MqManager {
-    queues: BTreeMap<FsNameBuf, Arc<Mutex<PosixMqueue>>>,
-}
+pub(crate) type MqManager = Names<FsNameBuf, Mutex<PosixMqueue>>;
 
 struct MqNotificationRegistration {
     owner: u32,
@@ -273,40 +250,25 @@ enum MqAccess {
     Unspecified,
 }
 
-impl MqManager {
-    pub(crate) const fn new() -> Self {
-        Self {
-            queues: BTreeMap::new(),
-        }
-    }
-
-    pub(crate) fn names(&self) -> AxResult<Vec<FsNameBuf>> {
-        let mut names = Vec::new();
-        names
-            .try_reserve(self.queues.len())
-            .map_err(|_| AxError::NoMemory)?;
-        for name in self.queues.keys() {
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(name.len())
-                .map_err(|_| AxError::NoMemory)?;
-            bytes.extend_from_slice(name.as_bytes());
-            names.push(FsNameBuf::from_vec(bytes).map_err(AxError::from)?);
-        }
-        Ok(names)
-    }
-
-    pub(crate) fn queue(&self, name: &FsNameBuf) -> Option<Arc<Mutex<PosixMqueue>>> {
-        self.queues.get(name).cloned()
-    }
-}
-
 /// mqueuefs binds a superblock to the IPC namespace active when it is mounted.
 /// These helpers are deliberately namespace-explicit: VFS lookup/open paths
 /// must not accidentally resolve queue names through whichever task happens to
 /// execute a later operation on the mount.
 pub(crate) fn mqueuefs_names(namespace: &IpcNamespace) -> AxResult<Vec<FsNameBuf>> {
-    namespace.mqueue_manager().lock().names()
+    let manager = namespace.mqueue_manager().lock();
+    let mut names = Vec::new();
+    names
+        .try_reserve(manager.names().len())
+        .map_err(|_| AxError::NoMemory)?;
+    for name in manager.names() {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(name.len())
+            .map_err(|_| AxError::NoMemory)?;
+        bytes.extend_from_slice(name.as_bytes());
+        names.push(FsNameBuf::from_vec(bytes).map_err(AxError::from)?);
+    }
+    Ok(names)
 }
 
 pub(crate) fn mqueuefs_lookup(
@@ -316,7 +278,7 @@ pub(crate) fn mqueuefs_lookup(
     namespace
         .mqueue_manager()
         .lock()
-        .queue(name)
+        .lookup(name)
         .ok_or(AxError::NotFound)
 }
 
@@ -326,16 +288,16 @@ pub(crate) fn mqueuefs_unlink(namespace: &IpcNamespace, name: &FsNameBuf) -> AxR
     // created queue with the same name: mq_unlink removes the name while old
     // descriptors retain the queue object, so immediate reuse is legal.
     // The manager -> queue lock order is also the one used by mq_open.
-    let mut manager = namespace.mqueue_manager().lock();
-    let queue = manager.queue(name).ok_or(AxError::NotFound)?;
-    let queue_guard = queue.lock();
-    let curr = current();
-    let cred = curr.as_thread().current_cred();
-    check_unlink_authority(queue_guard.uid, &cred)?;
-    drop(queue_guard);
-    // `manager` has remained locked, so this removes exactly the object whose
-    // ownership was checked above rather than a same-name successor.
-    manager.queues.remove(name);
+    let removed = namespace
+        .mqueue_manager()
+        .lock()
+        .unlink(name, |queue| {
+            let queue = queue.lock();
+            let curr = current();
+            check_unlink_authority(queue.uid, &curr.as_thread().current_cred())
+        })?
+        .ok_or(AxError::NotFound)?;
+    drop(removed);
     Ok(())
 }
 
@@ -377,7 +339,7 @@ pub(crate) fn mqueuefs_read(
         if !has_queue_permission(&queue, MqAccess::ReadOnly) {
             return Err(AxError::PermissionDenied);
         }
-        if destination.len() < queue.msgsize {
+        if destination.len() < queue.state.message_size() {
             return Err(LinuxError::EMSGSIZE.into());
         }
         let (message, publish) = queue.take_message().ok_or(AxError::WouldBlock)?;
@@ -394,7 +356,7 @@ pub(crate) fn mqueuefs_write(queue: &Arc<Mutex<PosixMqueue>>, source: &[u8]) -> 
     data.try_reserve_exact(source.len())
         .map_err(|_| AxError::NoMemory)?;
     data.extend_from_slice(source);
-    let outgoing = MqOutgoing {
+    let outgoing = MqMessage {
         priority: 0,
         sender: current_mq_sender(),
         data,
@@ -404,14 +366,11 @@ pub(crate) fn mqueuefs_write(queue: &Arc<Mutex<PosixMqueue>>, source: &[u8]) -> 
         if !has_queue_permission(&queue, MqAccess::WriteOnly) {
             return Err(AxError::PermissionDenied);
         }
-        if source.len() > queue.msgsize {
+        if source.len() > queue.state.message_size() {
             return Err(LinuxError::EMSGSIZE.into());
         }
-        if queue.messages.len() >= queue.maxmsg {
-            return Err(AxError::WouldBlock);
-        }
-        let readiness = Arc::clone(&queue.readiness);
-        (queue.dispatch_message(outgoing), readiness)
+        let publish = queue.dispatch_message(outgoing)?;
+        (publish, Arc::clone(&queue.readiness))
     };
     publish.publish(&readiness);
     Ok(source.len())
@@ -424,10 +383,10 @@ pub(crate) fn mqueuefs_readiness(queue: &Arc<Mutex<PosixMqueue>>) -> Arc<MqReadi
 pub(crate) fn mqueuefs_poll(queue: &Arc<Mutex<PosixMqueue>>) -> IoEvents {
     let queue = queue.lock();
     let mut events = IoEvents::empty();
-    if !queue.messages.is_empty() {
+    if !queue.state.is_empty() {
         events |= IoEvents::READABLE;
     }
-    if queue.messages.len() < queue.maxmsg {
+    if !queue.state.is_full() {
         events |= IoEvents::WRITABLE;
     }
     events
@@ -449,11 +408,9 @@ impl PosixMqueue {
         gid: u32,
         attr: MqAttr,
         ipc_ns: &Arc<IpcNamespace>,
+        charge: MqCharge,
     ) -> AxResult<Self> {
-        let maxmsg = attr.mq_maxmsg as usize;
-        let mut messages = Vec::new();
-        messages
-            .try_reserve_exact(maxmsg)
+        let state = Queue::try_new(attr.mq_maxmsg as usize, attr.mq_msgsize as usize, charge)
             .map_err(|_| AxError::NoMemory)?;
         let readiness = Arc::try_new(MqReadiness {
             readable: PollSet::new(),
@@ -466,114 +423,21 @@ impl PosixMqueue {
             mode,
             uid,
             gid,
-            maxmsg,
-            msgsize: attr.mq_msgsize as usize,
-            messages,
-            next_sequence: 0,
-            notifier: None,
+            state,
             receivers: Vec::new(),
             senders: Vec::new(),
             readiness,
             ipc_ns: Arc::downgrade(ipc_ns),
-            charge: None,
         })
     }
 
     fn attr(&self, flags: isize) -> MqAttr {
         MqAttr {
             mq_flags: flags,
-            mq_maxmsg: self.maxmsg as isize,
-            mq_msgsize: self.msgsize as isize,
-            mq_curmsgs: self.messages.len() as isize,
+            mq_maxmsg: self.state.max_messages() as isize,
+            mq_msgsize: self.state.message_size() as isize,
+            mq_curmsgs: self.state.len() as isize,
             __reserved: [0; 4],
-        }
-    }
-
-    /// `msg_insert()` (`ipc/mqueue.c`).
-    ///
-    /// The stored order is the dequeue order decided by
-    /// [`tk_linux_ipc::mqueue_dequeue_precedes`], so insertion into priority
-    /// order also preserves FIFO among equal priorities. Returns whether the
-    /// queue was empty, which is the empty-to-nonempty edge `__do_notify()`
-    /// keys off (`info->attr.mq_curmsgs == 1` after the insert).
-    fn insert_message(&mut self, outgoing: MqOutgoing) -> bool {
-        let was_empty = self.messages.is_empty();
-        let key = MqKey {
-            priority: outgoing.priority,
-            sequence: self.next_sequence,
-        };
-        self.next_sequence = self.next_sequence.wrapping_add(1);
-
-        let index = self.messages.partition_point(|stored| {
-            mqueue_insert_prefix(
-                MqKey {
-                    priority: stored.priority,
-                    sequence: stored.sequence,
-                },
-                key,
-            )
-        });
-        self.messages.insert(
-            index,
-            MqMessage {
-                priority: outgoing.priority,
-                sequence: key.sequence,
-                sender: outgoing.sender,
-                data: outgoing.data,
-            },
-        );
-        was_empty
-    }
-
-    /// `msg_get()` (`ipc/mqueue.c`): the rightmost `msg_tree` leaf first, i.e.
-    /// the highest priority with the oldest message at that priority.
-    fn pop_message(&mut self) -> Option<MqMessage> {
-        if self.messages.is_empty() {
-            None
-        } else {
-            Some(self.messages.remove(0))
-        }
-    }
-
-    /// `pipelined_send()` (`ipc/mqueue.c`): hand `outgoing` straight to the
-    /// task waiting in `mq_timedreceive()` without inserting it into
-    /// `msg_tree`. The caller publishes the returned waiter's wakeup after
-    /// dropping the queue lock.
-    fn pipeline_to_receiver(&mut self, outgoing: MqOutgoing) -> Option<Arc<MqReceiver>> {
-        let receiver = self.receivers.first().cloned()?;
-        self.receivers.remove(0);
-        receiver.queued.store(false, Ordering::Release);
-        let key = self.next_sequence;
-        self.next_sequence = self.next_sequence.wrapping_add(1);
-        *receiver.slot.lock() = Some(MqMessage {
-            priority: outgoing.priority,
-            sequence: key,
-            sender: outgoing.sender,
-            data: outgoing.data,
-        });
-        Some(receiver)
-    }
-
-    /// `pipelined_receive()` (`ipc/mqueue.c`): the slot freed by `msg_get()` is
-    /// transferred to the first sleeping sender, whose message is inserted in
-    /// its place instead of waking that sender to contend for the capacity.
-    ///
-    /// Returns `None` when no sender is waiting, which is Linux's
-    /// `wake_up_interruptible(&info->wait_q)` path.
-    fn pipeline_receive(&mut self) -> Option<Arc<MqSenderWaiter>> {
-        let sender = self.senders.first().cloned()?;
-        self.senders.remove(0);
-        sender.queued.store(false, Ordering::Release);
-        match sender.take_staged() {
-            Some(outgoing) => {
-                self.insert_message(outgoing);
-                sender.handed_off.store(true, Ordering::Release);
-                Some(sender)
-            }
-            // A queued sender always has its staged message; Linux refuses to
-            // insert a message-less waiter too and leaves the slot to the
-            // regular readiness wakeup.
-            None => None,
         }
     }
 
@@ -619,33 +483,34 @@ impl PosixMqueue {
         }
     }
 
-    /// The `msg_insert()` / `pipelined_send()` decision of `do_mq_timedsend()`
-    /// once the caller has established that the queue has room.
-    ///
-    /// Linux consults `wq_get_first_waiter(info, RECV)` before touching
-    /// `msg_tree`, so a blocked receiver is served by a direct handoff: the
-    /// message never becomes visible through `poll()` and never fires the
-    /// one-shot notification.
-    fn dispatch_message(&mut self, outgoing: MqOutgoing) -> MqPublish {
-        // A waiting receiver is served first; the queue never holds messages
-        // and blocked receivers at the same time, so this branch and the
-        // insertion branch are mutually exclusive.
-        if self.receivers.is_empty() {
-            let sender = outgoing.sender.clone();
-            self.insert_message(outgoing);
-            let mut publish = MqPublish {
-                readable: true,
-                ..MqPublish::default()
-            };
-            if mq_notify_fires(self.notifier.is_some(), false, self.messages.len()) {
-                publish.notify = self.notifier.take().map(|notifier| (notifier, sender));
+    fn abandon_sender(&mut self, waiter: &Arc<MqSenderWaiter>) -> bool {
+        self.drop_sender(waiter);
+        waiter.handed_off.load(Ordering::Acquire)
+    }
+
+    fn dispatch_message(&mut self, outgoing: MqMessage) -> AxResult<MqPublish> {
+        let receivers = &mut self.receivers;
+        let sent = self
+            .state
+            .send(outgoing, || {
+                (!receivers.is_empty()).then(|| receivers.remove(0))
+            })
+            .map_err(|_| AxError::WouldBlock)?;
+        Ok(match sent {
+            Sent::Direct(receiver, message) => {
+                receiver.queued.store(false, Ordering::Release);
+                *receiver.slot.lock() = Some(message);
+                MqPublish {
+                    receiver: Some(receiver),
+                    ..MqPublish::default()
+                }
             }
-            return publish;
-        }
-        MqPublish {
-            receiver: self.pipeline_to_receiver(outgoing),
-            ..MqPublish::default()
-        }
+            Sent::Queued { notify } => MqPublish {
+                readable: true,
+                notify,
+                ..MqPublish::default()
+            },
+        })
     }
 
     /// One `do_mq_timedsend()` attempt with the queue lock held.
@@ -661,7 +526,7 @@ impl PosixMqueue {
         if waiter.handed_off.load(Ordering::Acquire) {
             return Ok(MqSendAttempt::Sent(MqPublish::default()));
         }
-        if self.messages.len() >= self.maxmsg {
+        if self.state.is_full() {
             if park {
                 self.park_sender(waiter);
             }
@@ -671,18 +536,32 @@ impl PosixMqueue {
             return Err(AxError::BadState);
         };
         self.drop_sender(waiter);
-        Ok(MqSendAttempt::Sent(self.dispatch_message(outgoing)))
+        Ok(MqSendAttempt::Sent(self.dispatch_message(outgoing)?))
     }
 
     /// The `msg_get()` / `pipelined_receive()` pair of `do_mq_timedreceive()`.
     fn take_message(&mut self) -> Option<(MqMessage, MqPublish)> {
-        let message = self.pop_message()?;
-        let mut publish = MqPublish::default();
-        match self.pipeline_receive() {
-            Some(sender) => publish.sender = Some(sender),
-            None => publish.writable = true,
+        let senders = &mut self.senders;
+        let (message, sender) = self.state.receive(|| {
+            if senders.is_empty() {
+                return None;
+            }
+            let sender = senders.remove(0);
+            sender.queued.store(false, Ordering::Release);
+            let staged = sender.take_staged()?;
+            Some((sender, staged))
+        })?;
+        if let Some(waiter) = &sender {
+            waiter.handed_off.store(true, Ordering::Release);
         }
-        Some((message, publish))
+        Some((
+            message,
+            MqPublish {
+                writable: sender.is_none(),
+                sender,
+                ..MqPublish::default()
+            },
+        ))
     }
 
     /// One `do_mq_timedreceive()` attempt with the queue lock held.
@@ -719,7 +598,7 @@ impl MqReceiver {
 }
 
 impl MqSenderWaiter {
-    fn new(outgoing: MqOutgoing) -> Arc<Self> {
+    fn new(outgoing: MqMessage) -> Arc<Self> {
         Arc::new(Self {
             queued: AtomicBool::new(false),
             handed_off: AtomicBool::new(false),
@@ -728,7 +607,7 @@ impl MqSenderWaiter {
         })
     }
 
-    fn take_staged(&self) -> Option<MqOutgoing> {
+    fn take_staged(&self) -> Option<MqMessage> {
         self.staged.lock().take()
     }
 }
@@ -768,7 +647,7 @@ impl MqPublish {
 
 impl Drop for PosixMqueue {
     fn drop(&mut self) {
-        if let Some(notifier) = self.notifier.as_ref() {
+        if let Some(notifier) = self.state.notification() {
             notifier.registration.active.store(false, Ordering::Release);
             // A named queue can outlive its directory entry through open file
             // descriptions.  Its final drop may consequently run in an
@@ -895,18 +774,11 @@ impl FileLike for MqFd {
         }
         let curr = current();
         let pid = curr.as_thread().proc_data.proc.pid();
-        let removed = {
-            let mut queue = self.queue.lock();
-            if queue
-                .notifier
-                .as_ref()
-                .is_some_and(|notifier| notifier.pid == pid)
-            {
-                queue.notifier.take()
-            } else {
-                None
-            }
-        };
+        let removed = self
+            .queue
+            .lock()
+            .state
+            .detach_if(|notifier| notifier.pid == pid);
         remove_notification(removed);
     }
 
@@ -919,11 +791,7 @@ impl FileLike for MqFd {
 
 impl Pollable for MqFd {
     fn poll(&self) -> IoEvents {
-        let queue = self.queue.lock();
-        let mut events = IoEvents::empty();
-        events.set(IoEvents::READABLE, !queue.messages.is_empty());
-        events.set(IoEvents::WRITABLE, queue.messages.len() < queue.maxmsg);
-        events
+        mqueuefs_poll(&self.queue)
     }
 
     fn register<'a>(
@@ -1021,12 +889,8 @@ fn normalize_name<M: UserMemory + ?Sized>(
 fn default_attr(namespace: &IpcNamespace) -> MqAttr {
     MqAttr {
         mq_flags: 0,
-        mq_maxmsg: namespace
-            .mq_msg_max()
-            .min(DEFAULT_MQ_MAXMSG as usize) as isize,
-        mq_msgsize: namespace
-            .mq_msgsize_max()
-            .min(DEFAULT_MQ_MSGSIZE as usize) as isize,
+        mq_maxmsg: namespace.mq_msg_max().min(DEFAULT_MQ_MAXMSG as usize) as isize,
+        mq_msgsize: namespace.mq_msgsize_max().min(DEFAULT_MQ_MSGSIZE as usize) as isize,
         mq_curmsgs: 0,
         __reserved: [0; 4],
     }
@@ -1152,8 +1016,7 @@ fn validate_timespec<M: UserMemory + ?Sized>(
     if timeout.is_null() {
         return Ok(None);
     }
-    let timeout = VmPtr::vm_read_abi(timeout, memory)
-            .map_err(map_usercopy_error)?;
+    let timeout = VmPtr::vm_read_abi(timeout, memory).map_err(map_usercopy_error)?;
     let tv = timeout.try_into_time_value()?;
     Ok(Some(Duration::from_nanos(
         tv.as_nanos().min(u64::MAX as u128) as u64,
@@ -1291,27 +1154,16 @@ fn mq_sleep<T>(
         None => waker.wait_until_interruptible(&mut ready).map(|()| false),
     };
 
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    match waited {
-        Ok(false) => Ok(()),
-        Ok(true) => {
-            if abandon(state)? {
-                Ok(())
-            } else {
-                Err(AxError::TimedOut)
-            }
-        }
-        Err(WaitError::Interrupted) => {
-            if abandon(state)? {
-                Ok(())
-            } else {
-                Err(AxError::Interrupted)
-            }
-        }
-        Err(error) => Err(error.into()),
-    }
+    // A failed block session or timer setup can follow a successful park.
+    // Always unlink the waiter and check for a racing handoff before failing.
+    let error = match (failure, waited) {
+        (Some(error), _) => error,
+        (None, Ok(false)) => return Ok(()),
+        (None, Ok(true)) => AxError::TimedOut,
+        (None, Err(WaitError::Interrupted)) => AxError::Interrupted,
+        (None, Err(error)) => error.into(),
+    };
+    if abandon(state)? { Ok(()) } else { Err(error) }
 }
 
 /// Blocks one `mq_timedsend` until its staged message is accepted.
@@ -1346,11 +1198,7 @@ fn send_blocking(
                 Ok(*completed)
             },
             |completed| {
-                let mut queue = queue_handle.lock();
-                queue.drop_sender(waiter);
-                if waiter.handed_off.load(Ordering::Acquire) {
-                    *completed = true;
-                }
+                *completed |= queue_handle.lock().abandon_sender(waiter);
                 Ok(*completed)
             },
         )
@@ -1366,7 +1214,7 @@ fn receive_blocking(
     let waiter = MqReceiver::new();
     let queue_handle = Arc::clone(&file.queue);
     let readiness = Arc::clone(&file.readiness);
-    let wait = with_proc_state_hint(ProcStateHint::Interruptible, || {
+    with_proc_state_hint(ProcStateHint::Interruptible, || {
         mq_sleep(
             &waiter.waker,
             deadline,
@@ -1397,16 +1245,7 @@ fn receive_blocking(
                 Ok(owned.is_some())
             },
         )
-    });
-    // Every exit path, including a failed block session, must leave
-    // `e_wait_q[RECV]`; a slot filled while giving up still wins over the
-    // reported timeout or interruption.
-    if owned.is_none() {
-        let mut queue = file.queue.lock();
-        queue.drop_receiver(&waiter);
-        *owned = waiter.take_slot();
-    }
-    if owned.is_some() { Ok(()) } else { wait }
+    })
 }
 
 fn send_thread_notification(thread: &MqThreadNotifier, state: u8) {
@@ -1473,9 +1312,7 @@ fn mq_sender_pid_in_namespace(sender: &MqSender, target_pid_ns: &Arc<PidNamespac
             // The number is a stored identity, so render it the way
             // `pid_nr_ns()` does: a missing binding is zero, never the
             // sender's init-namespace number.
-            return namespace
-                .visible_pid_checked(sender.pid)
-                .unwrap_or(0) as i32;
+            return namespace.visible_pid_checked(sender.pid).unwrap_or(0) as i32;
         }
         sender_pid_ns = namespace.parent();
     }
@@ -1537,13 +1374,10 @@ pub(crate) fn cleanup_process_mqueue_notifications_in(namespace: &IpcNamespace, 
         };
         registration.token.active.store(false, Ordering::Release);
         let removed = registration.queue.upgrade().and_then(|queue| {
-            let mut queue = queue.lock();
             queue
-                .notifier
-                .as_ref()
-                .is_some_and(|notifier| notifier.registration.id == registration.token.id)
-                .then(|| queue.notifier.take())
-                .flatten()
+                .lock()
+                .state
+                .detach_if(|notifier| notifier.registration.id == registration.token.id)
         });
         // Drop the preallocated node, account charge, weak queue, and token
         // only after releasing registry and queue mutexes.
@@ -1578,64 +1412,69 @@ pub fn sys_mq_open<M: UserMemory + ?Sized>(
     let ipc_ns = curr.as_thread().ipc_ns();
 
     let (queue, created) = {
-        let mut manager = ipc_ns.mqueue_manager().lock();
-        if let Some(queue) = manager.queues.get(&name).cloned() {
-            // `prepare_open()` decides in this order: `O_CREAT | O_EXCL` on an
-            // existing name is `-EEXIST`, then the reserved `O_RDWR|O_WRONLY`
-            // access mode is `-EINVAL`, and only then is access checked against
-            // the inode mode.
-            if create && excl {
-                return Err(AxError::AlreadyExists);
-            }
-            if access == MqAccess::Unspecified {
-                return Err(AxError::InvalidInput);
-            }
-            {
-                let guard = queue.lock();
-                if !has_queue_permission(&guard, access) {
-                    return Err(AxError::PermissionDenied);
+        ipc_ns.mqueue_manager().lock().open(
+            &name,
+            |queue| {
+                // `prepare_open()` decides in this order: `O_CREAT | O_EXCL` on an
+                // existing name is `-EEXIST`, then the reserved `O_RDWR|O_WRONLY`
+                // access mode is `-EINVAL`, and only then is access checked against
+                // the inode mode.
+                if create && excl {
+                    return Err(AxError::AlreadyExists);
                 }
-            }
-            (queue, false)
-        } else {
-            if !create {
-                return Err(AxError::NotFound);
-            }
-            // `mqueue_create_attr()`: `queues_max` is the first admission
-            // check, and `CAP_SYS_RESOURCE` skips it entirely.
-            let (limits, cap_sys_resource) = create_limits(&ipc_ns);
-            if manager.queues.len() >= limits.queues && !cap_sys_resource {
-                return Err(LinuxError::ENOSPC.into());
-            }
-            let attr = read_created_attributes(requested_attr, &ipc_ns, limits, cap_sys_resource)?;
-            // `mqueue_get_inode()` charges the full Linux footprint against the
-            // creating task's `RLIMIT_MSGQUEUE`: message area plus one
-            // `struct msg_msg` and one priority-tree node per slot.
-            let charge_bytes =
-                tk_linux_ipc::mqueue_charge_bytes(attr.mq_maxmsg as u64, attr.mq_msgsize as u64)
-                    .ok_or(AxError::from(LinuxError::EOVERFLOW))?;
-            let (uid, gid) = current_ids();
-            let curr = current();
-            let thread = curr.as_thread();
-            let charge = ipc_ns.try_charge_mqueue(
-                thread.current_cred().ids().ruid,
-                usize::try_from(charge_bytes).map_err(|_| AxError::NoMemory)?,
-                thread.proc_data.rlim.read()[linux_raw_sys::general::RLIMIT_MSGQUEUE].current,
-            )?;
-            let create_mode = (mode & !crate::task::current_fs_context().lock().umask()) & 0o777;
-            let queue = Arc::try_new(Mutex::new(PosixMqueue::new(
-                name.clone(),
-                create_mode,
-                uid,
-                gid,
-                attr,
-                &ipc_ns,
-            )?))
-            .map_err(|_| AxError::NoMemory)?;
-            queue.lock().charge = Some(charge);
-            manager.queues.insert(name.clone(), queue.clone());
-            (queue, true)
-        }
+                if access == MqAccess::Unspecified {
+                    return Err(AxError::InvalidInput);
+                }
+                {
+                    let guard = queue.lock();
+                    if !has_queue_permission(&guard, access) {
+                        return Err(AxError::PermissionDenied);
+                    }
+                }
+                Ok(())
+            },
+            |named| {
+                if !create {
+                    return Err(AxError::NotFound);
+                }
+                // `mqueue_create_attr()`: `queues_max` is the first admission
+                // check, and `CAP_SYS_RESOURCE` skips it entirely.
+                let (limits, cap_sys_resource) = create_limits(&ipc_ns);
+                if named >= limits.queues && !cap_sys_resource {
+                    return Err(LinuxError::ENOSPC.into());
+                }
+                let attr =
+                    read_created_attributes(requested_attr, &ipc_ns, limits, cap_sys_resource)?;
+                // `mqueue_get_inode()` charges the full Linux footprint against the
+                // creating task's `RLIMIT_MSGQUEUE`: message area plus one
+                // `struct msg_msg` and one priority-tree node per slot.
+                let charge_bytes = tk_linux_ipc::mqueue_charge_bytes(
+                    attr.mq_maxmsg as u64,
+                    attr.mq_msgsize as u64,
+                )
+                .ok_or(AxError::from(LinuxError::EOVERFLOW))?;
+                let (uid, gid) = current_ids();
+                let curr = current();
+                let thread = curr.as_thread();
+                let charge = ipc_ns.try_charge_mqueue(
+                    thread.current_cred().ids().ruid,
+                    usize::try_from(charge_bytes).map_err(|_| AxError::NoMemory)?,
+                    thread.proc_data.rlim.read()[linux_raw_sys::general::RLIMIT_MSGQUEUE].current,
+                )?;
+                let create_mode =
+                    (mode & !crate::task::current_fs_context().lock().umask()) & 0o777;
+                Arc::try_new(Mutex::new(PosixMqueue::new(
+                    name.clone(),
+                    create_mode,
+                    uid,
+                    gid,
+                    attr,
+                    &ipc_ns,
+                    charge,
+                )?))
+                .map_err(|_| AxError::NoMemory)
+            },
+        )?
     };
 
     let mqfd = Arc::new(MqFd::new(
@@ -1659,14 +1498,7 @@ pub fn sys_mq_open<M: UserMemory + ?Sized>(
         Ok(fd) => Ok(fd as isize),
         Err(err) => {
             if created {
-                let mut manager = ipc_ns.mqueue_manager().lock();
-                if manager
-                    .queues
-                    .get(&name)
-                    .is_some_and(|existing| Arc::ptr_eq(existing, &queue))
-                {
-                    manager.queues.remove(&name);
-                }
+                ipc_ns.mqueue_manager().lock().rollback(&name, &queue);
             }
             Err(err)
         }
@@ -1680,23 +1512,7 @@ pub fn sys_mq_unlink<M: UserMemory + ?Sized>(
     let name = normalize_name(memory, name)?;
     let curr = current();
     let ipc_ns = curr.as_thread().ipc_ns();
-    // An old queue remains alive through open descriptors after unlink and a
-    // same name may be recreated immediately.  Make the permission decision
-    // and removal one namespace-manager transaction so an old lookup can
-    // never unlink that successor.
-    let mut manager = ipc_ns.mqueue_manager().lock();
-    let queue = manager
-        .queues
-        .get(&name)
-        .cloned()
-        .ok_or(AxError::NotFound)?;
-    let queue = queue.lock();
-    let curr = current();
-    let cred = curr.as_thread().current_cred();
-    check_unlink_authority(queue.uid, &cred)?;
-    drop(queue);
-    let removed = manager.queues.remove(&name);
-    drop(removed);
+    mqueuefs_unlink(&ipc_ns, &name)?;
     Ok(0)
 }
 
@@ -1721,13 +1537,13 @@ pub fn sys_mq_timedsend<M: UserMemory + ?Sized>(
     }
     {
         let queue = file.queue.lock();
-        if msg_len > queue.msgsize {
+        if msg_len > queue.state.message_size() {
             return Err(AxError::from(LinuxError::EMSGSIZE));
         }
     }
     let data = vm_load(memory, msg_ptr, msg_len).map_err(map_usercopy_error)?;
 
-    let waiter = MqSenderWaiter::new(MqOutgoing {
+    let waiter = MqSenderWaiter::new(MqMessage {
         priority: msg_prio,
         sender: current_mq_sender(),
         data,
@@ -1790,7 +1606,7 @@ pub fn sys_mq_timedreceive<M: UserMemory + ?Sized>(
         // check when both the buffer pointer and the length are absent
         // (`msg_ptr || msg_len`), letting a receive discard the payload.
         let queue = file.queue.lock();
-        if msg_len < queue.msgsize && (!msg_ptr.is_null() || msg_len != 0) {
+        if msg_len < queue.state.message_size() && (!msg_ptr.is_null() || msg_len != 0) {
             return Err(AxError::from(LinuxError::EMSGSIZE));
         }
     }
@@ -1838,51 +1654,44 @@ pub fn sys_mq_notify<M: UserMemory + ?Sized>(
 
     let mut rejected = None;
     let mut detached_registration = None;
-    let mut busy = false;
     let removed = {
         let mut registry = ipc_ns.mqueue_notifications().lock();
         let mut queue = queue_file.lock();
         if let Some(notifier) = notifier {
-            if queue.notifier.is_some() || registry.entries.contains_key(&notifier.registration.id)
-            {
+            let id = notifier.registration.id;
+            if registry.entries.contains_key(&id) {
                 rejected = Some(notifier);
-                busy = true;
-                None
             } else {
-                let id = notifier.registration.id;
-                registry.entries.insert(
-                    id,
-                    MqNotificationRegistration {
-                        owner: notifier.pid,
-                        queue: Arc::downgrade(&queue_file),
-                        token: notifier.registration.clone(),
-                    },
-                );
-                queue.notifier = Some(notifier);
-                None
+                let owner = notifier.pid;
+                let token = notifier.registration.clone();
+                match queue.state.register(notifier) {
+                    Ok(()) => {
+                        registry.entries.insert(
+                            id,
+                            MqNotificationRegistration {
+                                owner,
+                                queue: Arc::downgrade(&queue_file),
+                                token,
+                            },
+                        );
+                    }
+                    Err(notifier) => rejected = Some(notifier),
+                }
             }
+            None
         } else {
             let curr_pid = current_thread.proc_data.proc.pid();
-            if queue
-                .notifier
-                .as_ref()
-                .is_some_and(|notifier| notifier.pid == curr_pid)
-            {
-                let removed = queue.notifier.take();
-                if let Some(notifier) = removed.as_ref() {
-                    detached_registration = registry.entries.remove(&notifier.registration.id);
-                }
-                removed
-            } else {
-                None
+            let removed = queue.state.detach_if(|notifier| notifier.pid == curr_pid);
+            if let Some(notifier) = removed.as_ref() {
+                detached_registration = registry.entries.remove(&notifier.registration.id);
             }
+            removed
         }
     };
     // A rejected preallocated RT record may deallocate and release account
     // Arcs; do that only after the queue mutex is gone.
-    drop(rejected);
     drop(detached_registration);
-    if busy {
+    if rejected.is_some() {
         return Err(AxError::ResourceBusy);
     }
     remove_notification(removed);
@@ -2001,6 +1810,9 @@ mod tests {
                 0,
                 default_attr(&namespace),
                 &namespace,
+                namespace
+                    .try_charge_mqueue(Kuid::INITIAL_ROOT, 1, 1)
+                    .unwrap(),
             )
             .unwrap(),
         ));
@@ -2054,7 +1866,7 @@ mod tests {
             fn wake(self: Arc<Self>) {
                 // The sender may immediately lock the queue and retry.
                 let queue = self.queue.try_lock().expect("wake after queue unlock");
-                assert!(queue.messages.len() < queue.maxmsg);
+                assert!(!queue.state.is_full());
                 self.count.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -2073,18 +1885,22 @@ mod tests {
                     0,
                     attr,
                     &ipc_ns,
+                    ipc_ns.try_charge_mqueue(Kuid::INITIAL_ROOT, 1, 1).unwrap(),
                 )
                 .unwrap(),
             ));
-            queue.lock().insert_message(MqOutgoing {
-                priority: 3,
-                sender: MqSender {
-                    pid: 1,
-                    real_uid: Kuid::INITIAL_ROOT,
-                    pid_ns: pid_ns.clone(),
-                },
-                data: vec![1, 2, 3, 4],
-            });
+            queue
+                .lock()
+                .dispatch_message(MqMessage {
+                    priority: 3,
+                    sender: MqSender {
+                        pid: 1,
+                        real_uid: Kuid::INITIAL_ROOT,
+                        pid_ns: pid_ns.clone(),
+                    },
+                    data: vec![1, 2, 3, 4],
+                })
+                .unwrap();
             let readiness = queue.lock().readiness.clone();
             let sender = Arc::new(SenderWake {
                 count: AtomicUsize::new(0),
@@ -2117,7 +1933,7 @@ mod tests {
                 assert_eq!(provider.bytes, vec![0; 4]);
             }
             assert_eq!(sender.count.load(Ordering::Relaxed), 1);
-            assert!(queue.lock().messages.is_empty());
+            assert!(queue.lock().state.is_empty());
             readiness.writable.cancel(token);
         }
     }
@@ -2146,10 +1962,30 @@ mod tests {
                 0,
                 attr,
                 &ipc_ns,
+                ipc_ns.try_charge_mqueue(Kuid::INITIAL_ROOT, 1, 1).unwrap(),
             )
             .unwrap(),
         ));
         (queue, pid_ns, ipc_ns)
+    }
+
+    #[test]
+    fn named_queue_retains_charge_without_pinning_its_namespace() {
+        let _context = crate::test_support::scheduler_test_context();
+        let (queue, _pid_ns, ipc_ns) = handoff_queue(1, 8);
+        let name = queue.lock().name.clone();
+        let weak_queue = Arc::downgrade(&queue);
+        let weak_ns = Arc::downgrade(&ipc_ns);
+        let (handle, _) = ipc_ns
+            .mqueue_manager()
+            .lock()
+            .open(&name, |_| panic!("fresh namespace"), |_| Ok::<_, ()>(queue))
+            .unwrap();
+        drop(handle);
+        assert!(ipc_ns.try_charge_mqueue(Kuid::INITIAL_ROOT, 1, 1).is_err());
+        drop(ipc_ns);
+        assert!(weak_ns.upgrade().is_none());
+        assert!(weak_queue.upgrade().is_none());
     }
 
     fn handoff_sender(
@@ -2157,7 +1993,7 @@ mod tests {
         priority: u32,
         data: &[u8],
     ) -> Arc<MqSenderWaiter> {
-        MqSenderWaiter::new(MqOutgoing {
+        MqSenderWaiter::new(MqMessage {
             priority,
             sender: MqSender {
                 pid: 1,
@@ -2186,7 +2022,7 @@ mod tests {
         let receiver = MqReceiver::new();
         {
             let mut queue = queue.lock();
-            queue.notifier = Some(handoff_notifier(&ipc_ns));
+            assert!(queue.state.register(handoff_notifier(&ipc_ns)).is_ok());
             queue.park_receiver(&receiver);
         }
 
@@ -2202,8 +2038,8 @@ mod tests {
         // Linux `pipelined_send()` stores into the waiter's message and never
         // touches `msg_tree`, so the queue stays empty and `__do_notify()` is
         // not reached: the registration survives for the next empty edge.
-        assert!(queue.lock().messages.is_empty());
-        assert!(queue.lock().notifier.is_some());
+        assert!(queue.lock().state.is_empty());
+        assert!(queue.lock().state.notification().is_some());
         assert!(publish.receiver.is_some());
         assert!(!publish.readable);
         assert!(publish.notify.is_none());
@@ -2219,7 +2055,13 @@ mod tests {
     #[test]
     fn tree_insert_consumes_the_notification_only_on_the_empty_edge() {
         let (queue, pid_ns, ipc_ns) = handoff_queue(4, 8);
-        queue.lock().notifier = Some(handoff_notifier(&ipc_ns));
+        assert!(
+            queue
+                .lock()
+                .state
+                .register(handoff_notifier(&ipc_ns))
+                .is_ok()
+        );
 
         let first = handoff_sender(&pid_ns, 1, b"one");
         let publish = {
@@ -2231,7 +2073,7 @@ mod tests {
         };
         assert!(publish.readable);
         assert!(publish.notify.is_some());
-        assert!(queue.lock().notifier.is_none());
+        assert!(queue.lock().state.notification().is_none());
 
         let second = handoff_sender(&pid_ns, 2, b"two");
         let publish = {
@@ -2243,7 +2085,7 @@ mod tests {
         };
         assert!(publish.readable);
         assert!(publish.notify.is_none());
-        assert_eq!(queue.lock().messages.len(), 2);
+        assert_eq!(queue.lock().state.len(), 2);
     }
 
     #[test]
@@ -2253,15 +2095,17 @@ mod tests {
         let second = handoff_sender(&pid_ns, 2, b"second");
         {
             let mut queue = queue.lock();
-            queue.insert_message(MqOutgoing {
-                priority: 5,
-                sender: MqSender {
-                    pid: 1,
-                    real_uid: Kuid::INITIAL_ROOT,
-                    pid_ns: pid_ns.clone(),
-                },
-                data: b"stored".to_vec(),
-            });
+            queue
+                .dispatch_message(MqMessage {
+                    priority: 5,
+                    sender: MqSender {
+                        pid: 1,
+                        real_uid: Kuid::INITIAL_ROOT,
+                        pid_ns: pid_ns.clone(),
+                    },
+                    data: b"stored".to_vec(),
+                })
+                .unwrap();
             queue.park_sender(&first);
             queue.park_sender(&second);
         }
@@ -2279,8 +2123,7 @@ mod tests {
         assert!(publish.sender.is_some());
         assert!(!publish.writable);
         let queue_guard = queue.lock();
-        assert_eq!(queue_guard.messages.len(), 1);
-        assert_eq!(queue_guard.messages[0].data, b"first".to_vec());
+        assert_eq!(queue_guard.state.len(), 1);
         assert_eq!(queue_guard.senders.len(), 1);
         assert!(queue_guard.receivers.is_empty());
         drop(queue_guard);
@@ -2297,7 +2140,35 @@ mod tests {
         // not insert the staged message a second time.
         assert!(publish.notify.is_none());
         assert!(!publish.readable);
-        assert_eq!(queue.lock().messages.len(), 1);
+        assert_eq!(queue.lock().state.len(), 1);
+        let (message, _) = queue.lock().take_message().unwrap();
+        assert_eq!(message.data, b"first");
+    }
+
+    #[test]
+    fn failed_sender_wait_cannot_refill_but_a_committed_handoff_wins() {
+        let (queue, pid_ns, _ipc_ns) = handoff_queue(1, 8);
+        let initial = handoff_sender(&pid_ns, 1, b"initial");
+        let canceled = handoff_sender(&pid_ns, 1, b"canceled");
+        let accepted = handoff_sender(&pid_ns, 1, b"accepted");
+        let mut queue = queue.lock();
+        assert!(matches!(
+            queue.attempt_send(&initial, true),
+            Ok(MqSendAttempt::Sent(_))
+        ));
+        for waiter in [&canceled, &accepted] {
+            assert!(matches!(
+                queue.attempt_send(waiter, true),
+                Ok(MqSendAttempt::Sleep)
+            ));
+        }
+        assert!(!queue.abandon_sender(&canceled));
+        let (_, publish) = queue.take_message().unwrap();
+        assert!(Arc::ptr_eq(&publish.sender.unwrap(), &accepted));
+        assert!(queue.abandon_sender(&accepted));
+        assert_eq!(queue.take_message().unwrap().0.data, b"accepted");
+        assert!(queue.take_message().is_none());
+        assert_eq!(canceled.take_staged().unwrap().data, b"canceled");
     }
 
     #[test]
@@ -2328,7 +2199,7 @@ mod tests {
             claimed.expect("the pipelined message survives").data,
             b"kept".to_vec()
         );
-        assert!(queue.lock().messages.is_empty());
+        assert!(queue.lock().state.is_empty());
     }
 
     #[test]
@@ -2713,6 +2584,7 @@ mod tests {
                 0,
                 default_attr(&ipc_ns),
                 &ipc_ns,
+                ipc_ns.try_charge_mqueue(Kuid::INITIAL_ROOT, 1, 1).unwrap(),
             )
             .unwrap(),
         ));
@@ -2723,20 +2595,26 @@ mod tests {
         let prepared = PreparedSignal::try_accounted(info.clone(), &per_user, 4, &global).unwrap();
         let target_user_ns = UserNamespace::try_new_root().unwrap();
         let target_pid_ns = PidNamespace::try_new_root(target_user_ns.clone()).unwrap();
-        queue.lock().notifier = Some(MqNotifier {
-            pid,
-            ipc_ns: Some(Arc::downgrade(&ipc_ns)),
-            notify: SIGEV_SIGNAL as i32,
-            thread: None,
-            signal: Some(MqSignalNotifier {
-                target: Weak::new(),
-                target_user_ns,
-                target_pid_ns,
-                info,
-                prepared,
-            }),
-            registration: token.clone(),
-        });
+        assert!(
+            queue
+                .lock()
+                .state
+                .register(MqNotifier {
+                    pid,
+                    ipc_ns: Some(Arc::downgrade(&ipc_ns)),
+                    notify: SIGEV_SIGNAL as i32,
+                    thread: None,
+                    signal: Some(MqSignalNotifier {
+                        target: Weak::new(),
+                        target_user_ns,
+                        target_pid_ns,
+                        info,
+                        prepared,
+                    }),
+                    registration: token.clone(),
+                })
+                .is_ok()
+        );
         ipc_ns.mqueue_notifications().lock().entries.insert(
             token.id,
             MqNotificationRegistration {
@@ -2764,18 +2642,25 @@ mod tests {
                 0,
                 default_attr(&ipc_ns),
                 &ipc_ns,
+                ipc_ns.try_charge_mqueue(Kuid::INITIAL_ROOT, 1, 1).unwrap(),
             )
             .unwrap(),
         ));
         let token = new_notification_token().unwrap();
-        queue.lock().notifier = Some(MqNotifier {
-            pid,
-            ipc_ns: Some(Arc::downgrade(&ipc_ns)),
-            notify: SIGEV_NONE as i32,
-            thread: None,
-            signal: None,
-            registration: token.clone(),
-        });
+        assert!(
+            queue
+                .lock()
+                .state
+                .register(MqNotifier {
+                    pid,
+                    ipc_ns: Some(Arc::downgrade(&ipc_ns)),
+                    notify: SIGEV_NONE as i32,
+                    thread: None,
+                    signal: None,
+                    registration: token.clone(),
+                })
+                .is_ok()
+        );
         ipc_ns.mqueue_notifications().lock().entries.insert(
             token.id,
             MqNotificationRegistration {
@@ -2794,7 +2679,7 @@ mod tests {
         let (ipc_ns, queue, token) = install_inert_notification(pid);
         cleanup_process_mqueue_notifications_in(&ipc_ns, pid);
 
-        assert!(queue.lock().notifier.is_none());
+        assert!(queue.lock().state.notification().is_none());
         assert!(!token.active.load(Ordering::Acquire));
         assert!(
             !ipc_ns
@@ -2810,7 +2695,7 @@ mod tests {
         let _context = crate::test_support::scheduler_test_context();
         let pid = 0xf002;
         let (ipc_ns, queue, token) = install_inert_notification(pid);
-        let moved = queue.lock().notifier.take().unwrap();
+        let moved = queue.lock().state.detach_if(|_| true).unwrap();
 
         cleanup_process_mqueue_notifications_in(&ipc_ns, pid);
         assert!(!claim_notification(&moved));
@@ -2826,7 +2711,7 @@ mod tests {
         assert_eq!(global.queued(), 1);
 
         cleanup_process_mqueue_notifications_in(&ipc_ns, pid);
-        assert!(queue.lock().notifier.is_none());
+        assert!(queue.lock().state.notification().is_none());
         assert!(!token.active.load(Ordering::Acquire));
         assert_eq!(per_user.queued(), 0);
         assert_eq!(global.queued(), 0);
@@ -2837,7 +2722,7 @@ mod tests {
         let _context = crate::test_support::scheduler_test_context();
         let pid = 0xf004;
         let (ipc_ns, queue, token, per_user, global) = install_accounted_notification(pid);
-        let moved = queue.lock().notifier.take().unwrap();
+        let moved = queue.lock().state.detach_if(|_| true).unwrap();
 
         cleanup_process_mqueue_notifications_in(&ipc_ns, pid);
         assert!(!claim_notification(&moved));

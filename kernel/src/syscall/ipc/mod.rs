@@ -67,7 +67,7 @@ pub(crate) struct IpcNamespace {
     mqueue: Mutex<MqManager>,
     mqueue_notifications: Mutex<MqNotificationRegistry>,
     shm_locked_bytes: Mutex<BTreeMap<Kuid, usize>>,
-    mq_accounted_bytes: Mutex<BTreeMap<Kuid, usize>>,
+    mq_accounted_bytes: Arc<mqueue::Mutex<BTreeMap<Kuid, usize>>>,
     sem_next_id: AtomicI32,
     shm_next_id: AtomicI32,
     /// Linux `ns->sem_ctls`: `{ semmsl, semmns, semopm, semmni }`, the SysV
@@ -111,7 +111,8 @@ impl IpcNamespace {
             mqueue: Mutex::new(MqManager::new()),
             mqueue_notifications: Mutex::new(MqNotificationRegistry::new()),
             shm_locked_bytes: Mutex::new(BTreeMap::new()),
-            mq_accounted_bytes: Mutex::new(BTreeMap::new()),
+            mq_accounted_bytes: Arc::try_new(mqueue::Mutex::new(BTreeMap::new()))
+                .map_err(|_| AxError::NoMemory)?,
             sem_next_id: AtomicI32::new(-1),
             shm_next_id: AtomicI32::new(-1),
             semmsl: AtomicUsize::new(sem::SEMMSL),
@@ -284,7 +285,7 @@ impl IpcNamespace {
     /// The charge token belongs to the queue, rather than an open descriptor,
     /// so unlink does not release it until the final file reference vanishes.
     pub(crate) fn try_charge_mqueue(
-        self: &Arc<Self>,
+        &self,
         user: Kuid,
         bytes: usize,
         limit: u64,
@@ -299,21 +300,10 @@ impl IpcNamespace {
         }
         charges.insert(user, next);
         Ok(MqCharge {
-            namespace: self.clone(),
+            account: self.mq_accounted_bytes.clone(),
             user,
             bytes,
         })
-    }
-
-    fn release_mqueue_charge(&self, user: Kuid, bytes: usize) {
-        let mut charges = self.mq_accounted_bytes.lock();
-        let Some(current) = charges.get_mut(&user) else {
-            return;
-        };
-        *current = current.saturating_sub(bytes);
-        if *current == 0 {
-            charges.remove(&user);
-        }
     }
 }
 
@@ -332,15 +322,23 @@ impl Drop for ShmLockCharge {
 }
 
 /// RAII ownership for one namespace-local POSIX mqueue resource charge.
+/// Retain only the ledger, not the namespace which also owns named queues.
 pub(crate) struct MqCharge {
-    namespace: Arc<IpcNamespace>,
+    account: Arc<mqueue::Mutex<BTreeMap<Kuid, usize>>>,
     user: Kuid,
     bytes: usize,
 }
 
 impl Drop for MqCharge {
     fn drop(&mut self) {
-        self.namespace.release_mqueue_charge(self.user, self.bytes);
+        let mut charges = self.account.lock();
+        let Some(current) = charges.get_mut(&self.user) else {
+            return;
+        };
+        *current = current.saturating_sub(self.bytes);
+        if *current == 0 {
+            charges.remove(&self.user);
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-//! System V IPC state and POSIX mqueue policy.
+//! System V IPC and POSIX message queue state.
 //! SysV queue state and registry policy live here; permission context,
 //! user memory, synchronization and scheduling are explicit caller adapters.
 #![no_std]
@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod mqueue;
 pub mod sysv_msg;
 pub mod sysv_sem;
 pub mod sysv_shm;
@@ -208,45 +209,6 @@ pub const fn validate_mq_name(raw: &[u8]) -> Result<(), MqNameError> {
         return Err(MqNameError::TooLong);
     }
     Ok(())
-}
-
-/// The `(priority, sequence)` identity of one queued message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MqKey {
-    pub priority: u32,
-    pub sequence: u64,
-}
-
-/// `msg_insert()` places a message before every stored message that must be
-/// dequeued first; `msg_get()` always removes the front of that order.
-///
-/// The order is descending `mq_prio` (`msg_tree` keeps low priorities left and
-/// high priorities right) with FIFO inside one priority, because `msg_insert()`
-/// appends with `list_add_tail()` to the leaf's `msg_list` and `msg_get()`
-/// takes `list_first_entry()`.
-pub const fn mqueue_dequeue_precedes(a: MqKey, b: MqKey) -> bool {
-    a.priority > b.priority || (a.priority == b.priority && a.sequence < b.sequence)
-}
-
-/// Prefix form of [`mqueue_dequeue_precedes`] for a binary-search insertion
-/// point: true while `stored` must stay ahead of `candidate`.
-pub const fn mqueue_insert_prefix(stored: MqKey, candidate: MqKey) -> bool {
-    !mqueue_dequeue_precedes(candidate, stored)
-}
-
-/// One-shot `mq_notify` publication rule.
-///
-/// `__do_notify()` (`ipc/mqueue.c`) consumes the registration only for the
-/// message `msg_insert()` added to an *empty* `msg_tree`, and only when no
-/// receiver was served synchronously: `info->notify_owner != NULL &&
-/// info->attr.mq_curmsgs == 1`. A message handed straight to a blocked receiver
-/// never touches the tree, so it leaves the registration armed.
-pub const fn mq_notify_fires(
-    registration: bool,
-    pipelined_receiver: bool,
-    messages_after_send: usize,
-) -> bool {
-    registration && !pipelined_receiver && messages_after_send == 1
 }
 
 /// Why Linux `may_delete_dentry()` would refuse an `mq_unlink`.
@@ -1450,43 +1412,6 @@ mod tests {
         assert_eq!(validate_mq_name(&long_dots), Err(MqNameError::TooLong));
         let long_with_slash = [b'/'; MQ_NAME_MAX + 1];
         assert_eq!(validate_mq_name(&long_with_slash), Err(MqNameError::Invalid));
-    }
-
-    #[test]
-    fn mqueue_dequeue_order_is_priority_then_fifo() {
-        let low_first = MqKey {
-            priority: 1,
-            sequence: 0,
-        };
-        let low_second = MqKey {
-            priority: 1,
-            sequence: 1,
-        };
-        let high = MqKey {
-            priority: 2,
-            sequence: 2,
-        };
-        assert!(mqueue_dequeue_precedes(high, low_first));
-        assert!(mqueue_dequeue_precedes(low_first, low_second));
-        assert!(!mqueue_dequeue_precedes(low_second, low_first));
-        assert!(!mqueue_dequeue_precedes(high, high));
-        // Insertion keeps the stored prefix ahead of the candidate, so equal
-        // priorities stay FIFO and a higher priority jumps the queue.
-        assert!(mqueue_insert_prefix(high, low_first));
-        assert!(!mqueue_insert_prefix(low_first, high));
-        assert!(mqueue_insert_prefix(low_first, low_second));
-    }
-
-    #[test]
-    fn mq_notify_only_fires_on_the_unsupervised_empty_edge() {
-        // Empty -> one message inserted by msg_insert(): notification fires.
-        assert!(mq_notify_fires(true, false, 1));
-        // Pipelined to a blocked receiver: the tree is untouched.
-        assert!(!mq_notify_fires(true, true, 0));
-        assert!(!mq_notify_fires(true, true, 1));
-        // No registration, or a message that did not cross the empty edge.
-        assert!(!mq_notify_fires(false, false, 1));
-        assert!(!mq_notify_fires(true, false, 2));
     }
 
     #[test]

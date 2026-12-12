@@ -1,5 +1,12 @@
 # Linux IPC ownership
 
+`mqueue::Names` owns POSIX queue publication, unlink and identity-checked
+rollback after failed descriptor installation. A retained `mqueue::Queue`
+owns its charge, ordered messages and one-shot registration. It decides when
+to serve a waiting receiver directly or refill a freed slot from a blocked
+sender. The kernel supplies waiter slots under the queue lock and delivers
+wakeups and notifications after unlocking.
+
 `sysv_msg::MessageQueue` owns one SysV message queue's payloads, selection,
 capacity, ownership metadata, send/receive metadata and removed state.
 A successful destructive receive transfers the payload before usercopy;
