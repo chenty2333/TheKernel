@@ -14,6 +14,9 @@ use crate::{AioError, IoEvent, cancelled_completion, event_budget::EventBudget};
 pub enum Terminal {
     Completed(i64),
     Cancelled,
+    /// Worker publication failed. Return the credit without a CQE unless
+    /// the operation's atomic claim observes a successful io_cancel.
+    SubmissionFailed,
 }
 
 /// The identity and operation token carried by a retained provider request.
@@ -133,24 +136,20 @@ impl<'a, R: RetainedRequest> ContextState<'a, R> {
         Some(outcome)
     }
 
-    /// Failed publication releases just this request's credit, never one
-    /// from a concurrent batch. A prior terminal winner keeps its event.
-    pub fn rollback(&mut self, request: &Arc<R>) {
-        self.take_terminal(request, Terminal::Cancelled);
-    }
-
     /// Returns the sole permission to signal the request's eventfd.
     pub fn complete(&mut self, request: &Arc<R>, proposed: Terminal) -> bool {
         let Some(outcome) = self.take_terminal(request, proposed) else {
             return false;
         };
+        let result = match outcome {
+            Terminal::Completed(result) => result,
+            Terminal::Cancelled => cancelled_completion(request.is_poll()),
+            Terminal::SubmissionFailed => return false,
+        };
         self.events.push_back(IoEvent {
             data: request.data(),
             object: request.object(),
-            result: match outcome {
-                Terminal::Completed(result) => result,
-                Terminal::Cancelled => cancelled_completion(request.is_poll()),
-            },
+            result,
             result2: 0,
         });
         true
@@ -265,6 +264,43 @@ mod tests {
     }
 
     #[test]
+    fn failed_spawn_publishes_only_if_cancellation_already_won() {
+        for poll in [false, true] {
+            for cancelled in [false, true] {
+                let budget = EventBudget::new(1);
+                let mut state = ContextState::new(&budget, 1).unwrap();
+                let mut batch = state.reserve(1).unwrap();
+                let request = Request::new(1, poll);
+                state.register(&mut batch, &request).unwrap();
+                if cancelled {
+                    // io_cancel won the operation but has not yet taken the
+                    // context lock to post its event.
+                    request.request_cancel();
+                }
+                assert_eq!(
+                    state.complete(&request, Terminal::SubmissionFailed),
+                    cancelled
+                );
+                state.finish_submit(batch);
+                assert!(!state.complete(&request, Terminal::Cancelled));
+                assert!(state.lookup(1).is_none());
+                if cancelled {
+                    assert_eq!(state.reserve(1).unwrap_err(), AioError::Limit);
+                }
+                assert_eq!(
+                    state.copy_events(2, |_, event| {
+                        assert_eq!(event.result, if poll { 0 } else { -crate::ECANCELED });
+                        Ok::<_, ()>(())
+                    }),
+                    Ok(usize::from(cancelled))
+                );
+                let next = state.reserve(1).unwrap();
+                state.finish_submit(next);
+            }
+        }
+    }
+
+    #[test]
     fn cancellation_before_failed_spawn_does_not_release_a_concurrent_credit() {
         let budget = EventBudget::new(3);
         let mut state = ContextState::new(&budget, 3).unwrap();
@@ -276,7 +312,7 @@ mod tests {
         request.request_cancel();
         assert!(state.complete(&request, Terminal::Completed(32)));
         assert!(!state.complete(&request, Terminal::Cancelled));
-        state.rollback(&request);
+        assert!(!state.complete(&request, Terminal::SubmissionFailed));
         state.finish_submit(first);
         // One unread CQE, one concurrent reservation and one unused slot.
         let third = state.reserve(3).unwrap();
@@ -313,12 +349,12 @@ mod tests {
             state.register(&mut batch, &replacement),
             Err(AioError::Busy)
         );
-        state.rollback(&old);
+        assert!(!state.complete(&old, Terminal::SubmissionFailed));
         state.register(&mut batch, &replacement).unwrap();
         state.finish_submit(batch);
         assert!(!state.begin_issue(&old));
         assert!(!state.complete(&old, Terminal::Completed(3)));
-        state.rollback(&old);
+        assert!(!state.complete(&old, Terminal::SubmissionFailed));
         assert!(state.begin_issue(&replacement));
         assert!(state.complete(&replacement, Terminal::Cancelled));
         assert!(!state.complete(&replacement, Terminal::Completed(3)));

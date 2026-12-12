@@ -678,7 +678,7 @@ fn submit_poll_request(
         move || run_poll_request(worker_context, worker_request, file, interest),
         name,
     ) {
-        context.state.lock().rollback(&request);
+        publish_terminal(context, &request, Terminal::SubmissionFailed);
         return Err(error);
     }
     Ok(())
@@ -772,7 +772,7 @@ fn submit_classic_request(
     let start_worker = match queue_result {
         Ok(start_worker) => start_worker,
         Err(error) => {
-            context.state.lock().rollback(&request);
+            publish_terminal(context, &request, Terminal::SubmissionFailed);
             return Err(error);
         }
     };
@@ -789,7 +789,7 @@ fn submit_classic_request(
                 }
                 engine.workers_reserved = engine.workers_reserved.saturating_sub(1);
             }
-            context.state.lock().rollback(&request);
+            publish_terminal(context, &request, Terminal::SubmissionFailed);
             return Err(error);
         }
     }
@@ -1500,6 +1500,31 @@ mod tests {
                     })
                     .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn failed_spawn_claim_honors_a_racing_io_cancel() {
+        for cancelled in [false, true] {
+            let context = context(1);
+            let request = retain_request(&context, false);
+            if cancelled {
+                assert!(request.operation.request_cancel());
+            }
+            publish_terminal(&context, &request, Terminal::SubmissionFailed);
+            if cancelled {
+                finish_cancelled_request(&context, &request);
+            }
+            assert!(!request.operation.request_cancel());
+            let mut state = context.state.lock();
+            assert!(state.lookup(request.iocb).is_none());
+            assert_eq!(state.ready(), usize::from(cancelled));
+            state
+                .copy_events(1, |_, event| {
+                    assert_eq!(event.result, -i64::from(LinuxError::ECANCELED.code()));
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
         }
     }
 
