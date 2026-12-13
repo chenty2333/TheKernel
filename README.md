@@ -25,8 +25,8 @@ make run ACCEL=tcg
 ```
 
 The first run builds the development image and downloads the pinned tools.
-At the guest prompt, try `uname -a` and `ls -l /proc/self/fd`. Type `exit`
-to shut down.
+At the guest prompt, try `uname -a`, then `ls -l /proc/$$/fd` to see where
+the shell's file descriptors point. Type `exit` to shut down.
 
 The reference machine is QEMU q35 with UEFI. TCG works without KVM.
 If you have access to `/dev/kvm`, use `make run` for hardware acceleration.
