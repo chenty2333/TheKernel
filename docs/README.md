@@ -1,22 +1,28 @@
 # TheKernel handbook
 
-| I want to… | Start here |
+New to TheKernel? [Boot a BusyBox shell](../README.md#boot-a-shell) or
+[follow `pipe2` from the syscall handler to its tests](components.md#when-does-a-file-descriptor-become-visible).
+For the boot sequence, start at [kernel entry](../kernel/src/entry.rs).
+
+| Task | Guide |
 | --- | --- |
 | Build an image, boot a shell or find the output | [Building and running](build-workflow.md) |
 | Choose a test or reproduce a CI failure | [Testing](testing.md) |
-| Trace an operation across the kernel | [Components and ownership](components.md) |
-| Change syscall behavior or interpret a compatibility claim | [Linux ABI](abi.md) |
+| Find which component owns a resource | [Components and ownership](components.md) |
+| Check a syscall against Linux | [Linux ABI](abi.md) |
 | Read guest logs or trace an async request | [Debugging](debugging.md) |
-| Compare two builds against Linux | [Benchmarking](benchmarks.md) |
+| Benchmark a build against Linux | [Benchmarking](benchmarks.md) |
 | Run Weston or check a rendered frame | [Graphics](graphics-rootfs.md) |
-| Distinguish an emulator check from board bring-up | [Hardware](hardware.md) |
+| Choose a machine profile or plan a board test | [Hardware](hardware.md) |
 
-The [application fixtures](../tests/guest/apps/README.md) and
-[ABI experiments](../abi/README.md) keep their instructions beside their
-inputs. For reuse or distribution, start with [NOTICE](../NOTICE), then
-check the package manifest and its own notices. The [licensing](licensing.md)
-and [provenance](upstream-provenance.md) records retain historical source
-attributions, including superseded paths.
+Run [application workloads](../tests/guest/apps/README.md) on both kernels
+or explore the [standalone ABI models and experiments](../abi/README.md).
+Each has its own setup instructions.
+
+For reuse or distribution, start with [NOTICE](../NOTICE), then check the
+package manifest and its own notices. The [licensing](licensing.md) and
+[provenance](upstream-provenance.md) records include historical source
+attributions, even for paths that have since changed.
 
 ## What belongs here
 

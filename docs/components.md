@@ -1,30 +1,42 @@
 # Components and ownership
 
-TheKernel links one kernel. A crate boundary tells you what can be built
-independently; it does not tell you who can change an object. To find the
-owner, follow **creation, publication, failure and final release**.
+A crate boundary tells you what can be built independently, not who can
+change an object. To find the owner, follow **creation, publication,
+failure and final release**.
 
-## Read a request
+## From boot to the first syscall
 
 [Boot](../kernel/src/main.rs) selects the initial command. [Kernel entry](../kernel/src/entry.rs)
 assembles the runtime, root mount, credentials, namespaces and first user
-task. Once in userspace, the [syscall entry](../kernel/src/syscall/mod.rs)
-coordinates filtering, dispatch, restart and return. It should not be
-necessary to invoke a syscall to test a component's state transitions.
+task. When that task makes a system call, the [syscall entry](../kernel/src/syscall/mod.rs)
+coordinates filtering, dispatch, restart and return.
 
-For a file descriptor, start with [the kernel adapter](../kernel/src/file/fd_table.rs).
-`FdTable` is a specialization of `tk_linux_fd::ManagedFdTable`. The adapter
-supplies `KernelFdResources`, including the actual file objects. The
-[FD component](../crates/linux/fd/src/lib.rs) owns table synchronization,
-reservations, publication and rollback. Reserving a number does not make it
-visible to another lookup. Closing it removes that binding; it does not
-necessarily destroy the open file description. A duplicate or an in-flight
-rights transfer can retain the description.
+## When does a file descriptor become visible?
 
-This distinction determines where a fix belongs. A reservation leaked
-after failed publication is a table problem. A file provider released
-under the wrong credentials is an integration problem. Both can look
-like an unexpected result from `openat`.
+1. [Dispatch](../kernel/src/syscall/dispatch.rs) routes both `pipe` and
+   `pipe2` to [`sys_pipe2`](../kernel/src/syscall/fs/pipe.rs). It reserves
+   a descriptor number for each end. Other threads sharing the table can
+   neither allocate those numbers nor look up the pipe through them.
+2. The [kernel adapter](../kernel/src/file/fd_table.rs) specializes
+   [`ManagedFdTable`](../crates/linux/fd/src/managed.rs) with
+   `KernelFdResources`. The adapter supplies the file objects; the table
+   owns synchronization, reservations and rollback.
+3. `copy_then_install` copies both numbers to userspace before committing
+   either descriptor. If the copy fails, dropping the two pending
+   publications returns the slots. After a successful install, closing
+   a descriptor removes the binding. A duplicate or an in-flight rights
+   transfer can still keep the open file description alive.
+
+A leaked slot after a failed copy points to the table. A descriptor visible
+before the copy finishes points to the order of operations in the handler.
+
+The [table tests](../crates/linux/fd/src/managed/tests.rs) check that a
+dropped reservation frees the exact slot. The test beside `copy_then_install`
+checks visibility **during** the copy and after a fault. The
+[guest test](../tests/guest/portable/errno-priority-differential.c) checks
+a different question: does an unwritable output buffer produce `EFAULT`,
+and does `EMFILE` take precedence when the table is also full?
+See [testing](testing.md) for the host and paired guest commands.
 
 ## Other boundaries worth tracing
 

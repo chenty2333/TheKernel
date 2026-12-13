@@ -1,13 +1,21 @@
 # TheKernel
 
 TheKernel is an x86_64 operating system written in Rust. It runs unmodified
-Linux userspace on a monolithic kernel built from ArceOS-derived mechanisms
-and independently testable Linux components. The reference machine is QEMU
-q35 with UEFI. Physical hardware support is experimental.
+Linux programs on its own kernel. Boot a BusyBox shell or build a
+[Weston desktop](docs/graphics-rootfs.md#use-the-desktop).
+
+[ArceOS-derived mechanisms](crates/ax/) and [Linux ABI components](crates/linux/)
+link into one monolithic kernel. You can test a component in isolation
+without booting a VM. To check what an application sees, run the same
+userspace tests on TheKernel and Linux.
+
+[Handbook](docs/README.md) · [Components](docs/components.md) ·
+[Linux ABI](docs/abi.md) · [ABI experiments](abi/README.md) ·
+[Benchmarks](docs/benchmarks.md)
 
 ## Boot a shell
 
-On an x86_64 Linux host with Docker Compose v2, Git and Make:
+On an x86_64 Linux host with Git, Make and Docker Compose v2:
 
 ```sh
 git clone https://github.com/chenty2333/TheKernel.git
@@ -17,33 +25,36 @@ make run ACCEL=tcg
 ```
 
 The first run builds the development image and downloads the pinned tools.
-At the guest prompt, try `uname -a` and `ls /proc/self`. Exit the shell to
-shut down. Use `make run` for KVM when the host exposes a usable `/dev/kvm`.
-For a native compiler or the Weston desktop, see [Building and running](docs/build-workflow.md).
+At the guest prompt, try `uname -a` and `ls -l /proc/self/fd`. Type `exit`
+to shut down.
 
-## Change a component
+The reference machine is QEMU q35 with UEFI. TCG works without KVM.
+If you have access to `/dev/kvm`, use `make run` for hardware acceleration.
+[Physical hardware](docs/hardware.md) support is experimental. For a guest
+compiler or a desktop image, see [Building and running](docs/build-workflow.md).
+
+## Follow a system call
+
+What if `pipe2` can't write the two file descriptor numbers back to the
+caller? The [handler](kernel/src/syscall/fs/pipe.rs)
+reserves both numbers but installs neither descriptor until the copy
+succeeds. If it fails, the [descriptor table](crates/linux/fd/src/managed.rs)
+releases both slots.
+
+[Trace the failure path](docs/components.md#when-does-a-file-descriptor-become-visible)
+or choose a test after `make bootstrap`:
 
 ```sh
-make test PACKAGE=tk-linux-ipc  # one package, with the host suite's settings
-make test SUITE=guest          # boot the system tests under TCG
-make plan                      # inspect the daily verification stages
-make verify                    # run them
+make test PACKAGE=tk-linux-fd  # descriptor table on the host
+make test PACKAGE=tk-kernel    # kernel integration on the host
+make test SUITE=guest          # system tests in QEMU with TCG
+make test SUITE=abi            # paired TheKernel and Linux guests, requires KVM
 ```
 
-Run `make` for the command list. [Testing](docs/testing.md) explains when
-to use host tests, a product boot or a paired run against Linux. A passing
-daily run does not establish Linux compatibility or performance parity.
-
-## Read the code
-
-Start at [kernel entry](kernel/src/entry.rs) for boot, or the
-[syscall boundary](kernel/src/syscall/mod.rs) for a request. The
-[component guide](docs/components.md) follows state across that boundary.
-The [ABI guide](docs/abi.md) explains how dispatch, known differences and
-guest observations are recorded.
-
-[Documentation](docs/README.md) · [Benchmarking](docs/benchmarks.md) ·
-[ABI research tools](abi/README.md)
+Run `make` for the command list. Use `make plan` (host Python 3) to preview
+the daily checks and `make verify` to run them. The [testing guide](docs/testing.md)
+explains what each suite covers. A daily pass does not establish Linux
+compatibility or performance parity.
 
 ## Licensing
 
