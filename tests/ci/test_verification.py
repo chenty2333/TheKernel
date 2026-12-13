@@ -169,7 +169,7 @@ class VerificationTests(unittest.TestCase):
 
     def test_timeout_terminates_stage_process_group(self):
         process = Mock(pid=4321)
-        process.wait.side_effect = [subprocess.TimeoutExpired("test", 1), 0, 0]
+        process.wait.side_effect = [subprocess.TimeoutExpired("test", 1), subprocess.TimeoutExpired("test", 5), 0]
         stage = verify.Stage("guest", "test", ("test",), 1)
         with patch.object(verify.subprocess, "Popen", return_value=process) as popen, \
                 patch.object(verify.os, "killpg") as kill:
@@ -178,6 +178,23 @@ class VerificationTests(unittest.TestCase):
             self.assertTrue(popen.call_args.kwargs["start_new_session"])
             self.assertEqual(kill.call_args_list[0].args, (4321, signal.SIGTERM))
             self.assertEqual(kill.call_args_list[1].args, (4321, signal.SIGKILL))
+
+    def test_cancelled_stage_exits_on_term_without_signalling_a_reaped_group(self):
+        process = Mock(pid=4321)
+        process.wait.side_effect = [SystemExit(143), 0]
+        stage = verify.Stage("guest", "test", ("test",), 5)
+        previous = signal.getsignal(signal.SIGTERM)
+        with patch.object(verify.subprocess, "Popen", return_value=process), \
+                patch.object(verify.os, "killpg") as kill, self.assertRaises(SystemExit) as error:
+            verify.execute(stage, {})
+        self.assertEqual(error.exception.code, 143)
+        kill.assert_called_once_with(4321, signal.SIGTERM)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_probe_timeout_is_a_verification_failure(self):
+        with patch.object(verify.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 30)):
+            with self.assertRaisesRegex(ProductError, "git cat-file: FAIL type=timeout"):
+                verify.whitespace({"CI_DIFF_BASE": "missing"})
 
     def test_real_setsid_descendant_is_reaped_after_leader_sigkill(self):
         with test_tmpdir() as directory:

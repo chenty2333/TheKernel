@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import tomllib
 import time
 from dataclasses import dataclass
@@ -137,8 +138,21 @@ def _stage_descendants():
 
 
 def execute(stage: Stage, env: dict[str, str]) -> None:
+    def cancel(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    # The stage runs in its own session, so runner cancellation must reach
+    # the same cleanup path as a timeout. Preserve the embedding caller's policy.
     with _stage_descendants():
-        _execute(stage, env)
+        own_term = (threading.current_thread() is threading.main_thread()
+                    and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
+        if own_term:
+            signal.signal(signal.SIGTERM, cancel)
+        try:
+            _execute(stage, env)
+        finally:
+            if own_term:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
 def _execute(stage: Stage, env: dict[str, str]) -> None:
@@ -149,25 +163,39 @@ def _execute(stage: Stage, env: dict[str, str]) -> None:
         raise ProductError(f"verify: {stage.name}: FAIL type=environment: {error}") from error
     try:
         code = process.wait(timeout=stage.timeout)
-    except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+    except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as error:
         # A timed out Python wrapper can still own Cargo, make, or QEMU.
         # Stop the entire stage before allowing another run to reuse its state.
         try:
             os.killpg(process.pid, signal.SIGTERM)
             process.wait(timeout=5)
-        except (ProcessLookupError, subprocess.TimeoutExpired):
-            pass
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        process.wait()
-        if isinstance(error, KeyboardInterrupt):
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            # The subreaper also cleans up descendants of a leader that
+            # exited promptly on TERM. Never signal a reaped leader's PGID.
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired as stuck:
+                raise ProductError(f"verify: {stage.name}: failed to reap killed process") from stuck
+        if not isinstance(error, subprocess.TimeoutExpired):
             raise
         raise ProductError(f"verify: {stage.name}: FAIL type=timeout limit={stage.timeout}s") from error
     if code:
         raise ProductError(f"verify: {stage.name}: FAIL type={stage.failure} exit={code}")
     print(f"verify: {stage.name}: PASS", flush=True)
+
+
+def _query(command: tuple[str, ...], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True,
+                              text=True, timeout=30)
+    except subprocess.TimeoutExpired as error:
+        raise ProductError(f"verify: {command[0]} {command[1]}: FAIL type=timeout limit=30s") from error
 
 
 def environment(tier: str, env: dict[str, str]) -> None:
@@ -179,11 +207,11 @@ def environment(tier: str, env: dict[str, str]) -> None:
     # rustup run without --install never provisions a missing toolchain.
     execute(Stage("environment-toolchain", "environment", ("rustup", "run", pin["channel"], "rustc", "--version"), 30), env)
     for kind, expected in (("component", pin["components"]), ("target", pin["targets"])):
-        result = subprocess.run(("rustup", kind, "list", "--installed", "--toolchain", pin["channel"]), cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+        result = _query(("rustup", kind, "list", "--installed", "--toolchain", pin["channel"]), env)
         installed = result.stdout.splitlines()
         if result.returncode or any(not any(line == item or line.startswith(item + "-") for line in installed) for item in expected):
             raise ProductError(f"verify: environment: FAIL missing pinned {kind}; run tools/dev/setup-toolchain.sh")
-    version = subprocess.run(("axconfig-gen", "--version"), cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+    version = _query(("axconfig-gen", "--version"), env)
     if version.returncode or version.stdout.strip() != "axconfig-gen 0.2.1":
         raise ProductError("verify: environment: FAIL requires axconfig-gen 0.2.1; run tools/dev/setup-toolchain.sh")
     if tier == "hardware" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
@@ -205,15 +233,14 @@ def whitespace(env: dict[str, str]) -> None:
     # a genuinely unavailable commit an error.
     if base.strip("0") == "" and base:
         base = ""
-        merge_base = subprocess.run(("git", "merge-base", "origin/main", "HEAD"),
-                                    cwd=REPO_ROOT, capture_output=True, text=True)
+        merge_base = _query(("git", "merge-base", "origin/main", "HEAD"), env)
         if merge_base.returncode == 0:
             base = merge_base.stdout.strip()
         else:
             print("verify: whitespace: no diff base; a branch-creating push has no "
                   "previous state and origin/main is not fetched here", flush=True)
     if base:
-        valid = subprocess.run(("git", "cat-file", "-e", f"{base}^{{commit}}"), cwd=REPO_ROOT, capture_output=True).returncode == 0
+        valid = _query(("git", "cat-file", "-e", f"{base}^{{commit}}"), env).returncode == 0
         if not valid:
             raise ProductError("verify: whitespace: FAIL type=environment CI_DIFF_BASE commit is unavailable")
         execute(Stage("whitespace-commits", "static", ("git", "diff", "--check", base, "HEAD", "--"), 30), env)
