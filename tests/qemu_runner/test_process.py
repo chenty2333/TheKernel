@@ -464,6 +464,18 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.error_message)
         self.assertEqual(log, b"hello\n")
 
+    def test_exit_with_inherited_serial_writer_cannot_block_drain(self) -> None:
+        result, _, _ = self.run_child(
+            "import subprocess,sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("live console writer", result.error_message or "")
+
+    def test_unterminated_crash_at_exit_is_not_success(self) -> None:
+        result, _, _ = self.run_child("print('Oops: at shutdown', end='')")
+        self.assertEqual(result.runner_termination_reason, "kernel-crash")
+        self.assertIn("Oops: at shutdown", result.error_message or "")
+
     def test_total_timeout_is_bounded(self) -> None:
         result, _, _ = self.run_child(
             "import time; time.sleep(5)",

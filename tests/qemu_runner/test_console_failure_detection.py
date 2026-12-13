@@ -187,6 +187,15 @@ class CrashVerdictTests(unittest.TestCase):
             self.assertIn("(diagnostic stream)", result.error_message)
             self.assertIn(str(diagnostic), result.error_message)
 
+    def test_diagnostic_final_write_does_not_need_a_newline(self) -> None:
+        with test_tmpdir() as directory:
+            root = Path(directory)
+            diagnostic = root / "kernel.log"
+            result = run(root, f"from pathlib import Path; Path({str(diagnostic)!r}).write_text('Oops: exit')",
+                         diagnostic=diagnostic)
+            self.assertEqual(result.returncode, KERNEL_CRASH_RETURN_CODE)
+            self.assertIn("diagnostic", result.error_message)
+
     def test_a_crash_before_the_first_case_is_attributed_to_no_case(self) -> None:
         with test_tmpdir() as directory:
             root = Path(directory)

@@ -378,11 +378,10 @@ def _wait_for_process(
             KERNEL_CRASH_TERMINATION_REASON,
         )
 
-    def scan_diagnostic_stream() -> tuple[int, str, bool, str] | None:
+    def scan_diagnostic_stream(*, final: bool = False) -> tuple[int, str, bool, str] | None:
         """Feed this run's appended diagnostic-UART bytes to the crash rule.
 
-        Only complete lines are classified: the panic header and its payload are
-        separate writes, and a half line must not be matched twice.
+        Keep a partial line until the next write or the writer exits.
         """
 
         nonlocal diagnostic_offset
@@ -393,10 +392,12 @@ def _wait_for_process(
                 chunk = handle.read(_DIAGNOSTIC_READ_BYTES)
         except OSError:
             return None  # Not created yet, or removed: nothing to classify.
-        if not chunk:
+        if not chunk and not final:
             return None
         diagnostic_offset += len(chunk)
         diagnostic_pending.extend(chunk)
+        if final and diagnostic_pending and not diagnostic_pending.endswith(b"\n"):
+            diagnostic_pending.extend(b"\n")
         while True:
             newline = diagnostic_pending.find(b"\n")
             if newline < 0:
@@ -471,8 +472,12 @@ def _wait_for_process(
                         True,
                         "stop-after-marker",
                     )
-        if final and pending_output:
-            pending_output.clear()
+        if final and crash_watch and pending_output:
+            # A crash may be the last write. Never promote an unterminated
+            # partial line to a success or completion marker.
+            tail = _ANSI_ESCAPE_RE.sub("", pending_output.decode("utf-8", errors="replace"))
+            if _crash_line(tail) is not None:
+                return crash_verdict(tail, "console")
         return None
 
     while True:
@@ -507,7 +512,15 @@ def _wait_for_process(
             assert process.stdin is not None
             if not process.stdin.closed:
                 writers.append(process.stdin)
-        ready, writable, _ = select.select(readers, writers, [], 0.1)
+        # The file-backed diagnostic UART needs periodic checks. Serial
+        # activity wakes us sooner, as does the nearest watchdog deadline.
+        now = time.monotonic()
+        delay = 0.1
+        if active_case is not None:
+            delay = min(delay, active_case[1] - now)
+        if limits.total_timeout_secs is not None:
+            delay = min(delay, started_at + limits.total_timeout_secs - now)
+        ready, writable, _ = select.select(readers, writers, [], max(0, delay))
 
         if stdout_open and process.stdout in ready:
             data = os.read(process.stdout.fileno(), 65_536)
@@ -566,32 +579,40 @@ def _wait_for_process(
         ):
             process.stdin.close()
 
-        returncode = process.poll()
-        if returncode is not None:
+        # Leave the leader waitable while checking for a console inherited
+        # by a surviving child. The session ID cannot be reused in this gap.
+        if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
             drained_crash: tuple[int, str, bool, str] | None = None
             if stdout_open:
+                os.set_blocking(process.stdout.fileno(), False)
+                drain_deadline = time.monotonic() + 1
                 while True:
-                    remainder = os.read(process.stdout.fileno(), 65_536)
+                    try:
+                        if time.monotonic() >= drain_deadline:
+                            raise BlockingIOError
+                        remainder = os.read(process.stdout.fileno(), 65_536)
+                    except BlockingIOError:
+                        terminate_process_group(process, signal.SIGKILL)
+                        raise ProcessError("QEMU exited with a live console writer") from None
                     if not remainder:
                         break
                     log_file.write(remainder)
                     if interaction.interactive:
                         _write_stream(console_stream, console_filter.feed(remainder))
                     stopped = consume_lines(remainder)
-                    if stopped is not None and drained_crash is None:
-                        drained_crash = stopped
+                    if stopped is not None:
+                        return stopped
                 log_file.flush()
             # A guest that panics on its way out writes the crash line and exits
             # inside one poll interval, so the scan has to run once more with the
             # diagnostic file closed by QEMU; otherwise the panic that killed the
             # run is still reported as `incomplete-case`.
             if crash_watch and diagnostic_log_path is not None:
-                final_crash = scan_diagnostic_stream()
-                if final_crash is not None and drained_crash is None:
-                    drained_crash = final_crash
+                drained_crash = scan_diagnostic_stream(final=True)
             if interaction.interactive:
                 _write_stream(console_stream, console_filter.feed(b"", final=True))
-            consume_lines(b"", final=True)
+            drained_crash = drained_crash or consume_lines(b"", final=True)
+            returncode = process.wait()
             if qmp_controller is not None:
                 qmp_controller.settle()
             if drained_crash is not None:
