@@ -194,10 +194,14 @@ def stop_private(child, initial, *, graceful=True):
             # Once active, do not spend the rest of the TERM grace on our work.
             if admission(owned_root=root) is not None:
                 break
-            time.sleep(POLL_INTERVAL)
+            try:
+                child.wait(timeout=max(0, min(POLL_INTERVAL, end - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                continue
     else:
         signal_private(initial, signal.SIGKILL)
 
+    deadline = time.monotonic() + 5
     while True:
         # Popen must reap its own leader before waitpid(-1) is used for
         # adopted children. Re-snapshot and kill late descendants: a TERM
@@ -207,7 +211,10 @@ def stop_private(child, initial, *, graceful=True):
         if no_waitable and descendants(remaining, root) == {root}:
             return
         signal_private(remaining, signal.SIGKILL)
-        time.sleep(POLL_INTERVAL)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise SystemExit('discard run: private descendants did not exit after SIGKILL')
+        time.sleep(min(POLL_INTERVAL, left))
 
 
 def processes_fast(pid):
@@ -282,7 +289,13 @@ def main(state_dir=None):
                     print(f'discard run: {why or "guard interrupted"}', file=sys.stderr, flush=True)
                     stop_private(child, processes(), graceful=why is None)
                     return 75
-                time.sleep(max(0, POLL_INTERVAL - (time.monotonic() - started)))
+                # Wake immediately on child exit, but still check the host marker
+                # at least once per interval during a long-running command.
+                wake = min(expires, started + POLL_INTERVAL)
+                try:
+                    child.wait(timeout=max(0, wake - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    continue
             no_waitable = reap_exited_descendants()
             remaining = processes()
             if not no_waitable or descendants(remaining, os.getpid()) != {os.getpid()}:

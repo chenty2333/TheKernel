@@ -6,9 +6,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import shutil
 import os
+import select
 import signal
 import sys
-import time
 import subprocess
 import threading
 import unittest
@@ -95,23 +95,22 @@ class ApplicationBenchmarkGuestTests(unittest.TestCase):
                     "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
                     "Path('child.pid').write_text(str(child.pid))\n"
                     + ("sys.exit(3)\n" if failure == "exit" else "time.sleep(60)\n"))
-                child = None
+                with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                    self.driver.run_command([sys.executable, "-c", script], root, "run.log", timeout=0.5)
+                child = int((root / "child.pid").read_text())
                 try:
-                    with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
-                        self.driver.run_command([sys.executable, "-c", script], root, "run.log", timeout=0.5)
-                    child = int((root / "child.pid").read_text())
-                    deadline = time.monotonic() + 2
-                    while time.monotonic() < deadline:
-                        status = Path(f"/proc/{child}/stat")
-                        if not status.exists() or status.read_text().split()[2] == "Z":
-                            break
-                        time.sleep(0.01)
-                    else:
+                    fd = os.pidfd_open(child)
+                except ProcessLookupError:
+                    continue  # Already reaped.
+                try:
+                    if not select.select([fd], [], [], 2)[0]:
+                        try:
+                            signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
                         self.fail("failed command left its child running")
                 finally:
-                    if child is not None:
-                        try: os.kill(child, signal.SIGKILL)
-                        except ProcessLookupError: pass
+                    os.close(fd)
 
     def test_postgres_failed_readiness_stops_owned_server_without_pidfile(self):
         driver = self.driver
