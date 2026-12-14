@@ -1,7 +1,8 @@
 #define _GNU_SOURCE
 /*
- * Linux DRM UAPI oracle.  Build without libdrm:
- *   cc -std=c11 -Wall -Wextra -Werror -o drm-uapi-oracle drm-uapi-oracle.c
+ * Linux DRM UAPI oracle.  Use libdrm headers without linking libdrm:
+ *   cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm) \
+ *      -o drm-uapi-oracle drm-uapi-oracle.c
  *
  * Output is deliberately line-oriented and machine readable.  A missing DRM
  * device, or an operation unavailable on this particular virtual GPU, is a
@@ -26,9 +27,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include <drm/drm.h>
-#include <drm/drm_mode.h>
-#include <drm/virtgpu_drm.h>
+#include <drm.h>
+#include <drm_mode.h>
+#include <virtgpu_drm.h>
 
 #if !defined(__x86_64__)
 #error "graphics oracle requires the x86_64 Linux ABI"

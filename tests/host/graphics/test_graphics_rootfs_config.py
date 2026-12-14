@@ -66,10 +66,15 @@ class GraphicsRootfsConfigTests(unittest.TestCase):
         self.assertIn('BR2_TAR_OPTIONS="--no-same-owner"', common)
         self.assertIn("BR2_TARGET_ROOTFS_EXT2=y", common)
         self.assertNotIn("BR2_ROOTFS_EXT2=y", common)
-        # The guest UAPI oracles must compile against the same 6.12 headers as
-        # the standalone Linux oracle kernel.
         self.assertIn("BR2_KERNEL_HEADERS_6_12=y", common)
         self.assertNotIn("SYSTEMD_LOGIND=y", common)
+
+    def test_drm_oracle_uses_libdrm_headers(self) -> None:
+        # A drm/ prefix bypasses libdrm and selects Linux 6.12's headers,
+        # which lack DRM_IOCTL_SET_CLIENT_NAME.
+        source = (ROOT / "tests/guest/graphics/drm-uapi-oracle.c").read_text()
+        self.assertNotIn("#include <drm/", source)
+        self.assertIn("#include <drm.h>", source)
 
     def test_flavor_manifest_matches_the_checked_in_fragments_and_overlays(self) -> None:
         manifest: dict[str, str] = {}
