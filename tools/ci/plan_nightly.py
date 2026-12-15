@@ -7,8 +7,8 @@ import subprocess
 import time
 
 # Daily runs a subset of full. Its job must never satisfy the nightly gate.
-JOB_LANES = {"Full verification": "full", "CPU and Linux ABI (KVM)": "hardware"}
-KVM_STEP = "Run repository hardware verification"
+JOB_LANES = {"Full verification": "full", "Hosted KVM (CPU and Linux ABI)": "hosted"}
+KVM_STEP = "Run KVM verification"
 
 
 def attempt_time(job: dict) -> datetime | None:
@@ -53,7 +53,7 @@ def plan(repository: str, sha: str, current_id: int) -> dict[str, bool]:
                 lane = JOB_LANES.get(job["name"])
                 if lane is None or job["conclusion"] == "skipped":
                     continue
-                if lane == "hardware" and job["conclusion"] == "success":
+                if lane == "hosted" and job["conclusion"] == "success":
                     # A missing device skips the guest step, not the entire job.
                     steps = [s["conclusion"] for s in job["steps"] if s["name"] == KVM_STEP]
                     if steps == ["skipped"]:

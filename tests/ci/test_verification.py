@@ -62,7 +62,7 @@ class VerificationTests(unittest.TestCase):
         with patch.object(thekernel.product_state, "state_lock", side_effect=AssertionError), \
                 patch.object(verify, "state_root", side_effect=AssertionError), \
                 patch.object(verify, "execute", side_effect=AssertionError):
-            for tier in ("static", "daily", "full", "hardware"):
+            for tier in ("static", "daily", "full", "hardware", "hosted-kvm"):
                 output = StringIO()
                 with redirect_stdout(output):
                     self.assertEqual(thekernel.main(["verify", "--list", "--tier", tier]), 0)
@@ -134,6 +134,10 @@ class VerificationTests(unittest.TestCase):
         self.assertIn("abi", abi.command)
         self.assertIn("kvm", abi.command)
         self.assertIn("--smp", abi.command)
+        self.assertNotIn("--hosted-kvm", abi.command)
+        hosted = verify.plan("hosted-kvm", Path("/home/build"))
+        self.assertEqual(hosted[0], cpu)
+        self.assertEqual(hosted[1].command, (*abi.command, "--hosted-kvm"))
 
     def test_hardware_tier_drops_the_abi_program_filter(self):
         with test_tmpdir() as directory, patch.object(verify, "state_root", return_value=Path(directory)), \

@@ -126,7 +126,8 @@ required_settings=(
 # The ABI lane must execute enabled providers, not mistake a stub for a
 # successful differential. The separate graphics config has no such contract.
 if [[ "$CONFIG" -ef "$abi_config" ]]; then
-    required_settings+=('CONFIG_SYSFS_SYSCALL=y' 'CONFIG_KEXEC_FILE=y' 'CONFIG_X86_USER_SHADOW_STACK=y')
+    required_settings+=('CONFIG_SYSFS_SYSCALL=y' 'CONFIG_KEXEC_FILE=y'
+                        'CONFIG_X86_USER_SHADOW_STACK=y' 'CONFIG_X86_INTEL_MEMORY_PROTECTION_KEYS=y')
 fi
 if (( apps )); then
     required_settings+=(

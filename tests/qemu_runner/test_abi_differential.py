@@ -17,7 +17,7 @@ from tools.qemu_runner.runner import RunnerError
 
 
 def transcript(*, priority_actual=None):
-    lines = ["Linux version 7.2.3 (builder)"]
+    lines = ["Linux version 7.2.3 (builder)", "Kernel command line: no5lvl"]
     for index, name in enumerate(PROGRAMS, 1):
         if name == "errno-priority":
             lines.extend(priority_records(load_expected_errnos(), priority_actual, index=index))
@@ -53,7 +53,8 @@ class AbiDifferentialTests(unittest.TestCase):
             "V2_REGISTRATION_AND_PRCTL", "IRQ_GRANT_YIELDS", "IRQ_GRANT_EXPIRES_WITHOUT_SYSCALL",
             "UNRELATED_SYSCALL_REVOKES", "UNREGISTER_CLEARS_OPT_IN",
         )]
-        lines = ["Linux version 7.2.3 (builder)", "# THEKERNEL_TEST_BEGIN 1 abi-rseq-slice timeout_seconds=30",
+        lines = ["Linux version 7.2.3 (builder)", "Kernel command line: no5lvl",
+                 "# THEKERNEL_TEST_BEGIN 1 abi-rseq-slice timeout_seconds=30",
                  f"THEKERNEL_ABI_CASE {case}", *assertions, f"THEKERNEL_ABI_RESULT {case} pass",
                  "THEKERNEL_RSEQ_SLICE_DIFFERENTIAL_OK", "# THEKERNEL_TEST_END 1 abi-rseq-slice result=0",
                  COMPLETE_MARKER]
@@ -136,6 +137,31 @@ class AbiDifferentialTests(unittest.TestCase):
                 for assertion in CONTRACTS[case][2].split():
                     self.assertIn(assertion, source_text, (program, case, assertion))
 
+    def test_only_hosted_kvm_accepts_the_distinct_shadow_stack_rejection(self):
+        programs = ("shadow-stack",)
+        with test_tmpdir() as temporary:
+            log = Path(temporary) / "console.log"
+            def write(no_shstk, marker, result=0):
+                log.write_text("\n".join([
+                    "# THEKERNEL_TEST_BEGIN 1 abi-shadow-stack timeout_seconds=30",
+                    *expected_records(programs, no_shstk=no_shstk), marker,
+                    f"# THEKERNEL_TEST_END 1 abi-shadow-stack result={result}", COMPLETE_MARKER]))
+
+            write(False, PROGRAM_SUCCESS["shadow-stack"])
+            supported = parse_abi_log(log, programs=programs, hosted=True)
+            self.assertEqual(supported, parse_abi_log(log, programs=programs))
+            rejection = "THEKERNEL_SHADOW_STACK_REJECTION_OK"
+            write(True, rejection)
+            rejected = parse_abi_log(log, programs=programs, hosted=True)
+            self.assertNotEqual(supported, rejected)
+            with self.assertRaises(RunnerError):
+                parse_abi_log(log, programs=programs)
+            for alternate, marker, result in [(True, rejection, 77), (False, rejection, 0),
+                                               (True, PROGRAM_SUCCESS["shadow-stack"], 0)]:
+                write(alternate, marker, result)
+                with self.assertRaises(RunnerError):
+                    parse_abi_log(log, programs=programs, hosted=True)
+
     def test_requires_every_assertion_and_exact_linux_version(self):
         with test_tmpdir() as temporary:
             path = Path(temporary) / "console.log"
@@ -146,6 +172,7 @@ class AbiDifferentialTests(unittest.TestCase):
                 transcript() + expected_records()[1] + "\n",
                 transcript().replace("7.2.3", "7.2.30"),
                 transcript().replace("7.2.3", "7.2.3-custom"),
+                transcript().replace("no5lvl", "other=no5lvl"),
                 transcript().replace(COMPLETE_MARKER, ""),
                 transcript().replace(" pass", " skip", 1),
                 transcript().replace(" enosys", " pass", 1),

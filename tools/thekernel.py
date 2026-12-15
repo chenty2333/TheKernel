@@ -197,6 +197,8 @@ def add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def test_cmd(args: argparse.Namespace) -> int:
+    if getattr(args, "hosted_kvm", False) and (args.suite != "abi" or args.rseq_slice_extension):
+        raise ProductError("--hosted-kvm requires the default ABI suite")
     if args.package is not None and args.suite != "host":
         raise ProductError("--package requires --suite host")
     if args.kernel_cmdline is not None and args.suite != "fbcon":
@@ -251,7 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     verify = sub.add_parser("verify", help="run a repository verification tier")
-    verify.add_argument("--tier", choices=("static", "daily", "full", "hardware"), default="daily")
+    verify.add_argument("--tier", choices=("static", "daily", "full", "hardware", "hosted-kvm"), default="daily")
     verify.add_argument("--list", action="store_true", help="list the selected stages without executing them")
     verify.set_defaults(func=verify_cmd)
 
@@ -291,6 +293,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     test = sub.add_parser("test", help="run a checked host or guest suite")
     add_graphics_smoke_arguments(test)
+    test.add_argument("--hosted-kvm", action="store_true",
+                      help="paired ABI: check rejection when both CPUs lack shadow stacks")
     test.add_argument(
         "--suite",
         choices=("tools", "host", "guest", "abi", "apps", "graphics", "cpu", "fbcon"),

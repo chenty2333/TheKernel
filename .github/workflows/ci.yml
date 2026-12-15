@@ -11,7 +11,7 @@ on:
       tier:
         description: Repository verification tier
         type: choice
-        options: [daily, full, hardware]
+        options: [daily, full, hosted-kvm, hardware]
         default: daily
 
 concurrency:
@@ -39,7 +39,7 @@ jobs:
       contents: read
     outputs:
       full: ${{ steps.lanes.outputs.full }}
-      hardware: ${{ steps.lanes.outputs.hardware }}
+      hosted: ${{ steps.lanes.outputs.hosted }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -54,7 +54,7 @@ jobs:
     name: ${{ (github.event_name == 'schedule' || inputs.tier == 'full') && 'Full verification' || 'Repository verification' }}
     concurrency: verify-${{ github.sha }}
     needs: schedule-plan
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.tier != 'hardware') && (github.event_name != 'schedule' || needs.schedule-plan.outputs.full != 'false') }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (inputs.tier != 'hardware' && inputs.tier != 'hosted-kvm')) && (github.event_name != 'schedule' || needs.schedule-plan.outputs.full != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.tier == 'full') && 360 || 150 }}
     env:
@@ -125,11 +125,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  hardware:
-    name: CPU and Linux ABI (KVM)
+  kvm:
+    name: ${{ inputs.tier == 'hardware' && 'Hardware (full ABI)' || 'Hosted KVM (CPU and Linux ABI)' }}
     concurrency: kvm-${{ github.sha }}
     needs: schedule-plan
-    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.schedule-plan.outputs.hardware != 'false') || inputs.tier == 'hardware') }}
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.schedule-plan.outputs.hosted != 'false') || inputs.tier == 'hardware' || inputs.tier == 'hosted-kvm') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 135
     steps:
@@ -143,8 +143,10 @@ jobs:
         run: python3 tools/ci/check_hardware_runner.py
       - uses: ./.github/actions/setup-thekernel
         if: steps.kvm.outputs.available == 'true'
-      - name: Run repository hardware verification
+      - name: Run KVM verification
         if: steps.kvm.outputs.available == 'true'
+        env:
+          TIER: ${{ inputs.tier || 'hosted-kvm' }}
         # Reuse the toolchain provisioned by Compose. Grant only this process
         # the device group; don't change permissions on the runner's KVM node.
         run: |
@@ -155,4 +157,4 @@ jobs:
             -v thekernel-dev_thekernel-home:/home/thekernel \
             -e THEKERNEL_DEV_CONTAINER=1 -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
             -e PYTHONDONTWRITEBYTECODE thekernel-dev:local \
-            ./tools/thekernel.py verify --tier hardware
+            ./tools/thekernel.py verify --tier "$TIER"

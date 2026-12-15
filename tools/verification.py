@@ -31,25 +31,24 @@ class Stage:
     timeout: int
 
 
+KVM_TIERS = ("hardware", "hosted-kvm")
+
+
 def plan(tier: str, state: Path) -> list[Stage]:
     cli = (sys.executable, str(REPO_ROOT / "tools/thekernel.py"))
-    if tier == "hardware":
-        # KVM is required here and nowhere else, so the full portable ABI
-        # differential (also KVM-only) belongs in this tier rather than daily.
-        # `test --suite abi` runs the static linux-abi gate first and then the
-        # two-guest comparison; its timeout covers a cold Linux oracle build
-        # plus both boots.  verify_cmd strips THEKERNEL_ABI_PROGRAMS for this
-        # tier: a tier run is the whole contract set, while running
-        # `test --suite abi` by hand still honors the reproduction filter.
+    if tier in KVM_TIERS:
+        # Both run all programs. Only hosted KVM may validate the unavailable
+        # shadow-stack path instead of requiring support.
+        profile = ("--hosted-kvm",) if tier == "hosted-kvm" else ()
         return [
             Stage("cpu-kvm", "test", (*cli, "test", "--suite", "cpu", "--smp", "4", "--accel", "kvm"), 1800),
-            Stage("abi-kvm", "test", (*cli, "test", "--suite", "abi", "--smp", "4", "--accel", "kvm"), 3600),
+            Stage("abi-kvm", "test", (*cli, "test", "--suite", "abi", "--smp", "4", "--accel", "kvm", *profile), 3600),
         ]
     stages = [
         Stage("dependency-layers", "static", (sys.executable, "tools/ci/check_cargo_dependency_layers.py"), 120),
         Stage("kernel-module-edges", "static", (sys.executable, "tools/ci/check_kernel_module_edges.py"), 120),
         Stage("log-surface", "static", (sys.executable, "tools/ci/check_log_surface.py"), 120),
-        # Schema, dispatch and test bindings. Only hardware boots both ABI guests.
+        # Schema, dispatch and test bindings. Only the KVM tiers boot both ABI guests.
         Stage("linux-abi", "static", (sys.executable, "tools/ci/linux_abi_gate.py", "all", "--final"), 900),
         Stage("linux-errno-census", "static", (sys.executable, "abi/linux-x86_64/census.py", "--format", "summary"), 120),
         Stage("abi-contracts", "static", (sys.executable, "tools/ci/check_abi_contracts.py"), 120),
@@ -214,7 +213,7 @@ def environment(tier: str, env: dict[str, str]) -> None:
     version = _query(("axconfig-gen", "--version"), env)
     if version.returncode or version.stdout.strip() != "axconfig-gen 0.2.1":
         raise ProductError("verify: environment: FAIL requires axconfig-gen 0.2.1; run tools/dev/setup-toolchain.sh")
-    if tier == "hardware" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
+    if tier in KVM_TIERS and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         raise ProductError("verify: environment: UNAVAILABLE /dev/kvm is not readable and writable")
 
 
@@ -253,7 +252,7 @@ def verify_cmd(args) -> int:
         # A preview must not need a container, create the state root or take a lock.
         if args.tier != "static":
             print("environment")
-        if args.tier != "hardware":
+        if args.tier not in KVM_TIERS:
             print("whitespace")
         for stage in plan(args.tier, Path("STATE")):
             print(f"{stage.name} ({stage.timeout}s)")
@@ -263,14 +262,14 @@ def verify_cmd(args) -> int:
     temporary.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "TMPDIR": str(temporary), "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS") or "2",
            "BR2_JLEVEL": "2"}
-    # The hardware tier runs the full ABI differential.  A caller's
+    # Both KVM tiers run the entire ABI registry.  A caller's
     # THEKERNEL_ABI_PROGRAMS reproduction filter must not silently narrow a
     # tier run; running `test --suite abi` directly still honors it.
-    if args.tier == "hardware":
+    if args.tier in KVM_TIERS:
         env.pop("THEKERNEL_ABI_PROGRAMS", None)
     if args.tier != "static":
         environment(args.tier, env)
-    if args.tier != "hardware":
+    if args.tier not in KVM_TIERS:
         whitespace(env)
     for stage in plan(args.tier, state):
         execute(stage, env)
