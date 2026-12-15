@@ -204,22 +204,24 @@ int main(void)
     /* A caught signal outside the selected set owns EINTR at the Linux syscall
      * ABI. Use the raw syscall here because libc policy is not uniform: musl's
      * sigtimedwait() deliberately retries EINTR while glibc exposes it. A
-     * one-shot POSIX timer publishes the signal after this task has entered the
-     * wait, exercising a real timer-to-signal wake without helper scheduling. */
+     * one-shot POSIX timer exercises the timer-to-signal wake. Set up all
+     * observations before arming: the task may be descheduled at any point
+     * after timer_settime, including before it enters the wait. */
     memset(&async_event, 0, sizeof(async_event));
     async_event.sigev_notify = SIGEV_SIGNAL;
     async_event.sigev_signo = SIGUSR2;
     if (timer_create(CLOCK_MONOTONIC, &async_event, &async_timer) != 0)
         return fail("async-timer-create");
     memset(&async_value, 0, sizeof(async_value));
-    async_value.it_value.tv_nsec = 20000000;
-    if (timer_settime(async_timer, 0, &async_value, NULL) != 0)
-        return fail("async-timer-arm");
-
+    async_value.it_value.tv_nsec = 100000000;
     async_timeout.tv_sec = 1;
     async_timeout.tv_nsec = 0;
     usr2_seen = 0;
     usr2_saw_usr1_blocked = 0;
+    if (timer_settime(async_timer, 0, &async_value, NULL) != 0)
+        return fail("async-timer-arm");
+    if (usr2_seen)
+        return fail("async-signal-before-wait");
     errno = 0;
     result = (int)syscall(SYS_rt_sigtimedwait, &waited, NULL, &async_timeout,
                           sizeof(unsigned long));
