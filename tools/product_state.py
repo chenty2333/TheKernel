@@ -315,6 +315,7 @@ ROOTFS_INPUT_FILES = (
     "LICENSE",
     "NOTICE",
     "tools/build/build-rootfs.sh",
+    "tools/build/lib/fetch-source.sh",
     "tools/build/create-rootfs-image.sh",
     "tools/build/stage-rootfs-firmware.sh",
     "tools/build/stage-intel-bt-firmware.sh",

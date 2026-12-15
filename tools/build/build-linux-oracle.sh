@@ -5,6 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+source "$SCRIPT_DIR/lib/fetch-source.sh"
 LINUX_VERSION=7.2.3
 TARBALL_NAME="linux-${LINUX_VERSION}.tar.xz"
 TARBALL_URL="https://cdn.kernel.org/pub/linux/kernel/v7.x/${TARBALL_NAME}"
@@ -164,29 +165,22 @@ fi
 if [[ -z "$tarball" ]] && (( apps || rseq_slice )) && [[ -f "$oracle_cache/$TARBALL_NAME" ]]; then
     tarball="$oracle_cache/$TARBALL_NAME"
 fi
-if [[ -z "$tarball" ]]; then
-    tarball="$cache/$TARBALL_NAME"
-    if [[ ! -f "$tarball" ]]; then
-        # Nothing is extracted from this archive before its digest is checked
-        # below, so a truncated or substituted fetch cannot become a build.
-        curl --fail --location --proto '=https' --tlsv1.2 --output "$tarball.tmp" "$TARBALL_URL"
-        mv "$tarball.tmp" "$tarball"
-    fi
-fi
-tarball=$(CDPATH= cd -- "$(dirname -- "$tarball")" && pwd)/$(basename -- "$tarball")
-[[ -f "$tarball" ]] || { printf 'Linux tarball does not exist: %s\n' "$tarball" >&2; exit 1; }
-# Verified for every path that can reach here: the archive this script fetched
-# and an archive handed in with `--tarball`.  Checking after the download
-# rather than only during it also re-proves a cache copy that predates the pin.
 if ! command -v sha256sum >/dev/null 2>&1; then
     printf '%s\n' 'Linux oracle build requires sha256sum to verify the release archive' >&2
     exit 1
 fi
-printf '%s  %s\n' "$TARBALL_SHA256" "$tarball" | sha256sum --check --status || {
-    printf 'checksum mismatch for %s\n  expected %s\n  remove it to refetch\n' \
-        "$tarball" "$TARBALL_SHA256" >&2
-    exit 1
-}
+if [[ -z "$tarball" ]]; then
+    tarball="$cache/$TARBALL_NAME"
+    fetch_source "$tarball" "$TARBALL_SHA256" 600 "$TARBALL_URL"
+else
+    # Never replace an explicit --tarball or another profile's archive.
+    tarball=$(CDPATH= cd -- "$(dirname -- "$tarball")" && pwd)/$(basename -- "$tarball")
+    [[ -f "$tarball" ]] || { printf 'Linux tarball does not exist: %s\n' "$tarball" >&2; exit 1; }
+    verify_source "$tarball" "$TARBALL_SHA256" || {
+        printf 'checksum mismatch for %s\n' "$tarball" >&2
+        exit 1
+    }
+fi
 tar -tJf "$tarball" | awk -v root="linux-${LINUX_VERSION}/" '
     NR == 1 { first = $0 }
     index($0, root) != 1 { invalid = 1 }
