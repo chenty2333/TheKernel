@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include <cpuid.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
@@ -177,24 +178,32 @@ static void frame_store_xmm(volatile unsigned char *fpstate,
     }
 }
 
-/* Keep the state transition and signal syscall in one asm block. The signal
- * is delivered on the return-to-user boundary after SYS_tgkill, before the
- * caller can run its post-signal capture. */
+/* Start the outer signal with x87 in architectural init state. Loading the
+ * default control word with FLDCW alone can still mark x87 in use. */
+static void set_control_word(uint16_t cw) {
+    unsigned int a, b, c, d;
+    if (cw == CW_INITIAL && __get_cpuid(1, &a, &b, &c, &d) && (c & bit_OSXSAVE)) {
+        static const unsigned char init[576] __attribute__((aligned(64))) = {0};
+        __asm__ volatile("xrstor64 %0" :: "m"(init), "a"(1), "d"(0) : "memory");
+    } else {
+        __asm__ volatile("fldcw %0" :: "m"(cw) : "memory");
+    }
+}
+
 __attribute__((noinline)) static long trigger_signal(
     int signo, const unsigned char set_xmm[FPSTATE_XMM_BYTES],
     uint16_t set_cw) {
     long result;
+    set_control_word(set_cw);
     __asm__ volatile(
         "movdqu %[set_xmm], %%xmm15\n\t"
-        "fldcw %[set_cw]\n\t"
         "syscall\n\t"
         : [result] "=a"(result)
         : [syscall_number] "a"((long)SYS_tgkill),
           [pid] "D"((long)self_pid),
           [tid] "S"((long)self_tid),
           [signo] "d"((long)signo),
-          [set_xmm] "m"(*set_xmm),
-          [set_cw] "m"(set_cw)
+          [set_xmm] "m"(*set_xmm)
         : "cc", "memory", "rcx", "r11", "xmm15");
     return result;
 }
@@ -414,8 +423,10 @@ int main(void) {
         observed_mxcsr != INITIAL_MXCSR ||
         memcmp(observed_xmm, state_outer_frame_xmm, FPSTATE_XMM_BYTES) != 0) {
         fprintf(stderr,
-                "THEKERNEL_SIGNAL_FP_FAIL restore handler_stage=%d nested=%d\n",
-                handler_failure, nested_returned);
+                "THEKERNEL_SIGNAL_FP_FAIL restore handler_stage=%d nested=%d "
+                "cw=%#x mxcsr=%#x xmm15_match=%d\n",
+                handler_failure, nested_returned, observed_cw, observed_mxcsr,
+                xmm_equal(observed_xmm, state_outer_frame_xmm));
         return EXIT_FAILURE;
     }
 

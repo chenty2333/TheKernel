@@ -124,6 +124,7 @@ impl XsaveState64 {
     const SW_RESERVED_OFFSET: usize = 464;
     const SW_RESERVED_SIZE: usize = 48;
     const SW_RESERVED_METADATA_SIZE: usize = 20;
+    const X87_SSE: u64 = 0b11;
 
     /// Wrap an architecture-owned XSAVE or legacy FXSAVE image in the Linux
     /// signal ABI representation.
@@ -146,7 +147,9 @@ impl XsaveState64 {
             bytes[Self::SW_RESERVED_OFFSET..Self::LEGACY_SIZE].fill(0);
             return Ok(Self { bytes, xfeatures });
         }
-        if xfeatures == 0 || prefix.len() < Self::LEGACY_SIZE + Self::HEADER_SIZE {
+        if xfeatures & Self::X87_SSE != Self::X87_SSE
+            || prefix.len() < Self::LEGACY_SIZE + Self::HEADER_SIZE
+        {
             return Err(XsaveStateError::InvalidExtent);
         }
         let total = prefix
@@ -159,6 +162,10 @@ impl XsaveState64 {
             .map_err(|_| XsaveStateError::Allocation)?;
         bytes.extend_from_slice(prefix);
         bytes.extend_from_slice(&Self::MAGIC2.to_le_bytes());
+        // Legacy handlers edit the x87/SSE fields without touching XSTATE_BV.
+        // Mark both present on delivery so XRSTOR honors edits even when
+        // the interrupted component was in its initial state.
+        bytes[Self::HEADER_OFFSET] |= Self::X87_SSE as u8;
         // FXSAVE/XSave do not define these Linux software-reserved bytes.
         // Never publish snapshot residue to userspace, and leave a fully
         // zeroed extension tail that sigreturn can validate before restore.
@@ -273,14 +280,36 @@ mod tests {
     }
 
     #[test]
-    fn standard_xsave_requires_an_enabled_xfeature() {
-        assert!(
-            XsaveState64::try_from_xsave_prefix(
-                &[0; XsaveState64::LEGACY_SIZE + XsaveState64::HEADER_SIZE],
-                0,
-            )
-            .is_err()
-        );
+    fn signal_delivery_marks_legacy_components_but_sigreturn_honors_user_edits() {
+        for saved in [0, 2, 4, 7] {
+            let mut prefix = [0; 832];
+            prefix[XsaveState64::HEADER_OFFSET] = saved;
+            let frame = XsaveState64::try_from_xsave_prefix(&prefix, 7).unwrap();
+            assert_eq!(frame.xsave_prefix()[XsaveState64::HEADER_OFFSET], saved | 3);
+            assert!(frame.validate(7, prefix.len()));
+
+            let mut edited = frame.as_bytes().to_vec();
+            edited[XsaveState64::HEADER_OFFSET] &= !3;
+            let restored = XsaveState64::from_signal_bytes(edited, 7).unwrap();
+            assert!(restored.validate(7, prefix.len()));
+            assert_eq!(
+                restored.xsave_prefix()[XsaveState64::HEADER_OFFSET],
+                saved & !3
+            );
+        }
+    }
+
+    #[test]
+    fn standard_xsave_requires_x87_and_sse() {
+        for mask in [0, 1, 2, 4] {
+            assert!(
+                XsaveState64::try_from_xsave_prefix(
+                    &[0; XsaveState64::LEGACY_SIZE + XsaveState64::HEADER_SIZE],
+                    mask,
+                )
+                .is_err()
+            );
+        }
         let image = XsaveState64::try_from_xsave_prefix(
             &[0; XsaveState64::LEGACY_SIZE + XsaveState64::HEADER_SIZE],
             0b11,
