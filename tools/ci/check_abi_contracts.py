@@ -45,6 +45,8 @@ from tools.qemu_runner.abi_differential import (  # noqa: E402
     CONTRACTS,
     PROGRAM_CASES,
     PROGRAM_SUCCESS,
+    SHSTK_REJECTION,
+    _contract,
 )
 
 PORTABLE = ROOT / "tests/guest/portable"
@@ -194,15 +196,6 @@ def emitted_markers(text: str, program_cases: tuple[str, ...]) -> set[str]:
     return markers
 
 
-def claimed_markers(program: str) -> set[str]:
-    claimed: set[str] = set()
-    for case in PROGRAM_CASES[program]:
-        suffix, _outcome, markers = CONTRACTS[case]
-        claimed.update(markers.split())
-    claimed.add(PROGRAM_SUCCESS[program])
-    return claimed
-
-
 def program_errors(program: str) -> list[str]:
     source = PORTABLE / f"{program}-differential.c"
     if not source.is_file():
@@ -210,30 +203,30 @@ def program_errors(program: str) -> list[str]:
     text = source.read_text(encoding="utf-8", errors="replace")
     errors: list[str] = []
     where = source.relative_to(ROOT)
-    for case in PROGRAM_CASES[program]:
-        anchor = f"{case}.{CONTRACTS[case][0]}"
-        if anchor not in text and (case not in text or CONTRACTS[case][0] not in text):
+    # Hosted and full runs have distinct SHSTK contracts. Check the source
+    # against both without adding a rejection to the supported-path ledger.
+    variants = [(case, CONTRACTS[case]) for case in PROGRAM_CASES[program]]
+    completions = {PROGRAM_SUCCESS[program]}
+    if program == "shadow-stack":
+        variants.append(("map_shadow_stack", _contract("map_shadow_stack", no_shstk=True)))
+        completions.add(SHSTK_REJECTION)
+    claimed = set(completions)
+    for case, (suffix, _outcome, markers) in variants:
+        anchor = f"{case}.{suffix}"
+        if anchor not in text and (case not in text or suffix not in text):
             errors.append(f'{program}: case anchor "{anchor}" is absent from {where}')
-        for marker in CONTRACTS[case][2].split():
+        for marker in markers.split():
+            claimed.add(marker)
             if marker not in text:
-                errors.append(
-                    f'{program}: registry marker "{marker}" ({case}) '
-                    f"is not in {where}"
-                )
-    if PROGRAM_SUCCESS[program] not in text:
-        errors.append(
-            f'{program}: completion marker "{PROGRAM_SUCCESS[program]}" '
-            f"is not in {where}"
-        )
-    # Emission-side check: any marker the source really emits through the
-    # assert protocol must be claimed.  Completion constants other than this
-    # program's registered one are inner stage markers and need no claim.
+                errors.append(f'{program}: registry marker "{marker}" ({anchor}) is not in {where}')
+    for marker in sorted(completions):
+        if marker not in text:
+            errors.append(f'{program}: completion marker "{marker}" is not in {where}')
     emitted = {
         marker
         for marker in emitted_markers(text, tuple(PROGRAM_CASES[program]))
-        if not marker.startswith("THEKERNEL_") or marker == PROGRAM_SUCCESS[program]
+        if not marker.startswith("THEKERNEL_") or marker in completions
     }
-    claimed = claimed_markers(program)
     for marker in sorted(emitted - claimed):
         errors.append(
             f'{program}: source emits "{marker}" but the registry does not '

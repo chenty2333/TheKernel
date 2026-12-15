@@ -17,6 +17,7 @@ from tools.product_state import REPO_ROOT, ProductError
 from tools.qemu_runner.abi_differential import (
     AbiConfig,
     CONTRACTS as ABI_CONTRACTS,
+    SHSTK_REJECTION,
     program_cases as abi_program_cases,
     run_abi_differential,
     selected_programs as abi_selected_programs,
@@ -199,7 +200,8 @@ def _validate_cpu_capability_reports(text: str, cpus: int, log: Path | None = No
         )
         cpu_ids = [int(cpu) for cpu, _ in records]
         if sorted(cpu_ids) != list(range(cpus)):
-            fail(f"missing or duplicate per-CPU {category} capability report")
+            fail(f"missing or duplicate per-CPU {category} capability report: "
+                 f"expected CPUs 0..{cpus - 1}, saw {cpu_ids}")
         parsed: dict[int, dict[str, str]] = {}
         for cpu_text, values in records:
             cpu = int(cpu_text)
@@ -414,15 +416,21 @@ def abi_test_cmd(args: argparse.Namespace) -> int:
     enabled = getattr(args, "rseq_slice_extension", False)
     if enabled and args.allow_skip:
         raise ProductError("enabled rseq slice ABI lane does not accept --allow-skip")
+    hosted = getattr(args, "hosted_kvm", False)
+    if hosted and (enabled or args.allow_skip or "THEKERNEL_ABI_PROGRAMS" in os.environ):
+        raise ProductError("hosted KVM requires all default ABI programs")
     programs, cases = abi_selection(rseq_slice_extension=enabled)
     lane = "abi-rseq-slice" if enabled else "abi"
     with paired_guest(args, lane, args.rootfs if enabled else None) as (targets, rootfs, output):
         directory = run_abi_differential(AbiConfig(
             targets=targets, rootfs=rootfs, workdir=output,
             cpus=product_boot.resolve_run_cpus(args.smp, args.run_cpus),
-            memory=args.memory, timeout=args.timeout, rseq_slice_extension=enabled,
+            memory=args.memory, timeout=args.timeout, rseq_slice_extension=enabled, hosted=hosted,
         ))
-    if enabled:
+    if hosted and SHSTK_REJECTION in (directory / "linux/console.log").read_text(errors="replace").splitlines():
+        print(f"Hosted KVM: {len(cases)-1}/{len(ABI_CONTRACTS)} default contracts plus "
+              f"map_shadow_stack rejection on both guests; SHSTK support NOT TESTED; logs={directory}")
+    elif enabled:
         print("ABI portable differential (enabled rseq slice compatibility lane, not the default ABI suite): "
               f"{len(cases)} contract passed on both guests; programs={','.join(programs)}; logs={directory}")
     else:

@@ -42,18 +42,29 @@ A workspace-wide `cargo test` unifies features and is not equivalent.
 | `static` | Whitespace, dependency layers, module edges, log calls, dispatch and ABI declarations, errno census, test bindings and graphics configuration. No kernel build or VM. A cold checkout may fetch sources. |
 | `daily` (default) | Toolchain and image checks, the static checks, host suite, product build, boot image and stack checks, lint, TCG guest and framebuffer tests. |
 | `full` | Daily plus a Buildroot graphics image and a Pixman rendering check. |
+| `hosted-kvm` | CPU and paired ABI suites on hosted runners. On CPUs without shadow stacks the guests must agree on [feature rejection](abi.md), not support. |
 | `hardware` | Separate KVM lane: CPU and full ABI suites. **Not** part of `full`; **not** a physical board test. |
 
-[CI](../.github/workflows/ci.yml) runs daily for pull requests and pushes to
-`main`. Scheduled runs consider full and hardware separately. A skipped
-runner is not a hardware pass. On a provisioned native KVM host the entry
-point is `./tools/thekernel.py verify --tier hardware`.
+[CI](../.github/workflows/ci.yml) runs `Repository verification` (daily)
+on pull requests and pushes to `main`. Wait for that check before merging.
+Full repeats daily; request it separately only when you need graphics
+coverage before the nightly run. Daily and full serialize on the same commit.
+
+Nightly considers full and hosted KVM separately, including manual runs of the
+same commit. Both use the development image on GitHub-hosted Linux. A
+missing `/dev/kvm` skips the nightly guest step and is retried next night;
+an explicit KVM request fails instead. Check the **Run KVM verification**
+step for the actual ABI scope, not just the workflow badge. A device or
+guest failure never falls back to TCG. On a provisioned native KVM host
+use `./tools/thekernel.py verify --tier hardware`.
 
 ## When something fails
 
 1. Find the first failing stage. [The plan](../tools/verification.py) fixes
    its command and timeout. Run that command inside the [development
    shell](build-workflow.md) with the same memory, CPU count and profile.
+   A `fetch: FAIL` means the build could not obtain a verified source.
+   Check the preceding transfer or checksum error before debugging a guest.
 2. For a guest failure, read [both logs](debugging.md) in the printed run
    directory. Distinguish a missing boot marker, a failed test and a guest
    that never shut down. Rebuild if you changed an input.

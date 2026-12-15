@@ -40,13 +40,23 @@ static int advertised(void) {
     check(fclose(file) == 0, "cpuinfo-close");
     return supported;
 }
-int main(void) {
+int main(int argc, char **argv) {
+    int hosted = argc == 2 && !strcmp(argv[1], "--hosted");
+    if (argc != 1 && !hosted) return 2;
     unsigned a, b, c, d;
-    int hardware = __get_cpuid_count(7, 0, &a, &b, &c, &d) && (c & (1U << 7));
+    check(__get_cpuid_count(7, 0, &a, &b, &c, &d), "cpuid-leaf-7");
+    int hardware = c & (1U << 7);
     int supported = advertised();
     if (!supported) {
         ERROR(syscall(SYS_map_shadow_stack, 0, 4096, 0), EOPNOTSUPP, "unavailable-feature");
         ERROR(syscall(SYS_map_shadow_stack, 1, 0, UINT_MAX), EOPNOTSUPP, "feature-before-arguments");
+        if (hosted && !hardware) {
+            puts("THEKERNEL_ABI_CASE map_shadow_stack.no-shstk");
+            puts("THEKERNEL_ABI_ASSERT map_shadow_stack.no-shstk CPUID_ABSENT_EOPNOTSUPP pass");
+            puts("THEKERNEL_ABI_RESULT map_shadow_stack.no-shstk pass");
+            puts("THEKERNEL_SHADOW_STACK_REJECTION_OK");
+            return 0;
+        }
         printf("THEKERNEL_SHADOW_STACK_UNAVAILABLE cpuid_shstk=%d user_shstk=0 errno=%d\n",
                !!hardware, EOPNOTSUPP);
         return 77;

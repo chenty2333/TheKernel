@@ -56,6 +56,21 @@ def report(cpus: int = 1, *, visible: dict[str, str] | None = None,
 
 
 class CpuCapabilityReportTests(unittest.TestCase):
+    def test_clean_poweroff_without_marker_reports_the_first_failed_case(self) -> None:
+        def boot(_artifacts, spec):
+            (spec.workdir / "console.log").write_text(transcript)
+            return 0
+
+        with test_tmpdir() as directory, patch.object(product_build, "artifacts_for"), \
+                patch.object(product_boot, "run_product", side_effect=boot):
+            args = SimpleNamespace(workdir=directory, no_build=True, timeout=60, qemu_debug=None)
+            for transcript, expected in [
+                ("not ok 5 - cpu-xsave-signal\nnot ok 6 - cpu-pku\n", "not ok 5 - cpu-xsave-signal"),
+                ("ok 1 - CPU\n", "missing THEKERNEL_CPU_EXIT_ZERO"),
+            ]:
+                with self.assertRaisesRegex(ProductError, expected):
+                    product_boot.guest_tool_run(args, "cpu-smoke", "THEKERNEL_CPU_EXIT_ZERO", 1)
+
     def test_cpu_suite_reads_capabilities_only_from_diagnostic_channel(self) -> None:
         with test_tmpdir() as directory:
             logs = {}
@@ -112,8 +127,12 @@ class CpuCapabilityReportTests(unittest.TestCase):
             product_suites._validate_cpu_capability_reports(report(visible=missing), 1)
 
         duplicate = report() + report()
-        with self.assertRaisesRegex(ProductError, "duplicate"):
+        with self.assertRaisesRegex(ProductError, r"duplicate.*VISIBLE.*saw \[0, 0\]"):
             product_suites._validate_cpu_capability_reports(duplicate, 1)
+
+        partial = report(cpus=4).replace("THEKERNEL_CPU_VISIBLE cpu=2", "truncated")
+        with self.assertRaisesRegex(ProductError, r"missing.*VISIBLE.*saw \[0, 1, 3\]"):
+            product_suites._validate_cpu_capability_reports(partial, 4)
 
         malformed = report(enabled={**ENABLED, "xcr0": "not-a-number"})
         with self.assertRaisesRegex(ProductError, "invalid xcr0"):

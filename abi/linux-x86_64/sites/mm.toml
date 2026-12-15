@@ -208,7 +208,7 @@ sites = [
 
 [[audit]]
 contract = "linux-pkey_alloc"
-boundary = "Configured-on native entry with uninterruptible mmap lock. x86 allocates only in its hardware key mask. Without OSPKE, the initial allocated key 0 usually makes allocation return ENOSPC, but an available key 0 can reach the PKRU EINVAL check. The subsequent out-of-range WARN cannot be reached with an allocator-produced key."
+boundary = "Configured-on native entry with uninterruptible mmap lock. Without OSPKE, a fresh mm has both a zero bitmap and execute_only_pkey=0 (arch/x86/include/asm/mmu_context.h:156-163). PKRU initialization fails with EINVAL and key 0 cannot be freed (arch/x86/include/asm/pkeys.h:70-71,107-114), leaving the one-key domain full (ENOSPC). The subsequent out-of-range WARN cannot be reached with an allocator-produced key."
 providers = ["x86 mm pkey bitmap and PKRU access initialization"]
 status = "complete"
 sites = [

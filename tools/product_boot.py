@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tools import product_build, product_state
-from tools.ktap import COMPLETION_MARKER, KtapError, validate_ktap_log
+from tools.ktap import COMPLETION_MARKER, FAIL_LINE, KtapError, validate_ktap_log
 from tools.product_state import REPO_ROOT, Artifacts, ProductError
 from tools.qemu_runner import Interaction, RunConfig, RunLimits, RunnerError, run
 from tools.qemu_runner.model import QmpCheckpoint, QmpColorBlock, QmpControls, QmpTextCells
@@ -427,6 +427,10 @@ def guest_tool_run(args: argparse.Namespace, command: str, marker: str, cpus: in
         commands=commands, extra_block=None, run_cpus=cpus,
         qemu_debug=args.qemu_debug))
     log = directory / "console.log"
-    if result == 0 and marker not in log.read_text(encoding="utf-8", errors="replace").splitlines():
-        raise ProductError(f"guest tool failed or missed completion marker; log={log}")
+    if result == 0:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+        if marker not in lines:
+            failed = next((line for line in lines if FAIL_LINE.match(line.strip())), None)
+            detail = failed or f"missing {marker}"
+            raise ProductError(f"guest tool failed ({cpus} vCPU): {detail}; log={log}")
     return result, log
