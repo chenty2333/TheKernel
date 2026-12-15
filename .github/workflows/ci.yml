@@ -51,7 +51,8 @@ jobs:
         run: python3 tools/ci/plan_nightly.py
 
   verify:
-    name: Repository verification
+    name: ${{ (github.event_name == 'schedule' || inputs.tier == 'full') && 'Full verification' || 'Repository verification' }}
+    concurrency: verify-${{ github.sha }}
     needs: schedule-plan
     if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.tier != 'hardware') && (github.event_name != 'schedule' || needs.schedule-plan.outputs.full != 'false') }}
     runs-on: ubuntu-24.04
@@ -64,16 +65,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build checked-in development environment
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: dev-env
-          load: true
-          push: false
-          tags: thekernel-dev:local
-          cache-from: type=gha,scope=thekernel-dev
-          cache-to: type=gha,mode=max,scope=thekernel-dev
       - uses: ./.github/actions/setup-thekernel
       - name: Run repository verification
         run: tools/dev/dev-shell.sh -- ./tools/thekernel.py verify --tier "$VERIFY_TIER"
@@ -134,85 +125,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  hardware-availability:
-    name: Hardware runner availability
-    # The full tier has no KVM guest-ABI stage. Keep checking for a runner
-    # until that lane succeeds, even on nights when full already passed.
+  hardware:
+    name: CPU and Linux ABI (KVM)
     needs: schedule-plan
-    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.schedule-plan.outputs.hardware != 'false') || (github.event_name == 'workflow_dispatch' && inputs.tier == 'hardware')) }}
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.schedule-plan.outputs.hardware != 'false') || inputs.tier == 'hardware') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      available: ${{ steps.runners.outputs.available }}
+    timeout-minutes: 135
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - name: Require an online idle KVM runner
-        id: runners
+      - name: Check for KVM on this runner
+        id: kvm
         env:
-          # Runner inventory requires repository Administration:read. The
-          # standard workflow token may not have it; fail visibly in that case.
-          GH_TOKEN: ${{ secrets.THEKERNEL_RUNNER_READ_TOKEN || github.token }}
-          # On the schedule the runner is opportunistic -- a missing or
-          # unreadable KVM pool at 03:17 must skip the lane, not redden the
-          # night.  An explicit `tier=hardware` dispatch asked for that
-          # evidence, so its absence stays an error.
           THEKERNEL_HARDWARE_OPTIONAL: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: python3 tools/ci/check_hardware_runner.py
-
-  hardware:
-    name: Explicit CPU and Linux ABI KVM verification
-    needs: hardware-availability
-    if: needs.hardware-availability.outputs.available == 'true'
-    runs-on: [self-hosted, linux, x64, thekernel-kvm]
-    timeout-minutes: 105
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - name: Provision pinned toolchain on the hardware host
-        run: tools/dev/setup-toolchain.sh
+      - uses: ./.github/actions/setup-thekernel
+        if: steps.kvm.outputs.available == 'true'
       - name: Run repository hardware verification
+        if: steps.kvm.outputs.available == 'true'
+        # Reuse the toolchain provisioned by Compose. Grant only this process
+        # the device group; don't change permissions on the runner's KVM node.
         run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          ./tools/thekernel.py verify --tier hardware
-      # This job boots guests, so it is the one whose failure an operator has to
-      # read.  The state root stays where it is -- redirecting it would throw
-      # away the warm toolchain/Linux-oracle cache that keeps the KVM stages
-      # inside their budget -- so the run directories are copied into the
-      # workspace, which is the only place `upload-artifact` can read from.
-      - name: Collect failed run evidence
-        if: failure()
-        run: |
-          state="${THEKERNEL_STATE_DIR:-$HOME/.cache/thekernel-targets}"
-          rm -rf ci-evidence
-          mkdir -p ci-evidence
-          found=0
-          # As in the `verify` job, the graphics Buildroot tree is not evidence.
-          for name in runs verify-fbcon verify-graphics/run verify-graphics/seatd.ppm; do
-            if [ -e "$state/$name" ]; then
-              mkdir -p "ci-evidence/$(dirname "$name")"
-              cp -a "$state/$name" "ci-evidence/$name"
-              found=1
-            fi
-          done
-          if [ "$found" -eq 0 ]; then
-            echo "evidence: $state holds no run directories"
-            exit 0
-          fi
-          find ci-evidence -name '*.sock' -delete
-          du -sh ci-evidence
-      - name: Upload failed run evidence
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: hardware-evidence-${{ github.run_number }}-${{ github.run_attempt }}
-          path: ci-evidence
-          if-no-files-found: ignore
-          retention-days: 14
-      # The runner's workspace survives the job, so an untracked directory left
-      # here would be part of the next run's checkout.
-      - name: Discard the local evidence copy
-        if: always()
-        run: rm -rf ci-evidence
+          docker volume inspect thekernel-dev_thekernel-home >/dev/null
+          docker run --rm --init --security-opt no-new-privileges \
+            --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" \
+            --user "$(id -u):$(id -g)" -v "$PWD:/workspace:z" \
+            -v thekernel-dev_thekernel-home:/home/thekernel \
+            -e THEKERNEL_DEV_CONTAINER=1 -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
+            -e PYTHONDONTWRITEBYTECODE thekernel-dev:local \
+            ./tools/thekernel.py verify --tier hardware

@@ -6,10 +6,9 @@ from pathlib import Path
 import subprocess
 import time
 
-# Job display names returned by the Actions API (ci.yml). The availability
-# probe can be green without any KVM test having executed; it is not a lane.
-JOB_LANES = {"Repository verification": "full",
-             "Explicit CPU and Linux ABI KVM verification": "hardware"}
+# Daily runs a subset of full. Its job must never satisfy the nightly gate.
+JOB_LANES = {"Full verification": "full", "CPU and Linux ABI (KVM)": "hardware"}
+KVM_STEP = "Run repository hardware verification"
 
 
 def attempt_time(job: dict) -> datetime | None:
@@ -39,13 +38,13 @@ def plan(repository: str, sha: str, current_id: int) -> dict[str, bool]:
     undated: set[str] = set()
     lanes = JOB_LANES.values()
     try:
-        runs = history(f"workflows/ci.yml/runs?event=schedule&head_sha={sha}&per_page=100", "workflow_runs")
+        runs = history(f"workflows/ci.yml/runs?head_sha={sha}&per_page=100", "workflow_runs")
         # Filtered workflow searches are capped at 1,000. An omitted workflow
         # could have rerun later than any returned workflow.
         if len(runs) >= 1000:
             raise ValueError("Actions workflow search limit reached")
         previous = (run for run in runs if run["id"] != current_id
-                    and run["head_sha"] == sha and run["event"] == "schedule")
+                    and run["head_sha"] == sha and run["event"] in ("schedule", "workflow_dispatch"))
         for run in previous:
             # A rerun can finish later than a newer-numbered workflow. Look
             # at job timestamps across all attempts; skips never replace them.
@@ -54,6 +53,14 @@ def plan(repository: str, sha: str, current_id: int) -> dict[str, bool]:
                 lane = JOB_LANES.get(job["name"])
                 if lane is None or job["conclusion"] == "skipped":
                     continue
+                if lane == "hardware" and job["conclusion"] == "success":
+                    # A missing device skips the guest step, not the entire job.
+                    steps = [s["conclusion"] for s in job["steps"] if s["name"] == KVM_STEP]
+                    if steps == ["skipped"]:
+                        continue
+                    if steps != ["success"]:
+                        undated.add(lane)
+                        continue
                 stamp = attempt_time(job)
                 if stamp is None:
                     undated.add(lane)

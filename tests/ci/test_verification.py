@@ -1,15 +1,19 @@
 """Tier isolation, fail-fast execution, and manual runner availability."""
 import argparse
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import signal
+import stat
 import sys
 import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-from tests.support import load_script_module, test_tmpdir
+from tests.support import test_tmpdir
 from tools import verification as verify
+from tools.ci import check_hardware_runner as hardware
 from tools.product_state import ProductError
 
 
@@ -54,8 +58,6 @@ class VerificationTests(unittest.TestCase):
         self.assertTrue(static and all(s.failure == "static" for s in static))
 
     def test_preview_needs_no_state_or_toolchain(self):
-        from contextlib import redirect_stdout
-        from io import StringIO
         from tools import thekernel
         with patch.object(thekernel.product_state, "state_lock", side_effect=AssertionError), \
                 patch.object(verify, "state_root", side_effect=AssertionError), \
@@ -136,7 +138,7 @@ class VerificationTests(unittest.TestCase):
     def test_hardware_tier_drops_the_abi_program_filter(self):
         with test_tmpdir() as directory, patch.object(verify, "state_root", return_value=Path(directory)), \
                 patch.object(verify, "environment"), patch.object(verify, "execute") as execute, \
-                patch.dict(os.environ, {"THEKERNEL_ABI_PROGRAMS": "wait-abi"}):
+                patch.dict(os.environ, {"THEKERNEL_ABI_PROGRAMS": "wait-abi"}), redirect_stdout(StringIO()):
             self.assertEqual(verify.verify_cmd(argparse.Namespace(tier="hardware")), 0)
         self.assertTrue(execute.call_count)
         self.assertTrue(all("THEKERNEL_ABI_PROGRAMS" not in call.args[1] for call in execute.call_args_list))
@@ -145,7 +147,7 @@ class VerificationTests(unittest.TestCase):
         with test_tmpdir() as directory, patch.object(verify, "state_root", return_value=Path(directory)), \
                 patch.object(verify, "environment"), patch.object(verify, "whitespace"), \
                 patch.object(verify, "execute") as execute, \
-                patch.dict(os.environ, {"THEKERNEL_ABI_PROGRAMS": "wait-abi"}):
+                patch.dict(os.environ, {"THEKERNEL_ABI_PROGRAMS": "wait-abi"}), redirect_stdout(StringIO()):
             self.assertEqual(verify.verify_cmd(argparse.Namespace(tier="daily")), 0)
         self.assertTrue(execute.call_count)
         self.assertTrue(all(call.args[1].get("THEKERNEL_ABI_PROGRAMS") == "wait-abi" for call in execute.call_args_list))
@@ -258,38 +260,31 @@ class VerificationTests(unittest.TestCase):
 
 
 class RunnerAvailabilityTests(unittest.TestCase):
-    def test_only_online_idle_matching_runner_is_available(self):
-        module = load_script_module("hardware_runner", "tools/ci/check_hardware_runner.py")
-        runner = {"status": "online", "busy": False, "labels": [{"name": name} for name in module.REQUIRED]}
-        self.assertTrue(module.available([{"runners": []}, {"runners": [runner]}]))
-        self.assertFalse(module.available([{"runners": [{**runner, "busy": True}]}]))
-        self.assertFalse(module.available([{"runners": [{**runner, "status": "offline"}]}]))
-        self.assertFalse(module.available([{"runners": [{**runner, "labels": [{"name": "linux"}]}]}]))
-
-    def test_inaccessible_inventory_is_not_reported_as_pass(self):
-        module = load_script_module("hardware_runner", "tools/ci/check_hardware_runner.py")
+    def probe(self, device, *, optional=False):
         with test_tmpdir() as directory:
             output = Path(directory) / "output"
             summary = Path(directory) / "summary"
-            with patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo", "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}), \
-                    patch.object(module.subprocess, "run", return_value=Mock(returncode=1, stdout="")):
-                self.assertEqual(module.main(), 1)
-            self.assertEqual(output.read_text(), "available=false\n")
-            self.assertIn("NOT RUN", summary.read_text())
+            env = {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary),
+                   "THEKERNEL_HARDWARE_OPTIONAL": "1" if optional else "0"}
+            # A workflow command printed by a unit test is a real Actions annotation.
+            with patch.dict(os.environ, env), patch.object(hardware.os, "stat", side_effect=[device]), \
+                    redirect_stdout(StringIO()) as stdout:
+                code = hardware.main()
+            return code, output.read_text(), stdout.getvalue(), summary.read_text() if summary.exists() else ""
 
-    def test_scheduled_run_skips_instead_of_failing_on_an_unusable_runner_pool(self):
-        module = load_script_module("hardware_runner", "tools/ci/check_hardware_runner.py")
-        with test_tmpdir() as directory:
-            output = Path(directory) / "output"
-            summary = Path(directory) / "summary"
-            with patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo", "GITHUB_OUTPUT": str(output),
-                                         "GITHUB_STEP_SUMMARY": str(summary), module.OPTIONAL_ENVIRONMENT: "1"}), \
-                    patch.object(module.subprocess, "run", return_value=Mock(returncode=1, stdout="")):
-                self.assertEqual(module.main(), 0)
-            self.assertEqual(output.read_text(), "available=false\n")
-            written = summary.read_text()
-            self.assertIn("skipped", written)
-            self.assertNotIn("NOT RUN", written)
+    def test_device_is_a_prerequisite_not_a_pass(self):
+        self.assertEqual(self.probe(Mock(st_mode=stat.S_IFCHR)), (0, "available=true\n", "", ""))
+        with self.assertRaises(RuntimeError):
+            self.probe(Mock(st_mode=stat.S_IFREG), optional=True)
+        with self.assertRaises(PermissionError):
+            self.probe(PermissionError(), optional=True)
+
+    def test_missing_kvm_only_optional_on_schedule(self):
+        for optional in [True, False]:
+            code, output, stdout, summary = self.probe(FileNotFoundError(), optional=optional)
+            self.assertEqual((code, output), (0 if optional else 1, "available=false\n"))
+            self.assertIn("skipped" if optional else "NOT RUN", summary)
+            self.assertEqual(stdout, summary if optional else "::error::" + summary)
 
 
 class BuildrootProvisioningTests(unittest.TestCase):

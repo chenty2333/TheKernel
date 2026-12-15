@@ -1,4 +1,6 @@
 """Offline tests of nightly lane decisions against the Actions history API."""
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -14,7 +16,7 @@ class NightlyTests(unittest.TestCase):
     def run_planner(self, runs, jobs):
         def gh(command, **kwargs):
             endpoint = command[-1]
-            if endpoint == "repos/owner/repo/actions/workflows/ci.yml/runs?event=schedule&head_sha=current&per_page=100":
+            if endpoint == "repos/owner/repo/actions/workflows/ci.yml/runs?head_sha=current&per_page=100":
                 pages = runs
             else:
                 pages = jobs[endpoint]
@@ -31,7 +33,7 @@ class NightlyTests(unittest.TestCase):
             with patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo",
                                          "GITHUB_RUN_ID": "3", "GITHUB_SHA": "current",
                                          "GITHUB_OUTPUT": str(output)}), \
-                    patch.object(plan_nightly.subprocess, "run", side_effect=gh):
+                    patch.object(plan_nightly.subprocess, "run", side_effect=gh), redirect_stdout(StringIO()):
                 plan_nightly.main()
             return dict(line.split("=") for line in output.read_text().splitlines())
 
@@ -40,13 +42,13 @@ class NightlyTests(unittest.TestCase):
         return {"id": identifier, "run_number": identifier, "head_sha": sha, "event": event}
 
     @staticmethod
-    def job_pages(full, hardware, availability="success", completed_at="2026-01-01T04:00:00Z"):
+    def job_pages(full, hardware, completed_at="2026-01-01T04:00:00Z"):
         return [{"jobs": [
             {"name": name, "status": "completed", "conclusion": conclusion,
-             "completed_at": completed_at}
-            for name, conclusion in [("Repository verification", full),
-                                     ("Hardware runner availability", availability),
-                                     ("Explicit CPU and Linux ABI KVM verification", hardware)]
+             "completed_at": completed_at,
+             "steps": [{"name": "Run repository hardware verification", "conclusion": hardware}]}
+            for name, conclusion in [("Full verification", full),
+                                     ("CPU and Linux ABI (KVM)", hardware)]
         ]}]
 
     def test_same_sha_successful_full_does_not_mask_unavailable_hardware(self):
@@ -78,7 +80,7 @@ class NightlyTests(unittest.TestCase):
         history = [{"workflow_runs": [self.run_record(2), self.run_record(1)]}]
         result = self.run_planner(history, {
             "repos/owner/repo/actions/runs/2/jobs?filter=all&per_page=100":
-                self.job_pages("skipped", "skipped", availability="skipped"),
+                self.job_pages("skipped", "skipped"),
             "repos/owner/repo/actions/runs/1/jobs?filter=all&per_page=100":
                 self.job_pages("success", "success"),
         })
@@ -87,7 +89,7 @@ class NightlyTests(unittest.TestCase):
     def test_partial_rerun_replaces_only_the_lane_that_reran(self):
         history = [{"workflow_runs": [self.run_record(2)]}]
         first_attempt = self.job_pages("failure", "success")
-        rerun = {"name": "Repository verification", "status": "completed", "conclusion": "success",
+        rerun = {"name": "Full verification", "status": "completed", "conclusion": "success",
                  "completed_at": "2026-01-01T06:00:00Z"}
         result = self.run_planner(history, {
             "repos/owner/repo/actions/runs/2/jobs?filter=all&per_page=100":
@@ -101,7 +103,7 @@ class NightlyTests(unittest.TestCase):
         history = [{"workflow_runs": [newer, older]}]
         older_attempts = self.job_pages("success", "failure")
         older_attempts[0]["jobs"].append({
-            "name": "Repository verification", "status": "completed", "conclusion": "failure",
+            "name": "Full verification", "status": "completed", "conclusion": "failure",
             "completed_at": "2026-01-03T07:00:00Z",
         })
         result = self.run_planner(history, {
@@ -121,8 +123,26 @@ class NightlyTests(unittest.TestCase):
 
     def test_current_run_and_nonmatching_history_do_not_count(self):
         history = [{"workflow_runs": [self.run_record(3), self.run_record(2, sha="old"),
-                                      self.run_record(1, event="workflow_dispatch")]}]
+                                      self.run_record(1, event="push")]}]
         self.assertEqual(self.run_planner(history, {}), {"full": "true", "hardware": "true"})
+
+    def test_explicit_full_is_reused_but_daily_does_not_cover_full(self):
+        history = [{"workflow_runs": [self.run_record(1, event="workflow_dispatch")]}]
+        pages = self.job_pages("success", "skipped")
+        jobs = {"repos/owner/repo/actions/runs/1/jobs?filter=all&per_page=100": pages}
+        self.assertEqual(self.run_planner(history, jobs), {"full": "false", "hardware": "true"})
+        pages[0]["jobs"][0]["name"] = "Repository verification"
+        self.assertEqual(self.run_planner(history, jobs), {"full": "true", "hardware": "true"})
+
+    def test_green_device_probe_is_not_a_guest_result(self):
+        history = [{"workflow_runs": [self.run_record(1)]}]
+        pages = self.job_pages("success", "success")
+        jobs = {"repos/owner/repo/actions/runs/1/jobs?filter=all&per_page=100": pages}
+        guest = pages[0]["jobs"][1]
+        guest["steps"][0]["conclusion"] = "skipped"
+        self.assertEqual(self.run_planner(history, jobs), {"full": "false", "hardware": "true"})
+        guest["steps"] = []
+        self.assertEqual(self.run_planner(history, jobs), {"full": "false", "hardware": "true"})
 
     def test_unreadable_history_defaults_to_running_both_lanes(self):
         self.assertEqual(self.run_planner(None, {}), {"full": "true", "hardware": "true"})
