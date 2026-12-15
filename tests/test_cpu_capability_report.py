@@ -56,6 +56,21 @@ def report(cpus: int = 1, *, visible: dict[str, str] | None = None,
 
 
 class CpuCapabilityReportTests(unittest.TestCase):
+    def test_clean_poweroff_without_marker_reports_the_first_failed_case(self) -> None:
+        def boot(_artifacts, spec):
+            (spec.workdir / "console.log").write_text(transcript)
+            return 0
+
+        with test_tmpdir() as directory, patch.object(product_build, "artifacts_for"), \
+                patch.object(product_boot, "run_product", side_effect=boot):
+            args = SimpleNamespace(workdir=directory, no_build=True, timeout=60, qemu_debug=None)
+            for transcript, expected in [
+                ("not ok 5 - cpu-xsave-signal\nnot ok 6 - cpu-pku\n", "not ok 5 - cpu-xsave-signal"),
+                ("ok 1 - CPU\n", "missing THEKERNEL_CPU_EXIT_ZERO"),
+            ]:
+                with self.assertRaisesRegex(ProductError, expected):
+                    product_boot.guest_tool_run(args, "cpu-smoke", "THEKERNEL_CPU_EXIT_ZERO", 1)
+
     def test_cpu_suite_reads_capabilities_only_from_diagnostic_channel(self) -> None:
         with test_tmpdir() as directory:
             logs = {}
