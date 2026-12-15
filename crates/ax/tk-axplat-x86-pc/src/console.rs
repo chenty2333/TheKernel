@@ -609,27 +609,42 @@ pub fn try_write_diagnostic_bytes(bytes: &[u8]) -> usize {
 /// Host builds deliberately do not access I/O ports or format arguments.
 pub fn emergency_diagnostic_print(args: core::fmt::Arguments<'_>) {
     #[cfg(target_os = "none")]
-    {
-        struct Writer<'a> {
-            base: u16,
-            budget: &'a mut usize,
-        }
-        impl core::fmt::Write for Writer<'_> {
-            fn write_str(&mut self, text: &str) -> core::fmt::Result {
-                if write_diagnostic(self.base, text.as_bytes(), self.budget) == text.len() {
-                    Ok(())
-                } else {
-                    Err(core::fmt::Error)
-                }
-            }
-        }
-        use core::fmt::Write;
-        let _ = with_sink(|base| {
-            let mut budget = DIAGNOSTIC_POLL_BUDGET;
-            let _ = Writer { base, budget: &mut budget }.write_fmt(args);
-        });
+    let _ = try_print(args);
+    let _ = args;
+}
+
+/// APs report concurrently. Unlike panic output, a boot record can wait
+/// briefly for the port. Never repeat a partial transmission.
+pub(crate) fn boot_diagnostic_print(args: core::fmt::Arguments<'_>) {
+    #[cfg(target_os = "none")]
+    if diagnostic_available() {
+        let mut budget = DIAGNOSTIC_POLL_BUDGET;
+        wait_bounded(&mut budget, || try_print(args));
     }
     let _ = args;
+}
+
+#[cfg(target_os = "none")]
+fn try_print(args: core::fmt::Arguments<'_>) -> bool {
+    struct Writer<'a> {
+        base: u16,
+        budget: &'a mut usize,
+    }
+    impl core::fmt::Write for Writer<'_> {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            if write_diagnostic(self.base, text.as_bytes(), self.budget) == text.len() {
+                Ok(())
+            } else {
+                Err(core::fmt::Error)
+            }
+        }
+    }
+    use core::fmt::Write;
+    with_sink(|base| {
+        let mut budget = DIAGNOSTIC_POLL_BUDGET;
+        let _ = Writer { base, budget: &mut budget }.write_fmt(args);
+    })
+    .is_some()
 }
 
 #[cfg(test)]

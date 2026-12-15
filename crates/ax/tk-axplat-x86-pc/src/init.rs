@@ -212,9 +212,11 @@ fn report_cpu_state(cpu_id: usize) {
         // setup. Reading SVR does not change interrupt-controller state.
         unsafe { core::ptr::read_volatile((base.as_usize() + 0xf0) as *const u32) }
     };
-    diagnostic_println!(
+    crate::console::boot_diagnostic_print(format_args!(
         "THEKERNEL_CPU_VISIBLE cpu={} hypervisor={} apic={} pcid={} invpcid={} xsave={} pku={} \
-         cet_ss={} mce={}",
+         cet_ss={} mce={}\n\
+         THEKERNEL_CPU_ENABLED cpu={} apic={} apic_software={} x2apic={} pcid={} osxsave={} \
+         xcr0={:#x} pke={} cet_cr4={} syscall={} mce_cr4={}\n",
         cpu_id,
         one.ecx >> 31,
         (one.edx >> 9) & 1,
@@ -224,10 +226,6 @@ fn report_cpu_state(cpu_id: usize) {
         (seven.ecx >> 3) & 1,
         (seven.ecx >> 7) & 1,
         (one.edx >> 18) & 1,
-    );
-    diagnostic_println!(
-        "THEKERNEL_CPU_ENABLED cpu={} apic={} apic_software={} x2apic={} pcid={} osxsave={} \
-         xcr0={:#x} pke={} cet_cr4={} syscall={} mce_cr4={}",
         cpu_id,
         u8::from(apic_enabled),
         (svr >> 8) & 1,
@@ -239,5 +237,5 @@ fn report_cpu_state(cpu_id: usize) {
         (cr4 >> 23) & 1,
         efer & 1,
         (cr4 >> 6) & 1,
-    );
+    ));
 }

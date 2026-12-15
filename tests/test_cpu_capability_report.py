@@ -127,8 +127,12 @@ class CpuCapabilityReportTests(unittest.TestCase):
             product_suites._validate_cpu_capability_reports(report(visible=missing), 1)
 
         duplicate = report() + report()
-        with self.assertRaisesRegex(ProductError, "duplicate"):
+        with self.assertRaisesRegex(ProductError, r"duplicate.*VISIBLE.*saw \[0, 0\]"):
             product_suites._validate_cpu_capability_reports(duplicate, 1)
+
+        partial = report(cpus=4).replace("THEKERNEL_CPU_VISIBLE cpu=2", "truncated")
+        with self.assertRaisesRegex(ProductError, r"missing.*VISIBLE.*saw \[0, 1, 3\]"):
+            product_suites._validate_cpu_capability_reports(partial, 4)
 
         malformed = report(enabled={**ENABLED, "xcr0": "not-a-number"})
         with self.assertRaisesRegex(ProductError, "invalid xcr0"):

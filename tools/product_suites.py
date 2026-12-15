@@ -199,7 +199,8 @@ def _validate_cpu_capability_reports(text: str, cpus: int, log: Path | None = No
         )
         cpu_ids = [int(cpu) for cpu, _ in records]
         if sorted(cpu_ids) != list(range(cpus)):
-            fail(f"missing or duplicate per-CPU {category} capability report")
+            fail(f"missing or duplicate per-CPU {category} capability report: "
+                 f"expected CPUs 0..{cpus - 1}, saw {cpu_ids}")
         parsed: dict[int, dict[str, str]] = {}
         for cpu_text, values in records:
             cpu = int(cpu_text)
