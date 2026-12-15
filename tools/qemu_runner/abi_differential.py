@@ -1188,7 +1188,8 @@ def run_abi_differential(config: AbiConfig) -> Path:
                 ))
                 if (not result.guest_clean_shutdown or result.error_message is not None
                         or result.runner_termination_reason is not None):
-                    raise RunnerError(f"ABI guest failed: {target.name}; log={result.log_path}")
+                    detail = result.error_message or result.runner_termination_reason or f"exit={result.returncode}"
+                    raise RunnerError(f"ABI guest failed: {target.name}: {detail}; log={result.log_path}")
                 clean_logs[target.name] = result.log_path
                 observations.append(parse_abi_log(result.log_path, linux=target.name == "linux", programs=programs))
             except RunnerError as error:

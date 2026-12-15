@@ -15,7 +15,7 @@ on:
         default: daily
 
 concurrency:
-  group: thekernel-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'schedule' && 'full' || inputs.tier || 'daily' }}
+  group: thekernel-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || inputs.tier || 'daily' }}
   cancel-in-progress: true
 
 permissions:
@@ -127,6 +127,7 @@ jobs:
 
   hardware:
     name: CPU and Linux ABI (KVM)
+    concurrency: kvm-${{ github.sha }}
     needs: schedule-plan
     if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.schedule-plan.outputs.hardware != 'false') || inputs.tier == 'hardware') }}
     runs-on: ubuntu-24.04

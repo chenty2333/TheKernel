@@ -233,14 +233,19 @@ class AbiDifferentialTests(unittest.TestCase):
                 {"returncode": 0, "runner_terminated": True, "runner_termination_reason": "stop-after-marker"},
                 {"returncode": 0, "error_message": "runner failure after guest output"},
                 {"returncode": 0, "runner_termination_reason": "unexpected-stop"},
+                {"returncode": 1, "runner_termination_reason": "kernel-crash",
+                 "error_message": "kernel crash while running test abi-clock (diagnostic stream): panic"},
             )
             for outcome in outcomes:
                 def fake_run(config):
                     config.log_path.write_text(transcript())
                     return RunResult(log_path=config.log_path, **outcome)
                 with self.subTest(outcome=outcome), patch("tools.qemu_runner.abi_differential.validate_linux_esp_kernel"), patch("tools.qemu_runner.abi_differential.validate_thekernel_esp_kernel"), patch("tools.qemu_runner.abi_differential.run", side_effect=fake_run):
-                    with self.assertRaisesRegex(RunnerError, "guest failed"):
+                    with self.assertRaisesRegex(RunnerError, "guest failed") as caught:
                         run_abi_differential(AbiConfig(targets, source, directory))
+                    reason = outcome.get("error_message") or outcome.get("runner_termination_reason") or "exit=-15"
+                    for name in ("baseline", "linux"):
+                        self.assertIn(f"{name}: {reason};", str(caught.exception))
             self.assertFalse(list(directory.glob("abi-*/*/rootfs.img")))
 
     def test_errno_attribution_checks_success_and_both_kinds_of_disagreement(self):
