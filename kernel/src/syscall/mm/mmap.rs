@@ -2052,10 +2052,7 @@ pub fn sys_pkey_mprotect(addr: usize, length: usize, prot: usize, pkey: i32) -> 
     let Some((length, _)) = preflight_mprotect_geometry(addr, length, prot)? else {
         return Ok(0);
     };
-    // x86 arch_max_pkey() is 1 without OSPKE, so only an allocated key
-    // zero remains usable then. Invalid/free keys are EINVAL, not ENOSPC.
-    let max_key = if axhal::asm::pkeys_enabled() { 16 } else { 1 };
-    if !(0..max_key).contains(&pkey) {
+    if !(0..16).contains(&pkey) {
         return Err(AxError::InvalidInput);
     }
     let curr = current();
@@ -2203,16 +2200,6 @@ pub fn sys_pkey_alloc(flags: usize, access_rights: usize) -> AxResult<isize> {
     }
     let curr = current();
     let thread = curr.as_thread();
-    if !axhal::asm::pkeys_enabled() {
-        // The one-key x86 domain is full until key zero is explicitly freed.
-        // With zero free, Linux allocates it, fails arch_set_user_pkey_access
-        // with EINVAL, then refunds it. No persistent state changes either way.
-        return Err(if thread.proc_data.pkey_is_allocated(0) {
-            AxError::StorageFull
-        } else {
-            AxError::InvalidInput
-        });
-    }
     let key = thread.proc_data.allocate_pkey()?;
     let plan = PkeyPlan::new(key, access_rights as u32)
         .map_err(|_| AxError::InvalidInput);

@@ -1280,11 +1280,11 @@ flags = ["flag:flags must be zero; init rights are PKRU access-disable/write-dis
 structs = ["explicit-none"]
 multiplexer_commands = ["explicit-none"]
 provider_ioctls = ["explicit-none"]
-errno_order = ["errno:flags and unsupported rights EINVAL precede key allocation; exhausted or hardware-unavailable key domain returns ENOSPC; initialize PKRU rights before publishing success (Linux mm/mprotect.c:999-1026, Linux arch/x86/include/asm/pkeys.h:79-103)"]
+errno_order = ["errno:invalid flags or rights give EINVAL before allocation; exhaustion gives ENOSPC. Without OSPKE the first valid request in a fresh mm fails PKRU initialization with EINVAL (Linux mm/mprotect.c:999-1026, Linux arch/x86/kernel/fpu/xstate.c:1083-1093)"]
 usercopy = ["explicit-none"]
-state = ["state:allocate lowest free nonzero protection key and initialize current task PKRU rights"]
-concurrency = ["concurrency:process key allocation and per-task PKRU initialization form a rollback transaction"]
-teardown = ["teardown:failed initialization returns allocated key to the free set"]
+state = ["state:allocate the lowest free key and initialize the calling thread's PKRU. Only OSPKE initializes the default key and execute-only sentinel (Linux arch/x86/include/asm/mmu_context.h:156-163)"]
+concurrency = ["concurrency:the allocation bitmap belongs to the mm; PKRU belongs to the thread"]
+teardown = ["teardown:without OSPKE, key zero matches the zeroed execute-only slot and cannot be freed on rollback, so subsequent valid requests return ENOSPC (Linux arch/x86/include/asm/pkeys.h:53-114)"]
 
 [[cell]]
 number = 330
@@ -1294,7 +1294,7 @@ contract = "linux-pkey_alloc"
 handler = "kernel/src/syscall/mm/mmap.rs:sys_pkey_alloc"
 conditional = "explicit-none"
 tests = ["tests/guest/tools/cpu-smoke.c:pku_state", "tests/guest/portable/mm-lifecycle-differential.c:main"]
-validation_gaps = ["CPUID.OSPKE-matched allocation or ENOSPC, invalid flags/rights and initialized PKRU are asserted; full key exhaustion is not covered; the finite registered cases passed a focused Linux 7.2.3/TheKernel guest pair"]
+validation_gaps = ["Invalid flags/rights, OSPKE-dependent PKRU initialization or first EINVAL then ENOSPC are asserted; the paired test does not exhaust all enabled keys"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -4307,7 +4307,7 @@ contract = "linux-pkey_mprotect"
 handler = "kernel/src/syscall/mm/mmap.rs:sys_pkey_mprotect"
 conditional = "explicit-none"
 tests = ["tests/guest/tools/cpu-smoke.c:pku_state", "tests/guest/portable/mm-lifecycle-differential.c:main"]
-validation_gaps = ["Geometry and pkey -1 sentinel plus CPUID.OSPKE-matched allocated-key write denial are asserted; prefix failure across VMAs and concurrent remap are not covered; the finite registered cases passed a focused Linux 7.2.3/TheKernel guest pair"]
+validation_gaps = ["Geometry, the -1 sentinel, key-zero admission and OSPKE-dependent write denial are asserted; prefix failure across VMAs and concurrent remap are not covered"]
 limitations = ["explicit-none"]
 
 [[contract]]
@@ -4330,7 +4330,7 @@ contract = "linux-pkey_free"
 handler = "kernel/src/syscall/mm/mmap.rs:sys_pkey_free"
 conditional = "explicit-none"
 tests = ["tests/guest/tools/cpu-smoke.c:pku_state", "tests/guest/portable/mm-lifecycle-differential.c:main"]
-validation_gaps = ["Invalid keys, allocated key free/double-free and lowest-free reuse are asserted; child-isolated default-key release, revoked admission and feature-matched key-zero reuse are covered; other existing VMA key retention scenarios are not covered; the finite registered cases passed a focused Linux 7.2.3/TheKernel guest pair"]
+validation_gaps = ["Invalid keys, double-free and lowest-free reuse are asserted with OSPKE. A child checks default-key release and reuse or, without OSPKE, rejection and inherited exhaustion. Other VMA key retention scenarios are not covered"]
 limitations = ["explicit-none"]
 
 [[contract]]
