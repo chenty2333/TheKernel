@@ -60,6 +60,13 @@ class AbiContractsTests(unittest.TestCase):
         with mock.patch.dict(gate.CONTRACTS, {"tty-job-control": trimmed}):
             self.assertEqual(gate.main(["--program", "tty-job-control"]), 1)
 
+    def test_shadow_stack_requires_both_profiles_in_the_guest(self):
+        text = (gate.PORTABLE / "shadow-stack-differential.c").read_text()
+        for marker in ("SUPPORTED_ARGUMENT_ORDER", "CPUID_ABSENT_EOPNOTSUPP",
+                       gate.SHSTK_REJECTION, gate.PROGRAM_SUCCESS["shadow-stack"]):
+            with self.subTest(marker=marker), mock.patch.object(Path, "read_text", return_value=text.replace(marker, "")):
+                self.assertIn(marker, "\n".join(gate.program_errors("shadow-stack")))
+
     def test_an_unregistered_emitted_marker_is_rejected(self):
         source = gate.PORTABLE / "tty-job-control-differential.c"
         text = source.read_text(encoding="utf-8")
