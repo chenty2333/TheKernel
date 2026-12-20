@@ -16,7 +16,8 @@
 /* Linux v7.2.3 mm/mremap.c:1825-1875,2023-2075;
  * mm/mmap.c:1086-1195; mm/mlock.c:780-788;
  * mm/secretmem.c:121-133,164-181,224-237;
- * mm/mprotect.c:818-876,993-1041; arch/x86/include/asm/pkeys.h:53-114.
+ * mm/mprotect.c:818-876,993-1041; arch/x86/include/asm/pkeys.h:53-114;
+ * arch/x86/include/asm/mmu_context.h:156-163; arch/x86/kernel/fpu/xstate.c:1083-1093.
  * No huge pages, pinning, allocation-failure injection or timing assertions.
  */
 #ifndef SYS_memfd_secret
@@ -147,7 +148,11 @@ static void pkey_cases(void) {
         unsigned pkru, hi;
         __asm__ volatile(".byte 0x0f,0x01,0xee" : "=a"(pkru), "=d"(hi) : "c"(0));
         check(((pkru >> (2 * key)) & 3) == 2, "initial-pkru-write-disable");
-    } else check(key == -1 && errno == ENOSPC, "unavailable-feature-enospc");
+    } else {
+        /* Key zero is consumed by failed PKRU initialization, not granted. */
+        check(key == -1 && errno == EINVAL, "no-ospke-first-allocation");
+        ERROR(syscall(SYS_pkey_alloc, 0, 2), ENOSPC, "no-ospke-second-allocation");
+    }
     mark("FLAGS_RIGHTS_AND_FEATURE_STATE"); done();
     begin("pkey_mprotect");
     char *map = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -185,22 +190,25 @@ static void pkey_cases(void) {
         check(again == key && syscall(SYS_pkey_free, again) == 0, "reuse-lowest-free-key");
     }
     mark("INVALID_AND_ALLOCATED_KEY_LIFETIME");
-    /* Default key zero is initially allocated, not permanently reserved.
-     * Isolate its release so libc/other cases retain their normal key state. */
+    /* Isolate default-key release and check the inherited state without OSPKE. */
     pid_t child = fork(); check(child >= 0, "default-key-fork");
     if (!child) {
         char *page = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         check(page != MAP_FAILED, "default-key-page"); page[0] = 'd';
-        check(syscall(SYS_pkey_free, 0) == 0, "release-default-key");
-        ERROR(syscall(SYS_pkey_free, 0), EINVAL, "default-key-double-free");
+        if (enabled) {
+            check(syscall(SYS_pkey_free, 0) == 0, "release-default-key");
+            ERROR(syscall(SYS_pkey_free, 0), EINVAL, "default-key-double-free");
+        } else {
+            ERROR(syscall(SYS_pkey_free, 0), EINVAL, "no-ospke-default-key");
+        }
         ERROR(syscall(SYS_pkey_mprotect, page, PAGE, PROT_READ | PROT_WRITE, 0),
-              EINVAL, "default-key-no-longer-allocated");
+              EINVAL, "default-key-unavailable");
         check(syscall(SYS_pkey_mprotect, page, PAGE, PROT_READ | PROT_WRITE, -1) == 0 &&
-              page[0] == 'd', "ordinary-mprotect-after-default-release");
+              page[0] == 'd', "ordinary-mprotect-without-default-key");
         errno = 0; long reused = syscall(SYS_pkey_alloc, 0, 0);
         if (enabled) check(reused == 0, "reuse-default-key");
-        else check(reused == -1 && errno == EINVAL, "default-key-hardware-init-unavailable");
+        else check(reused == -1 && errno == ENOSPC, "no-ospke-inherited-exhaustion");
         _exit(0);
     }
     int status;

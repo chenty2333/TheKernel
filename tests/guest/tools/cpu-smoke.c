@@ -250,9 +250,14 @@ static int pku_state(void) {
     if (pkey_invalid_arguments()) return 1;
     errno = 0;
     long key = syscall(SYS_pkey_alloc, 0, 0);
+    int error = errno;
     int enabled = (leaf7c & (1u << 4)) != 0;
-    printf("# enabled ospke=%d pkey_alloc=%ld errno=%d\n", enabled, key, errno);
-    if (!enabled) return key != -1 || errno != ENOSPC;
+    printf("# enabled ospke=%d pkey_alloc=%ld errno=%d\n", enabled, key, error);
+    if (!enabled) {
+        if (key != -1 || error != EINVAL) return 1;
+        errno = 0;
+        return syscall(SYS_pkey_alloc, 0, 0) != -1 || errno != ENOSPC;
+    }
     if (key < 1 || key > 15) return 1;
     if (pkey_exhaustion()) { syscall(SYS_pkey_free, key); return 1; }
     size_t size = (size_t)sysconf(_SC_PAGESIZE);

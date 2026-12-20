@@ -1008,7 +1008,7 @@ checks = [
     { id = "nonzero_flags", errno = "EINVAL", arg = "flags", when = "flags is nonzero", source = "mm/mprotect.c:1004-1006" },
     { id = "initial_access", errno = "EINVAL", arg = "init_val", when = "init_val contains bits outside PKEY_DISABLE_ACCESS|PKEY_DISABLE_WRITE", source = "mm/mprotect.c:1007-1009", mask = 0x3, mask_test = "outside" },
     { id = "key_exhaustion", errno = "ENOSPC", arg = "flags", when = "mm_pkey_alloc finds all hardware-supported keys allocated (only key 0 is in range without OSPKE)", source = "mm/mprotect.c:1012-1016", report_at = "mm/mprotect.c:1024-1026" },
-    { id = "pkru_unsupported", errno = "EINVAL", arg = "init_val", when = "a key was allocatable but OSPKE is absent; x86 access initialization fails and the allocation is undone", source = "arch/x86/kernel/fpu/xstate.c:1088-1093", report_at = "mm/mprotect.c:1018-1026" },
+    { id = "pkru_unsupported", errno = "EINVAL", arg = "init_val", when = "without OSPKE the first valid allocation in a fresh mm claims key 0; PKRU initialization fails and the execute-only slot prevents rollback", source = "arch/x86/kernel/fpu/xstate.c:1088-1093", report_at = "mm/mprotect.c:1018-1026" },
 ]
 
 [[contract]]

@@ -72,7 +72,7 @@ bench: SUITE = all
 bench: ## Run a KVM comparison (SUITE=all by default)
 	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py bench --suite $(SUITE) $(RUN_ARGS)
 
-verify: ## Run TIER=static, daily (default), full or hardware
+verify: ## Run TIER=static, daily (default), full, hosted-kvm or hardware
 	$(DEV_ENV) $(DEV_RUN) ./tools/thekernel.py verify --tier $(TIER)
 
 clean: ## Remove generated product outputs and run logs

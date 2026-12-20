@@ -36,25 +36,41 @@ use tk_linux_signal::{
 use super::AsThread;
 use crate::ipc::{IpcNamespace, ProcessIpc};
 
-/// x86 protection-key allocation belongs to an mm, not to an individual
-/// thread. Key zero starts allocated but may be freed and reallocated, as in
-/// Linux's mm_pkey_allocation_map. `pkey_free` deliberately only
-/// changes this bitmap: Linux leaves existing PTE key fields intact.
+/// x86 protection-key allocation belongs to the mm. With OSPKE, key zero
+/// starts allocated but may be freed and reallocated without changing PTEs.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProtectionKeyState {
     allocated: u16,
+    ospke: bool,
 }
 
 impl Default for ProtectionKeyState {
     fn default() -> Self {
-        Self { allocated: 1 }
+        Self::new(axhal::asm::pkeys_enabled())
     }
 }
 
 impl ProtectionKeyState {
-pub(crate) const KEYS: usize = 16;
+    const KEYS: usize = 16;
 
-pub(crate) fn allocate(&mut self) -> AxResult<u8> {
+    fn new(ospke: bool) -> Self {
+        Self {
+            allocated: u16::from(ospke),
+            ospke,
+        }
+    }
+
+    fn allocate(&mut self) -> AxResult<u8> {
+        // Without OSPKE, Linux 7.2.3 leaves the bitmap and execute_only_pkey
+        // zeroed. The first allocation claims key 0 but cannot set PKRU or
+        // free the execute-only key. Later allocations see a full bitmap.
+        if !self.ospke {
+            if self.allocated != 0 {
+                return Err(AxError::StorageFull);
+            }
+            self.allocated = 1;
+            return Err(AxError::InvalidInput);
+        }
         for key in 0..Self::KEYS {
             let bit = 1u16 << key;
             if self.allocated & bit == 0 {
@@ -65,20 +81,16 @@ pub(crate) fn allocate(&mut self) -> AxResult<u8> {
         Err(AxError::StorageFull)
     }
 
-pub(crate) fn free(&mut self, key: i32) -> AxResult<()> {
-        if !(0..Self::KEYS as i32).contains(&key) {
+    fn free(&mut self, key: i32) -> AxResult<()> {
+        if !self.is_allocated(key) {
             return Err(AxError::InvalidInput);
         }
-        let bit = 1u16 << key;
-        if self.allocated & bit == 0 {
-            return Err(AxError::InvalidInput);
-        }
-        self.allocated &= !bit;
+        self.allocated &= !(1u16 << key);
         Ok(())
     }
 
-pub(crate) fn is_allocated(&self, key: i32) -> bool {
-        (0..Self::KEYS as i32).contains(&key) && self.allocated & (1u16 << key) != 0
+    fn is_allocated(&self, key: i32) -> bool {
+        self.ospke && (0..Self::KEYS as i32).contains(&key) && self.allocated & (1u16 << key) != 0
     }
 }
 

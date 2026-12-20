@@ -629,7 +629,12 @@ def program_cases(program: str) -> tuple[str, ...]:
     return (RSEQ_SLICE_CASE,) if program == RSEQ_SLICE_PROGRAM else PROGRAM_CASES[program]
 
 
-def _contract(case: str) -> tuple[str, str, str]:
+SHSTK_REJECTION = "THEKERNEL_SHADOW_STACK_REJECTION_OK"
+
+
+def _contract(case: str, no_shstk: bool = False) -> tuple[str, str, str]:
+    if no_shstk and case == "map_shadow_stack":
+        return "no-shstk", "pass", "CPUID_ABSENT_EOPNOTSUPP"
     return RSEQ_SLICE_CONTRACT if case == RSEQ_SLICE_CASE else CONTRACTS[case]
 
 
@@ -1021,6 +1026,7 @@ class AbiConfig:
     memory: str = "4G"
     timeout: float = 1800.0
     rseq_slice_extension: bool = False
+    hosted: bool = False
 
 
 def registered_priority_labels() -> set[str]:
@@ -1029,13 +1035,13 @@ def registered_priority_labels() -> set[str]:
             for marker in CONTRACTS[case][2].split()}
 
 
-def expected_records(programs: tuple[str, ...] | None = None) -> list[str]:
+def expected_records(programs: tuple[str, ...] | None = None, *, no_shstk: bool = False) -> list[str]:
     wanted = {case for name in (PROGRAMS if programs is None else programs) for case in program_cases(name)}
     records = []
     for name in (*CONTRACTS, RSEQ_SLICE_CASE):
         if name not in wanted:
             continue
-        suffix, outcome, assertions = _contract(name)
+        suffix, outcome, assertions = _contract(name, no_shstk)
         case = f"{name}.{suffix}"
         records.append(f"THEKERNEL_ABI_CASE {case}")
         records.extend(f"THEKERNEL_ABI_ASSERT {case} {assertion} {outcome}" for assertion in assertions.split())
@@ -1043,12 +1049,24 @@ def expected_records(programs: tuple[str, ...] | None = None) -> list[str]:
     return records
 
 
-def parse_abi_log(path: Path, *, linux: bool = False, programs: tuple[str, ...] | None = None) -> Counter:
+def parse_abi_log(path: Path, *, linux: bool = False, programs: tuple[str, ...] | None = None,
+                  hosted: bool = False) -> Counter:
     text = path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
     if programs is None:
         programs = PROGRAMS
-    completions = tuple(_program_success(name) for name in programs)
+    # Only the hosted profile may attest rejection on a CPU without SHSTK.
+    # Both guests must produce the same contract; exit 77 is never a pass.
+    no_shstk = SHSTK_REJECTION in lines
+    if no_shstk and (not hosted or "shadow-stack" not in programs
+                     or _program_success("shadow-stack") in lines):
+        raise RunnerError(f"unexpected shadow stack rejection: {path}")
+    completions = tuple(SHSTK_REJECTION if no_shstk and name == "shadow-stack"
+                        else _program_success(name) for name in programs)
+    failed = [line for line in lines
+              if line.startswith("# THEKERNEL_TEST_END ") and not line.endswith(" result=0")]
+    if failed:
+        raise RunnerError(f"ABI guest failures: {', '.join(failed)}; log={path}")
     if lines.count(COMPLETE_MARKER) != 1:
         raise RunnerError(f"ABI guest did not complete exactly once: {path}")
     if any(lines.count(marker) != 1 for marker in completions):
@@ -1069,7 +1087,7 @@ def parse_abi_log(path: Path, *, linux: bool = False, programs: tuple[str, ...] 
         first, last = lines.index(intervals[2 * (index - 1)]), lines.index(end)
         if last >= lines.index(COMPLETE_MARKER):
             raise RunnerError(f"ABI watchdog interval outlives aggregate completion: {path}")
-        expected_case_names = {f"{case}.{_contract(case)[0]}" for case in program_cases(name)}
+        expected_case_names = {f"{case}.{_contract(case, no_shstk)[0]}" for case in program_cases(name)}
         owned = [line for line in lines[first + 1:last] if line.startswith("THEKERNEL_ABI_")]
         owned_record_count += len(owned)
         if (not owned or any(len(line.split()) < 2 or line.split()[1] not in expected_case_names for line in owned)
@@ -1077,11 +1095,14 @@ def parse_abi_log(path: Path, *, linux: bool = False, programs: tuple[str, ...] 
             raise RunnerError(f"ABI program records do not belong to its watchdog interval: {name}: {path}")
     if linux:
         validate_linux_boot(text, path)
+        cmdlines = re.findall(r"^(?:\[\s*\d+\.\d+\]\s+)?Kernel command line: (.+)$", text, re.M)
+        if len(cmdlines) != 1 or "no5lvl" not in cmdlines[0].split():
+            raise RunnerError(f"ABI oracle requires four-level paging (no5lvl); rebuild the Linux ESP: {path}")
     ordered = [line for line in lines if line.startswith("THEKERNEL_ABI_")]
     if owned_record_count != len(ordered) - 1:
         raise RunnerError(f"ABI case records escaped their program watchdog interval: {path}")
     records = Counter(ordered)
-    expected = Counter(expected_records(programs) + [COMPLETE_MARKER])
+    expected = Counter(expected_records(programs, no_shstk=no_shstk) + [COMPLETE_MARKER])
     if records != expected:
         raise RunnerError(f"ABI assertions missing, duplicated or unexpected: {path}; missing={list((expected - records).elements())}; unexpected={list((records - expected).elements())}")
     active = None
@@ -1148,6 +1169,8 @@ def run_abi_differential(config: AbiConfig) -> Path:
             case_timeout = min(120, max(1, math.ceil(config.timeout)))
             for index, name in enumerate(programs, 1):
                 command = f"/opt/thekernel-tests/portable/{name}-differential"
+                if config.hosted and name == "shadow-stack":
+                    command += " --hosted"
                 if name == "unix-write-credentials":
                     command += " --require-id-change"
                 workloads.extend((
@@ -1188,9 +1211,11 @@ def run_abi_differential(config: AbiConfig) -> Path:
                 ))
                 if (not result.guest_clean_shutdown or result.error_message is not None
                         or result.runner_termination_reason is not None):
-                    raise RunnerError(f"ABI guest failed: {target.name}; log={result.log_path}")
+                    detail = result.error_message or result.runner_termination_reason or f"exit={result.returncode}"
+                    raise RunnerError(f"ABI guest failed: {target.name}: {detail}; log={result.log_path}")
                 clean_logs[target.name] = result.log_path
-                observations.append(parse_abi_log(result.log_path, linux=target.name == "linux", programs=programs))
+                observations.append(parse_abi_log(result.log_path, linux=target.name == "linux",
+                                                  programs=programs, hosted=config.hosted))
             except RunnerError as error:
                 # A product assertion failure must not suppress the Linux
                 # oracle run. Neither guest failing can ever count as a pass.

@@ -3,9 +3,9 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
+source "$SCRIPT_DIR/lib/fetch-source.sh"
 
 BUSYBOX_VERSION=1.36.1
-BUSYBOX_URL=https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2
 # busybox.net publishes no checksums, so this pins the tarball the cache was
 # seeded with; every use is verified, not just the first download.
 BUSYBOX_SHA256=b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
@@ -80,7 +80,7 @@ case "$ROOTFS_OWNER_MODE" in
     *) printf 'invalid THEKERNEL_ROOTFS_OWNER_MODE: %s\n' "$ROOTFS_OWNER_MODE" >&2; exit 2 ;;
 esac
 
-for command in curl debugfs make mke2fs \
+for command in curl debugfs make mke2fs sha256sum \
     realpath tar touch truncate; do
     command -v "$command" >/dev/null 2>&1 || {
         printf 'required command not found: %s\n' "$command" >&2
@@ -90,19 +90,9 @@ done
 
 mkdir -p "$SOURCE_CACHE"
 ARCHIVE="$SOURCE_CACHE/busybox-${BUSYBOX_VERSION}.tar.bz2"
-
-if [ ! -f "$ARCHIVE" ]; then
-    DOWNLOAD="$ARCHIVE.tmp.$$"
-    trap 'rm -f "$DOWNLOAD"' EXIT
-    curl --fail --location --retry 3 --output "$DOWNLOAD" "$BUSYBOX_URL"
-    mv "$DOWNLOAD" "$ARCHIVE"
-    trap - EXIT
-fi
-printf '%s  %s\n' "$BUSYBOX_SHA256" "$ARCHIVE" | sha256sum --check --status || {
-    printf 'checksum mismatch for %s\n  expected %s\n  remove it to refetch\n' \
-        "$ARCHIVE" "$BUSYBOX_SHA256" >&2
-    exit 1
-}
+fetch_source "$ARCHIVE" "$BUSYBOX_SHA256" 90 \
+    "https://busybox.net/downloads/${ARCHIVE##*/}" \
+    "https://sources.buildroot.net/busybox/${ARCHIVE##*/}"
 
 OUTPUT=$(realpath -m "$OUTPUT")
 mkdir -p "$(dirname -- "$OUTPUT")"

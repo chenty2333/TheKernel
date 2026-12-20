@@ -39,6 +39,15 @@ argument cannot establish which error wins when both are bad.
    guest logs. `make verify TIER=hardware` also runs CPU tests and clears
    any program filter. Do not describe a filtered reproduction as a full run.
 
+The Linux shell oracle boots with `no5lvl` to match TheKernel's four-level
+address bounds. Rebuild old ESPs before using `--no-build`. The hosted KVM
+tier runs every program. Only if **both** guests lack shadow stacks in CPUID
+and in their advertised features may they instead verify `EOPNOTSUPP` for
+both valid and invalid requests. That result is reported separately from
+the supported mapping and protection contract. Exit 77, a missing assertion
+or a mismatch between guests always fails. The default ABI suite and
+`hardware` tier still require the supported path.
+
 The static gate can fetch a sparse release tree for the syscall table. To
 check file and line ranges, supply a **full** reference checkout visible
 in the execution environment:
